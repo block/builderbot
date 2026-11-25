@@ -705,6 +705,21 @@ impl Run<'_> {
                 )
                 .into());
             }
+            // Not a queued session like the others: an independent commit
+            // session has a side worktree under the project directory this
+            // transfer is about to leave behind (see the preflight's
+            // `session_blockers`).
+            let unlanded = self
+                .store
+                .get_unlanded_independent_sessions_for_branch(&source.branch.id)?;
+            if !unlanded.is_empty() {
+                return Err(format!(
+                    "A parallel session on {} has work that is not on the branch yet; let it \
+                     land or delete it before transferring.",
+                    source.branch.branch_name
+                )
+                .into());
+            }
         }
         Ok(())
     }

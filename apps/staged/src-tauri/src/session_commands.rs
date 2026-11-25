@@ -55,6 +55,10 @@ use crate::store::{self, Store};
 
 mod delivered_row;
 pub(crate) mod project_stagedctl;
+mod schedule;
+
+use schedule::*;
+pub(crate) use schedule::{independent_implement_slot_free, should_queue_branch_session_start};
 
 const PIKCHR_GRAMMAR_RESOURCE: &str = "resources/pikchr/grammar.md";
 const PIKCHR_GRAMMAR_REMOTE_PATH_PREFIX: &str = "/tmp/staged-pikchr-grammar-";
@@ -3026,8 +3030,10 @@ async fn send_over_live_connection(
 /// claim it. It needs an agent conversation to load and, for a local branch,
 /// its worktree on disk; on a branch, the start must also be allowed by the
 /// branch schedule (no provisioning in progress, nothing queued ahead of it,
-/// no conflicting running session). `Err` is the refusal; `Ok` is the claim:
-/// the row is `running` under this process.
+/// no conflicting running session). An independent commit session that was
+/// stopped while implementing is asked for a parallel slot instead, so it
+/// continues while the branch is busy. `Err` is the refusal; `Ok` is the
+/// claim: the row is `running` under this process.
 ///
 /// The schedule check and the `running` write happen together under the
 /// branch's launch lock with no await between them, as every branch session
@@ -3126,10 +3132,14 @@ fn resume_gate_claiming(
                     "the project is being transferred; retry once it finishes",
                 )));
             }
-            if should_queue_branch_session_start(store, &branch.id, &session_type)? {
-                return Ok(Err(ContinueOutcome::blocked(
-                    "the branch is provisioning or busy with another session; retry once it is idle",
-                )));
+            // The kind the row would run as, not the type alone: a stopped
+            // independent session that was still implementing resumes in
+            // its side worktree, so the branch being busy does not hold it.
+            let kind = continue_schedule_kind(&session_type, &session);
+            if should_queue_branch_session_start_as(store, &branch.id, kind)? {
+                return Ok(Err(ContinueOutcome::blocked(continue_blocked_message(
+                    kind,
+                ))));
             }
             claim()?
         }
@@ -4172,115 +4182,6 @@ fn fresh_cached_acp_config_discovery(provider_id: Option<&str>) -> Option<AcpCon
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum BranchSessionScheduleKind {
-    Commit,
-    Note,
-    Review,
-    CommitPipeline,
-    /// A git command pipeline that mutates the branch without producing a
-    /// commit (push / force push / pull). Exclusive: it rewrites the remote from
-    /// the current worktree, or moves the worktree's HEAD, so the queue starts
-    /// nothing beside it (a forced start may still run a note or review; see
-    /// `can_force_start_with_active`).
-    GitPipeline,
-}
-
-impl BranchSessionScheduleKind {
-    fn is_exclusive(self) -> bool {
-        matches!(
-            self,
-            BranchSessionScheduleKind::Commit
-                | BranchSessionScheduleKind::CommitPipeline
-                | BranchSessionScheduleKind::GitPipeline
-        )
-    }
-
-    fn allows_parallel_instances(self) -> bool {
-        matches!(self, BranchSessionScheduleKind::Note)
-    }
-
-    fn branch_session_type(self) -> Option<BranchSessionType> {
-        match self {
-            BranchSessionScheduleKind::Commit => Some(BranchSessionType::Commit),
-            BranchSessionScheduleKind::Note => Some(BranchSessionType::Note),
-            BranchSessionScheduleKind::Review => Some(BranchSessionType::Review),
-            BranchSessionScheduleKind::CommitPipeline | BranchSessionScheduleKind::GitPipeline => {
-                None
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct BranchSessionSchedule {
-    kind: BranchSessionScheduleKind,
-    review_id: Option<String>,
-}
-
-fn can_start_with_active_branch_sessions(
-    candidate: BranchSessionScheduleKind,
-    active: &HashSet<BranchSessionScheduleKind>,
-) -> bool {
-    if candidate.is_exclusive() {
-        return active.is_empty();
-    }
-
-    if active.iter().any(|kind| kind.is_exclusive()) {
-        return false;
-    }
-
-    candidate.allows_parallel_instances() || !active.contains(&candidate)
-}
-
-/// Whether a forced start ("Start now") may run `candidate` beside the kinds
-/// already active on the branch.
-///
-/// This deliberately drops three of the rules
-/// `can_start_with_active_branch_sessions` enforces, because jumping them is the
-/// whole point of the action: queue order, the one-instance-per-kind rule that
-/// keeps a second review or commit from starting beside a running one, and
-/// waiting out exclusive work before a note or review starts. Running a queued
-/// note or review beside a commit session or a push is the main use case, and
-/// neither writes to the worktree.
-///
-/// One rule stays: beside exclusive work only an exclusive candidate is
-/// refused, since two of those would have two writers in the same tree. A
-/// commit session or commit pipeline edits it; a pull moves it; a push only
-/// reads it, but most push failures (a pre-push hook checking the very tree a
-/// commit would be editing, say) hand off to an agent told to fix the tree and
-/// push again. A note or review beside any of them may read a tree mid-edit or
-/// mid-move — a review stores the tip SHA it recorded at start as reviewed —
-/// which is the trade the action makes.
-///
-/// Reset-to-origin and discard run outside the session queue, so the active
-/// set read here cannot carry them; they mark the branch instead (see
-/// [`BranchWorktreeOperationGuard`]), and the pre-check and claim refuse every
-/// candidate while the marker is set, alongside this function's rule. The
-/// trade above does not hold there: a pull leaves the old tip an ancestor of
-/// the new one, but a reset throws away the local commits whose tip a review
-/// started beside it would record, and the timeline hides a review whose tip
-/// is no longer on the branch. Reset and discard take seconds; waiting them
-/// out costs little. They are not the only rewrites with this effect: a review
-/// forced beside a running squash or rebase (a commit pipeline) can likewise
-/// record a tip the rewrite removes, after which
-/// `review_is_visible_in_timeline` hides it. That trade is accepted, since
-/// those runs are long and hiding reviews of squashed commits is by design.
-fn can_force_start_with_active(
-    candidate: BranchSessionScheduleKind,
-    active: &HashSet<BranchSessionScheduleKind>,
-) -> bool {
-    !candidate.is_exclusive() || !active.iter().any(|kind| kind.is_exclusive())
-}
-
-/// The refusal a forced start reports when `can_force_start_with_active` or
-/// the reset/discard marker would not let its row run: an exclusive row (a
-/// commit, rebase, squash, push, or pull) beside a commit session or git
-/// action, or any row while a reset-to-origin or discard is in flight. A pull,
-/// reset, or discard has no stop control, so waiting is offered too.
-const FORCE_START_BLOCKED_MESSAGE: &str =
-    "A commit or git action is running on this branch. Stop it or wait for it to finish.";
-
 /// Which gate a queued row's claim must pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QueuedSessionStartMode {
@@ -4392,37 +4293,31 @@ impl QueuedSessionClaim {
             return Ok(QueuedSessionStart::Blocked);
         }
 
-        let status = store
+        let Some(session) = store
             .get_session(&self.session_id)
             .map_err(|e| e.to_string())?
-            .map(|session| session.status);
-        if status != Some(store::SessionStatus::Queued) {
+            .filter(|session| session.status == store::SessionStatus::Queued)
+        else {
+            return Ok(QueuedSessionStart::Skipped);
+        };
+        // An independent commit session is queued twice in its life, as two
+        // different kinds: to implement, and later to integrate. A caller
+        // that looked at the row in its first wait and got here in its
+        // second would gate an exclusive row by the parallel cap. The row
+        // it looked at is gone, as for any other claim that lost its race.
+        if matches!(
+            self.kind,
+            BranchSessionScheduleKind::Commit | BranchSessionScheduleKind::IndependentImplement
+        ) && commit_session_schedule_kind(&session) != self.kind
+        {
             return Ok(QueuedSessionStart::Skipped);
         }
 
-        let active = running_branch_session_kinds(store, &self.branch_id)?;
-        let allowed = match self.mode {
-            // The drain is deliberately not gated on the worktree-operation
-            // marker: it only fires on terminal states, so a refusal here
-            // would leave the queue stalled until something else drained it.
-            // Reset and discard take seconds; a forced start is a row the user
-            // picked mid-reset, so it is the one refused, whatever its kind
-            // (see `can_force_start_with_active`).
-            QueuedSessionStartMode::Drain => {
-                can_start_with_active_branch_sessions(self.kind, &active)
-            }
-            QueuedSessionStartMode::Force => {
-                !branch_worktree_operation_in_flight(&self.branch_id)
-                    && can_force_start_with_active(self.kind, &active)
-            }
-        };
-        if !allowed {
+        if !queued_start_allowed(store, &self.branch_id, self.kind, self.mode)? {
             return Ok(QueuedSessionStart::Blocked);
         }
 
-        let claimed = store
-            .transition_queued_to_running(&self.session_id)
-            .map_err(|e| e.to_string())?;
+        let claimed = claim_queued_session_row(store, &session)?;
         Ok(if claimed {
             QueuedSessionStart::Started
         } else {
@@ -4731,158 +4626,6 @@ fn sibling_session_hold(
     })
 }
 
-fn note_session_schedule() -> BranchSessionSchedule {
-    BranchSessionSchedule {
-        kind: BranchSessionScheduleKind::Note,
-        review_id: None,
-    }
-}
-
-fn review_session_schedule(review: &store::Review) -> BranchSessionSchedule {
-    BranchSessionSchedule {
-        kind: BranchSessionScheduleKind::Review,
-        review_id: Some(review.id.clone()),
-    }
-}
-
-/// Schedule for the kinds that take the branch exclusively (commit sessions and
-/// command pipelines): they carry no review.
-fn exclusive_session_schedule(kind: BranchSessionScheduleKind) -> BranchSessionSchedule {
-    BranchSessionSchedule {
-        kind,
-        review_id: None,
-    }
-}
-
-/// How a command-pipeline session is tied to the branch it belongs to.
-enum PipelineBranchLink {
-    /// Rebase/squash: found through the pending-commit artifact they create.
-    Commit,
-    /// Push/pull: create no artifact, so they record `sessions.branch_id` instead.
-    Branch,
-}
-
-fn pipeline_branch_link(session: &store::Session) -> Option<PipelineBranchLink> {
-    match session.pipeline.as_ref()?.kind.as_ref()? {
-        store::PipelineKind::Rebase | store::PipelineKind::Squash => {
-            Some(PipelineBranchLink::Commit)
-        }
-        store::PipelineKind::Push | store::PipelineKind::Pull => Some(PipelineBranchLink::Branch),
-    }
-}
-
-/// How a session row relates to one branch's queue.
-enum BranchSessionLink {
-    /// The row is this branch's work, scheduled as given.
-    Scheduled(BranchSessionSchedule),
-    /// The row's artifact (or pipeline branch) is on another branch.
-    OtherBranch,
-    /// Nothing says what the row is: a commit, note or review session whose
-    /// artifact was deleted without it, or a pipeline row with no commit or
-    /// branch. The row keeps its `branch_id`, so the branch's queue still
-    /// lists it. Readers step over such a row rather than fail on it — one
-    /// orphan used to abort every drain on its branch for good, since each
-    /// kick met it again (see `drain_branch_queue`).
-    Unlinked,
-}
-
-impl BranchSessionLink {
-    fn scheduled(self) -> Option<BranchSessionSchedule> {
-        match self {
-            Self::Scheduled(schedule) => Some(schedule),
-            Self::OtherBranch | Self::Unlinked => None,
-        }
-    }
-}
-
-fn resolve_branch_session_schedule(
-    store: &Store,
-    branch_id: &str,
-    session: &store::Session,
-) -> Result<BranchSessionLink, String> {
-    use BranchSessionLink::{OtherBranch, Scheduled, Unlinked};
-
-    match pipeline_branch_link(session) {
-        Some(PipelineBranchLink::Commit) => {
-            let commit = store
-                .get_commit_by_session(&session.id)
-                .map_err(|e| e.to_string())?;
-            return Ok(match commit {
-                Some(commit) if commit.branch_id == branch_id => Scheduled(
-                    exclusive_session_schedule(BranchSessionScheduleKind::CommitPipeline),
-                ),
-                Some(_) => OtherBranch,
-                None => Unlinked,
-            });
-        }
-        Some(PipelineBranchLink::Branch) => {
-            return Ok(match session.branch_id.as_deref() {
-                Some(linked) if linked == branch_id => Scheduled(exclusive_session_schedule(
-                    BranchSessionScheduleKind::GitPipeline,
-                )),
-                Some(_) => OtherBranch,
-                None => Unlinked,
-            });
-        }
-        None => {}
-    }
-
-    if let Some(commit) = store
-        .get_commit_by_session(&session.id)
-        .map_err(|e| e.to_string())?
-    {
-        return Ok(if commit.branch_id == branch_id {
-            Scheduled(exclusive_session_schedule(
-                BranchSessionScheduleKind::Commit,
-            ))
-        } else {
-            OtherBranch
-        });
-    }
-
-    if let Some(note) = store
-        .get_note_by_session(&session.id)
-        .map_err(|e| e.to_string())?
-    {
-        return Ok(if note.branch_id == branch_id {
-            Scheduled(note_session_schedule())
-        } else {
-            OtherBranch
-        });
-    }
-
-    if let Some(review) = store
-        .get_review_by_session(&session.id)
-        .map_err(|e| e.to_string())?
-    {
-        return Ok(if review.branch_id == branch_id {
-            Scheduled(review_session_schedule(&review))
-        } else {
-            OtherBranch
-        });
-    }
-
-    Ok(Unlinked)
-}
-
-fn running_branch_session_kinds(
-    store: &Store,
-    branch_id: &str,
-) -> Result<HashSet<BranchSessionScheduleKind>, String> {
-    let running = store
-        .get_busy_sessions_for_branch(branch_id)
-        .map_err(|e| e.to_string())?;
-    let mut active = HashSet::new();
-    for session in running {
-        if let Some(schedule) =
-            resolve_branch_session_schedule(store, branch_id, &session)?.scheduled()
-        {
-            active.insert(schedule.kind);
-        }
-    }
-    Ok(active)
-}
-
 fn branch_session_launch_locks() -> &'static Mutex<HashMap<String, Arc<Mutex<()>>>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
     LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -4950,25 +4693,6 @@ pub(crate) fn branch_worktree_operation_in_flight(branch_id: &str) -> bool {
         .contains_key(branch_id)
 }
 
-fn has_queued_branch_session(store: &Store, branch_id: &str) -> Result<bool, String> {
-    let queued = store
-        .get_queued_sessions_for_branch(branch_id)
-        .map_err(|e| e.to_string())?;
-
-    for session in queued {
-        // An unlinked row (see `BranchSessionLink::Unlinked`) is no reason to
-        // queue a new start behind it: the drain steps over it too.
-        if resolve_branch_session_schedule(store, branch_id, &session)?
-            .scheduled()
-            .is_some()
-        {
-            return Ok(true);
-        }
-    }
-
-    Ok(false)
-}
-
 fn branch_session_start_waits_for_provisioning(
     store: &Store,
     branch_id: &str,
@@ -4997,43 +4721,6 @@ pub(crate) fn branch_waits_for_provisioning(
             Ok(branch.workspace_status != Some(store::WorkspaceStatus::Running))
         }
     }
-}
-
-pub(crate) fn should_queue_branch_session_start(
-    store: &Store,
-    branch_id: &str,
-    session_type: &BranchSessionType,
-) -> Result<bool, String> {
-    if branch_session_start_waits_for_provisioning(store, branch_id)? {
-        return Ok(true);
-    }
-
-    if has_queued_branch_session(store, branch_id)? {
-        return Ok(true);
-    }
-
-    let active = running_branch_session_kinds(store, branch_id)?;
-    Ok(!can_start_with_active_branch_sessions(
-        session_type.schedule_kind(),
-        &active,
-    ))
-}
-
-#[cfg(test)]
-fn drainable_session_ids_for_active_set(
-    queued: &[(String, BranchSessionSchedule)],
-    active: &mut HashSet<BranchSessionScheduleKind>,
-) -> Vec<String> {
-    let mut drainable = Vec::new();
-    for (session_id, schedule) in queued {
-        if !can_start_with_active_branch_sessions(schedule.kind, active) {
-            break;
-        }
-
-        drainable.push(session_id.clone());
-        active.insert(schedule.kind);
-    }
-    drainable
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -6670,170 +6357,102 @@ pub(crate) async fn drain_branch_queue(
     let mut active = running_branch_session_kinds(&store, &branch_id)?;
     let mut started_any = false;
 
-    for session in queued {
-        let schedule = match resolve_branch_session_schedule(&store, &branch_id, &session)? {
-            BranchSessionLink::Scheduled(schedule) => schedule,
-            BranchSessionLink::OtherBranch => continue,
-            // A row whose artifact is gone (deleted without its session, or
-            // the session delete failed). Stepped over, not failed on: with
-            // `branch_id` keeping the row in this read, failing here made
-            // every kick on the branch fail the same way, and nothing queued
-            // behind it ever started. The delete bodies now cancel such
-            // rows; this covers the ones that slipped through.
-            BranchSessionLink::Unlinked => {
-                log::warn!(
-                    "[session_queue] queued session {} on branch {branch_id} has no linked \
-                     artifact; skipping it",
-                    session.id
-                );
+    // Two passes over the same rows (see `DrainPass`): independent
+    // implementations first, up to the cap, then everything else first in
+    // first out. A `break` below ends the pass it is in, not the drain, so
+    // neither kind of row is a barrier to the other.
+    for pass in DrainPass::ORDER {
+        for session in &queued {
+            // Told from the row alone, so a pass reads nothing for the rows
+            // it leaves to the other.
+            if DrainPass::for_row(session) != pass {
                 continue;
             }
-        };
-
-        if !can_start_with_active_branch_sessions(schedule.kind, &active) {
-            break;
-        }
-
-        // A row waiting out the delay from a failed start keeps its place:
-        // its retry kick will try it, and a kick before then must not spend
-        // another of its attempts on a cause that has had no time to clear.
-        if kicker.as_ref().is_some_and(|kicker| {
-            kicker
-                .start_attempts()
-                .in_backoff(&branch_id, &session.id, std::time::Instant::now())
-        }) {
-            log::debug!(
-                "[session_queue] queued session {} on branch {branch_id} is waiting to retry \
-                 its start; its queue waits",
-                session.id
-            );
-            break;
-        }
-        // A row held behind a sibling branch's session is not tried again
-        // while that session lasts: asked of the database, not the clone.
-        if kicker.as_ref().is_some_and(|kicker| {
-            kicker.start_attempts().is_held(&branch_id, &session.id)
-                && hold_queue_behind_sibling_session(
-                    &store,
-                    &app_handle,
-                    kicker,
-                    &branch,
-                    &session.id,
-                )
-        }) {
-            break;
-        }
-
-        // The entry gate, re-checked before each claim: every start below
-        // awaits, so a shutdown claimed mid-drain would otherwise keep being
-        // fed the rows the remaining iterations were about to take. Kept for
-        // the same reason as the entry gate now that the runner refuses starts
-        // itself — this is the last point at which a queued row can be left
-        // unclaimed, and the rows after it are the ones a drain would otherwise
-        // claim one by one on its way out.
-        if crate::app_lifecycle::is_quitting(&app_handle) {
-            break;
-        }
-
-        // A row gated on another session ("Rebase and force push") is asked
-        // last, since a rebase dependency's check reads the worktree.
-        let gate = match gate_queued_session_start(&store, &app_handle, &branch_id, &session).await
-        {
-            Ok(gate) => gate,
-            // Its dependency check failed (it can read the worktree): the
-            // row cannot be judged, and like a failed context build below,
-            // nothing would re-kick the branch for it.
-            Err(e) => {
-                match retry_or_fail_queued_start_before_claim(
-                    &store,
-                    &app_handle,
-                    kicker.as_ref(),
-                    &branch,
-                    &session.id,
-                    e,
-                )? {
-                    PreClaimStartFailure::Retrying => break,
-                    PreClaimStartFailure::Ended => continue,
-                    PreClaimStartFailure::LeftQueued => {
-                        active = running_branch_session_kinds(&store, &branch_id)?;
-                        continue;
-                    }
+            let schedule = match resolve_branch_session_schedule(&store, &branch_id, session)? {
+                BranchSessionLink::Scheduled(schedule) => schedule,
+                BranchSessionLink::OtherBranch => continue,
+                // A row whose artifact is gone (deleted without its session, or
+                // the session delete failed). Stepped over, not failed on: with
+                // `branch_id` keeping the row in this read, failing here made
+                // every kick on the branch fail the same way, and nothing queued
+                // behind it ever started. The delete bodies now cancel such
+                // rows; this covers the ones that slipped through.
+                BranchSessionLink::Unlinked => {
+                    log::warn!(
+                        "[session_queue] queued session {} on branch {branch_id} has no linked \
+                         artifact; skipping it",
+                        session.id
+                    );
+                    continue;
                 }
-            }
-        };
-        match gate {
-            GatedQueuedStart::Proceed => {}
-            // The dependency is queued ahead of this row or running, so it has
-            // usually stopped the loop already. Not always: a queued dependency
-            // the schedule resolver returns `None` for is stepped over above,
-            // and stepping over its dependent too would let every row queued
-            // behind the pair start ahead of both. Stopping keeps the FIFO
-            // barrier the rest of the drain maintains, and costs nothing — a
-            // waiting row could not be started yet anyway.
-            GatedQueuedStart::Wait(_) => break,
-            // Never going to run. Cancelling it changes nothing on the branch,
-            // so the next row's pre-check decides as if it were never queued.
-            GatedQueuedStart::Skipped => continue,
-        }
+            };
 
-        let session_id = session.id.clone();
-        let started = match start_queued_session_for_branch(
-            Arc::clone(&store),
-            Arc::clone(&registry),
-            app_handle.clone(),
-            branch_id.clone(),
-            session,
-            schedule.clone(),
-            provider.clone(),
-            QueuedSessionStartMode::Drain,
-        )
-        .await
-        {
-            Ok(started) => started,
-            Err(e) => {
-                let row = store.get_session(&session_id).map_err(|e| e.to_string())?;
-                match failed_queued_start_disposition(row.as_ref()) {
-                    // Failed in the context build, before its claim. The
-                    // branch is provisioned (gated above), so nothing would
-                    // re-kick it: retry a bounded number of times on a
-                    // scheduled kick, then end the row with the cause, where
-                    // `wait_for_repo_session` and the UI read it, and move
-                    // on — an errored row is no barrier.
-                    //
-                    // Two failures are not the row's and spend none of its
-                    // attempts, or every row queued here would be ended in
-                    // turn by a cause none of them has. A start whose check
-                    // of the clone left the branch out of `Running` (a
-                    // repair that failed or was refused): the queue waits
-                    // for the kick `Running` sends, as it does for any
-                    // branch not provisioned. And a start in a clone where
-                    // a sibling branch's session is at work.
-                    FailedQueuedStart::StillQueued => {
-                        if branch_session_start_waits_for_provisioning(&store, &branch_id)? {
-                            log::info!(
-                                "[session_queue] queued session {session_id} on branch \
-                                 {branch_id} could not start and the branch is no longer \
-                                 running; its queue waits: {e}"
-                            );
-                            break;
-                        }
-                        if kicker.as_ref().is_some_and(|kicker| {
-                            hold_queue_behind_sibling_session(
-                                &store,
-                                &app_handle,
-                                kicker,
-                                &branch,
-                                &session_id,
-                            )
-                        }) {
-                            break;
-                        }
+            let startable = match pass {
+                DrainPass::Parallel => independent_implement_slot_free(&store, &branch_id)?,
+                DrainPass::Fifo => can_start_with_active_branch_sessions(schedule.kind, &active),
+            };
+            if !startable {
+                break;
+            }
+
+            // A row waiting out the delay from a failed start keeps its place:
+            // its retry kick will try it, and a kick before then must not spend
+            // another of its attempts on a cause that has had no time to clear.
+            if kicker.as_ref().is_some_and(|kicker| {
+                kicker.start_attempts().in_backoff(
+                    &branch_id,
+                    &session.id,
+                    std::time::Instant::now(),
+                )
+            }) {
+                log::debug!(
+                    "[session_queue] queued session {} on branch {branch_id} is waiting to retry \
+                     its start; its queue waits",
+                    session.id
+                );
+                break;
+            }
+            // A row held behind a sibling branch's session is not tried again
+            // while that session lasts: asked of the database, not the clone.
+            if kicker.as_ref().is_some_and(|kicker| {
+                kicker.start_attempts().is_held(&branch_id, &session.id)
+                    && hold_queue_behind_sibling_session(
+                        &store,
+                        &app_handle,
+                        kicker,
+                        &branch,
+                        &session.id,
+                    )
+            }) {
+                break;
+            }
+
+            // The entry gate, re-checked before each claim: every start below
+            // awaits, so a shutdown claimed mid-drain would otherwise keep being
+            // fed the rows the remaining iterations were about to take. Kept for
+            // the same reason as the entry gate now that the runner refuses starts
+            // itself — this is the last point at which a queued row can be left
+            // unclaimed, and the rows after it are the ones a drain would otherwise
+            // claim one by one on its way out.
+            if crate::app_lifecycle::is_quitting(&app_handle) {
+                break;
+            }
+
+            // A row gated on another session ("Rebase and force push") is asked
+            // last, since a rebase dependency's check reads the worktree.
+            let gate =
+                match gate_queued_session_start(&store, &app_handle, &branch_id, session).await {
+                    Ok(gate) => gate,
+                    // Its dependency check failed (it can read the worktree): the
+                    // row cannot be judged, and like a failed context build below,
+                    // nothing would re-kick the branch for it.
+                    Err(e) => {
                         match retry_or_fail_queued_start_before_claim(
                             &store,
                             &app_handle,
                             kicker.as_ref(),
                             &branch,
-                            &session_id,
+                            &session.id,
                             e,
                         )? {
                             PreClaimStartFailure::Retrying => break,
@@ -6844,36 +6463,121 @@ pub(crate) async fn drain_branch_queue(
                             }
                         }
                     }
-                    FailedQueuedStart::Continue => {
-                        log::error!(
-                            "[session_queue] queued session {session_id} on branch {branch_id} \
-                             failed to start; moving on to the rows behind it: {e}"
-                        );
-                        continue;
+                };
+            match gate {
+                GatedQueuedStart::Proceed => {}
+                // The dependency is queued ahead of this row or running, so it has
+                // usually stopped the loop already. Not always: a queued dependency
+                // the schedule resolver returns `None` for is stepped over above,
+                // and stepping over its dependent too would let every row queued
+                // behind the pair start ahead of both. Stopping keeps the FIFO
+                // barrier the rest of the drain maintains, and costs nothing — a
+                // waiting row could not be started yet anyway.
+                GatedQueuedStart::Wait(_) => break,
+                // Never going to run. Cancelling it changes nothing on the branch,
+                // so the next row's pre-check decides as if it were never queued.
+                GatedQueuedStart::Skipped => continue,
+            }
+
+            let session_id = session.id.clone();
+            let started = match start_queued_session_for_branch(
+                Arc::clone(&store),
+                Arc::clone(&registry),
+                app_handle.clone(),
+                branch_id.clone(),
+                session.clone(),
+                schedule.clone(),
+                provider.clone(),
+                QueuedSessionStartMode::Drain,
+            )
+            .await
+            {
+                Ok(started) => started,
+                Err(e) => {
+                    let row = store.get_session(&session_id).map_err(|e| e.to_string())?;
+                    match failed_queued_start_disposition(row.as_ref()) {
+                        // Failed in the context build, before its claim. The
+                        // branch is provisioned (gated above), so nothing would
+                        // re-kick it: retry a bounded number of times on a
+                        // scheduled kick, then end the row with the cause, where
+                        // `wait_for_repo_session` and the UI read it, and move
+                        // on — an errored row is no barrier.
+                        //
+                        // Two failures are not the row's and spend none of its
+                        // attempts, or every row queued here would be ended in
+                        // turn by a cause none of them has. A start whose check
+                        // of the clone left the branch out of `Running` (a
+                        // repair that failed or was refused): the queue waits
+                        // for the kick `Running` sends, as it does for any
+                        // branch not provisioned. And a start in a clone where
+                        // a sibling branch's session is at work.
+                        FailedQueuedStart::StillQueued => {
+                            if branch_session_start_waits_for_provisioning(&store, &branch_id)? {
+                                log::info!(
+                                    "[session_queue] queued session {session_id} on branch \
+                                     {branch_id} could not start and the branch is no longer \
+                                     running; its queue waits: {e}"
+                                );
+                                break;
+                            }
+                            if kicker.as_ref().is_some_and(|kicker| {
+                                hold_queue_behind_sibling_session(
+                                    &store,
+                                    &app_handle,
+                                    kicker,
+                                    &branch,
+                                    &session_id,
+                                )
+                            }) {
+                                break;
+                            }
+                            match retry_or_fail_queued_start_before_claim(
+                                &store,
+                                &app_handle,
+                                kicker.as_ref(),
+                                &branch,
+                                &session_id,
+                                e,
+                            )? {
+                                PreClaimStartFailure::Retrying => break,
+                                PreClaimStartFailure::Ended => continue,
+                                PreClaimStartFailure::LeftQueued => {
+                                    active = running_branch_session_kinds(&store, &branch_id)?;
+                                    continue;
+                                }
+                            }
+                        }
+                        FailedQueuedStart::Continue => {
+                            log::error!(
+                                "[session_queue] queued session {session_id} on branch {branch_id} \
+                                 failed to start; moving on to the rows behind it: {e}"
+                            );
+                            continue;
+                        }
                     }
                 }
-            }
-        };
+            };
 
-        match started {
-            QueuedSessionStart::Started => {
-                started_any = true;
-                active.insert(schedule.kind);
-            }
-            // The claim re-read the branch under the launch lock and found
-            // something the snapshot above did not: a forced start or another
-            // drain landed while this one was building context. The row is
-            // still queued and still first in line, so stop where the pre-check
-            // would have — it and everything behind it wait for the next
-            // terminal-state drain, rather than the rows behind it jumping the
-            // barrier it puts up.
-            QueuedSessionStart::Blocked => break,
-            // The row left the queue under us — most often another drain
-            // claimed it and it is now running, so the branch's kinds have
-            // changed even though nothing here started. Re-read them and let
-            // the next row's pre-check decide.
-            QueuedSessionStart::Skipped => {
-                active = running_branch_session_kinds(&store, &branch_id)?;
+            match started {
+                QueuedSessionStart::Started => {
+                    started_any = true;
+                    active.insert(schedule.kind);
+                }
+                // The claim re-read the branch under the launch lock and found
+                // something the snapshot above did not: a forced start or another
+                // drain landed while this one was building context. The row is
+                // still queued and still first in line, so stop where the pre-check
+                // would have — it and everything behind it wait for the next
+                // terminal-state drain, rather than the rows behind it jumping the
+                // barrier it puts up.
+                QueuedSessionStart::Blocked => break,
+                // The row left the queue under us — most often another drain
+                // claimed it and it is now running, so the branch's kinds have
+                // changed even though nothing here started. Re-read them and let
+                // the next row's pre-check decide.
+                QueuedSessionStart::Skipped => {
+                    active = running_branch_session_kinds(&store, &branch_id)?;
+                }
             }
         }
     }
@@ -6947,21 +6651,27 @@ pub(crate) fn claim_startable_queued_sessions(
         .map_err(|e| e.to_string())?;
     let mut active = running_branch_session_kinds(store, branch_id)?;
     let mut claimed = Vec::new();
-    for session in queued {
-        let BranchSessionLink::Scheduled(schedule) =
-            resolve_branch_session_schedule(store, branch_id, &session)?
-        else {
-            continue;
-        };
-        if !can_start_with_active_branch_sessions(schedule.kind, &active) {
-            break;
-        }
-        if store
-            .transition_queued_to_running(&session.id)
-            .map_err(|e| e.to_string())?
-        {
-            active.insert(schedule.kind);
-            claimed.push(session.id);
+    for pass in DrainPass::ORDER {
+        for session in &queued {
+            if DrainPass::for_row(session) != pass {
+                continue;
+            }
+            let BranchSessionLink::Scheduled(schedule) =
+                resolve_branch_session_schedule(store, branch_id, session)?
+            else {
+                continue;
+            };
+            let startable = match pass {
+                DrainPass::Parallel => independent_implement_slot_free(store, branch_id)?,
+                DrainPass::Fifo => can_start_with_active_branch_sessions(schedule.kind, &active),
+            };
+            if !startable {
+                break;
+            }
+            if claim_queued_session_row(store, session)? {
+                active.insert(schedule.kind);
+                claimed.push(session.id.clone());
+            }
         }
     }
     Ok(claimed)
@@ -7057,6 +6767,7 @@ async fn force_start_queued_session(
         GatedQueuedStart::Skipped => return Ok(false),
     }
 
+    let kind = schedule.kind;
     let started = start_queued_session_for_branch(
         store,
         registry,
@@ -7076,7 +6787,7 @@ async fn force_start_queued_session(
         QueuedSessionStart::Skipped => Ok(false),
         // The row is still queued; what changed is the branch. Same refusal as
         // the snapshot would have given had it seen the session that landed.
-        QueuedSessionStart::Blocked => Err(FORCE_START_BLOCKED_MESSAGE.to_string()),
+        QueuedSessionStart::Blocked => Err(force_start_blocked_message(kind)),
     }
 }
 
@@ -7151,11 +6862,13 @@ fn forced_start_precheck(
     };
 
     crate::project_transfer::ensure_branch_not_transferring(branch_id)?;
-    let active = running_branch_session_kinds(store, branch_id)?;
-    if branch_worktree_operation_in_flight(branch_id)
-        || !can_force_start_with_active(schedule.kind, &active)
-    {
-        return Err(FORCE_START_BLOCKED_MESSAGE.to_string());
+    if !queued_start_allowed(
+        store,
+        branch_id,
+        schedule.kind,
+        QueuedSessionStartMode::Force,
+    )? {
+        return Err(force_start_blocked_message(schedule.kind));
     }
 
     Ok(ForcedStartPrecheck::Proceed {
@@ -7207,6 +6920,18 @@ async fn start_queued_session_for_branch(
             store, registry, app_handle, branch_id, session, provider, claim,
         )
         .await;
+    }
+
+    // A fresh independent implementation needs its side worktree before it
+    // can start, and nothing creates one yet. The path below would run it in
+    // the branch's own worktree, beside whatever the serial rule has let
+    // start there, so it is refused instead.
+    if !schedule.kind.occupies_branch_worktree() {
+        return Err(format!(
+            "Queued session {} is an independent commit session, which has no side worktree to \
+             start in",
+            session.id
+        ));
     }
 
     let session_type = schedule.kind.branch_session_type().ok_or_else(|| {

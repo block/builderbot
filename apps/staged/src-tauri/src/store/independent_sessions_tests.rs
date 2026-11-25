@@ -814,3 +814,265 @@ fn a_session_goes_round_the_whole_life() {
     assert_eq!(again.independent_base_sha.as_deref(), Some(NEW_BASE));
     assert_eq!(again.created_at, 1000);
 }
+
+// ── What the scheduler asks ────────────────────────────────────────────────
+
+impl Fixture {
+    /// An independent session still waiting for a parallel slot to start in.
+    fn waiting_to_implement(&self) -> Session {
+        let session = Session::new_queued("work")
+            .with_branch(&self.branch.id)
+            .as_independent();
+        self.store.create_session(&session).unwrap();
+        session
+    }
+
+    fn serial_queued(&self) -> Session {
+        let session = Session::new_queued("work").with_branch(&self.branch.id);
+        self.store.create_session(&session).unwrap();
+        session
+    }
+
+    /// Stamp `created_at`, which is what orders the queue.
+    fn created_at(&self, id: &str, created_at: i64) {
+        self.store
+            .hold_connection()
+            .execute(
+                "UPDATE sessions SET created_at = ?1 WHERE id = ?2",
+                params![created_at, id],
+            )
+            .unwrap();
+    }
+
+    fn set_status(&self, id: &str, status: SessionStatus) {
+        self.store
+            .update_session_status(id, status, None, None)
+            .unwrap();
+    }
+}
+
+fn ids(sessions: &[Session]) -> Vec<&str> {
+    sessions.iter().map(|session| session.id.as_str()).collect()
+}
+
+#[test]
+fn the_queue_for_the_branch_worktree_leaves_out_sessions_waiting_to_implement() {
+    let f = fixture();
+    let waiting_to_implement = f.waiting_to_implement();
+    let serial = f.serial_queued();
+    let awaiting = f.awaiting_integration();
+    f.created_at(&waiting_to_implement.id, 1);
+    f.created_at(&awaiting.id, 2);
+    f.created_at(&serial.id, 3);
+
+    let in_worktree = f
+        .store
+        .get_queued_sessions_for_branch_worktree(&f.branch.id)
+        .unwrap();
+    assert_eq!(ids(&in_worktree), vec![&awaiting.id, &serial.id]);
+    assert_eq!(
+        in_worktree[0].independent_phase,
+        Some(IndependentPhase::AwaitingIntegration)
+    );
+
+    // The whole queue still has all three, oldest first: the drain, a branch
+    // delete and "Push after current work" read that one.
+    let all = f
+        .store
+        .get_queued_sessions_for_branch(&f.branch.id)
+        .unwrap();
+    assert_eq!(
+        ids(&all),
+        vec![&waiting_to_implement.id, &awaiting.id, &serial.id]
+    );
+}
+
+#[test]
+fn a_running_implementation_is_not_in_the_branch_worktree() {
+    let f = fixture();
+    let in_worktree = || {
+        f.store
+            .has_running_session_in_branch_worktree(&f.branch.id)
+            .unwrap()
+    };
+    assert!(!in_worktree());
+
+    let implementing = f.implementing();
+    assert!(!in_worktree());
+    // Every other reader of "has this branch a running session" still
+    // counts it.
+    assert!(f
+        .store
+        .has_running_session_for_branch(&f.branch.id)
+        .unwrap());
+    assert_eq!(
+        ids(&f.store.get_busy_sessions_for_branch(&f.branch.id).unwrap()),
+        vec![&implementing.id]
+    );
+
+    // Disconnected is busy like running, and still not in the worktree.
+    f.set_status(&implementing.id, SessionStatus::Disconnected);
+    assert!(!in_worktree());
+
+    let integrating = f.integrating();
+    assert!(in_worktree());
+    // Landed and not yet ended, it is still there.
+    assert!(f
+        .store
+        .mark_independent_session_integrated(&integrating.id)
+        .unwrap());
+    assert!(in_worktree());
+    f.end(
+        &integrating.id,
+        SessionStatus::Completed,
+        CompletionReason::TurnComplete,
+    );
+    assert!(!in_worktree());
+}
+
+#[test]
+fn a_running_serial_session_is_in_the_branch_worktree() {
+    let f = fixture();
+    let serial = f.serial_running();
+    assert!(f
+        .store
+        .has_running_session_in_branch_worktree(&f.branch.id)
+        .unwrap());
+
+    f.set_status(&serial.id, SessionStatus::Disconnected);
+    assert!(f
+        .store
+        .has_running_session_in_branch_worktree(&f.branch.id)
+        .unwrap());
+
+    f.set_status(&serial.id, SessionStatus::Completed);
+    assert!(!f
+        .store
+        .has_running_session_in_branch_worktree(&f.branch.id)
+        .unwrap());
+    // A queued one is not running.
+    f.serial_queued();
+    assert!(!f
+        .store
+        .has_running_session_in_branch_worktree(&f.branch.id)
+        .unwrap());
+}
+
+#[test]
+fn the_implementing_count_is_of_sessions_at_work_in_a_side_worktree() {
+    let f = fixture();
+    let count = || {
+        f.store
+            .count_implementing_sessions_for_branch(&f.branch.id)
+            .unwrap()
+    };
+    assert_eq!(count(), 0);
+
+    // None of these hold a parallel slot.
+    f.serial_running();
+    f.serial_queued();
+    f.waiting_to_implement();
+    f.awaiting_integration();
+    f.integrating();
+    f.integrated();
+    assert_eq!(count(), 0);
+
+    let first = f.implementing();
+    let second = f.implementing();
+    let third = f.implementing();
+    assert_eq!(count(), 3);
+
+    // Disconnected still holds its slot: the turn may be running.
+    f.set_status(&first.id, SessionStatus::Disconnected);
+    assert_eq!(count(), 3);
+
+    // Stopped, failed and paused sessions keep their phase and give the
+    // slot up.
+    f.set_status(&first.id, SessionStatus::Cancelled);
+    assert_eq!(count(), 2);
+    f.set_status(&second.id, SessionStatus::Error);
+    assert_eq!(count(), 1);
+    f.set_status(&third.id, SessionStatus::Paused);
+    assert_eq!(count(), 0);
+    for id in [&first.id, &second.id, &third.id] {
+        assert_eq!(
+            f.session(id).independent_phase,
+            Some(IndependentPhase::Implementing)
+        );
+    }
+}
+
+#[test]
+fn the_implementing_count_is_per_branch() {
+    let f = fixture();
+    f.implementing();
+    let other = Branch::new(&f.branch.project_id, "other", "main");
+    f.store.create_branch(&other).unwrap();
+
+    assert_eq!(
+        f.store
+            .count_implementing_sessions_for_branch(&f.branch.id)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        f.store
+            .count_implementing_sessions_for_branch(&other.id)
+            .unwrap(),
+        0
+    );
+    assert!(f
+        .store
+        .get_unlanded_independent_sessions_for_branch(&other.id)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn unlanded_sessions_are_every_phase_but_integrated_in_any_status() {
+    let f = fixture();
+    let unlanded = || {
+        f.store
+            .get_unlanded_independent_sessions_for_branch(&f.branch.id)
+            .unwrap()
+    };
+
+    // Serial sessions have no side worktree to strand, whatever they are
+    // doing; nor has a session whose commits are on the branch.
+    f.serial_running();
+    f.serial_queued();
+    f.integrated();
+    assert!(unlanded().is_empty());
+
+    let waiting_to_implement = f.waiting_to_implement();
+    let implementing = f.implementing();
+    let stopped = f.implementing();
+    let finished_without_commits = f.implementing();
+    let awaiting = f.awaiting_integration();
+    let integrating = f.integrating();
+    f.set_status(&stopped.id, SessionStatus::Cancelled);
+    f.set_status(&finished_without_commits.id, SessionStatus::Completed);
+    let expected = [
+        &waiting_to_implement,
+        &implementing,
+        &stopped,
+        &finished_without_commits,
+        &awaiting,
+        &integrating,
+    ];
+    for (i, session) in expected.iter().enumerate() {
+        f.created_at(&session.id, 10 * (expected.len() - i) as i64);
+    }
+
+    // Oldest first.
+    let mut ordered: Vec<&str> = expected.iter().map(|s| s.id.as_str()).collect();
+    ordered.reverse();
+    assert_eq!(ids(&unlanded()), ordered);
+
+    // Landing takes a session off the list.
+    assert!(f
+        .store
+        .mark_independent_session_integrated(&integrating.id)
+        .unwrap());
+    assert!(!ids(&unlanded()).contains(&integrating.id.as_str()));
+}

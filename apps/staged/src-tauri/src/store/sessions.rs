@@ -1318,6 +1318,100 @@ impl Store {
         Ok(count > 0)
     }
 
+    /// The branch's queued sessions that wait for its own worktree, oldest
+    /// first: [`Self::get_queued_sessions_for_branch`] without the
+    /// independent commit sessions still waiting to implement.
+    ///
+    /// Those wait for a parallel slot and then work in a side worktree, so
+    /// they are not in line for the branch's worktree and nothing that is
+    /// has to wait behind them. A session waiting to integrate is included:
+    /// it is queued for the worktree like any serial session.
+    pub fn get_queued_sessions_for_branch_worktree(
+        &self,
+        branch_id: &str,
+    ) -> Result<Vec<Session>, StoreError> {
+        self.get_sessions_for_branch_where(
+            branch_id,
+            "status = 'queued' AND independent_phase IS NOT 'implementing'",
+        )
+    }
+
+    /// Whether a session is at work in the branch's own worktree:
+    /// [`Self::has_running_session_for_branch`] without the independent
+    /// commit sessions implementing in side worktrees.
+    ///
+    /// For callers that ask whether the branch's worktree is in use (a push,
+    /// a pull, a rebase, a paused session about to resume there). Callers
+    /// that ask whether anything at all is running on the branch (a deferred
+    /// push, a teardown) use the unfiltered query.
+    ///
+    /// `IS NOT`, not `!=`: the phase is NULL for a serial session, and a
+    /// comparison with NULL is not true.
+    pub fn has_running_session_in_branch_worktree(
+        &self,
+        branch_id: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sessions
+             WHERE status IN ('running', 'disconnected') AND branch_id = ?1
+               AND independent_phase IS NOT 'implementing'",
+            params![branch_id],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// How many independent commit sessions are implementing on the branch
+    /// right now: `running` (or `disconnected`) in
+    /// [`IndependentPhase::Implementing`]. What the parallel cap counts.
+    ///
+    /// A queued session in that phase is waiting for a slot and a stopped
+    /// one has given its slot up, so neither is counted.
+    pub fn count_implementing_sessions_for_branch(
+        &self,
+        branch_id: &str,
+    ) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sessions
+             WHERE status IN ('running', 'disconnected') AND branch_id = ?1
+               AND independent_phase = ?2",
+            params![branch_id, IndependentPhase::Implementing.as_str()],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// The branch's independent commit sessions whose commits are not on the
+    /// branch yet, oldest first: every session with a phase other than
+    /// [`IndependentPhase::Integrated`], whatever its status.
+    ///
+    /// These are the sessions that have a side worktree. A stopped or failed
+    /// one keeps its worktree so that it can be continued or retried, and so
+    /// does one that finished without a commit, which is why the status is
+    /// not part of the question.
+    pub fn get_unlanded_independent_sessions_for_branch(
+        &self,
+        branch_id: &str,
+    ) -> Result<Vec<Session>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SESSION_COLUMNS}
+             FROM sessions
+             WHERE branch_id = ?1
+               AND independent_phase IS NOT NULL AND independent_phase != ?2
+             ORDER BY created_at ASC",
+        ))?;
+        let sessions = stmt
+            .query_map(
+                params![branch_id, IndependentPhase::Integrated.as_str()],
+                Self::row_to_session,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(sessions)
+    }
+
     /// The project's own sessions in flight, oldest first.
     ///
     /// Project-note sessions have no `branch_id` and reach the project only

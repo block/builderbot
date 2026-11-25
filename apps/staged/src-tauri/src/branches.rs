@@ -2746,6 +2746,18 @@ fn plan_branch_move(
     {
         return Err("A session is running on this branch — wait for the running session to finish before moving it".to_string());
     }
+    // An independent commit session's side worktree is under the source
+    // project's directory and the session's working directory names it, so
+    // the branch stays put while one has not landed, whatever its status:
+    // queued ones wait for that worktree and stopped ones keep it to be
+    // continued in.
+    if !store
+        .get_unlanded_independent_sessions_for_branch(branch_id)
+        .map_err(|e| e.to_string())?
+        .is_empty()
+    {
+        return Err("A parallel session on this branch has work that is not on the branch yet — let it land or delete it before moving the branch".to_string());
+    }
 
     let source_repo = match &branch.project_repo_id {
         Some(repo_id) => store.get_project_repo(repo_id).map_err(|e| e.to_string())?,
@@ -4375,6 +4387,76 @@ mod tests {
             err.contains("session is running"),
             "unexpected error: {err}"
         );
+    }
+
+    /// An independent commit session's side worktree is under the source
+    /// project's directory. Until its commits are on the branch the session
+    /// needs that worktree, running or not.
+    #[test]
+    fn plan_move_rejects_a_branch_with_a_parallel_session_that_has_not_landed() {
+        let stopped = |f: &MoveFixture| {
+            let session = store::Session::new_running("work", Path::new("/wt/side"))
+                .with_branch(&f.branch.id)
+                .with_agent("agent-1")
+                .as_independent();
+            f.store.create_session(&session).unwrap();
+            f.store
+                .update_session_status(&session.id, store::SessionStatus::Cancelled, None, None)
+                .unwrap();
+            session
+        };
+
+        // Stopped while implementing: nothing is running, and it still
+        // holds the branch.
+        let f = move_fixture();
+        stopped(&f);
+        let err = plan_branch_move(&f.store, &f.branch.id, &f.target.id).unwrap_err();
+        assert!(
+            err.contains("parallel session") && err.contains("not on the branch yet"),
+            "unexpected error: {err}"
+        );
+
+        // Waiting to integrate: queued, which a serial session's move allows.
+        let f = move_fixture();
+        let session = stopped(&f);
+        assert!(f.store.transition_to_running(&session.id).unwrap());
+        assert!(f
+            .store
+            .park_independent_session_for_integration(&session.id)
+            .unwrap());
+        let err = plan_branch_move(&f.store, &f.branch.id, &f.target.id).unwrap_err();
+        assert!(err.contains("parallel session"), "unexpected error: {err}");
+
+        // Landed and ended: the side worktree is gone, and the branch moves.
+        assert!(f
+            .store
+            .claim_independent_session_for_integration(&session.id)
+            .unwrap());
+        assert!(f
+            .store
+            .mark_independent_session_integrated(&session.id)
+            .unwrap());
+        assert!(f
+            .store
+            .transition_from_running(&session.id, store::SessionStatus::Completed, None, None)
+            .unwrap());
+        plan_branch_move(&f.store, &f.branch.id, &f.target.id).unwrap();
+    }
+
+    /// A queued or stopped serial session never held a branch move back.
+    #[test]
+    fn plan_move_still_allows_queued_and_stopped_serial_sessions() {
+        let f = move_fixture();
+        let queued = store::Session::new_queued("work").with_branch(&f.branch.id);
+        f.store.create_session(&queued).unwrap();
+        let stopped = store::Session::new_running("work", Path::new("/wt/old/path"))
+            .with_branch(&f.branch.id);
+        f.store.create_session(&stopped).unwrap();
+        f.store
+            .update_session_status(&stopped.id, store::SessionStatus::Cancelled, None, None)
+            .unwrap();
+
+        plan_branch_move(&f.store, &f.branch.id, &f.target.id).unwrap();
     }
 
     #[test]

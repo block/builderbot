@@ -1022,7 +1022,9 @@ enum AutoResumeClaim {
 /// backoff, and resuming would run two agents in the same branch worktree. So
 /// this asks the same question the branch launch path asks before starting git
 /// work ([`crate::prs::branch_work_in_flight`]) under the same per-branch
-/// launch lock.
+/// launch lock. Sessions implementing in side worktrees are not in that
+/// worktree and are not counted; a paused one of those is itself held only
+/// to the parallel cap.
 ///
 /// The claim itself happens under that same lock, because checking there and
 /// claiming afterwards only narrows the race: a branch launch does its own
@@ -1061,7 +1063,29 @@ fn claim_for_auto_resume(store: &Arc<Store>, session_id: &str) -> Result<AutoRes
                 drainable_branch_id: None,
             });
         }
-        match crate::prs::branch_work_in_flight(store, branch_id)? {
+        // An independent commit session paused while implementing resumes
+        // in its side worktree, so the branch's own work neither holds it
+        // nor is at risk from it. What it needs is a parallel slot: paused,
+        // it stopped counting against the cap, and others may have started
+        // since.
+        let resumes_in_side_worktree = store
+            .get_session(session_id)
+            .map_err(|e| e.to_string())?
+            .is_some_and(|session| {
+                session.independent_phase == Some(crate::store::IndependentPhase::Implementing)
+            });
+        let in_flight = if resumes_in_side_worktree {
+            if !crate::session_commands::independent_implement_slot_free(store, branch_id)? {
+                return Ok(AutoResumeClaim::Deferred {
+                    reason: format!("branch {branch_id} has no free parallel slot"),
+                    drainable_branch_id: None,
+                });
+            }
+            crate::prs::BranchWorkInFlight::None
+        } else {
+            crate::prs::branch_work_in_flight(store, branch_id)?
+        };
+        match in_flight {
             crate::prs::BranchWorkInFlight::Running => {
                 return Ok(AutoResumeClaim::Deferred {
                     reason: format!("branch {branch_id} has a running session"),
@@ -1079,7 +1103,7 @@ fn claim_for_auto_resume(store: &Arc<Store>, session_id: &str) -> Result<AutoRes
                 // its own terminal drain — so the branch counts as free when
                 // they are all it has queued.
                 let queued = store
-                    .get_queued_sessions_for_branch(branch_id)
+                    .get_queued_sessions_for_branch_worktree(branch_id)
                     .map_err(|e| e.to_string())?;
                 if !queued_rows_all_depend_on(&queued, session_id) {
                     return Ok(AutoResumeClaim::Deferred {
@@ -1462,6 +1486,132 @@ mod tests {
             } => assert_eq!(drainable_branch_id.as_deref(), Some(branch.id.as_str())),
             _ => panic!("expected a deferral while the branch has queued work"),
         }
+    }
+
+    /// An independent commit session paused by a rate limit while
+    /// implementing, on `branch`.
+    fn paused_implementation(store: &Arc<Store>, branch: &crate::store::Branch) -> Session {
+        let session = running_implementation(store, branch);
+        pause_with_rate_limit(store, &session.id);
+        session
+    }
+
+    fn running_implementation(store: &Arc<Store>, branch: &crate::store::Branch) -> Session {
+        use crate::store::Commit;
+
+        let session = Session::new_running("parallel", Path::new("/tmp/side"))
+            .with_agent("agent-parallel")
+            .with_branch(&branch.id)
+            .as_independent();
+        store.create_session(&session).unwrap();
+        store
+            .create_commit(&Commit::new_pending(&branch.id).with_session(&session.id))
+            .unwrap();
+        session
+    }
+
+    /// A paused implementation resumes in its side worktree, so the work in
+    /// the branch's own worktree, running or queued, does not hold it. The
+    /// same work still holds a paused serial session.
+    #[test]
+    fn auto_resumes_a_paused_implementation_beside_branch_work() {
+        use crate::store::{Commit, IndependentPhase, SessionStatus};
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let (branch, paused_serial) = branch_with_paused_session(&store);
+        let paused = paused_implementation(&store, &branch);
+        assert_eq!(
+            store.get_session(&paused.id).unwrap().unwrap().status,
+            SessionStatus::Paused
+        );
+
+        let running =
+            Session::new_running("branch work", Path::new("/tmp")).with_branch(&branch.id);
+        store.create_session(&running).unwrap();
+        store
+            .create_commit(&Commit::new_with_sha(&branch.id, "def456").with_session(&running.id))
+            .unwrap();
+        let queued = Session::new_queued("queued branch work").with_branch(&branch.id);
+        store.create_session(&queued).unwrap();
+        store
+            .create_commit(&Commit::new_with_sha(&branch.id, "0789abc").with_session(&queued.id))
+            .unwrap();
+
+        assert!(matches!(
+            claim_for_auto_resume(&store, &paused_serial.id).unwrap(),
+            AutoResumeClaim::Deferred { .. }
+        ));
+        assert!(matches!(
+            claim_for_auto_resume(&store, &paused.id).unwrap(),
+            AutoResumeClaim::Claimed(_)
+        ));
+        let resumed = store.get_session(&paused.id).unwrap().unwrap();
+        assert_eq!(resumed.status, SessionStatus::Running);
+        assert_eq!(
+            resumed.independent_phase,
+            Some(IndependentPhase::Implementing)
+        );
+    }
+
+    /// Paused, an implementation stops counting against the parallel cap,
+    /// and others may start in its place. It comes back when one of them is
+    /// done, not as a fourth.
+    #[test]
+    fn defers_auto_resume_of_an_implementation_while_the_parallel_slots_are_taken() {
+        use crate::session_commands::independent_implement_slot_free;
+        use crate::store::SessionStatus;
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let (branch, _) = branch_with_running_session(&store);
+        let paused = paused_implementation(&store, &branch);
+        // Others start in its place until the slots are taken.
+        let mut others = Vec::new();
+        while independent_implement_slot_free(&store, &branch.id).unwrap() {
+            others.push(running_implementation(&store, &branch));
+        }
+        assert!(!others.is_empty());
+
+        match claim_for_auto_resume(&store, &paused.id).unwrap() {
+            AutoResumeClaim::Deferred {
+                reason,
+                drainable_branch_id,
+            } => {
+                assert!(reason.contains("no free parallel slot"), "{reason}");
+                // Nothing queued is in its way, so there is nothing to drain.
+                assert_eq!(drainable_branch_id, None);
+            }
+            _ => panic!("expected a deferral while the parallel slots are taken"),
+        }
+        assert_eq!(
+            store.get_session(&paused.id).unwrap().unwrap().status,
+            SessionStatus::Paused
+        );
+
+        // One finishes implementing and parks on the queue to integrate. A
+        // queued row would hold a paused serial session; it does not hold
+        // this one.
+        assert!(store
+            .park_independent_session_for_integration(&others[0].id)
+            .unwrap());
+        assert!(matches!(
+            claim_for_auto_resume(&store, &paused.id).unwrap(),
+            AutoResumeClaim::Claimed(_)
+        ));
+    }
+
+    /// Sessions implementing in side worktrees are not in the branch's
+    /// worktree, so they do not hold a paused serial session either.
+    #[test]
+    fn auto_resumes_a_serial_session_beside_running_implementations() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let (branch, paused) = branch_with_paused_session(&store);
+        running_implementation(&store, &branch);
+        running_implementation(&store, &branch);
+
+        assert!(matches!(
+            claim_for_auto_resume(&store, &paused.id).unwrap(),
+            AutoResumeClaim::Claimed(_)
+        ));
     }
 
     /// A queued push pipeline on `branch` gated on `depends_on`.

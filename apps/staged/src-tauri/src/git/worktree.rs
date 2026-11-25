@@ -124,6 +124,40 @@ pub fn independent_worktree_path_for(
     Ok(independent_worktree_root_for(project_id)?.join(session_id))
 }
 
+/// The side worktree of the independent commit session `session_id` that
+/// `working_dir` is in, or is. `None` for a directory that is not in one,
+/// which is every serial session's.
+///
+/// A session's working directory is its worktree plus the repository
+/// subpath it works in. For a caller that has that and not the project,
+/// such as the end of a run whose row has been deleted.
+///
+/// The worktree is told by its shape, `…/independent/<session-id>` (see
+/// [`independent_worktree_path_for`]): a directory named by the session's
+/// own id, in a folder for side worktrees. No other session's working
+/// directory has the id of this one in it.
+pub fn independent_worktree_containing<'a>(
+    working_dir: &'a Path,
+    session_id: &str,
+) -> Option<&'a Path> {
+    if !is_plain_id_segment(session_id) {
+        return None;
+    }
+    working_dir.ancestors().find(|candidate| {
+        let in_side_worktrees = candidate
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|folder| folder == INDEPENDENT_WORKTREES_DIR);
+        in_side_worktrees && candidate.file_name().is_some_and(|name| name == session_id)
+    })
+}
+
+/// `git worktree prune` in `clone`: forget the worktrees whose directories
+/// are gone. An entry git holds locked stays.
+pub fn prune_worktrees(clone: &Path) -> Result<(), GitError> {
+    cli::run(clone, &["worktree", "prune"]).map(|_| ())
+}
+
 const INDEPENDENT_WORKTREES_DIR: &str = "independent";
 
 /// Whether `id` can be used as it is for one path segment or one ref name

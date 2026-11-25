@@ -218,6 +218,7 @@ fn candidate(
         kind,
         agent_resumable: agent,
         restart_blocked: None,
+        independent_phase: None,
     }
 }
 

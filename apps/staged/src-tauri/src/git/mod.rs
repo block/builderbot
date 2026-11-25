@@ -54,13 +54,13 @@ pub use github::{
 #[cfg(test)]
 pub(crate) use independent::tests as independent_fixture;
 pub use independent::{
-    abort_operation, discard_integration_snapshot, integration_snapshot_namespace,
-    list_independent_worktrees, list_independent_worktrees_in, list_range_changed_paths,
-    list_range_commits, list_uncommitted_paths, operation_in_progress, pinned_integration_snapshot,
-    restore_worktree_to_snapshot, shared_git_dir, snapshot_uncommitted_changes,
-    validate_integrated_worktree, GitOperation, HeadLeftAlone, IndependentWorktreeDir,
-    IntegratedWorktree, IntegrationInvalid, PinnedSnapshot, RangeCommit, RestoreOutcome,
-    UncommittedPaths, WorktreeSnapshot,
+    abort_operation, clone_of_side_worktree, discard_integration_snapshot,
+    integration_snapshot_namespace, list_independent_worktrees, list_independent_worktrees_in,
+    list_range_changed_paths, list_range_commits, list_uncommitted_paths, operation_in_progress,
+    pinned_integration_snapshot, restore_worktree_to_snapshot, shared_git_dir,
+    snapshot_uncommitted_changes, validate_integrated_worktree, GitOperation, HeadLeftAlone,
+    IndependentWorktreeDir, IntegratedWorktree, IntegrationInvalid, PinnedSnapshot, RangeCommit,
+    RestoreOutcome, UncommittedPaths, WorktreeSnapshot,
 };
 #[cfg(test)]
 pub(crate) use post_checkout_hook::STOCK_GIT_LFS_POST_CHECKOUT;
@@ -93,13 +93,13 @@ pub use worktree::{
     create_worktree_for_existing_branch_without_lfs_smudge, create_worktree_from_pr,
     create_worktree_from_pr_at_path, discard_worktree_changes, fetch_origin_branch,
     fetch_pr_head_sha, get_commits_since_base, get_full_commit_log, get_head_sha,
-    get_parent_commit, has_unpushed_commits, has_upstream, independent_worktree_path_for,
-    independent_worktree_root_for, list_worktree_change_paths, list_worktrees, move_worktree,
-    parse_branch_commit_line, parse_worktree_status_paths, project_worktree_path_for,
-    project_worktree_root_for, remote_branch_exists, remove_worktree,
-    remove_worktree_keeping_branch, reset_to_commit, run_post_checkout_as_for_a_new_worktree,
-    set_upstream_to_origin, set_upstream_to_origin_or_unset, switch_branch,
-    switch_detached_worktree_to_branch, update_branch_from_pr, worktree_path_for,
-    BranchCommitFields, CommitInfo, UpdateFromPrResult, WorktreeChangePaths,
-    BRANCH_COMMIT_LOG_FORMAT,
+    get_parent_commit, has_unpushed_commits, has_upstream, independent_worktree_containing,
+    independent_worktree_path_for, independent_worktree_root_for, list_worktree_change_paths,
+    list_worktrees, move_worktree, parse_branch_commit_line, parse_worktree_status_paths,
+    project_worktree_path_for, project_worktree_root_for, prune_worktrees, remote_branch_exists,
+    remove_worktree, remove_worktree_keeping_branch, reset_to_commit,
+    run_post_checkout_as_for_a_new_worktree, set_upstream_to_origin,
+    set_upstream_to_origin_or_unset, switch_branch, switch_detached_worktree_to_branch,
+    update_branch_from_pr, worktree_path_for, BranchCommitFields, CommitInfo, UpdateFromPrResult,
+    WorktreeChangePaths, BRANCH_COMMIT_LOG_FORMAT,
 };

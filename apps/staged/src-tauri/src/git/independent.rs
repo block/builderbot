@@ -122,3 +122,23 @@ pub fn list_independent_worktrees_in(root: &Path) -> Result<Vec<IndependentWorkt
     found.sort_by(|a, b| a.session_id.cmp(&b.session_id));
     Ok(found)
 }
+
+/// The clone `side_worktree` is a worktree of, or `None` when git does not
+/// know the directory as the top of one: it is gone, was never finished, or
+/// has lost its `.git` file.
+///
+/// Asked of the directory itself, for a caller that has nothing else to
+/// name the clone by, such as a sweep for leftovers. A directory that is
+/// only somewhere inside another repository is not that repository's
+/// worktree, so the answer is checked against the directory.
+pub fn clone_of_side_worktree(side_worktree: &Path) -> Option<PathBuf> {
+    if !side_worktree.is_dir() {
+        return None;
+    }
+    let top = super::cli::run(side_worktree, &["rev-parse", "--show-toplevel"]).ok()?;
+    let top = std::fs::canonicalize(top.trim()).ok()?;
+    if top != std::fs::canonicalize(side_worktree).ok()? {
+        return None;
+    }
+    super::get_repo_root(side_worktree).ok().map(PathBuf::from)
+}

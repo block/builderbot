@@ -615,3 +615,104 @@ fn only_a_parked_row_waits_for_integration() {
     assert_eq!(parked.status, SessionStatus::Queued);
     assert!(waits_for_integration(&parked));
 }
+
+// ---------------------------------------------------------------------------
+// Continuing a session whose side worktree is not there
+// ---------------------------------------------------------------------------
+
+/// An independent commit session that is still implementing, as its row
+/// reads once its run has ended.
+fn stopped_implementation(
+    working_dir: &Path,
+    base: Option<&str>,
+    agent_id: Option<&str>,
+) -> store::Session {
+    let mut session = store::Session::new_running("parallel", working_dir).as_independent();
+    session.status = SessionStatus::Error;
+    session.independent_base_sha = base.map(str::to_string);
+    session.agent_id = agent_id.map(str::to_string);
+    session
+}
+
+/// A session whose side worktree could not be created has a working
+/// directory that was never made, and no base. Continuing it says that,
+/// not that some directory is missing. One that had its worktree and lost
+/// it says that instead. A session whose worktree is there, and any
+/// session that is not implementing in one, is not refused here.
+#[test]
+fn continuing_without_a_side_worktree_says_what_became_of_it() {
+    let missing = Path::new("/nonexistent/independent/session-1");
+
+    let never_made =
+        missing_side_worktree_refusal(&stopped_implementation(missing, None, None)).unwrap();
+    assert!(never_made.contains("was never created"), "{never_made}");
+    assert!(never_made.contains("start a new session"), "{never_made}");
+    assert!(
+        never_made.contains("/nonexistent/independent/session-1"),
+        "{never_made}"
+    );
+
+    let lost = missing_side_worktree_refusal(&stopped_implementation(
+        missing,
+        Some(BASE),
+        Some("conversation-1"),
+    ))
+    .unwrap();
+    assert!(lost.contains("private worktree is gone"), "{lost}");
+
+    let there = std::env::temp_dir();
+    assert_eq!(
+        missing_side_worktree_refusal(&stopped_implementation(&there, Some(BASE), None)),
+        None
+    );
+    // Past its implementation the session does not run in place at all,
+    // and a serial session has no side worktree.
+    let mut waiting = stopped_implementation(missing, Some(BASE), Some("conversation-1"));
+    waiting.independent_phase = Some(IndependentPhase::AwaitingIntegration);
+    assert_eq!(missing_side_worktree_refusal(&waiting), None);
+    let mut serial = stopped_implementation(missing, None, None);
+    serial.independent_phase = None;
+    assert_eq!(missing_side_worktree_refusal(&serial), None);
+}
+
+/// The continue route and the launch resume claim through the gate. For a
+/// session whose worktree was never made, it answers with that reason
+/// before the one about a missing conversation, which says nothing of why.
+#[test]
+fn the_resume_gate_explains_a_side_worktree_that_was_never_made() {
+    let f = fixture();
+    let mut session =
+        stopped_implementation(Path::new("/nonexistent/independent/session-1"), None, None)
+            .with_branch(&f.branch.id);
+    session.completion_reason = Some(store::CompletionReason::Crashed);
+    f.store.create_session(&session).unwrap();
+    let registry = Arc::new(SessionRegistry::new());
+
+    let refused = match super::super::continue_resume_gate(&f.store, &registry, session).unwrap() {
+        Err(refused) => refused,
+        Ok(_) => panic!("a session with no worktree was claimed"),
+    };
+
+    let reason = refused.reason().expect("a reason").to_string();
+    assert!(reason.contains("was never created"), "{reason}");
+    assert!(!reason.contains("no agent conversation"), "{reason}");
+}
+
+/// Every resume prepares in `prepare_resume`, the UI's Continue included.
+/// It refuses before anything is claimed or launched.
+#[test]
+fn prepare_resume_refuses_a_missing_side_worktree_before_it_does_anything() {
+    let source = include_str!("../../session_commands.rs");
+    let body = &source[source
+        .find("\nasync fn prepare_resume(")
+        .or_else(|| source.find("\npub(crate) async fn prepare_resume("))
+        .or_else(|| source.find("fn prepare_resume("))
+        .expect("prepare_resume")..];
+    let refusal = body
+        .find("independent::missing_side_worktree_refusal(session)")
+        .expect("the refusal");
+    let first_wait = body
+        .find("stop_backfill_finished(&session_id).await;")
+        .expect("the first await");
+    assert!(refusal < first_wait);
+}

@@ -1443,6 +1443,39 @@ impl Store {
         Ok(sessions)
     }
 
+    /// The independent commit sessions a quit left in
+    /// [`IndependentPhase::Integrating`] with no run, oldest first: the rows
+    /// there that an app quit ended (`cancelled` or `error`, with
+    /// [`CompletionReason::AppQuit`]), and any that are `queued`, which no
+    /// write produces and nothing can start.
+    ///
+    /// A row a Stop or a failure left in that phase is not one of them: its
+    /// run ended it while Staged was up. Nor is a `running` row, which a
+    /// run owns or the dead-owner recovery ends.
+    pub fn get_independent_sessions_interrupted_integrating(
+        &self,
+    ) -> Result<Vec<Session>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SESSION_COLUMNS}
+             FROM sessions
+             WHERE independent_phase = ?1
+               AND (status = 'queued'
+                    OR (status IN ('cancelled', 'error') AND completion_reason = ?2))
+             ORDER BY created_at ASC",
+        ))?;
+        let sessions = stmt
+            .query_map(
+                params![
+                    IndependentPhase::Integrating.as_str(),
+                    CompletionReason::AppQuit.as_str(),
+                ],
+                Self::row_to_session,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(sessions)
+    }
+
     /// The project's own sessions in flight, oldest first.
     ///
     /// Project-note sessions have no `branch_id` and reach the project only

@@ -3053,6 +3053,7 @@ pub fn start_session(
             return;
         }
 
+        let store_after_run = Arc::clone(&store_for_status);
         finish_session_run(
             &config,
             result,
@@ -3072,6 +3073,14 @@ pub fn start_session(
             lost_remote_note_agent
                 .map(OutboxSettlement::AgentLost)
                 .or(unread_settlement),
+        );
+        // Last, with the row's terminal state written and the agent gone:
+        // an independent commit session that landed, or whose row was
+        // deleted while it ran, gives up its side worktree here.
+        crate::branches::independent_cleanup::remove_side_worktree_after_run(
+            &store_after_run,
+            &config.working_dir,
+            &config.session_id,
         );
     });
 
@@ -7152,9 +7161,24 @@ fn recover_dead_session<R: tauri::Runtime>(
     } else {
         (SessionStatus::Error, Some(CompletionReason::AppQuit))
     };
+    // An integration that died with its owner left the branch's worktree
+    // wherever its turn had got to. It is put back before the row is
+    // ended, while the row still keeps the branch's queue from starting
+    // anything there.
+    let interrupted_integration = integration::restore_before_ending(store, session);
+    let error = interrupted_integration
+        .as_ref()
+        .and_then(|integration| integration.recovered.attention());
     let transitioned = store
-        .transition_from_running(&session.id, status.clone(), None, reason.as_ref())
+        .transition_from_running(&session.id, status.clone(), error, reason.as_ref())
         .unwrap_or(false);
+    if interrupted_integration.is_some() {
+        // Never recorded as landed: its turn was not seen to end. It waits
+        // for the branch again.
+        integration::wait_for_branch_again(store, &session.id);
+    }
+    let error = error.map(str::to_string);
+    drop(interrupted_integration);
     if transitioned {
         log::info!(
             "Recovered session {} whose owner process {:?} is gone",
@@ -7182,7 +7206,7 @@ fn recover_dead_session<R: tauri::Runtime>(
         app_handle,
         &session.id,
         status.as_str(),
-        None,
+        error,
         reason.as_ref(),
         None,
         recovered_branch_id.clone(),

@@ -811,3 +811,82 @@ fn a_session_id_that_is_not_a_plain_name_has_no_snapshot_refs() {
         assert!(pinned_integration_snapshot(Path::new("/nowhere"), id).is_err());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Finding a side worktree and its clone
+// ---------------------------------------------------------------------------
+
+/// A side worktree names its clone, which is what a sweep for leftovers
+/// has to go on. A directory git does not know as the top of a worktree
+/// names none: one that is gone, one that lost its `.git` file, and one
+/// that is only somewhere inside a worktree.
+#[test]
+fn a_side_worktree_names_its_clone_and_a_leftover_directory_names_none() {
+    let f = Fixture::new();
+    let clone = std::fs::canonicalize(f.clone.path()).unwrap();
+    let named = |dir: &Path| clone_of_side_worktree(dir).map(|c| std::fs::canonicalize(c).unwrap());
+
+    assert_eq!(named(&f.side), Some(clone));
+    // Inside the worktree, not the worktree.
+    assert_eq!(named(&f.side.join("dir")), None);
+    assert_eq!(
+        named(&f.root().join("independent").join("never-made")),
+        None
+    );
+
+    std::fs::remove_file(f.side.join(".git")).unwrap();
+    assert_eq!(named(&f.side), None);
+}
+
+/// A session's working directory is its side worktree plus the repository
+/// subpath it works in. The worktree is found from it by the session's own
+/// id, and nothing is found for a directory that is not in one.
+#[test]
+fn finds_the_side_worktree_a_working_directory_is_in() {
+    use crate::git::{independent_worktree_containing, independent_worktree_path_for};
+
+    let side = independent_worktree_path_for("project-1", SESSION).unwrap();
+    assert_eq!(
+        independent_worktree_containing(&side, SESSION),
+        Some(side.as_path())
+    );
+    assert_eq!(
+        independent_worktree_containing(&side.join("apps").join("staged"), SESSION),
+        Some(side.as_path())
+    );
+
+    // Another session's worktree, a branch's worktree, and a directory
+    // that only has the id in it somewhere else.
+    assert_eq!(
+        independent_worktree_containing(&side, "another-session"),
+        None
+    );
+    let branch_worktree = side.parent().unwrap().parent().unwrap().join("feature");
+    assert_eq!(
+        independent_worktree_containing(&branch_worktree, SESSION),
+        None
+    );
+    assert_eq!(
+        independent_worktree_containing(&branch_worktree.join(SESSION), SESSION),
+        None
+    );
+    assert_eq!(
+        independent_worktree_containing(&side.parent().unwrap().join(".."), ".."),
+        None
+    );
+}
+
+/// A prune forgets the worktree whose directory was deleted without git,
+/// and keeps the ones that are there.
+#[test]
+fn prune_forgets_only_the_worktrees_whose_directories_are_gone() {
+    let f = Fixture::new();
+    let listed = || f.clone.run_git(&["worktree", "list", "--porcelain"]);
+    std::fs::remove_dir_all(&f.side).unwrap();
+    assert!(listed().contains(SESSION));
+
+    crate::git::prune_worktrees(f.clone.path()).unwrap();
+
+    assert!(!listed().contains(SESSION));
+    assert!(listed().contains("/main\n"), "{}", listed());
+}

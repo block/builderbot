@@ -11,6 +11,7 @@ use crate::git;
 use crate::store::{self, Store};
 use crate::{BranchWithWorkdir, PollWorkspaceResult};
 
+pub(crate) mod independent_cleanup;
 mod independent_worktree;
 
 pub(crate) use independent_worktree::{create_independent_worktree, remove_independent_worktree};
@@ -1555,6 +1556,10 @@ pub(crate) fn cleanup_branch_resources(
                     .map(|d| d.join(repo_slug))
                     .ok_or("Cannot determine clone path")?;
                 let worktree_path = Path::new(&wd.path);
+                // The side worktrees and snapshot refs of the branch's
+                // independent commit sessions, while their rows can still
+                // be read and the clone still has the branch's worktree.
+                independent_cleanup::release_branch_sessions(store, branch, &repo_path);
                 git::remove_worktree(&repo_path, worktree_path).map_err(|e| e.to_string())?;
                 // Entries a transfer to local added to the clone's
                 // `info/exclude` for this worktree would hide a later

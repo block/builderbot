@@ -1157,3 +1157,87 @@ fn unlanded_sessions_are_every_phase_but_integrated_in_any_status() {
         .unwrap());
     assert!(!ids(&unlanded()).contains(&integrating.id.as_str()));
 }
+
+/// The rows a launch has to look at: in the integrating phase, ended by
+/// an app quit or `queued`. Not the ones a run owns or settled.
+#[test]
+fn lists_the_integrations_a_quit_left_without_a_run() {
+    let f = fixture();
+    let interrupted = || {
+        f.store
+            .get_independent_sessions_interrupted_integrating()
+            .unwrap()
+            .into_iter()
+            .map(|session| session.id)
+            .collect::<Vec<_>>()
+    };
+
+    // Owned by a run, or by the dead-owner recovery.
+    f.integrating();
+    // Settled by their runs: a Stop, and a failure.
+    let stopped = f.integrating();
+    f.end(
+        &stopped.id,
+        SessionStatus::Cancelled,
+        CompletionReason::Interrupted,
+    );
+    let failed = f.integrating();
+    f.end(
+        &failed.id,
+        SessionStatus::Error,
+        CompletionReason::TurnComplete,
+    );
+    // Other phases, whatever ended them.
+    let implementing = f.implementing();
+    f.end(
+        &implementing.id,
+        SessionStatus::Cancelled,
+        CompletionReason::AppQuit,
+    );
+    f.awaiting_integration();
+    f.integrated();
+    // A serial session a quit ended.
+    let serial = f.serial_running();
+    f.end(
+        &serial.id,
+        SessionStatus::Cancelled,
+        CompletionReason::AppQuit,
+    );
+    assert!(interrupted().is_empty());
+
+    let cancelled = f.integrating();
+    f.end(
+        &cancelled.id,
+        SessionStatus::Cancelled,
+        CompletionReason::AppQuit,
+    );
+    let errored = f.integrating();
+    f.end(&errored.id, SessionStatus::Error, CompletionReason::AppQuit);
+    // What the launch resume's plain re-queue would make of one.
+    let queued = f.integrating();
+    f.end(
+        &queued.id,
+        SessionStatus::Cancelled,
+        CompletionReason::AppQuit,
+    );
+    assert!(f.store.transition_app_quit_to_queued(&queued.id).unwrap());
+    for (i, id) in [&cancelled.id, &errored.id, &queued.id].iter().enumerate() {
+        f.store
+            .hold_connection()
+            .execute(
+                "UPDATE sessions SET created_at = ?1 WHERE id = ?2",
+                params![100 * (i as i64 + 1), id],
+            )
+            .unwrap();
+    }
+
+    // Oldest first.
+    assert_eq!(interrupted(), [cancelled.id, errored.id, queued.id.clone()]);
+
+    // Back in the waiting phase, a row is no longer one of them.
+    assert!(f
+        .store
+        .return_independent_session_to_awaiting_integration(&queued.id)
+        .unwrap());
+    assert!(!interrupted().contains(&queued.id));
+}

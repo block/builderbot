@@ -1568,6 +1568,13 @@ pub(crate) fn delete_pending_commit_impl<R: tauri::Runtime>(
     // Clean up reviews created at or after this commit
     cleanup_reviews_after_commit(store, registry, &commit);
 
+    // Read before the commit goes: the store removes a session that is not
+    // running with its last artifact.
+    let session = commit
+        .session_id
+        .as_deref()
+        .and_then(|sid| store.get_session(sid).ok().flatten());
+
     store.delete_commit(commit_id).map_err(|e| e.to_string())?;
 
     // As in `delete_note_impl`: a kept session is cancelled if queued, a
@@ -1586,6 +1593,12 @@ pub(crate) fn delete_pending_commit_impl<R: tauri::Runtime>(
         &commit.branch_id,
         crate::session_queue::KickSource::ArtifactDeleted,
     );
+    // The side worktree of an independent commit session held the commit
+    // this was to become. With the pending commit gone it has nothing to
+    // land, whether or not its row was kept.
+    if let Some(session) = session {
+        crate::branches::independent_cleanup::release_deleted_session(store, registry, session);
+    }
 
     session_outcome
 }

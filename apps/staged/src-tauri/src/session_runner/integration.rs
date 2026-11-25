@@ -34,6 +34,7 @@
 
 mod preflight;
 mod prompt;
+mod recover;
 mod settle;
 #[cfg(test)]
 mod tests;
@@ -53,6 +54,9 @@ use super::{
 };
 use preflight::{Preflight, PreparedTurn};
 
+pub(crate) use recover::{
+    recover_interrupted_integrations, restore_before_ending, wait_for_branch_again,
+};
 pub use settle::IntegrationTurn;
 pub(super) use settle::{settle_turn, wait_again};
 
@@ -270,6 +274,14 @@ impl IntegrationRun {
         if transitioned {
             self.drain(completed);
         }
+        // An ending without an agent turn is the end of the run: a session
+        // that landed by fast-forward, or whose row was deleted while it
+        // waited to start, gives up its side worktree here.
+        crate::branches::independent_cleanup::remove_side_worktree_after_run(
+            &self.store,
+            &self.config.working_dir,
+            &self.config.session_id,
+        );
     }
 
     fn drain(&self, drain_message: bool) {

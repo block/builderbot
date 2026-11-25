@@ -2385,6 +2385,15 @@ pub fn run() {
             // anyone connected.
             if let Ok(store) = get_store(&app.state::<Mutex<Option<Arc<Store>>>>()) {
                 session_runner::recover_dead_sessions(Arc::clone(&store), app.handle().clone());
+                // Then the independent commit sessions the last quit ended
+                // before their integration was settled: each branch
+                // worktree is put back, and the session waits for the
+                // branch again. Before the launch resume and every kick of
+                // a branch's queue below, so nothing starts in a worktree
+                // that is still in the middle of a cherry-pick. (A dead
+                // owner's integration was put back by the recovery above,
+                // before it ended the row.)
+                session_runner::integration::recover_interrupted_integrations(&store);
                 // Recovery has left every orphaned Blox turn `disconnected`;
                 // ask the workstations how each one ended.
                 session_runner::reconcile::reconcile_all();
@@ -2430,6 +2439,11 @@ pub fn run() {
                     // After the transfer recovery, whose branches are its own
                     // to provision.
                     workspace_setup::resume_pending_setups(&transfer_app, store);
+                    // Side worktrees no independent commit session keeps
+                    // any more: a crash, a failed removal or a session
+                    // deleted while it ran left them. Last, since it only
+                    // frees disk, and a removal can take a while.
+                    branches::independent_cleanup::sweep_orphaned_side_worktrees(store);
                 }
                 project_transfer::prune_backups(transfer_store.as_deref());
             });

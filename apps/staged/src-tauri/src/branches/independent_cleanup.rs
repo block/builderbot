@@ -1,0 +1,471 @@
+//! When an independent commit session's side worktree goes away.
+//!
+//! The rule is the session's row: a side worktree exists while its session
+//! row exists and the session's commits have not landed (see
+//! [`keeps_side_worktree`]). A stopped or failed session keeps its
+//! worktree, so that it can be continued or retried, and so does one that
+//! finished without a commit. Nothing else is stored about a side
+//! worktree, so nothing here reconciles anything: each function reads the
+//! row, or is told the row is going, and removes a directory named by the
+//! session's id.
+//!
+//! - **At the end of a run** ([`remove_side_worktree_after_run`]): the
+//!   run that landed the session's commits, and any run whose row was
+//!   deleted under it, leaves a worktree the rule no longer keeps.
+//! - **When a session row, or its pending commit, is deleted**
+//!   ([`release_deleted_session`]), with its snapshot refs.
+//! - **When the branch is torn down** ([`release_branch_sessions`]), for
+//!   every session of the branch that still has one.
+//! - **At launch** ([`sweep_orphaned_side_worktrees`]): the directories a
+//!   crash, a failed removal or a row deleted while its agent ran left
+//!   behind.
+//!
+//! Every removal takes the clone's worktree lock, like every other
+//! `git worktree` change Staged makes in a clone, and none of them fails
+//! its caller: a directory that cannot be removed is logged and left for
+//! the sweep at the next launch.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use super::clone_worktree_lock_for;
+use crate::git;
+use crate::session_runner::SessionRegistry;
+use crate::store::{self, IndependentPhase, Store};
+
+/// Whether a session whose row reads `session` keeps its side worktree:
+/// the row exists and its commits are not on the branch yet. `None` is a
+/// row that is gone.
+pub(crate) fn keeps_side_worktree(session: Option<&store::Session>) -> bool {
+    session.is_some_and(|session| session.independent_phase != Some(IndependentPhase::Integrated))
+}
+
+/// What the lifetime rule did with one side worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SideWorktree {
+    /// Nothing is at the path.
+    Absent,
+    /// The session's row keeps it.
+    Kept,
+    /// It was removed.
+    Removed,
+    /// The rule no longer keeps it, and it could not be removed.
+    Left,
+}
+
+/// Remove the side worktree a run of `session_id` worked in unless the
+/// session's row keeps it (see [`keeps_side_worktree`]).
+///
+/// Called at the end of a session's run, once the row's terminal state is
+/// written and its agent is gone: by then a session that landed is in the
+/// integrated phase, and a row deleted while its agent ran, which the
+/// delete left the worktree to, is gone.
+///
+/// The run only has to know where it ran. A working directory that is not
+/// in the session's side worktree, which is every serial session's, is
+/// left alone.
+pub(crate) fn remove_side_worktree_after_run(
+    store: &Store,
+    working_dir: &Path,
+    session_id: &str,
+) -> SideWorktree {
+    match git::independent_worktree_containing(working_dir, session_id) {
+        Some(side_worktree) => apply_lifetime_rule(store, side_worktree, session_id, &[]),
+        None => SideWorktree::Absent,
+    }
+}
+
+/// Remove the side worktree at `side_worktree` unless the row of
+/// `session_id` keeps it. The clone is found from the directory itself;
+/// `clones` are the ones to clear of it when the directory no longer says,
+/// which is what an add that was killed part way leaves.
+pub(crate) fn apply_lifetime_rule(
+    store: &Store,
+    side_worktree: &Path,
+    session_id: &str,
+    clones: &[PathBuf],
+) -> SideWorktree {
+    // Before the row is read: every session that is not an independent one
+    // ends here, on one `stat`.
+    if std::fs::symlink_metadata(side_worktree).is_err() {
+        return SideWorktree::Absent;
+    }
+    // `None` when the row cannot be read, which keeps the worktree.
+    let unkept = || match store.get_session(session_id) {
+        Ok(session) if keeps_side_worktree(session.as_ref()) => None,
+        Ok(Some(_)) => Some("its commits have landed"),
+        Ok(None) => Some("its row is gone"),
+        Err(e) => {
+            log::warn!(
+                "Session {session_id}: could not read its row, so its side worktree stays: {e}"
+            );
+            None
+        }
+    };
+    let Some(why) = unkept() else {
+        return SideWorktree::Kept;
+    };
+    // Asked again under the clone's lock, which a worktree is made under:
+    // a session that is started over between the two reads has its row
+    // moved first, and keeps the worktree it is about to get.
+    match remove_side_worktree(side_worktree, clones, || unkept().is_some()) {
+        Ok(true) => {
+            log::info!(
+                "Session {session_id}: removed its side worktree at {} ({why})",
+                side_worktree.display()
+            );
+            SideWorktree::Removed
+        }
+        Ok(false) => SideWorktree::Kept,
+        Err(e) => {
+            log::warn!(
+                "Session {session_id}: could not remove its side worktree at {} ({why}); the \
+                 next launch tries again: {e}",
+                side_worktree.display()
+            );
+            SideWorktree::Left
+        }
+    }
+}
+
+/// Remove a side worktree, whatever is left of it: a worktree git knows, a
+/// directory it has forgotten, or one an add left half made. A path with
+/// nothing at it is fine.
+///
+/// The clone is the one the directory names. When it names none, `clones`
+/// are each cleared of it: the removal in a clone that never had the
+/// worktree only deletes the directory, and in the one that did it drops
+/// the entry the add left locked. With no clone at all only the directory
+/// goes.
+///
+/// `still_wanted` is asked once the clone's lock is held, and `false`
+/// leaves everything as it is. Returns whether the worktree was removed.
+fn remove_side_worktree(
+    side_worktree: &Path,
+    clones: &[PathBuf],
+    still_wanted: impl Fn() -> bool,
+) -> Result<bool, String> {
+    let clones = match git::clone_of_side_worktree(side_worktree) {
+        Some(clone) => vec![clone],
+        None => clones.to_vec(),
+    };
+    if clones.is_empty() {
+        if !still_wanted() {
+            return Ok(false);
+        }
+        return match std::fs::remove_dir_all(side_worktree) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(format!("cannot remove {}: {e}", side_worktree.display())),
+        };
+    }
+    for clone in &clones {
+        let lock = clone_worktree_lock_for(clone);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if !still_wanted() {
+            return Ok(false);
+        }
+        git::remove_worktree_keeping_branch(clone, side_worktree)?;
+    }
+    Ok(true)
+}
+
+/// Let go of what an independent commit session held outside its row,
+/// after the row, or the pending commit it was to land, was deleted: its
+/// snapshot refs in the clone and its side worktree. `session` is the row
+/// as it was read before the delete. A serial session holds nothing.
+///
+/// Call it after the delete. A session whose run is live then is left
+/// alone: its agent is being stopped in that worktree, and if it was
+/// landing its commits, the end of its run puts the branch's worktree back
+/// from the snapshot, which must still be there. That end comes after
+/// this, finds the row gone, and removes the worktree
+/// ([`remove_side_worktree_after_run`]).
+///
+/// The removal runs on a thread of its own: it deletes a whole checkout,
+/// and a client is waiting on the delete. The thread is returned for a
+/// caller that wants to wait for it, and `None` means there was nothing to
+/// do here.
+pub(crate) fn release_deleted_session(
+    store: &Arc<Store>,
+    registry: &SessionRegistry,
+    session: store::Session,
+) -> Option<std::thread::JoinHandle<()>> {
+    session.independent_phase?;
+    if registry.is_live(&session.id) {
+        log::info!(
+            "Session {}: deleted while it runs; its side worktree goes when the run ends",
+            session.id
+        );
+        return None;
+    }
+    let store = Arc::clone(store);
+    std::thread::Builder::new()
+        .name("independent-cleanup".to_string())
+        .spawn(move || release_session_without_run(&store, &session))
+        .map_err(|e| log::warn!("Could not start a deleted session's worktree cleanup: {e}"))
+        .ok()
+}
+
+/// The work of [`release_deleted_session`], for a session nothing is
+/// running.
+fn release_session_without_run(store: &Store, session: &store::Session) {
+    let side_worktree =
+        git::independent_worktree_containing(Path::new(&session.working_dir), &session.id);
+    // The refs are the clone's, and any worktree of it reads them. The
+    // branch's names the clone as well, for a side worktree that no longer
+    // can.
+    let main_worktree = session
+        .branch_id
+        .as_deref()
+        .and_then(|branch_id| store.get_workdir_for_branch(branch_id).ok().flatten())
+        .map(|workdir| PathBuf::from(workdir.path))
+        .filter(|main_worktree| main_worktree.is_dir());
+    let clone = main_worktree
+        .as_deref()
+        .and_then(|main_worktree| git::get_repo_root(main_worktree).ok())
+        .map(PathBuf::from);
+    let repo = main_worktree
+        .as_deref()
+        .or(side_worktree.filter(|side| side.is_dir()));
+    release_session(&session.id, repo, side_worktree, clone.as_deref());
+}
+
+/// Let go of what the branch's independent commit sessions hold outside
+/// their rows, before the branch's own worktree is removed and its rows
+/// are deleted: each session's snapshot refs and side worktree. `clone` is
+/// the clone the branch's worktree belongs to.
+///
+/// The sessions are the ones that have yet to land. One that landed gave
+/// its worktree up then. The caller has stopped the branch's sessions, so
+/// no agent is running in any of them.
+pub(crate) fn release_branch_sessions(store: &Store, branch: &store::Branch, clone: &Path) {
+    release_branch_sessions_at(store, branch, clone, |session_id| {
+        git::independent_worktree_path_for(&branch.project_id, session_id).ok()
+    });
+}
+
+/// [`release_branch_sessions`] with where each session's side worktree is
+/// passed in.
+pub(crate) fn release_branch_sessions_at(
+    store: &Store,
+    branch: &store::Branch,
+    clone: &Path,
+    side_worktree_of: impl Fn(&str) -> Option<PathBuf>,
+) {
+    let sessions = match store.get_unlanded_independent_sessions_for_branch(&branch.id) {
+        Ok(sessions) => sessions,
+        Err(e) => {
+            log::warn!(
+                "Could not list the independent sessions of branch {}; their side worktrees \
+                 stay until the next launch: {e}",
+                branch.id
+            );
+            return;
+        }
+    };
+    for session in sessions {
+        release_session(
+            &session.id,
+            Some(clone),
+            side_worktree_of(&session.id).as_deref(),
+            Some(clone),
+        );
+    }
+}
+
+/// Drop a session's snapshot refs, read through `repo` (the clone or any
+/// worktree of it), then remove its side worktree. In that order: the refs
+/// are the clone's, and the worktree is the last thing that names it.
+pub(crate) fn release_session(
+    session_id: &str,
+    repo: Option<&Path>,
+    side_worktree: Option<&Path>,
+    clone: Option<&Path>,
+) {
+    if let Some(repo) = repo.filter(|repo| repo.is_dir()) {
+        discard_snapshot(repo, session_id);
+    }
+    let Some(side_worktree) = side_worktree else {
+        return;
+    };
+    let there = std::fs::symlink_metadata(side_worktree).is_ok();
+    if !there && clone.is_none() {
+        return;
+    }
+    // With a clone to ask, a directory that is gone may still have an
+    // entry there, which goes the same way.
+    let clones: Vec<PathBuf> = clone.map(Path::to_path_buf).into_iter().collect();
+    match remove_side_worktree(side_worktree, &clones, || true) {
+        Ok(_) if !there => {}
+        Ok(_) => log::info!(
+            "Session {session_id}: removed its side worktree at {}",
+            side_worktree.display()
+        ),
+        Err(e) => log::warn!(
+            "Session {session_id}: could not remove its side worktree at {}; the next launch \
+             tries again: {e}",
+            side_worktree.display()
+        ),
+    }
+}
+
+/// Delete the snapshot refs of a session that is going away.
+///
+/// A snapshot still pinned for a session with no run is one a restore did
+/// not get to use. With the session gone nothing will, so the refs go; the
+/// commit that holds the uncommitted changes of the branch's worktree is
+/// named in the log, where it can still be found.
+fn discard_snapshot(repo: &Path, session_id: &str) {
+    match git::pinned_integration_snapshot(repo, session_id) {
+        Ok(None) => return,
+        Ok(Some(pinned)) => log::warn!(
+            "Session {session_id}: dropping the snapshot its unfinished integration left \
+             pinned at {}{}",
+            pinned.tip,
+            pinned
+                .changes
+                .as_deref()
+                .map(|changes| format!(
+                    " (the branch worktree's uncommitted changes from then are the commit \
+                     {changes})"
+                ))
+                .unwrap_or_default()
+        ),
+        // The refs are there but do not read as a snapshot. They still go.
+        Err(e) => log::warn!("Session {session_id}: its integration snapshot is damaged: {e}"),
+    }
+    if let Err(e) = git::discard_integration_snapshot(repo, session_id) {
+        log::warn!("Session {session_id}: could not delete its integration snapshot: {e}");
+    }
+}
+
+/// What a sweep of one `independent/` folder found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SweepOutcome {
+    /// The sessions whose directory was removed, sorted.
+    pub(crate) removed: Vec<String>,
+    /// The sessions whose directory their row keeps, sorted.
+    pub(crate) kept: Vec<String>,
+    /// The sessions whose directory should have gone and could not be
+    /// removed, sorted.
+    pub(crate) left: Vec<String>,
+}
+
+/// Remove the side worktrees no session keeps any more, in every project:
+/// the directories under each project's `independent/` folder whose
+/// session row is gone or whose session has landed. Then have each of the
+/// project's clones forget the worktrees whose directories are gone.
+/// Returns how many directories were removed.
+///
+/// Run once at launch, off the main thread: a removal deletes a whole
+/// checkout and whatever was installed in it. A directory is listed
+/// whether or not git still knows it as a worktree, so this also clears
+/// what an interrupted add or a half-finished removal left.
+///
+/// A session being started is safe from this: its row is written before
+/// its worktree is made, and a row keeps its directory.
+pub(crate) fn sweep_orphaned_side_worktrees(store: &Arc<Store>) -> usize {
+    let projects = match store.list_projects() {
+        Ok(projects) => projects,
+        Err(e) => {
+            log::warn!("Could not list projects to sweep their side worktrees: {e}");
+            return 0;
+        }
+    };
+    let mut removed = 0;
+    for project in projects {
+        let Ok(root) = git::independent_worktree_root_for(&project.id) else {
+            continue;
+        };
+        // A project that never had an independent session has no folder,
+        // and costs one `stat`.
+        if !root.is_dir() {
+            continue;
+        }
+        let clones = project_clones(store, &project);
+        let outcome = sweep_side_worktrees_in(store, &root, &clones);
+        if !outcome.removed.is_empty() || !outcome.left.is_empty() {
+            log::info!(
+                "Project {}: removed {} leftover side worktree(s), kept {}, could not remove {}",
+                project.id,
+                outcome.removed.len(),
+                outcome.kept.len(),
+                outcome.left.len()
+            );
+        }
+        removed += outcome.removed.len();
+        for clone in &clones {
+            prune_clone(clone);
+        }
+    }
+    removed
+}
+
+/// The clones the local branches of `project` have their worktrees in.
+fn project_clones(store: &Arc<Store>, project: &store::Project) -> Vec<PathBuf> {
+    let Some(repos_dir) = crate::paths::repos_dir() else {
+        return Vec::new();
+    };
+    let branches = store
+        .list_branches_for_project(&project.id)
+        .unwrap_or_default();
+    let mut clones: Vec<PathBuf> = branches
+        .iter()
+        .filter(|branch| branch.branch_type == store::BranchType::Local)
+        .filter_map(|branch| super::resolve_branch_repo_slug(store, project, branch).ok())
+        .map(|slug| repos_dir.join(slug))
+        .filter(|clone| clone.is_dir())
+        .collect();
+    clones.sort();
+    clones.dedup();
+    clones
+}
+
+/// `git worktree prune` in `clone`, under its worktree lock: an add that is
+/// under way has an entry and no directory yet.
+pub(crate) fn prune_clone(clone: &Path) {
+    let lock = clone_worktree_lock_for(clone);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    if let Err(e) = git::prune_worktrees(clone) {
+        log::warn!("Could not prune the worktrees of {}: {e}", clone.display());
+    }
+}
+
+/// The sweep of one `independent/` folder (see
+/// [`sweep_orphaned_side_worktrees`]), whose project has its worktrees in
+/// `clones`. A folder that is not there holds nothing, and one the sweep
+/// empties is removed.
+pub(crate) fn sweep_side_worktrees_in(
+    store: &Store,
+    root: &Path,
+    clones: &[PathBuf],
+) -> SweepOutcome {
+    let mut outcome = SweepOutcome::default();
+    let found = match git::list_independent_worktrees_in(root) {
+        Ok(found) => found,
+        Err(e) => {
+            log::warn!(
+                "Could not list the side worktrees in {}: {e}",
+                root.display()
+            );
+            return outcome;
+        }
+    };
+    for dir in found {
+        match apply_lifetime_rule(store, &dir.path, &dir.session_id, clones) {
+            SideWorktree::Removed => outcome.removed.push(dir.session_id),
+            SideWorktree::Kept => outcome.kept.push(dir.session_id),
+            SideWorktree::Left => outcome.left.push(dir.session_id),
+            SideWorktree::Absent => {}
+        }
+    }
+    if !outcome.removed.is_empty() {
+        // Only an empty folder goes; anything still in it stops this.
+        let _ = std::fs::remove_dir(root);
+    }
+    outcome
+}
+
+#[cfg(test)]
+mod tests;

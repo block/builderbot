@@ -2161,6 +2161,11 @@ async fn prepare_resume(
     if let Some(refusal) = integration::direct_resume_refusal(session) {
         return Err(format!("Session {session_id} cannot be resumed: {refusal}"));
     }
+    // One that is still implementing runs in its side worktree, and says
+    // so when that is not there, rather than failing to start an agent.
+    if let Some(refusal) = independent::missing_side_worktree_refusal(session) {
+        return Err(format!("Session {session_id} cannot be resumed: {refusal}"));
+    }
     // A Stop on a Blox turn ends the row before its backfill of the stopped
     // turn is done; the turn this starts must come after that in the
     // transcript.
@@ -3191,6 +3196,11 @@ fn resume_gate_claiming(
             ContinueOutcome::not_resumable(refusal)
         }));
     }
+    // Before the checks below, whose answers would not say what happened
+    // to an independent commit session without its side worktree.
+    if let Some(refusal) = independent::missing_side_worktree_refusal(&session) {
+        return Ok(Err(ContinueOutcome::not_resumable(refusal)));
+    }
     if resumable_agent_session_id(session.agent_id.as_deref()).is_none() {
         return Ok(Err(ContinueOutcome::not_resumable(
             "the session has no agent conversation to resume; start a new session instead",
@@ -3992,13 +4002,14 @@ pub(crate) fn delete_session_impl<R: tauri::Runtime>(
     app_handle: &tauri::AppHandle<R>,
     session_id: &str,
 ) -> Result<(), String> {
+    let session = store.get_session(session_id).ok().flatten();
     if !registry.cancel(session_id) {
         // A `disconnected` row's turn may still be running on its
         // workstation, which the delete leaves standing; with the row gone
         // nothing could stop it. A reconcile attempt following it holds an
         // entry, and the cancel above has it stop the turn.
-        if let Ok(Some(session)) = store.get_session(session_id) {
-            session_runner::reconcile::cancel_abandoned_turn(store, &session);
+        if let Some(session) = session.as_ref() {
+            session_runner::reconcile::cancel_abandoned_turn(store, session);
         }
     }
     let branch_id = store.get_branch_id_for_session(session_id).ok().flatten();
@@ -4013,6 +4024,10 @@ pub(crate) fn delete_session_impl<R: tauri::Runtime>(
             &branch_id,
             crate::session_queue::KickSource::SessionDeleted,
         );
+    }
+    // An independent commit session's side worktree goes with its row.
+    if let Some(session) = session {
+        crate::branches::independent_cleanup::release_deleted_session(store, registry, session);
     }
     Ok(())
 }

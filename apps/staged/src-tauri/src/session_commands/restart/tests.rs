@@ -398,6 +398,36 @@ fn the_gate_refuses_a_landed_session_it_cannot_start_over() {
 // The claim, the worktree, and the rule that removes side worktrees
 // ---------------------------------------------------------------------------
 
+/// A snapshot still pinned for a landed session is from before its
+/// landing. The session's next integration would take it for an attempt
+/// that was never restored. The restart drops it before the session goes
+/// round again, and the branch is not touched.
+#[test]
+fn a_snapshot_the_landing_left_pinned_is_dropped_before_the_session_starts_over() {
+    let f = fixture();
+    let session = f.landed();
+    let id = session.id.as_str();
+    std::fs::write(f.main_worktree.join("tracked.txt"), "uncommitted\n").unwrap();
+    git::snapshot_uncommitted_changes(&f.main_worktree, id).unwrap();
+    std::fs::write(f.main_worktree.join("tracked.txt"), "base\n").unwrap();
+    let tip = f.commit_on_branch("later.txt", "feat: landed since");
+    let _claim = f.claim(&session);
+
+    let created = recreate_side_worktree(&f.store, id, &f.target(&session))
+        .unwrap()
+        .expect("the restart still owns its row");
+
+    assert_eq!(
+        git::pinned_integration_snapshot(&f.main_worktree, id).unwrap(),
+        None
+    );
+    assert!(git::list_pinned_integration_snapshots(f.clone.path())
+        .unwrap()
+        .is_empty());
+    assert_eq!(created.base_sha, tip);
+    assert_eq!(f.main_head(), tip);
+}
+
 /// The run that landed the session removes its side worktree as it ends,
 /// and the sweep at launch removes any a landed session left. Both ask the
 /// row. With the phase written by the claim, before the worktree is made

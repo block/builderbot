@@ -1579,18 +1579,36 @@ pub(crate) fn delete_pending_commit_impl<R: tauri::Runtime>(
         .as_deref()
         .and_then(|sid| store.get_session(sid).ok().flatten());
 
-    store.delete_commit(commit_id).map_err(|e| e.to_string())?;
-
     // As in `delete_note_impl`: a kept session is cancelled if queued, a
     // failed delete is reported, and the branch is kicked either way.
     let session_outcome = match commit.session_id.as_deref() {
-        Some(sid) if delete_session => store
-            .delete_session(sid)
-            .map_err(|e| format!("Failed to delete session {sid} of commit {commit_id}: {e}")),
-        Some(sid) => crate::session_commands::cancel_queued_session_of_deleted_artifact(
-            store, app_handle, sid,
-        ),
-        None => Ok(()),
+        // A session that is landing this commit holds the branch's worktree
+        // through its row. Its run is stopped and puts the worktree back
+        // before anything is deleted, so the kick below starts the
+        // branch's next session in a worktree that is settled.
+        Some(sid) if delete_session => {
+            crate::branches::independent_cleanup::delete_once_integration_has_settled(
+                store,
+                registry,
+                sid,
+                || {
+                    store.delete_commit(commit_id).map_err(|e| e.to_string())?;
+                    Ok(store.delete_session(sid).map_err(|e| {
+                        format!("Failed to delete session {sid} of commit {commit_id}: {e}")
+                    }))
+                },
+            )?
+        }
+        Some(sid) => {
+            store.delete_commit(commit_id).map_err(|e| e.to_string())?;
+            crate::session_commands::cancel_queued_session_of_deleted_artifact(
+                store, app_handle, sid,
+            )
+        }
+        None => {
+            store.delete_commit(commit_id).map_err(|e| e.to_string())?;
+            Ok(())
+        }
     };
     crate::session_queue::kick(
         app_handle,

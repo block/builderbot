@@ -658,6 +658,8 @@ fn a_snapshot_of_a_clean_worktree_pins_the_tip() {
         Some(PinnedSnapshot {
             tip: f.base.clone(),
             changes: None,
+            untracked: Some(Vec::new()),
+            left_at: None,
         })
     );
     assert_eq!(State::of(&f.main), before);
@@ -781,6 +783,8 @@ fn a_changes_ref_left_without_a_tip_is_not_a_snapshot() {
         Some(PinnedSnapshot {
             tip: f.base.clone(),
             changes: None,
+            untracked: Some(Vec::new()),
+            left_at: None,
         })
     );
 }

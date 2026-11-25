@@ -173,14 +173,8 @@ fn restores_every_damage_from(start: Start) {
         damage.inflict(start, &f, &first, &second);
         let head_before = get_head_sha(&f.main).unwrap();
 
-        let outcome = restore_with(
-            &f.main,
-            BRANCH,
-            SESSION,
-            Some(&snapshot.untracked_paths),
-            LOCK_WAIT,
-        )
-        .unwrap_or_else(|e| panic!("{case}: {e}"));
+        let outcome = restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Held, LOCK_WAIT)
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
 
         let RestoreOutcome::Restored {
             tip: restored_to,
@@ -227,14 +221,7 @@ fn restores_every_damage_from(start: Start) {
         );
 
         // Run again, it finds nothing owed and touches nothing.
-        let again = restore_with(
-            &f.main,
-            BRANCH,
-            SESSION,
-            Some(&snapshot.untracked_paths),
-            LOCK_WAIT,
-        )
-        .unwrap();
+        let again = restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Held, LOCK_WAIT).unwrap();
         assert_eq!(again, RestoreOutcome::NothingPinned, "{case}");
         assert_eq!(State::of(&f.main), started, "restored twice: {case}");
     }
@@ -281,7 +268,7 @@ fn untracked_files_the_turn_staged_or_committed_are_still_there_afterwards() {
         Start::Untracked.set_up(&f.main);
         write(&f.main, "odd [name]*.txt", "odd\n");
         let started = State::of(&f.main);
-        let snapshot = snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+        snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
 
         // One of them is committed with the session's change, the others
         // left staged, beside a file of the turn's own.
@@ -298,14 +285,8 @@ fn untracked_files_the_turn_staged_or_committed_are_still_there_afterwards() {
             .untracked
             .is_empty());
 
-        let outcome = restore_with(
-            &f.main,
-            BRANCH,
-            SESSION,
-            Some(&snapshot.untracked_paths),
-            LOCK_WAIT,
-        )
-        .unwrap();
+        let outcome =
+            restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Held, LOCK_WAIT).unwrap();
 
         assert!(
             matches!(outcome, RestoreOutcome::Restored { .. }),
@@ -327,19 +308,11 @@ fn a_restore_run_twice_leaves_alone_what_was_done_in_between() {
     let (_, second) = f.implement();
     f.land_a_conflicting_commit();
     Start::Mixed.set_up(&f.main);
-    let snapshot = snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
     try_git(&f.main, &["reset", "-q"]).unwrap();
     try_git(&f.main, &["cherry-pick", &second]).expect_err("the pick did not stop");
-    let restore = || {
-        restore_with(
-            &f.main,
-            BRANCH,
-            SESSION,
-            Some(&snapshot.untracked_paths),
-            LOCK_WAIT,
-        )
-        .unwrap()
-    };
+    let restore =
+        || restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Held, LOCK_WAIT).unwrap();
     assert!(matches!(restore(), RestoreOutcome::Restored { .. }));
 
     // The user carries on: an edit, a new file, a commit of their own.
@@ -362,7 +335,7 @@ fn a_branch_reset_underneath_is_left_where_it_was_put() {
     let tip = f.land_a_conflicting_commit();
     write(&f.main, "keep.txt", "keep, edited\n");
     write(&f.main, "scratch.txt", "scratch\n");
-    let snapshot = snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
     let pinned = pinned_integration_snapshot(&f.main, SESSION).unwrap();
 
     // The user resets the branch to before the tip, and the agent, none
@@ -378,14 +351,7 @@ fn a_branch_reset_underneath_is_left_where_it_was_put() {
     try_git(&f.main, &["cherry-pick", &second]).expect_err("the pick did not stop");
     write(&f.main, "turn-output.log", "log\n");
 
-    let outcome = restore_with(
-        &f.main,
-        BRANCH,
-        SESSION,
-        Some(&snapshot.untracked_paths),
-        LOCK_WAIT,
-    )
-    .unwrap();
+    let outcome = restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Held, LOCK_WAIT).unwrap();
 
     assert_eq!(
         outcome,
@@ -411,15 +377,19 @@ fn a_branch_reset_underneath_is_left_where_it_was_put() {
     );
     assert_eq!(read(&f.main, "turn-output.log"), "log\n");
     assert_eq!(read(&f.main, "scratch.txt"), "scratch\n");
-    // The changes the reset discarded are still held, for whoever looks.
+    // The changes the reset discarded are still held, for whoever looks,
+    // with where the branch was when the restore gave up.
     assert_eq!(
         pinned_integration_snapshot(&f.main, SESSION).unwrap(),
-        pinned
+        pinned.map(|pinned| PinnedSnapshot {
+            left_at: Some(put.clone()),
+            ..pinned
+        })
     );
 
     // Asked again, the answer is the same and nothing more is done.
     let before = State::of(&f.main);
-    let again = restore_with(&f.main, BRANCH, SESSION, None, LOCK_WAIT).unwrap();
+    let again = restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Held, LOCK_WAIT).unwrap();
     assert_eq!(
         again,
         RestoreOutcome::HeadLeftAlone {
@@ -439,7 +409,8 @@ fn a_worktree_no_longer_on_the_branch_is_not_reset() {
     let f = Fixture::new();
     let (first, _) = f.implement();
     let tip = f.land_a_conflicting_commit();
-    let restore = || restore_with(&f.main, BRANCH, SESSION, Some(&[]), LOCK_WAIT).unwrap();
+    let restore =
+        || restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Held, LOCK_WAIT).unwrap();
 
     // Detached, on commits that descend from the tip.
     snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
@@ -490,7 +461,7 @@ fn a_rebase_left_in_progress_is_aborted_back_onto_the_branch() {
     f.land_a_conflicting_commit();
     write(&f.main, "keep.txt", "keep, edited\n");
     let started = State::of(&f.main);
-    let snapshot = snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
     try_git(&f.main, &["stash", "-q"]).unwrap();
     try_git(&f.main, &["rebase", &second]).expect_err("the rebase did not stop");
     assert_eq!(
@@ -498,14 +469,7 @@ fn a_rebase_left_in_progress_is_aborted_back_onto_the_branch() {
         "HEAD"
     );
 
-    let outcome = restore_with(
-        &f.main,
-        BRANCH,
-        SESSION,
-        Some(&snapshot.untracked_paths),
-        LOCK_WAIT,
-    )
-    .unwrap();
+    let outcome = restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Held, LOCK_WAIT).unwrap();
 
     assert!(
         matches!(
@@ -522,8 +486,8 @@ fn a_rebase_left_in_progress_is_aborted_back_onto_the_branch() {
     try_git(&f.main, &["stash", "drop", "-q"]).unwrap();
 }
 
-/// After a crash the list of untracked files that were there is gone, so
-/// none is removed: one of them might be the user's.
+/// A snapshot that has lost its list of the untracked files that were
+/// there cannot tell the turn's from the user's, so none is removed.
 #[test]
 fn without_the_list_of_untracked_files_none_is_removed() {
     let f = Fixture::new();
@@ -539,9 +503,13 @@ fn without_the_list_of_untracked_files_none_is_removed() {
     let range = format!("{}..{second}", f.base);
     try_git(&f.main, &["cherry-pick", &range]).expect_err("the pick did not stop");
     write(&f.main, "turn-output.log", "log\n");
+    let list = format!(
+        "{}untracked",
+        integration_snapshot_namespace(SESSION).unwrap()
+    );
+    try_git(&f.main, &["update-ref", "-d", &list]).unwrap();
 
-    // All a restart has: the session's refs.
-    let outcome = restore_with(&f.main, BRANCH, SESSION, None, LOCK_WAIT).unwrap();
+    let outcome = restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Held, LOCK_WAIT).unwrap();
 
     let RestoreOutcome::Restored {
         tip: restored_to,
@@ -581,7 +549,8 @@ fn restores_to_the_tip_the_snapshot_was_taken_at() {
         try_git(&f.main, &["cherry-pick", &first]).unwrap();
         write(&f.main, "other.txt", "left by the turn\n");
 
-        let outcome = restore_with(&f.main, BRANCH, SESSION, None, LOCK_WAIT).unwrap();
+        let outcome =
+            restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Held, LOCK_WAIT).unwrap();
 
         assert!(
             matches!(&outcome, RestoreOutcome::Restored { tip: to, .. } if *to == tip),
@@ -614,7 +583,7 @@ fn waits_for_an_index_lock_that_is_let_go_of() {
             std::thread::sleep(Duration::from_millis(400));
             std::fs::remove_file(&lock).unwrap();
         });
-        restore_with(&f.main, BRANCH, SESSION, Some(&[]), LOCK_WAIT)
+        restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Held, LOCK_WAIT)
     })
     .unwrap();
 
@@ -643,7 +612,7 @@ fn a_lock_that_stays_fails_the_restore_which_can_be_run_again() {
         &f.main,
         BRANCH,
         SESSION,
-        Some(&[]),
+        SinceSnapshot::Held,
         Duration::from_millis(300),
     )
     .unwrap_err();
@@ -654,10 +623,317 @@ fn a_lock_that_stays_fails_the_restore_which_can_be_run_again() {
         .is_some());
 
     std::fs::remove_file(&lock).unwrap();
-    let outcome = restore_with(&f.main, BRANCH, SESSION, Some(&[]), LOCK_WAIT).unwrap();
+    let outcome = restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Held, LOCK_WAIT).unwrap();
     assert!(
         matches!(outcome, RestoreOutcome::Restored { .. }),
         "{outcome:?}"
     );
     assert_eq!(State::of(&f.main), started);
+}
+
+// ---------------------------------------------------------------------------
+// From the snapshot's refs alone, and after the worktree was given up
+// ---------------------------------------------------------------------------
+
+/// What a restore after a crash has is the session's refs. They hold the
+/// list of the files that were untracked, so the file the user had there,
+/// which the agent staged, is kept, and the file the turn made is removed.
+#[test]
+fn a_restore_from_the_refs_alone_tells_the_users_untracked_files_from_the_turns() {
+    let f = Fixture::new();
+    let (first, second) = f.implement();
+    f.land_a_conflicting_commit();
+    write(&f.main, "notes.txt", "the user's notes\n");
+    write(&f.main, "drafts/idea.txt", "an idea\n");
+    let started = State::of(&f.main);
+    // Nothing of this call is kept: the next one reads the clone.
+    drop(snapshot_uncommitted_changes(&f.main, SESSION).unwrap());
+
+    // The agent commits one of the user's files with a pick, stages the
+    // other, and stops in a conflict beside a file of its own.
+    try_git(&f.main, &["cherry-pick", &first]).unwrap();
+    try_git(&f.main, &["add", "notes.txt"]).unwrap();
+    try_git(&f.main, &["commit", "-q", "--amend", "--no-edit"]).unwrap();
+    try_git(&f.main, &["add", "drafts/idea.txt"]).unwrap();
+    try_git(&f.main, &["cherry-pick", &second]).expect_err("the pick did not stop");
+    write(&f.main, "made-by-the-turn.txt", "the turn's\n");
+
+    let outcome =
+        restore_worktree_to_snapshot(&f.main, BRANCH, SESSION, SinceSnapshot::Held).unwrap();
+
+    let RestoreOutcome::Restored {
+        removed_untracked, ..
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(removed_untracked, ["made-by-the-turn.txt"]);
+    assert_eq!(read(&f.main, "notes.txt"), "the user's notes\n");
+    assert_eq!(read(&f.main, "drafts/idea.txt"), "an idea\n");
+    assert_eq!(State::of(&f.main), started);
+}
+
+/// The snapshot of a worktree with no untracked files pins an empty list,
+/// which is not the same as no list: everything untracked is the turn's.
+#[test]
+fn an_empty_list_of_untracked_files_is_still_a_list() {
+    let f = Fixture::new();
+    let (first, _) = f.implement();
+    f.land_a_conflicting_commit();
+    let started = State::of(&f.main);
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+    assert_eq!(
+        pinned_integration_snapshot(&f.main, SESSION)
+            .unwrap()
+            .unwrap()
+            .untracked,
+        Some(Vec::new())
+    );
+    try_git(&f.main, &["cherry-pick", &first]).unwrap();
+    write(&f.main, "made-by-the-turn.txt", "the turn's\n");
+
+    let outcome = restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Held, LOCK_WAIT).unwrap();
+
+    assert!(
+        matches!(outcome, RestoreOutcome::Restored { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(State::of(&f.main), started);
+}
+
+/// The case the ancestry rule cannot tell apart from the turn's own
+/// commits: the attempt ended with its snapshot still pinned, the worktree
+/// was given up, and other sessions landed on the branch since. `HEAD`
+/// descends from the snapshot's tip, and every commit past it is someone
+/// else's. A restore that did not hold the worktree throughout touches
+/// nothing.
+#[test]
+fn a_branch_others_landed_on_since_the_attempt_is_not_reset() {
+    let f = Fixture::new();
+    f.implement();
+    let tip = f.land_a_conflicting_commit();
+    write(&f.main, "keep.txt", "keep, edited\n");
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+
+    // The attempt is over and the branch's queue went on: two commits
+    // land, and the user has work of their own in the worktree again.
+    try_git(&f.main, &["checkout", "--", "keep.txt"]).unwrap();
+    f.commit_file(&f.main, "landed-1.txt", "one\n", "feat: landed since, 1");
+    let landed = f.commit_file(&f.main, "landed-2.txt", "two\n", "feat: landed since, 2");
+    write(&f.main, "other.txt", "other, edited since\n");
+    write(&f.main, "scratch.txt", "scratch\n");
+    let before = State::of(&f.main);
+
+    let outcome =
+        restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Released, LOCK_WAIT).unwrap();
+
+    assert_eq!(
+        outcome,
+        RestoreOutcome::HeadLeftAlone {
+            tip: tip.clone(),
+            aborted: None,
+            head: landed.clone(),
+            why: HeadLeftAlone::MovedSinceAttempt { last_seen_at: tip },
+        }
+    );
+    assert_eq!(get_head_sha(&f.main).unwrap(), landed);
+    assert_eq!(State::of(&f.main), before, "nothing was touched");
+    assert!(pinned_integration_snapshot(&f.main, SESSION)
+        .unwrap()
+        .is_some());
+}
+
+/// A branch that is still at the snapshot's tip has had nothing land on it,
+/// so a restore that gave the worktree up in between still puts it back.
+#[test]
+fn a_branch_still_at_the_tip_is_restored_after_the_worktree_was_given_up() {
+    let f = Fixture::new();
+    let (_, second) = f.implement();
+    f.land_a_conflicting_commit();
+    write(&f.main, "keep.txt", "keep, edited\n");
+    let started = State::of(&f.main);
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+    try_git(&f.main, &["checkout", "--", "keep.txt"]).unwrap();
+    try_git(&f.main, &["cherry-pick", &second]).expect_err("the pick did not stop");
+
+    let outcome =
+        restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Released, LOCK_WAIT).unwrap();
+
+    assert!(
+        matches!(
+            outcome,
+            RestoreOutcome::Restored {
+                aborted: Some(GitOperation::CherryPick),
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(State::of(&f.main), started);
+}
+
+/// A turn that committed leaves the branch past the tip. The restore that
+/// could not be done then records where it left the branch, which is what
+/// lets a later one tell the turn's commits from commits landed since.
+#[test]
+fn a_restore_that_gave_up_records_where_it_left_the_branch() {
+    let f = Fixture::new();
+    let (first, second) = f.implement();
+    let tip = f.land_a_conflicting_commit();
+    write(&f.main, "keep.txt", "keep, edited\n");
+    let started = State::of(&f.main);
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+    try_git(&f.main, &["checkout", "--", "keep.txt"]).unwrap();
+    try_git(&f.main, &["cherry-pick", &first]).unwrap();
+    let left_at = get_head_sha(&f.main).unwrap();
+    try_git(&f.main, &["cherry-pick", &second]).expect_err("the pick did not stop");
+
+    // The run's own restore finds the index locked and gives up.
+    let lock = index_lock_of(&f.main);
+    std::fs::write(&lock, "").unwrap();
+    restore_with(
+        &f.main,
+        BRANCH,
+        SESSION,
+        SinceSnapshot::Held,
+        Duration::from_millis(300),
+    )
+    .unwrap_err();
+    std::fs::remove_file(&lock).unwrap();
+    let pinned = pinned_integration_snapshot(&f.main, SESSION)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pinned.tip, tip);
+    assert_eq!(pinned.left_at.as_deref(), Some(left_at.as_str()));
+
+    // Nothing has landed since: the retry's restore takes the turn's
+    // commit off the branch.
+    let outcome =
+        restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Released, LOCK_WAIT).unwrap();
+    assert!(
+        matches!(&outcome, RestoreOutcome::Restored { head_before, .. } if *head_before == left_at),
+        "{outcome:?}"
+    );
+    assert_eq!(State::of(&f.main), started);
+}
+
+/// The same, with a commit landed on top of where the restore left the
+/// branch: the turn's commit is under someone else's now, and stays.
+#[test]
+fn a_branch_that_moved_on_from_where_a_restore_left_it_is_not_reset() {
+    let f = Fixture::new();
+    let (first, second) = f.implement();
+    let tip = f.land_a_conflicting_commit();
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+    try_git(&f.main, &["cherry-pick", &first]).unwrap();
+    let left_at = get_head_sha(&f.main).unwrap();
+    try_git(&f.main, &["cherry-pick", &second]).expect_err("the pick did not stop");
+    let lock = index_lock_of(&f.main);
+    std::fs::write(&lock, "").unwrap();
+    restore_with(
+        &f.main,
+        BRANCH,
+        SESSION,
+        SinceSnapshot::Held,
+        Duration::from_millis(300),
+    )
+    .unwrap_err();
+    std::fs::remove_file(&lock).unwrap();
+
+    // Someone ends the pick by hand and the queue goes on.
+    try_git(&f.main, &["cherry-pick", "--abort"]).unwrap();
+    let landed = f.commit_file(&f.main, "landed.txt", "landed\n", "feat: landed since");
+    let before = State::of(&f.main);
+
+    let outcome =
+        restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Released, LOCK_WAIT).unwrap();
+
+    assert_eq!(
+        outcome,
+        RestoreOutcome::HeadLeftAlone {
+            tip,
+            aborted: None,
+            head: landed,
+            why: HeadLeftAlone::MovedSinceAttempt {
+                last_seen_at: left_at
+            },
+        }
+    );
+    assert_eq!(State::of(&f.main), before);
+}
+
+/// A new snapshot is a new attempt: what an earlier one recorded about
+/// where it left the branch does not carry over, even where the earlier
+/// snapshot was only half deleted (its tip goes first).
+#[test]
+fn a_new_snapshot_forgets_where_an_earlier_restore_left_the_branch() {
+    let f = Fixture::new();
+    let (first, _) = f.implement();
+    f.land_a_conflicting_commit();
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+    try_git(&f.main, &["cherry-pick", &first]).unwrap();
+    record_left_at_by_a_failed_restore(&f);
+    assert!(pinned_integration_snapshot(&f.main, SESSION)
+        .unwrap()
+        .unwrap()
+        .left_at
+        .is_some());
+    let namespace = integration_snapshot_namespace(SESSION).unwrap();
+    try_git(&f.main, &["update-ref", "-d", &format!("{namespace}tip")]).unwrap();
+    assert_eq!(pinned_integration_snapshot(&f.main, SESSION).unwrap(), None);
+
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+
+    let pinned = pinned_integration_snapshot(&f.main, SESSION)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pinned.left_at, None);
+    assert_eq!(pinned.tip, get_head_sha(&f.main).unwrap());
+}
+
+/// Dropping a snapshot takes all of its refs, and the list of the pinned
+/// ones no longer names the session.
+#[test]
+fn a_discarded_snapshot_leaves_no_ref_behind() {
+    let f = Fixture::new();
+    let (first, _) = f.implement();
+    write(&f.main, "keep.txt", "keep, edited\n");
+    write(&f.main, "scratch.txt", "scratch\n");
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+    try_git(&f.main, &["cherry-pick", &first]).unwrap();
+    record_left_at_by_a_failed_restore(&f);
+    assert_eq!(
+        list_pinned_integration_snapshots(f.clone.path()).unwrap(),
+        [SESSION]
+    );
+
+    discard_integration_snapshot(&f.main, SESSION).unwrap();
+
+    assert_eq!(
+        try_git(
+            &f.main,
+            &["for-each-ref", "--format=%(refname)", "refs/staged/"]
+        )
+        .unwrap(),
+        ""
+    );
+    assert!(list_pinned_integration_snapshots(f.clone.path())
+        .unwrap()
+        .is_empty());
+}
+
+/// Have a restore fail on a locked index, so that it records where it
+/// left the branch.
+fn record_left_at_by_a_failed_restore(f: &Fixture) {
+    let lock = index_lock_of(&f.main);
+    std::fs::write(&lock, "").unwrap();
+    restore_with(
+        &f.main,
+        BRANCH,
+        SESSION,
+        SinceSnapshot::Held,
+        Duration::from_millis(300),
+    )
+    .unwrap_err();
+    std::fs::remove_file(&lock).unwrap();
 }

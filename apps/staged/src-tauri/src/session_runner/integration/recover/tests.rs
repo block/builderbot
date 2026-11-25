@@ -83,8 +83,8 @@ impl Lab {
             .is_some()
     }
 
-    /// The run's end as the quit's sweep writes it for a run that outlasts
-    /// the quit's budget: ended, and never settled.
+    /// The row as a quit leaves it when the run settled inside the quit's
+    /// budget: ended as `app_quit`, in the integrating phase.
     fn end_by_quit(&self) {
         assert!(self
             .store
@@ -97,15 +97,39 @@ impl Lab {
             .unwrap());
     }
 
+    /// What the run's own restore leaves when it cannot be done, say on a
+    /// locked index: the snapshot still pinned, with the commit the branch
+    /// was at when the restore gave up.
+    fn the_runs_restore_gave_up(&self) {
+        let namespace = git::integration_snapshot_namespace(&self.session_id).unwrap();
+        let left_at = self.main_head();
+        try_git(
+            &self.repo.main,
+            &["update-ref", &format!("{namespace}left-at"), &left_at],
+        )
+        .unwrap();
+        assert_eq!(
+            git::pinned_integration_snapshot(&self.repo.main, &self.session_id)
+                .unwrap()
+                .unwrap()
+                .left_at,
+            Some(left_at)
+        );
+    }
+
+    fn main_head(&self) -> String {
+        git::get_head_sha(&self.repo.main).unwrap()
+    }
+
     /// The branch's worktree is as the turn found it: the tip, the user's
-    /// change, and no cherry-pick. The file the turn left untracked is
-    /// still there, since nothing says any more that the turn made it.
+    /// change, the file that was untracked, and no cherry-pick. The file
+    /// the turn left untracked is gone: the snapshot lists the ones that
+    /// were there before it.
     fn assert_main_restored(&self) {
         assert_eq!(git::operation_in_progress(&self.repo.main).unwrap(), None);
         assert_eq!(read(&self.repo.main, "keep.txt"), "the user's own change\n");
         assert_eq!(read(&self.repo.main, "untracked-before.txt"), "was here\n");
-        assert_eq!(read(&self.repo.main, "made-by-the-turn.txt"), "untracked\n");
-        std::fs::remove_file(self.repo.main.join("made-by-the-turn.txt")).unwrap();
+        assert!(!self.repo.main.join("made-by-the-turn.txt").exists());
         assert_eq!(State::of(&self.repo.main), self.before);
     }
 
@@ -155,6 +179,36 @@ fn a_dead_owners_integration_is_put_back_and_waits_for_the_branch_again() {
     assert_eq!(commit.sha, None, "never recorded as landed");
     // The side worktree still has what the next attempt lands.
     assert!(lab.repo.side.join("feature.txt").is_file());
+}
+
+/// An agent's `git add -A` stages the files that were untracked in the
+/// branch's worktree before its turn. After a crash all that is left of
+/// the turn is the snapshot's refs, and they say which files those were:
+/// the reset does not take the user's file off the disk with the index
+/// entry the agent gave it, and the file the turn made is removed.
+#[test]
+fn a_dead_owners_integration_keeps_a_file_that_was_untracked_before_the_turn() {
+    let lab = lab();
+    try_git(&lab.repo.main, &["add", "-A"]).unwrap();
+    assert!(git::list_uncommitted_paths(&lab.repo.main)
+        .unwrap()
+        .untracked
+        .is_empty());
+    let app = tauri::test::mock_app();
+
+    crate::session_runner::recover_dead_sessions_with(
+        Arc::clone(&lab.store),
+        app.handle().clone(),
+        |_, _, _| false,
+    );
+
+    assert_eq!(
+        read(&lab.repo.main, "untracked-before.txt"),
+        "was here\n",
+        "the user's file"
+    );
+    lab.assert_main_restored();
+    assert!(!lab.pinned());
 }
 
 /// The restore comes while the row is still `running`, which is what
@@ -243,14 +297,16 @@ fn a_restore_that_cannot_be_done_is_reported_on_the_row() {
 // The launch pass
 // ---------------------------------------------------------------------------
 
-/// A quit that did not wait for the run leaves the row ended as
-/// `app_quit` in the integrating phase, with the branch's worktree in the
-/// middle of the cherry-pick and the snapshot pinned. The launch pass puts
-/// the worktree back and returns the session to the waiting phase, where
-/// the launch resume re-queues it.
+/// A run that settled inside the quit's budget, and could not put the
+/// worktree back, leaves the row ended as `app_quit` in the integrating
+/// phase, with the branch's worktree in the middle of the cherry-pick and
+/// the snapshot pinned with where the branch was left. Nothing has landed
+/// since, so the launch pass puts the worktree back, and returns the
+/// session to the waiting phase, where the launch resume re-queues it.
 #[test]
 fn the_launch_pass_restores_an_integration_a_quit_left_unsettled() {
     let lab = lab();
+    lab.the_runs_restore_gave_up();
     lab.end_by_quit();
 
     let moved = recover_interrupted_integrations(&lab.store);
@@ -275,7 +331,13 @@ fn the_launch_pass_restores_an_integration_a_quit_left_unsettled() {
 #[test]
 fn the_launch_pass_moves_a_settled_integration_without_touching_the_worktree() {
     let lab = lab();
-    git::restore_worktree_to_snapshot(&lab.repo.main, "feature", &lab.session_id, None).unwrap();
+    git::restore_worktree_to_snapshot(
+        &lab.repo.main,
+        "feature",
+        &lab.session_id,
+        SinceSnapshot::Held,
+    )
+    .unwrap();
     lab.end_by_quit();
     // What the user did after the quit.
     write(&lab.repo.main, "keep.txt", "changed again\n");
@@ -296,6 +358,7 @@ fn the_launch_pass_moves_a_settled_integration_without_touching_the_worktree() {
 #[test]
 fn the_launch_pass_unsticks_a_row_queued_in_the_integrating_phase() {
     let lab = lab();
+    lab.the_runs_restore_gave_up();
     lab.end_by_quit();
     assert!(lab
         .store
@@ -370,11 +433,72 @@ fn the_launch_pass_leaves_a_worktree_another_session_is_working_in() {
     );
 }
 
+/// The rows of the launch pass ended some time ago, and the branch's
+/// queue went on without them. Where other sessions have landed since,
+/// `HEAD` descends from the snapshot's tip and every commit past it is
+/// theirs: the pass resets nothing, and the session waits for the branch
+/// with its snapshot still pinned, for its next attempt to look at.
+#[test]
+fn the_launch_pass_leaves_a_branch_others_have_landed_on_since() {
+    let lab = lab();
+    lab.the_runs_restore_gave_up();
+    lab.end_by_quit();
+    // The pick was ended by hand, and two sessions landed.
+    try_git(&lab.repo.main, &["cherry-pick", "--abort"]).unwrap();
+    lab.repo.commit_file(
+        &lab.repo.main,
+        "landed-1.txt",
+        "one\n",
+        "feat: landed since, 1",
+    );
+    let landed = lab.repo.commit_file(
+        &lab.repo.main,
+        "landed-2.txt",
+        "two\n",
+        "feat: landed since, 2",
+    );
+    let before = State::of(&lab.repo.main);
+
+    let moved = recover_interrupted_integrations(&lab.store);
+
+    assert_eq!(moved, std::slice::from_ref(&lab.session_id));
+    assert_eq!(
+        lab.main_head(),
+        landed,
+        "what landed is still on the branch"
+    );
+    assert_eq!(State::of(&lab.repo.main), before, "nothing was touched");
+    assert!(lab.pinned());
+    assert_eq!(
+        lab.row().independent_phase,
+        Some(IndependentPhase::AwaitingIntegration)
+    );
+}
+
+/// With no record of where the attempt left the branch, the one commit
+/// the pass can vouch for is the snapshot's tip. A branch that is past it
+/// is left alone: the commits may be the turn's, and may be someone's who
+/// landed after it.
+#[test]
+fn the_launch_pass_does_not_reset_a_branch_it_cannot_prove_is_the_attempts() {
+    let lab = lab();
+    lab.end_by_quit();
+    let head = lab.main_head();
+
+    let moved = recover_interrupted_integrations(&lab.store);
+
+    assert_eq!(moved, std::slice::from_ref(&lab.session_id));
+    assert_eq!(lab.main_head(), head);
+    lab.assert_main_mid_cherry_pick();
+    assert!(lab.pinned());
+}
+
 /// A session implementing in its own side worktree is not in the branch's
 /// worktree, and does not hold the restore up.
 #[test]
 fn the_launch_pass_restores_beside_a_running_implementation() {
     let lab = lab();
+    lab.the_runs_restore_gave_up();
     lab.end_by_quit();
     let implementing = Session::new_running("parallel", lab.repo.root())
         .as_independent()

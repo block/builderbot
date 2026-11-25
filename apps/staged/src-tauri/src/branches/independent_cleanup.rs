@@ -13,12 +13,15 @@
 //!   run that landed the session's commits, and any run whose row was
 //!   deleted under it, leaves a worktree the rule no longer keeps.
 //! - **When a session row, or its pending commit, is deleted**
-//!   ([`release_deleted_session`]), with its snapshot refs.
+//!   ([`release_deleted_session`]), with its snapshot refs. A session that
+//!   is landing its commits is stopped and settled before its row goes
+//!   ([`delete_once_integration_has_settled`]).
 //! - **When the branch is torn down** ([`release_branch_sessions`]), for
 //!   every session of the branch that still has one.
 //! - **At launch** ([`sweep_orphaned_side_worktrees`]): the directories a
 //!   crash, a failed removal or a row deleted while its agent ran left
-//!   behind.
+//!   behind, and the snapshot refs of sessions that have landed or are
+//!   gone.
 //!
 //! Every removal takes the clone's worktree lock, like every other
 //! `git worktree` change Staged makes in a clone, and none of them fails
@@ -27,6 +30,10 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+mod deleting;
+
+pub(crate) use deleting::delete_once_integration_has_settled;
 
 use super::clone_worktree_lock_for;
 use crate::git;
@@ -176,11 +183,14 @@ fn remove_side_worktree(
 /// as it was read before the delete. A serial session holds nothing.
 ///
 /// Call it after the delete. A session whose run is live then is left
-/// alone: its agent is being stopped in that worktree, and if it was
-/// landing its commits, the end of its run puts the branch's worktree back
-/// from the snapshot, which must still be there. That end comes after
-/// this, finds the row gone, and removes the worktree
-/// ([`remove_side_worktree_after_run`]).
+/// alone: its agent is being stopped in that worktree. The end of its run
+/// comes after this, finds the row gone, and removes the worktree
+/// ([`remove_side_worktree_after_run`]). A run that is landing the
+/// session's commits is not deleted under at all: the delete waits for it
+/// to put the branch's worktree back
+/// ([`delete_once_integration_has_settled`]), so what is live here is an
+/// implementation, or a run of another Staged process, whose snapshot
+/// stays for its own restore.
 ///
 /// The removal runs on a thread of its own: it deletes a whole checkout,
 /// and a client is waiting on the delete. The thread is returned for a
@@ -384,6 +394,9 @@ pub(crate) fn sweep_orphaned_side_worktrees(store: &Arc<Store>) -> usize {
             continue;
         }
         let clones = project_clones(store, &project);
+        for clone in &clones {
+            sweep_snapshots_in(store, clone);
+        }
         let outcome = sweep_side_worktrees_in(store, &root, &clones);
         if !outcome.removed.is_empty() || !outcome.left.is_empty() {
             log::info!(
@@ -400,6 +413,41 @@ pub(crate) fn sweep_orphaned_side_worktrees(store: &Arc<Store>) -> usize {
         }
     }
     removed
+}
+
+/// Drop the integration snapshots in `clone` that no restore will read
+/// again: those of sessions that have landed, and of sessions whose row is
+/// gone. Returns the sessions whose snapshot was dropped.
+///
+/// A snapshot is only ever restored for a session that has yet to land, so
+/// one found on a landed session is from before the landing, and a restore
+/// from it would take the landing back. Nothing leaves one there on
+/// purpose: the landing drops it before it is recorded. This is for what a
+/// crash between the two, or a delete that could not reach the clone, left.
+pub(crate) fn sweep_snapshots_in(store: &Store, clone: &Path) -> Vec<String> {
+    let pinned = match git::list_pinned_integration_snapshots(clone) {
+        Ok(pinned) => pinned,
+        Err(e) => {
+            log::warn!(
+                "Could not list the integration snapshots in {}: {e}",
+                clone.display()
+            );
+            return Vec::new();
+        }
+    };
+    let mut dropped = Vec::new();
+    for session_id in pinned {
+        // A store that cannot say keeps the snapshot.
+        let Ok(session) = store.get_session(&session_id) else {
+            continue;
+        };
+        if keeps_side_worktree(session.as_ref()) {
+            continue;
+        }
+        discard_snapshot(clone, &session_id);
+        dropped.push(session_id);
+    }
+    dropped
 }
 
 /// The clones the local branches of `project` have their worktrees in.

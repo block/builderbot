@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
-use crate::git::{self, HeadLeftAlone, RestoreOutcome, UncommittedPaths, WorktreeSnapshot};
+use crate::git::{
+    self, HeadLeftAlone, RestoreOutcome, SinceSnapshot, UncommittedPaths, WorktreeSnapshot,
+};
 use crate::store::Store;
 
 use super::prompt::IntegrationPrompt;
@@ -59,7 +61,8 @@ const NAMED_PATHS: usize = 10;
 ///    session whose worktree is gone, or that has nothing to land, is
 ///    refused.
 /// 2. A snapshot left pinned by an earlier attempt, which means the
-///    branch's worktree is owed a restore, is restored first.
+///    branch's worktree is owed a restore, is restored first, if the
+///    branch is still where that attempt left it, and dropped if not.
 /// 3. The branch's worktree: the branch checked out, no operation in
 ///    progress, no unmerged files, and no uncommitted change to a file the
 ///    session's commits touch. Each refuses, naming what is in the way.
@@ -281,14 +284,23 @@ fn discard(config: &IntegrationConfig) {
 }
 
 /// Run the restore an earlier integration of this session left undone: its
-/// snapshot is still pinned because the restore failed, or because the app
-/// went away mid-turn. The list of files that were untracked then is gone,
-/// so untracked files are left alone.
+/// snapshot is still pinned because the restore failed, or could not be
+/// tried.
 ///
-/// A branch that no longer descends from that snapshot's tip was moved by
-/// someone else since, and stays where it was put. The snapshot can never
-/// be restored onto it, so it is let go: this attempt starts from the
-/// branch as it is.
+/// The row gave the branch's worktree up when that attempt ended, so other
+/// sessions may have landed commits since, on top of whatever the attempt
+/// left. A reset to the snapshot's tip would take those off the branch
+/// with it. The restore is therefore run as one that has not held the
+/// worktree ([`SinceSnapshot::Released`]): it resets only a branch that is
+/// still at the commit the attempt left it at, which a failed restore
+/// records beside the snapshot.
+///
+/// A branch that is anywhere else was moved by someone since, and stays as
+/// it is. The snapshot can never be restored onto it, so it is let go. If
+/// it held nothing but the tip, this attempt starts from the branch as it
+/// is. If it held uncommitted changes of the user's, the attempt is
+/// refused once, to say on the row where those changes are; the retry
+/// finds no snapshot and starts from the branch as it is.
 fn restore_earlier_attempt(config: &IntegrationConfig) -> Result<(), String> {
     let session_id = config.session_id.as_str();
     let main = config.main_worktree.as_path();
@@ -302,18 +314,26 @@ fn restore_earlier_attempt(config: &IntegrationConfig) -> Result<(), String> {
          to {}",
         short(&pinned.tip)
     );
-    match git::restore_worktree_to_snapshot(main, &config.branch_name, session_id, None) {
+    let restored = git::restore_worktree_to_snapshot(
+        main,
+        &config.branch_name,
+        session_id,
+        SinceSnapshot::Released,
+    );
+    match restored {
         Ok(RestoreOutcome::Restored { .. } | RestoreOutcome::NothingPinned) => Ok(()),
         Ok(RestoreOutcome::HeadLeftAlone {
-            why: HeadLeftAlone::DoesNotDescendFromTip,
+            why: HeadLeftAlone::DoesNotDescendFromTip | HeadLeftAlone::MovedSinceAttempt { .. },
             head,
             ..
         }) => {
             log::warn!(
-                "Session {session_id}: the branch was moved to {} since the earlier \
-                 integration, which started at {}; dropping that integration's snapshot{}",
+                "Session {session_id}: the branch has moved to {} since the earlier \
+                 integration, which started at {} and left it at {}; dropping that \
+                 integration's snapshot{}",
                 short(&head),
                 short(&pinned.tip),
+                short(pinned.branch_last_seen_at()),
                 pinned
                     .changes
                     .as_deref()
@@ -321,7 +341,21 @@ fn restore_earlier_attempt(config: &IntegrationConfig) -> Result<(), String> {
                     .unwrap_or_default()
             );
             git::discard_integration_snapshot(main, session_id)
-                .map_err(|e| format!("Could not delete an earlier integration's snapshot: {e}"))
+                .map_err(|e| format!("Could not delete an earlier integration's snapshot: {e}"))?;
+            match pinned.changes {
+                None => Ok(()),
+                Some(changes) => Err(format!(
+                    "An earlier integration of this session left the branch worktree owed a \
+                     restore to {}, and {} has moved since (it is at {}), so Staged did not \
+                     reset it. The uncommitted changes the worktree had before that integration \
+                     are kept in the commit {changes}: if they are no longer in the worktree, \
+                     `git stash apply {changes}` there brings them back. Retry to integrate \
+                     from the branch as it is.",
+                    short(&pinned.tip),
+                    config.branch_name,
+                    short(&head),
+                )),
+            }
         }
         Ok(RestoreOutcome::HeadLeftAlone {
             why: HeadLeftAlone::NotOnBranch { checked_out },

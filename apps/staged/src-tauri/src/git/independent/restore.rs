@@ -9,7 +9,7 @@ use super::super::refs::is_ancestor;
 use super::operation::{operation_in_progress, GitOperation};
 use super::snapshot::{
     discard_integration_snapshot, integration_snapshot_namespace, list_uncommitted_paths,
-    pinned_integration_snapshot,
+    pinned_integration_snapshot, record_branch_left_at, PinnedSnapshot,
 };
 
 /// How long a restore keeps trying a git command that found the index
@@ -17,6 +17,24 @@ use super::snapshot::{
 /// started can hold `index.lock` for a moment after it.
 const INDEX_LOCK_WAIT: Duration = Duration::from_secs(10);
 const INDEX_LOCK_POLL: Duration = Duration::from_millis(100);
+
+/// What the caller of a restore knows about the worktree since the
+/// snapshot was taken. A restore resets the branch, so it has to know that
+/// what it would take off the branch is the attempt's and nobody else's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SinceSnapshot {
+    /// The caller has kept every other writer Staged starts out of the
+    /// worktree since the snapshot was taken: it is the attempt's own run,
+    /// or the recovery of a row that still holds the branch for it. What
+    /// is on the branch past the tip is the attempt's.
+    Held,
+    /// The attempt ended and the worktree has been open to other work
+    /// since. The branch is reset only where it is still at the commit the
+    /// attempt is recorded to have left it at
+    /// ([`PinnedSnapshot::branch_last_seen_at`]): anywhere else, something
+    /// has landed or been taken off since, and a reset would undo it.
+    Released,
+}
 
 /// What [`restore_worktree_to_snapshot`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +83,11 @@ pub enum HeadLeftAlone {
     /// The branch no longer descends from the tip. It was rewound or
     /// rewritten, by a reset to origin for one, and stays where it was put.
     DoesNotDescendFromTip,
+    /// For a [`SinceSnapshot::Released`] restore: the branch is not at
+    /// `last_seen_at`, where the attempt left it, so it has moved since
+    /// and what is on it now is not the attempt's to take off. Nothing at
+    /// all was touched, an operation in progress included.
+    MovedSinceAttempt { last_seen_at: String },
 }
 
 /// Put `worktree` back to how [`snapshot_uncommitted_changes`] found it:
@@ -79,33 +102,43 @@ pub enum HeadLeftAlone {
 ///    before the turn until a restore completes, so a second restore, or
 ///    one after a crash that came just after the first, finds none and
 ///    leaves alone whatever has been done to the worktree since. The tip
-///    is read from the snapshot, so it is the one the changes were taken
-///    at whatever else has been recorded.
-/// 2. An operation in progress is ended with its `--abort`.
-/// 3. If the worktree has `branch` checked out and `HEAD` descends from
+///    and the list of untracked files are read from the snapshot, so they
+///    are the ones the changes were taken with whatever else has been
+///    recorded, and a restore after a crash has them too.
+/// 2. A [`SinceSnapshot::Released`] restore goes no further unless
+///    `branch` is at the commit the attempt left it at
+///    ([`HeadLeftAlone::MovedSinceAttempt`]).
+/// 3. An operation in progress is ended with its `--abort`.
+/// 4. If the worktree has `branch` checked out and `HEAD` descends from
 ///    the tip, `git reset --hard <tip>`. If not, `HEAD` is someone else's
 ///    doing and the restore stops here ([`RestoreOutcome::HeadLeftAlone`]).
-/// 4. With `untracked_before`, the untracked files that are not in it are
+/// 5. The untracked files that are not in the snapshot's list are
 ///    removed, each by its own path, and the ones in it are kept: one the
 ///    turn added to the index, or committed, is taken out of the index
-///    before step 2 so that it stays on disk, untracked as it was. Pass
-///    the snapshot's [`untracked_paths`], or `None` when that list is
-///    gone, after a crash. Untracked files are then left alone, and a file
-///    of the list that the turn had added goes with the reset, though git
+///    before step 3 so that it stays on disk, untracked as it was. A
+///    snapshot without a list, which is one from before the list was
+///    pinned, leaves untracked files alone, and a file that was untracked
+///    and that the turn had added then goes with the reset, though git
 ///    still has its content.
-/// 5. The snapshot's changes are re-applied with `git stash apply --index`.
+/// 6. The snapshot's changes are re-applied with `git stash apply --index`.
 ///    They were taken at the tip, so they apply as they were, staged and
 ///    unstaged.
-/// 6. The snapshot's refs are deleted.
+/// 7. The snapshot's refs are deleted.
 ///
 /// An error leaves the snapshot pinned, so the restore can be run again
 /// once whatever stopped it is out of the way. A command that finds the
 /// index locked is tried again for a bounded time.
 ///
+/// A restore that got past step 2 and did not finish records where it
+/// leaves the branch, beside the snapshot. That is what a later
+/// [`SinceSnapshot::Released`] restore compares the branch with, so a
+/// restore that could not be done can be tried again for as long as
+/// nothing else has moved the branch, and not after.
+///
 /// `--abort` is refused by git when it would overwrite changes made since
 /// the operation stopped, a conflict half resolved for one. For a
 /// cherry-pick, revert or merge, which leave `HEAD` on the branch, the
-/// reset of step 3 discards those changes anyway and the operation is then
+/// reset of step 4 discards those changes anyway and the operation is then
 /// forgotten with `--quit`. A rebase or `git am` that cannot be aborted is
 /// an error.
 ///
@@ -113,20 +146,13 @@ pub enum HeadLeftAlone {
 /// deleted since, which no snapshot holds, and ignored files.
 ///
 /// [`snapshot_uncommitted_changes`]: super::snapshot_uncommitted_changes
-/// [`untracked_paths`]: super::WorktreeSnapshot::untracked_paths
 pub fn restore_worktree_to_snapshot(
     worktree: &Path,
     branch: &str,
     session_id: &str,
-    untracked_before: Option<&[String]>,
+    since: SinceSnapshot,
 ) -> Result<RestoreOutcome, GitError> {
-    restore_with(
-        worktree,
-        branch,
-        session_id,
-        untracked_before,
-        INDEX_LOCK_WAIT,
-    )
+    restore_with(worktree, branch, session_id, since, INDEX_LOCK_WAIT)
 }
 
 /// [`restore_worktree_to_snapshot`] with the wait on a locked index passed
@@ -135,12 +161,53 @@ pub(super) fn restore_with(
     worktree: &Path,
     branch: &str,
     session_id: &str,
-    untracked_before: Option<&[String]>,
+    since: SinceSnapshot,
     lock_wait: Duration,
 ) -> Result<RestoreOutcome, GitError> {
     let Some(pinned) = pinned_integration_snapshot(worktree, session_id)? else {
         return Ok(RestoreOutcome::NothingPinned);
     };
+
+    if since == SinceSnapshot::Released {
+        let last_seen_at = pinned.branch_last_seen_at();
+        if branch_commit(worktree, branch)?.as_deref() != Some(last_seen_at) {
+            return Ok(RestoreOutcome::HeadLeftAlone {
+                head: head_commit(worktree)?,
+                why: HeadLeftAlone::MovedSinceAttempt {
+                    last_seen_at: last_seen_at.to_string(),
+                },
+                tip: pinned.tip,
+                aborted: None,
+            });
+        }
+    }
+
+    let outcome = restore_pinned(worktree, branch, session_id, pinned, lock_wait);
+    if !matches!(outcome, Ok(RestoreOutcome::Restored { .. })) {
+        // The restore is still owed, and the caller is about to give the
+        // worktree up. Where the branch is now is what a later restore
+        // compares with to tell that nothing has landed since. If this
+        // cannot be written, that restore compares with an older record or
+        // with the tip, and errs towards leaving the branch alone.
+        if let Err(error) = record_branch_left_at(worktree, branch, session_id) {
+            log::warn!(
+                "Session {session_id}: could not record where its unfinished restore left \
+                 {branch}: {error}"
+            );
+        }
+    }
+    outcome
+}
+
+/// The restore proper, of a snapshot the caller may put back.
+fn restore_pinned(
+    worktree: &Path,
+    branch: &str,
+    session_id: &str,
+    pinned: PinnedSnapshot,
+    lock_wait: Duration,
+) -> Result<RestoreOutcome, GitError> {
+    let untracked_before = pinned.untracked.as_deref();
     let tip = pinned.tip;
 
     // Read before the abort, which rewinds a cherry-pick's own commits.
@@ -230,6 +297,17 @@ pub(super) fn restore_with(
         head_before,
         removed_untracked,
     })
+}
+
+/// The commit `branch` is at, or `None` when the clone has no such branch.
+fn branch_commit(worktree: &Path, branch: &str) -> Result<Option<String>, GitError> {
+    let commit = format!("refs/heads/{branch}^{{commit}}");
+    let output = cli::run_output(worktree, &["rev-parse", "--verify", "--quiet", &commit])?;
+    match output.code {
+        Some(0) => Ok(Some(output.stdout.trim().to_string())),
+        Some(1) => Ok(None),
+        _ => Err(GitError::CommandFailed(output.stderr)),
+    }
 }
 
 pub(super) fn head_commit(worktree: &Path) -> Result<String, GitError> {

@@ -528,7 +528,21 @@ mod tests {
                 .unwrap_or_else(|| panic!("`finish_session_run` must contain `{needle}`"))
         };
 
-        let late_stop = position("late_stop::terminal_decision_after_late_stop(");
+        // The runner's call, which goes through the integration's wrapper:
+        // `terminal_decision_after_late_stop`, plus the text an integration
+        // keeps for a worktree it left needing attention.
+        let late_stop = position("integration::decision_after_late_stop(");
+        let wrapper = include_str!("integration/settle.rs");
+        let wrapper = &wrapper[wrapper
+            .find("fn decision_after_late_stop(")
+            .expect("fn decision_after_late_stop(")..];
+        assert!(
+            wrapper[..wrapper
+                .find("\n}\n")
+                .expect("end of decision_after_late_stop")]
+                .contains("late_stop::terminal_decision_after_late_stop(decided, late_stop)"),
+            "the wrapper must fold the late Stop into the decision"
+        );
         let pause_write = position("crate::rate_limit_scheduler::pause_for_rate_limit(");
         let deregister = position("late_stop::deregister_paused_run(");
         let announce = position("emit_status(");

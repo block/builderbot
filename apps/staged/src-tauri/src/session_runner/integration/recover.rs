@@ -9,33 +9,42 @@
 //!   in the integrating phase with a dead owner. The dead-owner recovery
 //!   ends such a row, and calls [`restore_before_ending`] first, while the
 //!   row still holds its branch's exclusive slot.
-//! - **A quit did not wait long enough.** The quit's sweep ends the rows
-//!   whose runs outlast its budget as `app_quit`, and the process exits
-//!   with the turn unsettled. [`recover_interrupted_integrations`] finds
-//!   those rows at the next launch.
+//!   A quit whose budget the run outlasts leaves the row like that too:
+//!   its sweep does not end a `running` integration, so the row goes on
+//!   holding the branch until the next launch finds its owner dead.
+//! - **A quit ended the row.** A run that settled inside the quit's budget
+//!   wrote its own end, as `app_quit`, usually with nothing left pinned.
+//!   [`recover_interrupted_integrations`] finds those rows at the next
+//!   launch, and restores what one of them still has pinned.
 //!
 //! Either way the snapshot the turn pinned is still in the clone, and it
-//! is all that is left of the turn: the list of files that were untracked
-//! then went with the process. So the restore leaves untracked files
-//! alone (see [`git::restore_worktree_to_snapshot`]). An integration whose
-//! turn was not seen to end is never recorded, whatever it left on the
-//! branch: the session goes back to the phase that waits for the branch,
-//! and lands from the branch's tip when its turn on the queue comes again.
+//! holds all that a restore needs: the tip, the uncommitted changes, and
+//! the list of the files that were untracked (see
+//! [`git::restore_worktree_to_snapshot`]). An integration whose turn was
+//! not seen to end is never recorded, whatever it left on the branch: the
+//! session goes back to the phase that waits for the branch, and lands
+//! from the branch's tip when its turn on the queue comes again.
 //!
-//! The launch pass's rows are not `running`, so unlike a dead owner's they
-//! do not hold the branch's worktree. Where another session is at work in
-//! it, the restore is left to the session's next attempt.
+//! What the two differ in is what they know about the branch since the
+//! snapshot ([`SinceSnapshot`]). A dead owner's row is still `running`, so
+//! nothing else has been started in the branch's worktree and what is on
+//! the branch past the snapshot's tip is the turn's: the restore resets
+//! it. The launch pass's rows are not `running` and have not held the
+//! worktree, so other sessions may have landed since: the restore resets
+//! only a branch that is still where the attempt left it, and otherwise
+//! leaves everything as it is. Where another session is at work in the
+//! worktree right now, the restore is left to the session's next attempt.
 //!
 //! A row a Stop or a failure left in the integrating phase is not touched
-//! here. Its run settled it, and if that restore could not be done, things
-//! may have happened to the branch since that only its Retry, which the
-//! user asks for, should undo (`preflight::restore_earlier_attempt`).
+//! here. Its run settled it, and if that restore could not be done, its
+//! Retry, which the user asks for, is what looks again
+//! (`preflight::restore_earlier_attempt`).
 
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
 use super::settle::short;
-use crate::git::{self, HeadLeftAlone, RestoreOutcome};
+use crate::git::{self, HeadLeftAlone, RestoreOutcome, SinceSnapshot};
 use crate::store::{IndependentPhase, Session, SessionStatus, Store};
 
 /// One recovery at a time in this process: the launch pass and the
@@ -113,8 +122,10 @@ pub(crate) fn restore_before_ending(
         session.id,
         session.owner_pid
     );
+    // The row has been `running` since the snapshot was taken, and still
+    // is: the branch's worktree was this integration's throughout.
     Some(DeadOwnerIntegration {
-        recovered: restore_branch_worktree(store, &row),
+        recovered: restore_branch_worktree(store, &row, SinceSnapshot::Held),
         _recovering: guard,
     })
 }
@@ -161,7 +172,8 @@ pub(crate) fn recover_interrupted_integrations(store: &Store) -> Vec<String> {
         let recovered = if branch_worktree_in_use(store, &session) {
             Recovered::LeftToNextAttempt
         } else {
-            restore_branch_worktree(store, &session)
+            // The row ended some time ago and gave the worktree up then.
+            restore_branch_worktree(store, &session, SinceSnapshot::Released)
         };
         match store.return_independent_session_to_awaiting_integration(&session.id) {
             Ok(true) => {
@@ -199,8 +211,9 @@ fn branch_worktree_in_use(store: &Store, session: &Session) -> bool {
 }
 
 /// Run the restore the session's integration turn left owed, if it left
-/// one, and say what that did.
-fn restore_branch_worktree(store: &Store, session: &Session) -> Recovered {
+/// one, and say what that did. `since` is what the caller knows of the
+/// branch's worktree since the turn's snapshot was taken.
+fn restore_branch_worktree(store: &Store, session: &Session, since: SinceSnapshot) -> Recovered {
     let session_id = session.id.as_str();
     let Some((main_worktree, branch_name)) = branch_worktree(store, session) else {
         // The branch or its worktree is gone, and the snapshot went with
@@ -230,7 +243,7 @@ fn restore_branch_worktree(store: &Store, session: &Session) -> Recovered {
         }
         _ => String::new(),
     };
-    match git::restore_worktree_to_snapshot(&main_worktree, &branch_name, session_id, None) {
+    match git::restore_worktree_to_snapshot(&main_worktree, &branch_name, session_id, since) {
         Ok(RestoreOutcome::NothingPinned) => Recovered::NothingOwed,
         Ok(RestoreOutcome::Restored {
             head_before,
@@ -258,6 +271,11 @@ fn restore_branch_worktree(store: &Store, session: &Session) -> Recovered {
                 HeadLeftAlone::DoesNotDescendFromTip => format!(
                     "{branch_name} was moved to {} by something other than the integration",
                     short(&head)
+                ),
+                HeadLeftAlone::MovedSinceAttempt { last_seen_at } => format!(
+                    "{branch_name} has moved to {} since the integration left it at {}",
+                    short(&head),
+                    short(&last_seen_at)
                 ),
             };
             needs_attention(

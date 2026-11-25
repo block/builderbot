@@ -3552,9 +3552,15 @@ fn finish_session_run(
     // that check or by how it ended, has it put back, here, while the row
     // still holds the branch's exclusive slot. A turn that fails the check
     // is no longer a completed one for what follows.
-    let (new_status, error_msg, completion_reason, rate_limit_recovery) =
-        match config.integration.as_ref() {
-            Some(turn) => integration::settle_turn(
+    //
+    // What settling could not put right is kept beside the decision, for
+    // the late-Stop check below, which replaces the decision and its text.
+    let (
+        (new_status, error_msg, completion_reason, rate_limit_recovery),
+        integration_needs_attention,
+    ) = match config.integration.as_ref() {
+        Some(turn) => {
+            let settled = integration::settle_turn(
                 turn,
                 &session_id_for_status,
                 &store_for_status,
@@ -3564,14 +3570,19 @@ fn finish_session_run(
                     completion_reason,
                     rate_limit_recovery,
                 ),
-            ),
-            None => (
+            );
+            (settled.decision, settled.attention)
+        }
+        None => (
+            (
                 new_status,
                 error_msg,
                 completion_reason,
                 rate_limit_recovery,
             ),
-        };
+            None,
+        ),
+    };
 
     let completed_successfully =
         terminal_state_completed_successfully(new_status, &completion_reason);
@@ -3641,14 +3652,20 @@ fn finish_session_run(
             .cancellation_completion_reason(&session_id_for_status)
             .unwrap_or(CompletionReason::Interrupted)
     });
+    //
+    // An integration whose worktree was left needing attention still says
+    // so on the stopped row: the call below is `late_stop`'s
+    // `terminal_decision_after_late_stop` plus that text, and nothing more
+    // for every other run.
     let (new_status, error_msg, completion_reason, rate_limit_recovery) =
-        late_stop::terminal_decision_after_late_stop(
+        integration::decision_after_late_stop(
             (
                 new_status,
                 error_msg,
                 completion_reason,
                 rate_limit_recovery,
             ),
+            integration_needs_attention,
             late_stop_reason,
         );
 

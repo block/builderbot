@@ -120,7 +120,7 @@ impl Lab {
     }
 
     fn settle(&self, prepared: &PreparedTurn, decided: TerminalDecision) -> TerminalDecision {
-        settle_turn(&self.turn(prepared), &self.session_id, &self.store, decided)
+        settle_turn(&self.turn(prepared), &self.session_id, &self.store, decided).decision
     }
 
     fn row(&self) -> Session {
@@ -734,7 +734,7 @@ fn a_turn_that_landed_is_recorded_and_its_commit_is_the_branchs_head() {
     let landed = lab.main_head();
     assert_ne!(landed, tip);
 
-    let decided = settle_turn(&turn, &lab.session_id, &lab.store, completed());
+    let decided = settle_turn(&turn, &lab.session_id, &lab.store, completed()).decision;
 
     assert_eq!(decided, completed());
     assert_eq!(lab.phase(), Some(IndependentPhase::Integrated));
@@ -1043,6 +1043,127 @@ fn a_stop_that_ended_the_row_before_it_was_recorded_takes_the_commits_back() {
     assert!(!lab.pinned());
 }
 
+/// The snapshot goes before the landing is recorded, so no landed session
+/// has one. A snapshot that cannot be deleted stops the landing: the row
+/// is not `integrated`, and the commits come back off the branch.
+#[test]
+fn a_snapshot_that_cannot_be_let_go_of_stops_the_landing_from_being_recorded() {
+    let lab = lab();
+    lab.repo.implement();
+    let tip = lab.repo.land_a_conflicting_commit();
+    let prepared = lab.prepared_turn();
+    lab.agent_lands_over_the_conflict();
+    // Something has the snapshot's ref locked.
+    let namespace = git::integration_snapshot_namespace(&lab.session_id).unwrap();
+    let lock = lab
+        .repo
+        .clone
+        .path()
+        .join(".git")
+        .join(format!("{namespace}tip.lock"));
+    std::fs::write(&lock, "").unwrap();
+
+    let (status, error, ..) = lab.settle(&prepared, completed());
+
+    let error = error.unwrap();
+    assert_eq!(status, "error");
+    assert!(error.contains("did not land"), "{error}");
+    assert!(error.contains("could not be let go of"), "{error}");
+    assert_eq!(lab.phase(), Some(IndependentPhase::Integrating));
+    assert_eq!(lab.recorded_commit(), None);
+    assert_eq!(lab.main_head(), tip, "the commits were taken back");
+    assert!(lab.pinned());
+
+    // Once the lock is gone the next attempt starts over from the tip.
+    std::fs::remove_file(&lock).unwrap();
+    assert_eq!(lab.prepared_turn().tip, tip);
+}
+
+/// The order itself, on a row that lands: by the time the phase reads
+/// `integrated` there is no snapshot.
+#[test]
+fn recording_a_landing_lets_the_snapshot_go_first() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    let prepared = lab.prepared_turn();
+    lab.agent_lands_over_the_conflict();
+    assert!(lab.pinned());
+
+    assert_eq!(
+        settle::record_landing(&lab.store, &lab.repo.main, &lab.session_id),
+        LandingRecord::Recorded
+    );
+
+    assert!(!lab.pinned());
+    assert_eq!(lab.phase(), Some(IndependentPhase::Integrated));
+    drop(prepared);
+}
+
+/// A Stop that lands after the run decided replaces the whole decision.
+/// The text that says the branch's worktree was left needing attention
+/// was only in that decision's error; the stopped row still carries it.
+#[test]
+fn a_late_stop_keeps_what_the_worktree_was_left_needing() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    let prepared = lab.prepared_turn();
+    lab.agent_lands_over_the_conflict();
+    // The restore will find a branch it must not reset.
+    try_git(&lab.repo.main, &["reset", "-q", "--hard", &lab.repo.base]).unwrap();
+    let settled = settle_turn(
+        &lab.turn(&prepared),
+        &lab.session_id,
+        &lab.store,
+        completed(),
+    );
+    assert_eq!(settled.decision.0, "error");
+
+    let (status, error, reason, recovery) = decision_after_late_stop(
+        settled.decision,
+        settled.attention,
+        Some(CompletionReason::Interrupted),
+    );
+
+    assert_eq!(status, "cancelled");
+    assert_eq!(reason, CompletionReason::Interrupted);
+    assert!(recovery.is_none());
+    let error = error.expect("the stopped row says what is wrong");
+    assert!(error.contains("needs attention"), "{error}");
+    assert!(error.contains("was moved to"), "{error}");
+}
+
+/// A late Stop over a worktree that was put back says nothing, as before,
+/// and with no late Stop the decision is the run's own.
+#[test]
+fn a_late_stop_over_a_restored_worktree_adds_nothing() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    let prepared = lab.prepared_turn();
+    lab.agent_picks().unwrap_err();
+    let failed: TerminalDecision = (
+        "error",
+        Some("the agent failed".to_string()),
+        CompletionReason::TurnComplete,
+        None,
+    );
+    let settled = settle_turn(&lab.turn(&prepared), &lab.session_id, &lab.store, failed);
+    assert_eq!(settled.attention, None);
+    let decided_error = settled.decision.1.clone();
+    assert!(decided_error.is_some());
+
+    let unchanged = decision_after_late_stop(settled.decision.clone(), None, None);
+    assert_eq!(unchanged.1, decided_error);
+    let stopped_late = decision_after_late_stop(
+        settled.decision,
+        settled.attention,
+        Some(CompletionReason::Interrupted),
+    );
+    assert_eq!(stopped_late, stopped());
+}
+
 // ---------------------------------------------------------------------------
 // Retry
 // ---------------------------------------------------------------------------
@@ -1073,19 +1194,22 @@ fn a_retry_starts_again_from_the_tip_it_finds() {
     assert!(prepared.prompt.contains("chore: later"));
 }
 
-/// A worktree an earlier attempt left owed a restore (the app went away
-/// mid-turn) is restored before anything else is looked at.
+/// A worktree an earlier attempt left owed a restore is restored before
+/// anything else is looked at, when the branch is still where that attempt
+/// began: nothing has landed on it since.
 #[test]
 fn an_earlier_attempts_unrestored_worktree_is_restored_first() {
     let lab = lab();
-    lab.repo.implement();
+    let (_, conflicting) = lab.repo.implement();
     let tip = lab.repo.land_a_conflicting_commit();
     leave_unrelated_changes(&lab.repo.main, false);
     let before = lab.main_state();
     let abandoned = lab.prepared_turn();
-    lab.agent_picks().unwrap_err();
+    // The agent stopped in a conflict, with nothing committed yet.
+    try_git(&lab.repo.main, &["cherry-pick", &conflicting]).unwrap_err();
     drop(abandoned);
     assert!(lab.pinned());
+    assert_eq!(lab.main_head(), tip);
 
     let prepared = lab.prepared_turn();
 
@@ -1093,6 +1217,158 @@ fn an_earlier_attempts_unrestored_worktree_is_restored_first() {
     assert_eq!(lab.main_state(), before);
     assert!(lab.pinned(), "the new attempt's own snapshot");
     assert_eq!(read(&lab.repo.main, "keep.txt"), "keep, edited\n");
+}
+
+impl Lab {
+    /// What a restore that could not be done leaves beside the snapshot:
+    /// the commit the branch was at when it gave up.
+    fn an_earlier_restore_gave_up(&self) {
+        let namespace = git::integration_snapshot_namespace(&self.session_id).unwrap();
+        try_git(
+            &self.repo.main,
+            &[
+                "update-ref",
+                &format!("{namespace}left-at"),
+                &self.main_head(),
+            ],
+        )
+        .unwrap();
+    }
+}
+
+/// The same for an attempt whose turn had committed: its restore could not
+/// be done then, and recorded where it left the branch. The branch is
+/// still there, so the commit past the tip is the turn's and comes off.
+#[test]
+fn an_earlier_attempts_commits_are_taken_back_when_nothing_landed_since() {
+    let lab = lab();
+    lab.repo.implement();
+    let tip = lab.repo.land_a_conflicting_commit();
+    leave_unrelated_changes(&lab.repo.main, false);
+    let before = lab.main_state();
+    let abandoned = lab.prepared_turn();
+    lab.agent_picks().unwrap_err();
+    assert_ne!(lab.main_head(), tip, "the first pick is on the branch");
+    lab.an_earlier_restore_gave_up();
+    drop(abandoned);
+
+    let prepared = lab.prepared_turn();
+
+    assert_eq!(prepared.tip, tip);
+    assert_eq!(lab.main_state(), before);
+}
+
+/// The reset a Retry must not make. The earlier attempt ended with its
+/// snapshot pinned, the session gave the branch up, and other sessions
+/// landed since. `HEAD` descends from the snapshot's tip, which is all the
+/// restore used to ask, and every commit past it is someone else's. The
+/// Retry leaves the branch where it is, lets the snapshot go, and lands
+/// from the branch as it finds it.
+#[test]
+fn a_retry_does_not_reset_a_branch_others_have_landed_on() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    let abandoned = lab.prepared_turn();
+    drop(abandoned);
+    assert!(lab.pinned());
+    // The queue went on: two sessions landed.
+    lab.repo.commit_file(
+        &lab.repo.main,
+        "landed-1.txt",
+        "one\n",
+        "feat: landed since, 1",
+    );
+    let landed = lab.repo.commit_file(
+        &lab.repo.main,
+        "landed-2.txt",
+        "two\n",
+        "feat: landed since, 2",
+    );
+
+    let prepared = lab.prepared_turn();
+
+    assert_eq!(prepared.tip, landed, "it starts from the branch as it is");
+    assert_eq!(lab.main_head(), landed);
+    assert_eq!(read(&lab.repo.main, "landed-1.txt"), "one\n");
+    assert_eq!(read(&lab.repo.main, "landed-2.txt"), "two\n");
+    assert_eq!(
+        prepared.snapshot.tip, landed,
+        "the new attempt's own snapshot"
+    );
+}
+
+/// The same with a commit of the earlier turn under what landed since, and
+/// uncommitted changes of the user's in the old snapshot. Nothing is
+/// reset. The first Retry is refused, to say where those changes are kept,
+/// and the next one starts from the branch as it is.
+#[test]
+fn a_retry_over_a_moved_branch_says_where_the_old_snapshots_changes_are() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    leave_unrelated_changes(&lab.repo.main, false);
+    let abandoned = lab.prepared_turn();
+    lab.agent_picks().unwrap_err();
+    lab.an_earlier_restore_gave_up();
+    drop(abandoned);
+    let changes = git::pinned_integration_snapshot(&lab.repo.main, &lab.session_id)
+        .unwrap()
+        .unwrap()
+        .changes
+        .expect("the user's changes");
+    // Someone ended the pick by hand, and a session landed.
+    try_git(&lab.repo.main, &["cherry-pick", "--abort"]).unwrap();
+    let landed = lab.repo.commit_file(
+        &lab.repo.main,
+        "landed.txt",
+        "landed\n",
+        "feat: landed since",
+    );
+    let before = lab.main_state();
+
+    let refusal = match lab.prepare() {
+        Preflight::Refused(refusal) => refusal,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+
+    assert!(refusal.contains("has moved since"), "{refusal}");
+    assert!(
+        refusal.contains(&format!("git stash apply {changes}")),
+        "{refusal}"
+    );
+    assert_eq!(lab.main_head(), landed);
+    assert_eq!(lab.main_state(), before, "nothing was touched");
+    assert!(!lab.pinned(), "the old snapshot is let go");
+    // The commit is still in the clone for whoever needs it.
+    try_git(&lab.repo.main, &["cat-file", "-e", &changes]).unwrap();
+
+    let prepared = lab.prepared_turn();
+    assert_eq!(prepared.tip, landed);
+}
+
+/// An agent's `git add -A` stages what was untracked in the branch's
+/// worktree before its turn. The Retry's restore reads which files those
+/// were from the snapshot, like every restore: the user's file is still
+/// there after the reset, and the file the turn made is gone.
+#[test]
+fn a_retrys_restore_keeps_a_file_that_was_untracked_before_the_turn() {
+    let lab = lab();
+    let (_, conflicting) = lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    leave_unrelated_changes(&lab.repo.main, false);
+    let before = lab.main_state();
+    let abandoned = lab.prepared_turn();
+    try_git(&lab.repo.main, &["cherry-pick", &conflicting]).unwrap_err();
+    write(&lab.repo.main, "made-by-the-turn.txt", "the turn's\n");
+    try_git(&lab.repo.main, &["add", "-A"]).unwrap();
+    drop(abandoned);
+
+    lab.prepared_turn();
+
+    assert_eq!(read(&lab.repo.main, "notes.txt"), "untracked\n");
+    assert!(!lab.repo.main.join("made-by-the-turn.txt").exists());
+    assert_eq!(lab.main_state(), before);
 }
 
 /// A snapshot from an attempt the branch was since moved away from can
@@ -1422,7 +1698,10 @@ fn a_second_landing_through_a_turn_records_the_branchs_head() {
     let landed = lab.main_head();
     assert_ne!(landed, tip);
 
-    assert_eq!(settle_turn(&turn, id, &lab.store, completed()), completed());
+    assert_eq!(
+        settle_turn(&turn, id, &lab.store, completed()).decision,
+        completed()
+    );
     assert_eq!(lab.phase(), Some(IndependentPhase::Integrated));
     let run = turn_session_config(&config, prepared, turn);
     crate::session_runner::detect_turn_artifacts(
@@ -1439,4 +1718,80 @@ fn a_second_landing_through_a_turn_records_the_branchs_head() {
     assert_eq!(lab.commit_rows().len(), 1);
     assert!(lab.timeline_row(&first_landing).is_none());
     assert!(git::is_ancestor(&lab.repo.main, &first_landing, &landed).unwrap());
+}
+
+/// A snapshot left pinned on a session that landed is from before the
+/// landing. When the session is continued and lands again, its
+/// integration finds that snapshot, and must not take it for an attempt
+/// of its own that was never restored: the reset would put the branch
+/// back to before the session's first landing, and before everything
+/// that landed after it.
+#[test]
+fn a_snapshot_left_on_a_landed_session_does_not_undo_the_landing_when_it_lands_again() {
+    let lab = lab();
+    let id = lab.session_id.as_str();
+    lab.repo.implement();
+    let before_the_landing = lab.repo.land_a_conflicting_commit();
+    // The first landing, through a turn, recorded with its snapshot still
+    // in the clone.
+    let prepared = lab.prepared_turn();
+    lab.agent_lands_over_the_conflict();
+    let first_landing = lab.main_head();
+    assert!(lab.store.mark_independent_session_integrated(id).unwrap());
+    assert!(lab
+        .store
+        .transition_from_running(
+            id,
+            SessionStatus::Completed,
+            None,
+            Some(&CompletionReason::TurnComplete)
+        )
+        .unwrap());
+    drop(prepared);
+    assert_eq!(
+        git::pinned_integration_snapshot(&lab.repo.main, id)
+            .unwrap()
+            .map(|pinned| pinned.tip),
+        Some(before_the_landing)
+    );
+    // Another session lands on top.
+    let landed_between = lab.repo.commit_file(
+        &lab.repo.main,
+        "between.txt",
+        "between\n",
+        "feat: landed between",
+    );
+
+    // Continued, and a second round committed in the new side worktree.
+    assert!(lab.store.claim_independent_session_restart(id).unwrap());
+    let created =
+        crate::branches::create_independent_worktree(&lab.repo.main, &lab.repo.side).unwrap();
+    assert_eq!(created.base_sha, landed_between);
+    assert!(lab
+        .store
+        .finish_independent_session_restart(id, &created.base_sha)
+        .unwrap());
+    let second_round = lab
+        .repo
+        .commit_file(&lab.repo.side, "more.txt", "more\n", "feat: more");
+    assert!(lab
+        .store
+        .park_independent_session_for_integration(id)
+        .unwrap());
+    assert!(lab
+        .store
+        .claim_independent_session_for_integration(id)
+        .unwrap());
+
+    let mut config = lab.config();
+    config.base_sha = Some(created.base_sha.clone());
+    lab.fast_forward(&config);
+
+    assert_eq!(lab.main_head(), second_round);
+    assert!(git::is_ancestor(&lab.repo.main, &first_landing, &second_round).unwrap());
+    assert!(git::is_ancestor(&lab.repo.main, &landed_between, &second_round).unwrap());
+    assert_eq!(read(&lab.repo.main, "feature.txt"), "feature\n");
+    assert_eq!(read(&lab.repo.main, "between.txt"), "between\n");
+    assert_eq!(read(&lab.repo.main, "more.txt"), "more\n");
+    assert!(!lab.pinned());
 }

@@ -53,12 +53,13 @@ use super::{
     RegistrationEpoch, SessionConfig, SessionRegistry, SessionStartOutcome, SessionStatusEvent,
 };
 use preflight::{Preflight, PreparedTurn};
+use settle::LandingRecord;
 
 pub(crate) use recover::{
     recover_interrupted_integrations, restore_before_ending, wait_for_branch_again,
 };
 pub use settle::IntegrationTurn;
-pub(super) use settle::{settle_turn, wait_again};
+pub(super) use settle::{decision_after_late_stop, settle_turn, wait_again};
 
 /// What a queued start hands the runner for a session whose turn to
 /// integrate has come. Everything here is read before the row is claimed.
@@ -307,12 +308,12 @@ struct Ending {
 
 /// Settle a fast-forward that moved the branch to the session's commits.
 ///
-/// Recorded, it is a completed integration: the phase moves on, the
-/// branch's new `HEAD` is linked to the session's commit by the detection
-/// a turn's hooks run (`HEAD` against the tip the branch was at), and the
-/// snapshot is let go. A row that left `running` under the fast-forward
-/// (a Stop's own write, or a delete) has its commits taken back off the
-/// branch; `stop_reason` is asked for why.
+/// Recorded, it is a completed integration: the snapshot is let go, the
+/// phase moves on ([`settle::record_landing`]), and the branch's new
+/// `HEAD` is linked to the session's commit by the detection a turn's
+/// hooks run (`HEAD` against the tip the branch was at). A row that left
+/// `running` under the fast-forward (a Stop's own write, or a delete) has
+/// its commits taken back off the branch; `stop_reason` is asked for why.
 fn fast_forward_ending(
     config: &IntegrationConfig,
     store: &Arc<Store>,
@@ -320,8 +321,8 @@ fn fast_forward_ending(
     stop_reason: impl FnOnce() -> CompletionReason,
 ) -> Ending {
     let session_id = config.session_id.as_str();
-    match record_fast_forward(store, session_id) {
-        FastForwardRecord::Recorded => {
+    match settle::record_landing(store, &turn.main_worktree, session_id) {
+        LandingRecord::Recorded => {
             super::detect_session_commit(
                 session_id,
                 &config.commit_dir,
@@ -330,14 +331,13 @@ fn fast_forward_ending(
                 None,
                 store,
             );
-            settle::discard_snapshot(turn, session_id);
             Ending {
                 status: SessionStatus::Completed,
                 error: None,
                 reason: CompletionReason::TurnComplete,
             }
         }
-        FastForwardRecord::RowEnded => {
+        LandingRecord::RowEnded => {
             let restored = settle::restore_main_worktree(turn, session_id);
             Ending {
                 status: SessionStatus::Cancelled,
@@ -345,35 +345,26 @@ fn fast_forward_ending(
                 reason: stop_reason(),
             }
         }
-        FastForwardRecord::Failed(error) => {
+        LandingRecord::SnapshotKept(why) => {
             let restored = settle::restore_main_worktree(turn, session_id);
             Ending {
                 status: SessionStatus::Error,
                 error: Some(format!(
-                    "The integration could not be recorded: {error}. {}",
+                    "The integration did not land: {why}. {}",
                     restored.text
                 )),
                 reason: CompletionReason::Crashed,
             }
         }
-    }
-}
-
-/// What became of recording a fast-forward on the session's row.
-#[derive(Debug, PartialEq, Eq)]
-enum FastForwardRecord {
-    Recorded,
-    RowEnded,
-    Failed(String),
-}
-
-/// Move a fast-forwarded session to the integrated phase. Like the mark a
-/// validated turn gets, it takes a row that is still `running`.
-fn record_fast_forward(store: &Store, session_id: &str) -> FastForwardRecord {
-    match store.mark_independent_session_integrated(session_id) {
-        Ok(true) => FastForwardRecord::Recorded,
-        Ok(false) => FastForwardRecord::RowEnded,
-        Err(e) => FastForwardRecord::Failed(e.to_string()),
+        LandingRecord::Unrecorded(why) => Ending {
+            status: SessionStatus::Error,
+            error: Some(format!(
+                "The session's commits are on {} by fast-forward, but the session could not \
+                 be marked as landed: {why}. The commits were left on the branch.",
+                turn.branch_name
+            )),
+            reason: CompletionReason::Crashed,
+        },
     }
 }
 

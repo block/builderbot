@@ -11,13 +11,20 @@ use super::super::cli::{self, GitError};
 use super::super::status_parse::is_conflicted_status;
 use super::super::worktree::is_plain_id_segment;
 
-/// The refs a session's snapshot is pinned under, both inside
+/// The refs a session's snapshot is pinned under, all inside
 /// `refs/staged/integration/<session-id>/`:
 ///
 /// - `tip`: the commit `HEAD` was at. Always written, and the one that says
 ///   a snapshot is pinned.
 /// - `changes`: the commit holding the uncommitted changes to tracked
 ///   files, when there were any.
+/// - `untracked`: a blob listing the files that were untracked, each path
+///   followed by a NUL. Written with every snapshot, an empty list
+///   included, so a restore after a crash can still tell the files that
+///   were there from the ones the turn left.
+/// - `left-at`: the commit the branch was at when a restore that had the
+///   worktree to itself gave up ([`record_branch_left_at`]). Only there
+///   after such a restore.
 ///
 /// They are refs of the clone, shared by its worktrees, and outside
 /// `refs/heads` and `refs/stash`: the stash list belongs to every worktree
@@ -25,6 +32,8 @@ use super::super::worktree::is_plain_id_segment;
 struct SnapshotRefs {
     tip: String,
     changes: String,
+    untracked: String,
+    left_at: String,
 }
 
 impl SnapshotRefs {
@@ -33,6 +42,8 @@ impl SnapshotRefs {
         Ok(Self {
             tip: format!("{namespace}tip"),
             changes: format!("{namespace}changes"),
+            untracked: format!("{namespace}untracked"),
+            left_at: format!("{namespace}left-at"),
         })
     }
 }
@@ -177,9 +188,9 @@ pub struct WorktreeSnapshot {
     /// The tracked files that had staged or unstaged changes. Their
     /// content, and the index's, is in the pinned snapshot.
     pub tracked_paths: Vec<String>,
-    /// The untracked files that were there. They are not in the snapshot
-    /// and stay where they are. The list is what tells them from files
-    /// that appear later, and it is only held here, in memory.
+    /// The untracked files that were there. Their content is not in the
+    /// snapshot and they stay where they are. The list is what tells them
+    /// from files that appear later, and the snapshot pins a copy of it.
     pub untracked_paths: Vec<String>,
 }
 
@@ -202,16 +213,18 @@ impl WorktreeSnapshot {
 /// something else is let loose in it. The worktree is left exactly as it
 /// is.
 ///
-/// Two refs are pinned inside [`integration_snapshot_namespace`]: `tip`, at
-/// `HEAD`, and, when tracked files have staged or unstaged changes,
-/// `changes`, at a commit holding them. That commit is what `git stash
-/// create` writes, which touches neither the files nor the stash list.
+/// Three refs are pinned inside [`integration_snapshot_namespace`]: `tip`,
+/// at `HEAD`; `untracked`, at a blob listing the untracked files; and,
+/// when tracked files have staged or unstaged changes, `changes`, at a
+/// commit holding them. That commit is what `git stash create` writes,
+/// which touches neither the files nor the stash list.
 ///
 /// The `tip` ref is there whether or not the worktree was clean. It stands
 /// for a worktree that [`restore_worktree_to_snapshot`] has yet to put
 /// back, or that [`discard_integration_snapshot`] has yet to let go of, and
-/// it is where a restore reads the tip from. Both refs survive a crash,
-/// which the returned lists do not.
+/// it is where a restore reads the tip from. The refs survive a crash,
+/// which the returned lists do not, and a restore reads everything it
+/// needs from them.
 ///
 /// Refused, with nothing pinned, when the session already has a snapshot
 /// (the worktree is owed a restore first), and when the worktree has
@@ -249,13 +262,16 @@ pub fn snapshot_uncommitted_changes(
         // all inside a submodule, which a reset leaves alone as well.
         Some(stash.trim().to_string()).filter(|stash| !stash.is_empty())
     };
-    // The changes first and the tip last: without a tip nothing is pinned,
-    // so a write that got only half way leaves nothing a restore would act
-    // on. For the same reason a `changes` ref found here is a leftover.
+    let untracked = write_path_list(worktree, &paths.untracked)?;
+    // The tip last: without a tip nothing is pinned, so a write that got
+    // only half way leaves nothing a restore would act on. For the same
+    // reason any other ref found here is a leftover.
     match &changes {
         Some(changes) => cli::run(worktree, &["update-ref", &refs.changes, changes])?,
         None => cli::run(worktree, &["update-ref", "-d", &refs.changes])?,
     };
+    cli::run(worktree, &["update-ref", &refs.untracked, &untracked])?;
+    cli::run(worktree, &["update-ref", "-d", &refs.left_at])?;
     // The all-zero old value makes this a create: it fails if the ref has
     // appeared since the check above.
     let no_ref = "0".repeat(tip.len());
@@ -276,6 +292,22 @@ pub struct PinnedSnapshot {
     /// The commit holding the uncommitted changes to tracked files, or
     /// `None` when there were none.
     pub changes: Option<String>,
+    /// The files that were untracked when the snapshot was taken, sorted.
+    /// `None` when the snapshot holds no list, which is one taken before
+    /// the list was pinned.
+    pub untracked: Option<Vec<String>>,
+    /// The commit the branch was at when a restore that had the worktree
+    /// to itself gave up, or `None` when none has.
+    pub left_at: Option<String>,
+}
+
+impl PinnedSnapshot {
+    /// Where the branch has to be for it not to have moved since the
+    /// attempt the snapshot belongs to: where a restore last left it, or,
+    /// when none got that far, the tip the attempt started from.
+    pub fn branch_last_seen_at(&self) -> &str {
+        self.left_at.as_deref().unwrap_or(&self.tip)
+    }
 }
 
 /// The snapshot the session has pinned, or `None` when it has none: none
@@ -301,7 +333,34 @@ pub fn pinned_integration_snapshot(
             )));
         }
     }
-    Ok(Some(PinnedSnapshot { tip, changes }))
+    let untracked = read_path_list(repo, &refs.untracked)?;
+    let left_at = resolve_commit(repo, &refs.left_at)?;
+    Ok(Some(PinnedSnapshot {
+        tip,
+        changes,
+        untracked,
+        left_at,
+    }))
+}
+
+/// Record, beside the session's pinned snapshot, the commit `branch` is at
+/// now: where a restore that had the worktree to itself is leaving it.
+///
+/// It is what a later restore, run after other work may have been in the
+/// worktree, compares the branch with: only a branch that is still here
+/// has not moved since ([`PinnedSnapshot::branch_last_seen_at`]). A branch
+/// that cannot be read leaves an earlier record in place.
+pub(super) fn record_branch_left_at(
+    worktree: &Path,
+    branch: &str,
+    session_id: &str,
+) -> Result<(), GitError> {
+    let refs = SnapshotRefs::of(session_id)?;
+    let Some(at) = resolve_commit(worktree, &format!("refs/heads/{branch}"))? else {
+        return Ok(());
+    };
+    cli::run(worktree, &["update-ref", &refs.left_at, &at])?;
+    Ok(())
 }
 
 /// Delete the session's snapshot refs: after an integration that landed,
@@ -310,10 +369,76 @@ pub fn pinned_integration_snapshot(
 pub fn discard_integration_snapshot(repo: &Path, session_id: &str) -> Result<(), GitError> {
     let refs = SnapshotRefs::of(session_id)?;
     // The tip first: once it is gone the snapshot is, whatever becomes of
-    // the other.
+    // the others.
     cli::run(repo, &["update-ref", "-d", &refs.tip])?;
     cli::run(repo, &["update-ref", "-d", &refs.changes])?;
+    cli::run(repo, &["update-ref", "-d", &refs.untracked])?;
+    cli::run(repo, &["update-ref", "-d", &refs.left_at])?;
     Ok(())
+}
+
+/// The sessions that have a snapshot pinned in `repo`, the clone or any
+/// worktree of it, sorted: every `refs/staged/integration/<session-id>/tip`.
+pub fn list_pinned_integration_snapshots(repo: &Path) -> Result<Vec<String>, GitError> {
+    // Reads ref names only: nothing here needs the login shell's env.
+    let output = cli::run_lite(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/staged/integration/",
+        ],
+    )?;
+    let mut sessions: Vec<String> = output
+        .lines()
+        .filter_map(|name| {
+            name.strip_prefix("refs/staged/integration/")?
+                .strip_suffix("/tip")
+        })
+        .filter(|session_id| is_plain_id_segment(session_id))
+        .map(str::to_string)
+        .collect();
+    sessions.sort();
+    sessions.dedup();
+    Ok(sessions)
+}
+
+/// Write `paths` to a blob, each followed by a NUL, and return the blob.
+fn write_path_list(repo: &Path, paths: &[String]) -> Result<String, GitError> {
+    use std::io::Write;
+
+    let mut list = tempfile::NamedTempFile::new()
+        .map_err(|e| GitError::CommandFailed(format!("cannot write a list of paths: {e}")))?;
+    for path in paths {
+        list.write_all(path.as_bytes())
+            .and_then(|()| list.write_all(b"\0"))
+            .map_err(|e| GitError::CommandFailed(format!("cannot write a list of paths: {e}")))?;
+    }
+    list.flush()
+        .map_err(|e| GitError::CommandFailed(format!("cannot write a list of paths: {e}")))?;
+    let file = list.path().to_string_lossy().into_owned();
+    // As it is: a list is not a file of the checkout, to be filtered.
+    let blob = cli::run(repo, &["hash-object", "-w", "--no-filters", "--", &file])?;
+    Ok(blob.trim().to_string())
+}
+
+/// The list [`write_path_list`] wrote to the blob `reference` names, or
+/// `None` when it names nothing.
+fn read_path_list(repo: &Path, reference: &str) -> Result<Option<Vec<String>>, GitError> {
+    let blob = format!("{reference}^{{blob}}");
+    let output = cli::run_output(repo, &["rev-parse", "--verify", "--quiet", &blob])?;
+    let blob = match output.code {
+        Some(0) => output.stdout.trim().to_string(),
+        Some(1) => return Ok(None),
+        _ => return Err(GitError::CommandFailed(output.stderr)),
+    };
+    let list = cli::run(repo, &["cat-file", "blob", &blob])?;
+    Ok(Some(
+        list.split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+            .collect(),
+    ))
 }
 
 /// The commit `revision` names, or `None` when it names nothing.

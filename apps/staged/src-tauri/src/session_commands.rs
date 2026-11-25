@@ -4094,7 +4094,9 @@ pub async fn delete_session(
 ///
 /// A queued or running row is the branch's busy marker or a barrier in its
 /// queue, so its branch is resolved before the delete — the row is the only
-/// link — and kicked after it.
+/// link — and kicked after it. The row of a live integration is kept until
+/// its run has settled, and the delete fails, with the row in place, if
+/// that takes too long.
 pub(crate) fn delete_session_impl<R: tauri::Runtime>(
     registry: &session_runner::SessionRegistry,
     store: &Arc<Store>,
@@ -4113,9 +4115,15 @@ pub(crate) fn delete_session_impl<R: tauri::Runtime>(
     }
     let branch_id = store.get_branch_id_for_session(session_id).ok().flatten();
 
-    store
-        .delete_session(session_id)
-        .map_err(|e| e.to_string())?;
+    // A session that is landing its commits holds the branch's worktree
+    // through this row: its run is stopped and puts the worktree back
+    // before the row goes and the branch is kicked.
+    crate::branches::independent_cleanup::delete_once_integration_has_settled(
+        store,
+        registry,
+        session_id,
+        || store.delete_session(session_id).map_err(|e| e.to_string()),
+    )?;
 
     if let Some(branch_id) = branch_id {
         crate::session_queue::kick(

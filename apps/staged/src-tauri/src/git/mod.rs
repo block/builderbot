@@ -56,11 +56,12 @@ pub(crate) use independent::tests as independent_fixture;
 pub use independent::{
     abort_operation, clone_of_side_worktree, discard_integration_snapshot,
     integration_snapshot_namespace, list_independent_worktrees, list_independent_worktrees_in,
-    list_range_changed_paths, list_range_commits, list_uncommitted_paths, operation_in_progress,
-    pinned_integration_snapshot, restore_worktree_to_snapshot, shared_git_dir,
-    snapshot_uncommitted_changes, validate_integrated_worktree, GitOperation, HeadLeftAlone,
-    IndependentWorktreeDir, IntegratedWorktree, IntegrationInvalid, PinnedSnapshot, RangeCommit,
-    RestoreOutcome, UncommittedPaths, WorktreeSnapshot,
+    list_pinned_integration_snapshots, list_range_changed_paths, list_range_commits,
+    list_uncommitted_paths, operation_in_progress, pinned_integration_snapshot,
+    restore_worktree_to_snapshot, shared_git_dir, snapshot_uncommitted_changes,
+    validate_integrated_worktree, GitOperation, HeadLeftAlone, IndependentWorktreeDir,
+    IntegratedWorktree, IntegrationInvalid, PinnedSnapshot, RangeCommit, RestoreOutcome,
+    SinceSnapshot, UncommittedPaths, WorktreeSnapshot,
 };
 #[cfg(test)]
 pub(crate) use post_checkout_hook::STOCK_GIT_LFS_POST_CHECKOUT;

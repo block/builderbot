@@ -370,9 +370,11 @@ fn deleting_a_pending_commit_removes_its_sessions_side_worktree() {
     assert!(!f.knows(&session.id));
 }
 
-/// A session deleted while it runs still has an agent in its worktree, and
-/// if it is landing, a snapshot its run needs to put the branch's worktree
-/// back. Both are left to the end of that run, which finds the row gone.
+/// A session whose row went while a run of it is live still has an agent
+/// in its worktree, and if that run is landing (one of another Staged
+/// process, which a delete here does not wait for), a snapshot the run
+/// needs to put the branch's worktree back. Both are left to the end of
+/// that run, which finds the row gone.
 #[test]
 fn a_session_deleted_while_it_runs_is_left_to_the_end_of_its_run() {
     let f = fixture();
@@ -390,6 +392,218 @@ fn a_session_deleted_while_it_runs_is_left_to_the_end_of_its_run() {
         remove_side_worktree_after_run(&f.store, &working_dir(&session), &session.id),
         SideWorktree::Removed
     );
+}
+
+// ---------------------------------------------------------------------------
+// When the session is landing its commits
+// ---------------------------------------------------------------------------
+
+/// The run of a session that is landing: registered, as the runner's is,
+/// and stopped in a cherry-pick in the branch's worktree. Once a Stop
+/// reaches it, it puts the worktree back and ends its row, as the runner
+/// does, and only then goes. What it saw of its row and of the branch
+/// just before it went is returned.
+struct LandingRun {
+    thread: std::thread::JoinHandle<Seen>,
+}
+
+/// What a [`LandingRun`] found after it was stopped and had settled.
+struct Seen {
+    /// The session's row was still there.
+    row: bool,
+    /// The session's pending commit was still there.
+    commit: bool,
+    /// The branch's worktree still counted as in use.
+    branch_worktree_in_use: bool,
+}
+
+impl Fixture {
+    /// A session landing its commits, part way through a turn that has
+    /// left a file of its own in the branch's worktree.
+    fn landing(&self) -> (Session, LandingRun) {
+        let session = self.session(Stage::Integrating);
+        self.pin_snapshot(&session.id);
+        std::fs::write(self.main_worktree.join("tracked.txt"), "the turn's\n").unwrap();
+        std::fs::write(self.main_worktree.join("turn-output.log"), "log\n").unwrap();
+
+        let registration = self.registry.register_external(&session.id);
+        let store = Arc::clone(&self.store);
+        let main_worktree = self.main_worktree.clone();
+        let branch_id = self.branch.id.clone();
+        let id = session.id.clone();
+        let thread = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !registration.token().is_cancelled() {
+                assert!(Instant::now() < deadline, "nothing stopped the run");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Settling takes a moment: the agent is stopped, then git.
+            std::thread::sleep(Duration::from_millis(300));
+            git::restore_worktree_to_snapshot(
+                &main_worktree,
+                "feature",
+                &id,
+                git::SinceSnapshot::Held,
+            )
+            .unwrap();
+            let seen = Seen {
+                row: store.get_session(&id).unwrap().is_some(),
+                commit: store.get_commit_by_session(&id).unwrap().is_some(),
+                branch_worktree_in_use: store
+                    .has_running_session_in_branch_worktree(&branch_id)
+                    .unwrap(),
+            };
+            let _ = store.transition_from_running(
+                &id,
+                SessionStatus::Cancelled,
+                None,
+                Some(&CompletionReason::Interrupted),
+            );
+            drop(registration);
+            seen
+        });
+        (session, LandingRun { thread })
+    }
+
+    /// The branch's worktree is as it was before the landing's turn.
+    fn assert_branch_worktree_put_back(&self) {
+        assert_eq!(
+            std::fs::read_to_string(self.main_worktree.join("tracked.txt")).unwrap(),
+            "uncommitted\n"
+        );
+        assert!(!self.main_worktree.join("turn-output.log").exists());
+    }
+}
+
+/// A `running` row in the integrating phase is what keeps the branch's
+/// next session out of the branch's worktree. Deleting it while its run
+/// is in the middle of the landing would hand the worktree on before the
+/// run has put it back. The delete stops the run and waits: until the run
+/// has settled the row is still there, holding the branch, and it goes
+/// only after.
+#[test]
+fn deleting_a_session_that_is_landing_waits_for_its_run_to_put_the_worktree_back() {
+    let f = fixture();
+    let (session, run) = f.landing();
+    let app = tauri::test::mock_app();
+
+    crate::session_commands::delete_session_impl(&f.registry, &f.store, app.handle(), &session.id)
+        .unwrap();
+
+    // The delete returned after the run was done.
+    assert!(run.thread.is_finished());
+    let seen = run.thread.join().unwrap();
+    assert!(seen.row, "the row outlived the landing's run");
+    assert!(
+        seen.branch_worktree_in_use,
+        "the branch stayed taken until the run had settled"
+    );
+    f.assert_branch_worktree_put_back();
+    assert!(f.store.get_session(&session.id).unwrap().is_none());
+    assert!(!f.pinned(&session.id));
+    wait_until_gone(&f.side_worktree(&session.id));
+}
+
+/// The same for the pending commit's delete, which takes the session's
+/// row with it: nothing is deleted until the landing's run has settled.
+#[test]
+fn deleting_the_pending_commit_of_a_landing_session_waits_for_its_run() {
+    let f = fixture();
+    let (session, run) = f.landing();
+    let commit = f.store.get_commit_by_session(&session.id).unwrap().unwrap();
+    let app = tauri::test::mock_app();
+
+    crate::timeline::delete_pending_commit_impl(
+        &f.store,
+        &f.registry,
+        app.handle(),
+        &commit.id,
+        true,
+    )
+    .unwrap();
+
+    assert!(run.thread.is_finished());
+    let seen = run.thread.join().unwrap();
+    assert!(seen.row && seen.commit, "nothing went under the run");
+    assert!(seen.branch_worktree_in_use);
+    f.assert_branch_worktree_put_back();
+    assert!(f.store.get_commit(&commit.id).unwrap().is_none());
+    assert!(f.store.get_session(&session.id).unwrap().is_none());
+    wait_until_gone(&f.side_worktree(&session.id));
+}
+
+/// A run that does not settle in time keeps its row: the delete is
+/// refused with nothing deleted, and the branch stays taken.
+#[test]
+fn a_landing_that_does_not_settle_in_time_is_not_deleted() {
+    let f = fixture();
+    let session = f.session(Stage::Integrating);
+    f.pin_snapshot(&session.id);
+    let run = f.registry.register_external(&session.id);
+    let mut deleted = false;
+
+    let refused = deleting::delete_once_integration_has_settled_within(
+        &f.store,
+        &f.registry,
+        &session.id,
+        Duration::from_millis(200),
+        || {
+            deleted = true;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+
+    assert!(refused.contains("was not deleted"), "{refused}");
+    assert!(!deleted);
+    assert!(run.token().is_cancelled(), "the run was told to stop");
+    assert!(f.store.get_session(&session.id).unwrap().is_some());
+    assert!(f
+        .store
+        .has_running_session_in_branch_worktree(&f.branch.id)
+        .unwrap());
+    assert!(f.pinned(&session.id));
+}
+
+/// Only a landing is waited for. A session that is implementing is in its
+/// own worktree, and its row goes at once, as it always did.
+#[test]
+fn deleting_a_session_that_is_implementing_does_not_wait_for_its_run() {
+    let f = fixture();
+    let session = f.session(Stage::Implementing);
+    let run = f.registry.register_external(&session.id);
+    let app = tauri::test::mock_app();
+
+    crate::session_commands::delete_session_impl(&f.registry, &f.store, app.handle(), &session.id)
+        .unwrap();
+
+    assert!(f.store.get_session(&session.id).unwrap().is_none());
+    assert!(run.token().is_cancelled());
+    // Its worktree is the run's until the run ends.
+    assert!(f.side_worktree(&session.id).is_dir());
+}
+
+/// A Stop that reaches a landing between its claim and its run's
+/// registration is kept for the registration, so the wait is not on a run
+/// that never hears of it.
+#[test]
+fn a_landing_that_has_yet_to_register_is_stopped_when_it_does() {
+    let f = fixture();
+    let session = f.session(Stage::Integrating);
+    let starting = f.registry.hold(&session.id);
+
+    let refused = deleting::delete_once_integration_has_settled_within(
+        &f.store,
+        &f.registry,
+        &session.id,
+        Duration::from_millis(100),
+        || Ok(()),
+    );
+    assert!(refused.is_err());
+
+    let run = f.registry.register_external(&session.id);
+    drop(starting);
+    assert!(run.token().is_cancelled());
 }
 
 /// A serial session holds nothing outside its row.
@@ -535,6 +749,62 @@ fn the_sweep_keeps_live_sessions_worktrees_and_removes_the_rest() {
     let again = sweep_side_worktrees_in(&f.store, &f.independent(), &f.clones());
     assert!(again.removed.is_empty() && again.left.is_empty());
     assert_eq!(again.kept, outcome.kept);
+}
+
+/// A snapshot is restored only for a session that has yet to land. One
+/// still in the clone for a session that landed is from before its
+/// landing, and one for a session whose row is gone has nobody to restore
+/// it. The launch sweep drops both, and keeps those of the sessions an
+/// unfinished integration may still need.
+#[test]
+fn the_sweep_drops_the_snapshots_of_landed_and_deleted_sessions() {
+    let f = fixture();
+    let integrating = f.session(Stage::Integrating);
+    f.pin_snapshot(&integrating.id);
+    let stopped = f.session(Stage::Integrating);
+    pin_bare_snapshot(&f, &stopped.id);
+    f.end(&stopped.id, SessionStatus::Cancelled);
+    let landed = f.session(Stage::Landed);
+    pin_bare_snapshot(&f, &landed.id);
+    let deleted = f.session(Stage::Stopped);
+    pin_bare_snapshot(&f, &deleted.id);
+    f.store.delete_session(&deleted.id).unwrap();
+
+    let mut dropped = sweep_snapshots_in(&f.store, f.clone.path());
+
+    dropped.sort();
+    let mut expected = vec![landed.id.clone(), deleted.id.clone()];
+    expected.sort();
+    assert_eq!(dropped, expected);
+    assert!(f.pinned(&integrating.id));
+    assert!(f.pinned(&stopped.id));
+    assert!(!f.pinned(&landed.id));
+    assert!(!f.pinned(&deleted.id));
+    assert!(sweep_snapshots_in(&f.store, f.clone.path()).is_empty());
+}
+
+/// Pin a snapshot for `session_id` at the branch's tip, as an integration
+/// of it would have.
+fn pin_bare_snapshot(f: &Fixture, session_id: &str) {
+    git::snapshot_uncommitted_changes(&f.main_worktree, session_id).unwrap();
+    assert!(f.pinned(session_id));
+}
+
+/// The launch sweep is where that runs, for each of a project's clones.
+#[test]
+fn the_launch_sweep_drops_snapshots_before_it_removes_worktrees() {
+    let source = include_str!("../independent_cleanup.rs");
+    let sweep = source
+        .split("pub(crate) fn sweep_orphaned_side_worktrees")
+        .nth(1)
+        .expect("the launch sweep");
+    let snapshots = sweep
+        .find("sweep_snapshots_in(store, clone)")
+        .expect("the snapshot sweep");
+    let worktrees = sweep
+        .find("sweep_side_worktrees_in(store, &root, &clones)")
+        .expect("the worktree sweep");
+    assert!(snapshots < worktrees);
 }
 
 /// A `git worktree add` that was killed part way leaves a directory that

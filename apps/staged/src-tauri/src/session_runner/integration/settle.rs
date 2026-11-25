@@ -1,12 +1,14 @@
 //! The end of an integration turn: record what landed, or put the branch's
 //! worktree back.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::git::{self, HeadLeftAlone, IntegratedWorktree, RestoreOutcome, WorktreeSnapshot};
-use crate::store::{CompletionReason, SessionStatus, Store};
+use crate::git::{
+    self, HeadLeftAlone, IntegratedWorktree, RestoreOutcome, SinceSnapshot, WorktreeSnapshot,
+};
+use crate::store::{CompletionReason, IndependentPhase, SessionStatus, Store};
 
-use super::super::late_stop::TerminalDecision;
+use super::super::late_stop::{self, TerminalDecision};
 
 /// What a run that lands an independent commit session carries about the
 /// branch's worktree, from before its turn to after it
@@ -22,6 +24,18 @@ pub struct IntegrationTurn {
     pub snapshot: WorktreeSnapshot,
 }
 
+/// How an integration turn was settled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in super::super) struct Settled {
+    /// The decision the run records.
+    pub(in super::super) decision: TerminalDecision,
+    /// What someone has to look at in the branch's worktree, when settling
+    /// could not leave it as it should be. It is in the decision's error
+    /// already, and is kept here as well because a Stop that lands after
+    /// this replaces the whole decision: see [`decision_after_late_stop`].
+    pub(in super::super) attention: Option<String>,
+}
+
 /// Settle the integration turn of `session_id`, whose run decided
 /// `decided`, and return the decision the run records.
 ///
@@ -30,10 +44,11 @@ pub struct IntegrationTurn {
 ///
 /// - **A turn that completed** is checked
 ///   ([`git::validate_integrated_worktree`]). A worktree that passes is
-///   recorded: the session's phase moves to `integrated` and the snapshot
-///   is let go. The decision stands, and the run's hooks then link the
-///   branch's new `HEAD` to the session's commit. One that does not pass is
-///   put back, and the decision becomes an error that says why.
+///   recorded ([`record_landing`]): the snapshot is let go and the
+///   session's phase moves to `integrated`. The decision stands, and the
+///   run's hooks then link the branch's new `HEAD` to the session's commit.
+///   One that does not pass is put back, and the decision becomes an error
+///   that says why.
 /// - **Any other end** (a Stop, an error, a pause for a provider limit or
 ///   the network) puts the worktree back and keeps the decision. A failed
 ///   turn's message gains what was done to the worktree.
@@ -45,32 +60,53 @@ pub(in super::super) fn settle_turn(
     session_id: &str,
     store: &Store,
     decided: TerminalDecision,
-) -> TerminalDecision {
+) -> Settled {
     let (status, error, reason, recovery) = decided;
     if super::super::terminal_state_completed_successfully(status, &reason) {
         return match land(turn, session_id, store) {
-            Landing::Landed => (status, error, reason, recovery),
+            Landing::Landed => Settled {
+                decision: (status, error, reason, recovery),
+                attention: None,
+            },
             Landing::Invalid(why) => {
                 let restored = restore_main_worktree(turn, session_id);
                 log::warn!("Session {session_id}: the integration did not land: {why}");
-                (
-                    SessionStatus::Error.as_str(),
-                    Some(format!(
-                        "The integration did not land: {why}. {}",
-                        restored.text
-                    )),
-                    CompletionReason::TurnComplete,
-                    None,
-                )
+                Settled {
+                    decision: (
+                        SessionStatus::Error.as_str(),
+                        Some(format!(
+                            "The integration did not land: {why}. {}",
+                            restored.text
+                        )),
+                        CompletionReason::TurnComplete,
+                        None,
+                    ),
+                    attention: restored.attention(),
+                }
             }
             Landing::RowEnded => {
                 let restored = restore_main_worktree(turn, session_id);
-                (
-                    SessionStatus::Cancelled.as_str(),
-                    restored.attention(),
-                    CompletionReason::Interrupted,
-                    None,
-                )
+                Settled {
+                    decision: (
+                        SessionStatus::Cancelled.as_str(),
+                        restored.attention(),
+                        CompletionReason::Interrupted,
+                        None,
+                    ),
+                    attention: restored.attention(),
+                }
+            }
+            Landing::Unrecorded(text) => {
+                log::error!("Session {session_id}: {text}");
+                Settled {
+                    decision: (
+                        SessionStatus::Error.as_str(),
+                        Some(text.clone()),
+                        CompletionReason::TurnComplete,
+                        None,
+                    ),
+                    attention: Some(text),
+                }
             }
         };
     }
@@ -79,7 +115,7 @@ pub(in super::super) fn settle_turn(
     let error = if status == SessionStatus::Error.as_str() {
         Some(match error {
             Some(error) => format!("{error} {}", restored.text),
-            None => restored.text,
+            None => restored.text.clone(),
         })
     } else {
         // A stopped or paused row says nothing of a worktree that is back
@@ -88,6 +124,36 @@ pub(in super::super) fn settle_turn(
             (Some(error), Some(attention)) => Some(format!("{error} {attention}")),
             (error, attention) => error.or(attention),
         }
+    };
+    Settled {
+        decision: (status, error, reason, recovery),
+        attention: restored.attention(),
+    }
+}
+
+/// The decision a run records after its hooks, given `late_stop`: the
+/// reason of a Stop that landed after the run decided, if there was one
+/// (see [`late_stop::terminal_decision_after_late_stop`]).
+///
+/// A late Stop replaces the whole decision, its error included. For an
+/// integration that error may be the only place that says the branch's
+/// worktree was left needing attention: settling comes before the hooks,
+/// and a restore that waits out a locked index is just when a Stop is
+/// pressed. The stopped row keeps that text. Without it the row would read
+/// as a session that was simply stopped, over a worktree left in the
+/// middle of an operation or on another branch.
+pub(in super::super) fn decision_after_late_stop(
+    decided: TerminalDecision,
+    attention: Option<String>,
+    late_stop: Option<CompletionReason>,
+) -> TerminalDecision {
+    let stopped_late = late_stop.is_some();
+    let (status, error, reason, recovery) =
+        late_stop::terminal_decision_after_late_stop(decided, late_stop);
+    let error = if stopped_late {
+        error.or(attention)
+    } else {
+        error
     };
     (status, error, reason, recovery)
 }
@@ -115,11 +181,16 @@ pub(in super::super) fn wait_again(store: &Store, session_id: &str) {
 enum Landing {
     /// The commits are on the branch and the session's phase says so.
     Landed,
-    /// The worktree is not one to record from.
+    /// The worktree is not one to record from. The snapshot is pinned.
     Invalid(String),
     /// The worktree passed, and the row had left `running` before the
-    /// phase could be moved: a Stop's own write, or a delete.
+    /// phase could be moved: a Stop's own write, or a delete. The snapshot
+    /// is pinned.
     RowEnded,
+    /// The worktree passed and the snapshot was let go, and then the phase
+    /// could not be moved. The commits stay on the branch; the text says
+    /// so.
+    Unrecorded(String),
 }
 
 fn land(turn: &IntegrationTurn, session_id: &str, store: &Store) -> Landing {
@@ -131,27 +202,95 @@ fn land(turn: &IntegrationTurn, session_id: &str, store: &Store) -> Landing {
     );
     match checked {
         Ok(IntegratedWorktree::Landed { head }) => {
-            match store.mark_independent_session_integrated(session_id) {
-                Ok(true) => {
+            match record_landing(store, &turn.main_worktree, session_id) {
+                LandingRecord::Recorded => {
                     log::info!(
                         "Session {session_id}: integrated; the branch is at {}",
                         short(&head)
                     );
-                    discard_snapshot(turn, session_id);
                     Landing::Landed
                 }
-                Ok(false) => {
+                LandingRecord::RowEnded => {
                     log::info!(
                         "Session {session_id}: its integration passed, but the row had already \
                          left `running`; putting the branch worktree back"
                     );
                     Landing::RowEnded
                 }
-                Err(e) => Landing::Invalid(format!("the integration could not be recorded ({e})")),
+                LandingRecord::SnapshotKept(why) => Landing::Invalid(why),
+                LandingRecord::Unrecorded(why) => Landing::Unrecorded(format!(
+                    "The session's commits are on {} (now at {}), but the session could not \
+                     be marked as landed: {why}. The commits were left on the branch.",
+                    turn.branch_name,
+                    short(&head)
+                )),
             }
         }
         Ok(IntegratedWorktree::Invalid(why)) => Landing::Invalid(why.to_string()),
         Err(e) => Landing::Invalid(format!("the branch worktree could not be checked ({e})")),
+    }
+}
+
+/// What became of recording that a session's commits are on its branch.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum LandingRecord {
+    /// The snapshot is gone and the session's phase is `integrated`.
+    Recorded,
+    /// The row was no longer a `running` integration. Nothing was done,
+    /// and the snapshot is still pinned for the restore.
+    RowEnded,
+    /// The snapshot could not be deleted, so the landing was not recorded.
+    /// It is still pinned for the restore. The text says why.
+    SnapshotKept(String),
+    /// The snapshot was deleted and the phase then could not be moved, so
+    /// there is nothing left to put the branch's worktree back from. The
+    /// text says why.
+    Unrecorded(String),
+}
+
+/// Record that the commits of `session_id` are on its branch: let go of the
+/// snapshot of the branch's worktree, then move the session to the
+/// integrated phase.
+///
+/// In that order, so that a snapshot never outlives the landing it was
+/// taken for. A snapshot still pinned on a landed session would be
+/// restored by the session's next integration, after it is continued, and
+/// that restore resets the branch to before the landing. Here a crash
+/// between the two writes leaves a row that has not landed with nothing
+/// pinned, which is a session that integrates again from the branch as it
+/// is. A snapshot that cannot be deleted stops the landing from being
+/// recorded at all.
+///
+/// The row is read first, so one that a Stop's own write or a delete ended
+/// still has its snapshot to be put back from. The phase write is a
+/// compare-and-set on the same condition; a row that ends between the two
+/// keeps its commits on the branch ([`LandingRecord::Unrecorded`]).
+pub(super) fn record_landing(
+    store: &Store,
+    main_worktree: &Path,
+    session_id: &str,
+) -> LandingRecord {
+    match store.get_session(session_id) {
+        Ok(Some(row))
+            if row.status == SessionStatus::Running
+                && row.independent_phase == Some(IndependentPhase::Integrating) => {}
+        Ok(_) => return LandingRecord::RowEnded,
+        Err(e) => {
+            return LandingRecord::SnapshotKept(format!(
+                "the integration could not be recorded ({e})"
+            ))
+        }
+    }
+    if let Err(e) = git::discard_integration_snapshot(main_worktree, session_id) {
+        return LandingRecord::SnapshotKept(format!(
+            "the snapshot of the branch worktree taken before the integration could not be \
+             let go of ({e})"
+        ));
+    }
+    match store.mark_independent_session_integrated(session_id) {
+        Ok(true) => LandingRecord::Recorded,
+        Ok(false) => LandingRecord::Unrecorded("its row had already ended".to_string()),
+        Err(e) => LandingRecord::Unrecorded(e.to_string()),
     }
 }
 
@@ -180,11 +319,12 @@ impl Restored {
 /// Put the branch's worktree back to how the turn found it (see
 /// [`git::restore_worktree_to_snapshot`]) and say what that did.
 pub(super) fn restore_main_worktree(turn: &IntegrationTurn, session_id: &str) -> Restored {
+    // The run has held the branch's worktree since the snapshot was taken.
     let outcome = git::restore_worktree_to_snapshot(
         &turn.main_worktree,
         &turn.branch_name,
         session_id,
-        Some(&turn.snapshot.untracked_paths),
+        SinceSnapshot::Held,
     );
     let restored = describe_restore(turn, session_id, outcome);
     if restored.needs_attention {
@@ -241,10 +381,12 @@ fn describe_restore(
                 HeadLeftAlone::NotOnBranch { checked_out: None } => {
                     format!("The branch worktree is on a detached HEAD, not on {branch}")
                 }
-                HeadLeftAlone::DoesNotDescendFromTip => format!(
-                    "{branch} was moved to {} by something other than the integration",
-                    short(&head)
-                ),
+                HeadLeftAlone::DoesNotDescendFromTip | HeadLeftAlone::MovedSinceAttempt { .. } => {
+                    format!(
+                        "{branch} was moved to {} by something other than the integration",
+                        short(&head)
+                    )
+                }
             };
             Restored {
                 text: format!(

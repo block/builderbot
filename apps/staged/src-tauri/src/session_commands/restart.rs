@@ -184,6 +184,12 @@ pub(super) fn restart_still_owned(store: &Store, session_id: &str) -> Result<boo
 /// worktree the session landed from, if the run that landed it has not
 /// removed it yet, holds nothing that is not on the branch.
 ///
+/// A snapshot still pinned for the session goes first. It is from before
+/// the landing, and the session is about to go round again: its next
+/// integration would find it, take it for an attempt of its own that was
+/// never restored, and put the branch back to before the session's first
+/// landing. A snapshot that cannot be dropped fails the restart.
+///
 /// `None` means the row stopped being this restart's while git worked, so
 /// there is nothing to start; the caller gives the restart up.
 pub(super) fn recreate_side_worktree(
@@ -191,6 +197,7 @@ pub(super) fn recreate_side_worktree(
     session_id: &str,
     target: &RestartTarget,
 ) -> Result<Option<IndependentWorktree>, String> {
+    drop_snapshot_of_landing(&target.main_worktree, session_id)?;
     let created =
         crate::branches::create_independent_worktree(&target.main_worktree, &target.side_worktree)?;
     if !restart_still_owned(store, session_id)? {
@@ -201,6 +208,24 @@ pub(super) fn recreate_side_worktree(
         return Ok(None);
     }
     Ok(Some(created))
+}
+
+/// Drop the integration snapshot a landed session still has pinned.
+fn drop_snapshot_of_landing(main_worktree: &Path, session_id: &str) -> Result<(), String> {
+    let pinned = crate::git::pinned_integration_snapshot(main_worktree, session_id);
+    if matches!(pinned, Ok(None)) {
+        return Ok(());
+    }
+    log::warn!(
+        "Session {session_id}: its landing left an integration snapshot pinned ({pinned:?}); \
+         dropping it before the session starts over"
+    );
+    crate::git::discard_integration_snapshot(main_worktree, session_id).map_err(|e| {
+        format!(
+            "The snapshot the session's earlier integration left in the clone could not be \
+             removed: {e}"
+        )
+    })
 }
 
 /// Take back a restart that did not reach its agent: the session returns

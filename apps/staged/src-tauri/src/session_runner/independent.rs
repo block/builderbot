@@ -17,6 +17,14 @@
 //!   implementation, and the branch has a row to land.
 //! - **A turn that left none completes the session** like a serial one that
 //!   made no commit. The pending `commits` row stays without a SHA.
+//! - **Unless the session had landed before.** One that was continued
+//!   after its commits landed is implementing again, in a worktree made
+//!   again at the branch's tip (`session_commands::restart`). A turn of
+//!   that round which leaves nothing there, no commit and no uncommitted
+//!   change, puts the session back in the integrated phase
+//!   ([`return_to_integrated`]): all it has made is on the branch, so it
+//!   does not keep a worktree, or count as unlanded work, for a question
+//!   it answered.
 //!
 //! Whether a session is implementing is read off its row when the turn
 //! ends, not carried in the run's config, so every way a turn can start
@@ -124,6 +132,70 @@ pub(super) fn parks_for_integration(
     turn_end == Some(ImplementationTurnEnd::ReadyToIntegrate)
         && status == crate::store::SessionStatus::Completed.as_str()
         && !cancel_requested
+}
+
+/// Whether a turn that ended as `status`, having left `turn_end` in the
+/// side worktree at `working_dir`, left nothing there at all: no commit to
+/// land and no uncommitted change.
+///
+/// What [`return_to_integrated`] is asked after. A Stop keeps the session
+/// as it is, as it does for a park (see [`parks_for_integration`]), and so
+/// does a worktree that cannot be read: only one that is known to hold
+/// nothing is given up.
+pub(super) fn left_nothing_behind(
+    turn_end: Option<ImplementationTurnEnd>,
+    status: &str,
+    cancel_requested: bool,
+    session: &Session,
+    working_dir: &Path,
+) -> bool {
+    if turn_end != Some(ImplementationTurnEnd::NothingToLand)
+        || status != crate::store::SessionStatus::Completed.as_str()
+        || cancel_requested
+        // `NothingToLand` is also the answer for a worktree with no base.
+        || session.independent_base_sha.is_none()
+    {
+        return false;
+    }
+    match crate::git::list_uncommitted_paths(working_dir) {
+        Ok(paths) => paths.is_empty(),
+        Err(e) => {
+            log::warn!(
+                "Session {}: could not read the state of its side worktree at {}: {e}",
+                session.id,
+                working_dir.display()
+            );
+            false
+        }
+    }
+}
+
+/// Put a session that had landed, was continued, and left nothing in its
+/// new side worktree back in the integrated phase, ahead of the turn's
+/// terminal write.
+///
+/// The row stays `running` for that write, as it does when an integration
+/// marks it landed. With the phase back, the end of the run removes the
+/// side worktree, and the next Continue starts the session over at the
+/// branch's tip as it is then.
+///
+/// `false` for a session on its first round, whose commit has never
+/// landed: it stays implementing, with its worktree, as before.
+pub(super) fn return_to_integrated(store: &Store, session_id: &str) -> bool {
+    match store.return_independent_session_to_integrated(session_id) {
+        Ok(true) => {
+            log::info!(
+                "Session {session_id}: its continued round left nothing to land; it is a \
+                 landed session again"
+            );
+            true
+        }
+        Ok(false) => false,
+        Err(e) => {
+            log::warn!("Session {session_id}: could not return it to the integrated phase: {e}");
+            false
+        }
+    }
 }
 
 /// Put a session whose implementation turn ended with commits back on its

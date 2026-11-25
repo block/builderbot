@@ -24,6 +24,13 @@
 //! handles those: they go through the ordinary status writers in
 //! `sessions.rs`.
 //!
+//! The restart is a Continue of a session that has landed. It is a claim,
+//! like the one for integration: the row goes to `running` and to the
+//! implementing phase in one write, with its base cleared until the new
+//! side worktree exists. A restart that does not get that far is taken
+//! back, and so is a round that ends with nothing new to land; both
+//! return the row to `integrated`.
+//!
 //! Like every write that moves a row into or out of `running`, the ones
 //! here that change the status restamp `updated_at`, which the
 //! stranded-session sweep's compare-and-swap relies on. The phase-only
@@ -248,33 +255,179 @@ impl Store {
         Ok(rows > 0)
     }
 
-    /// Start a landed session round its life again: move the phase from
-    /// [`IndependentPhase::Integrated`] back to
-    /// [`IndependentPhase::Implementing`], with `base_sha` as the commit its
-    /// new side worktree was created at.
+    /// Claim a landed session to go round its life again, for this process:
+    /// move a row that is at rest in [`IndependentPhase::Integrated`] to
+    /// `running` in [`IndependentPhase::Implementing`], with no base commit.
     ///
-    /// The status is left alone; the caller moves it through the ordinary
-    /// resume.
+    /// This is the claim of an ordinary resume
+    /// ([`Self::transition_to_running_clearing_agent_id`]) with the phase
+    /// moved in the same write, so the row is never seen at rest in the
+    /// implementing phase before its side worktree has been made again. The
+    /// phase is written here, before that worktree exists, because the
+    /// rule that removes side worktrees reads it: a directory whose row
+    /// still said `integrated` would be taken for a leftover.
     ///
-    /// Returns `false` if the row is not in the integrated phase.
-    pub fn restart_independent_session_implementation(
-        &self,
-        id: &str,
-        base_sha: &str,
-    ) -> Result<bool, StoreError> {
+    /// The base is cleared, not carried over. It named the worktree the
+    /// session landed from, and "no base" is how a `running` implementing
+    /// row says its worktree is still being prepared. The caller records
+    /// the new one with [`Self::finish_independent_session_restart`].
+    ///
+    /// Returns `false` if the row is not at rest in the integrated phase:
+    /// another claim won, or the session has not landed.
+    pub fn claim_independent_session_restart(&self, id: &str) -> Result<bool, StoreError> {
         let conn = self.conn.lock().unwrap();
         let rows = conn.execute(
             "UPDATE sessions
-             SET independent_phase = ?1, independent_base_sha = ?2, updated_at = ?3
-             WHERE id = ?4 AND independent_phase = ?5",
+             SET status = 'running', independent_phase = ?1, independent_base_sha = NULL,
+                 error_message = NULL, completion_reason = NULL, provider_metadata = NULL,
+                 rate_limit_resets_at = NULL, rate_limit_kind = NULL, updated_at = ?2,
+                 owner_pid = ?3, blox_command_id = NULL
+             WHERE id = ?4
+               AND status IN ('completed', 'cancelled', 'error', 'paused')
+               AND independent_phase = ?5",
             params![
                 IndependentPhase::Implementing.as_str(),
-                base_sha,
                 now_timestamp(),
+                std::process::id(),
                 id,
                 IndependentPhase::Integrated.as_str(),
             ],
         )?;
         Ok(rows > 0)
     }
+
+    /// Record the commit a restarted session's new side worktree was
+    /// created at, which ends the restart: the row is an implementing
+    /// session like any other from here.
+    ///
+    /// Takes only the row [`Self::claim_independent_session_restart`] left:
+    /// `running`, implementing, with no base. Nothing else produces that on
+    /// a session that has landed, and a resume in place is refused while
+    /// the base is missing, so a `true` here means the restart still owns
+    /// the row.
+    ///
+    /// Leaves `updated_at` alone, like
+    /// [`Self::set_session_independent_base_sha`].
+    ///
+    /// Returns `false` if the row was stopped or deleted while its worktree
+    /// was made.
+    pub fn finish_independent_session_restart(
+        &self,
+        id: &str,
+        base_sha: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE sessions SET independent_base_sha = ?1
+             WHERE id = ?2 AND status = 'running' AND independent_phase = ?3
+               AND independent_base_sha IS NULL",
+            params![base_sha, id, IndependentPhase::Implementing.as_str()],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Give up a restart that did not get as far as its agent: move a row
+    /// that is at rest in [`IndependentPhase::Implementing`] with no base
+    /// commit, and whose commit is on the branch, back to
+    /// [`IndependentPhase::Integrated`].
+    ///
+    /// That is the row of a restart that was stopped, or failed, while its
+    /// side worktree was made. Nothing of the new round exists, so the
+    /// session is what it was before: landed, and continued by starting
+    /// over. A session on its first round is never matched, whatever
+    /// became of its worktree, because its commit has no SHA until it
+    /// lands.
+    ///
+    /// The status is left alone: the row keeps how the restart ended.
+    ///
+    /// Returns `false` for a row in any other state, a `running` one
+    /// included.
+    pub fn abandon_independent_session_restart(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            &format!(
+                "UPDATE sessions SET independent_phase = ?1, updated_at = ?2
+                 WHERE id = ?3 AND {}",
+                abandoned_restart()
+            ),
+            params![IndependentPhase::Integrated.as_str(), now_timestamp(), id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// [`Self::abandon_independent_session_restart`] for every session: the
+    /// restarts a crash or a quit cut off while their worktrees were made,
+    /// which had no run left to give them up. Returns the sessions it put
+    /// back, sorted.
+    pub fn abandon_interrupted_independent_session_restarts(
+        &self,
+    ) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "UPDATE sessions SET independent_phase = ?1, updated_at = ?2
+             WHERE {}
+             RETURNING id",
+            abandoned_restart()
+        ))?;
+        let mut ids = stmt
+            .query_map(
+                params![IndependentPhase::Integrated.as_str(), now_timestamp()],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// End a round that left nothing to land: move a `running` row whose
+    /// commit is on the branch from [`IndependentPhase::Implementing`] back
+    /// to [`IndependentPhase::Integrated`].
+    ///
+    /// For the turn of a restarted session that made no commit (a question
+    /// answered, say). Everything the session made is on the branch, which
+    /// is what the integrated phase means, so the session gives up its side
+    /// worktree again instead of keeping it, and its branch, as unlanded
+    /// work would.
+    ///
+    /// Like [`Self::mark_independent_session_integrated`], the status is
+    /// left alone and the row is finished by the ordinary
+    /// `transition_from_running` write. A session on its first round is
+    /// never matched: its commit has no SHA.
+    ///
+    /// Returns `false` if the row is not `running` in the implementing
+    /// phase with a landed commit.
+    pub fn return_independent_session_to_integrated(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            &format!(
+                "UPDATE sessions SET independent_phase = ?1, updated_at = ?2
+                 WHERE id = ?3 AND status = 'running' AND independent_phase = ?4
+                   AND {HAS_LANDED_COMMIT}"
+            ),
+            params![
+                IndependentPhase::Integrated.as_str(),
+                now_timestamp(),
+                id,
+                IndependentPhase::Implementing.as_str(),
+            ],
+        )?;
+        Ok(rows > 0)
+    }
+}
+
+/// A `sessions` row whose commit is on its branch: the session has landed
+/// at least once. A `commits` row only ever gets its SHA from the branch.
+const HAS_LANDED_COMMIT: &str = "EXISTS (SELECT 1 FROM commits
+     WHERE commits.session_id = sessions.id AND commits.sha IS NOT NULL)";
+
+/// A `sessions` row a restart left without getting to its agent (see
+/// [`Store::abandon_independent_session_restart`]), as a `WHERE` condition.
+fn abandoned_restart() -> String {
+    format!(
+        "status != 'running'
+         AND independent_phase = '{}'
+         AND independent_base_sha IS NULL
+         AND {HAS_LANDED_COMMIT}",
+        IndependentPhase::Implementing.as_str()
+    )
 }

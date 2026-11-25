@@ -1564,7 +1564,9 @@ fn describe_independent_phase(phase: &str) -> String {
         "implementing" => "working in its own worktree; queued means waiting to start there",
         "awaiting_integration" => "implemented; waiting its turn to land on the branch",
         "integrating" => "landing its commits on the branch",
-        "integrated" => "its commits have landed on the branch",
+        "integrated" => {
+            "its commits have landed on the branch; continuing it starts it again from there"
+        }
         _ => return phase.to_string(),
     };
     format!("{phase} ({meaning})")

@@ -179,9 +179,11 @@ fn a_session_goes_through_the_queue_from_its_park_until_it_lands() {
 }
 
 /// An implementing session resumes in place, in its side worktree. From
-/// its park on it does not, and once landed it has nothing to resume.
+/// its park until it has landed it does not: it runs again from the
+/// queue. Once landed it is not refused here; continuing it starts it
+/// over in a new worktree (`restart`).
 #[test]
-fn only_a_session_still_implementing_is_resumed_in_place() {
+fn a_session_that_has_yet_to_land_is_not_resumed_in_place() {
     let f = fixture();
     let serial = Session::new_running("commit", Path::new("/tmp"));
     assert_eq!(direct_resume_refusal(&serial), None);
@@ -199,13 +201,14 @@ fn only_a_session_still_implementing_is_resumed_in_place() {
             "{refusal}"
         );
     }
-    let refusal = direct_resume_refusal(&f.integrated()).expect("refused");
-    assert!(refusal.contains("have landed on the branch"), "{refusal}");
+    assert_eq!(direct_resume_refusal(&f.integrated()), None);
 }
 
 /// Every resume prepares in `prepare_resume`. It turns these sessions
 /// away before it reads or waits for anything, so a path that did not
-/// send the session to the queue cannot run it in its side worktree.
+/// send the session to the queue cannot run it in its side worktree, and
+/// one that did not start a landed session over cannot run it in a
+/// worktree that is gone.
 #[tokio::test(flavor = "current_thread")]
 async fn preparing_a_resume_refuses_a_session_past_its_implementation() {
     let f = fixture();
@@ -228,9 +231,10 @@ async fn preparing_a_resume_refuses_a_session_past_its_implementation() {
 }
 
 /// The gate launch resume and the continue route claim through claims
-/// none of them either, and leaves the row as it was.
+/// none that has yet to land either, and leaves the row as it was. (One
+/// that has landed it claims to start over: see `restart`.)
 #[test]
-fn the_resume_gate_claims_no_session_past_its_implementation() {
+fn the_resume_gate_claims_no_session_that_has_yet_to_land() {
     let f = fixture();
     let registry = Arc::new(SessionRegistry::new());
 
@@ -249,16 +253,6 @@ fn the_resume_gate_claims_no_session_past_its_implementation() {
         );
         assert_eq!(f.session(&session.id).status, status);
     }
-
-    let landed = f.integrated();
-    let refused = continue_resume_gate(&f.store, &registry, landed.clone())
-        .unwrap()
-        .expect_err("not claimed");
-    assert!(
-        matches!(refused, ContinueOutcome::NotResumable { .. }),
-        "{refused:?}"
-    );
-    assert_eq!(f.session(&landed.id).status, SessionStatus::Completed);
 }
 
 // ---------------------------------------------------------------------------

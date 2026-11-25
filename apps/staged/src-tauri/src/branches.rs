@@ -14,7 +14,9 @@ use crate::{BranchWithWorkdir, PollWorkspaceResult};
 pub(crate) mod independent_cleanup;
 mod independent_worktree;
 
-pub(crate) use independent_worktree::{create_independent_worktree, remove_independent_worktree};
+pub(crate) use independent_worktree::{
+    create_independent_worktree, remove_independent_worktree, IndependentWorktree,
+};
 
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]

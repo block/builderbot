@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import launchResumePlanSource from '../../../../src-tauri/src/launch_resume/plan.rs?raw';
 import rateLimitSchedulerSource from '../../../../src-tauri/src/rate_limit_scheduler.rs?raw';
+import restartSource from '../../../../src-tauri/src/session_commands/restart.rs?raw';
 import integrationPromptSource from '../../../../src-tauri/src/session_runner/integration/prompt.rs?raw';
 import { RESUME_PROMPT } from '../../shared/resumePrompt';
 import { RESUME_ROW_PROMPT } from './sessionRowState';
@@ -77,16 +78,22 @@ describe('STAGED_RESUME_PROMPTS', () => {
 });
 
 describe('STAGED_RESUME_PROMPT_PREFIXES', () => {
-  // The integration prompt is built per session, so only its first sentence
-  // is a constant, and only that is compared.
+  // The integration prompt and the restart prompt are built per session, so
+  // only the first sentence of each is a constant, and only that is compared.
   let backend: Record<string, string>;
 
   beforeAll(() => {
-    backend = rustResumePrompts(integrationPromptSource);
+    backend = {
+      ...rustResumePrompts(integrationPromptSource),
+      ...rustResumePrompts(restartSource),
+    };
   });
 
   it('finds the prompt openings in the Rust sources', () => {
-    expect(Object.keys(backend)).toEqual(['INTEGRATION_RESUME_PROMPT']);
+    expect(Object.keys(backend).sort()).toEqual([
+      'INTEGRATION_RESUME_PROMPT',
+      'RESTART_RESUME_PROMPT',
+    ]);
   });
 
   it('reads each Rust literal without an escape it cannot decode', () => {
@@ -118,6 +125,20 @@ describe('isStagedResumePrompt', () => {
           'also update the docs\n'
       )
     ).toBe(true);
+  });
+
+  it('recognises the prompt of a session continued after it landed', () => {
+    const opening = STAGED_RESUME_PROMPT_PREFIXES.RESTART_RESUME_PROMPT;
+    expect(isStagedResumePrompt(opening)).toBe(true);
+    expect(
+      isStagedResumePrompt(
+        `${opening} Your private worktree was removed when they landed and has been created ` +
+          'again for this turn.\n\nThe user sent this to continue the session:\n\nrename the flag\n'
+      )
+    ).toBe(true);
+    expect(isStagedResumePrompt('Your commits have landed on the branch, and so have mine')).toBe(
+      false
+    );
   });
 
   it('does not match a reply that only starts with the same words', () => {

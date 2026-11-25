@@ -98,9 +98,12 @@ pub(crate) const PR_NOT_CREATED_REASON: &str =
 
 /// An independent commit session whose commits had landed when the quit
 /// came: all that was left of its run was bookkeeping, and its side
-/// worktree is gone.
+/// worktree is gone. So had one that was being continued after it landed
+/// and had no new worktree yet, which the launch has put back as landed
+/// (`session_commands::abandon_interrupted_restarts`). Continuing either
+/// starts it in a new worktree, which is the user's to ask for.
 pub(crate) const INTEGRATED_REASON: &str =
-    "its commits had already landed on the branch; start a new session to continue the work";
+    "its commits had already landed on the branch; continue it to work on from there";
 
 /// What kind of row a candidate is, as far as launch resume cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,7 +297,8 @@ pub(crate) fn restart_blocked_reason(store: &Store, session: &Session) -> Option
 ///   land ([`LaunchAction::RequeueToLand`]). The launch has already put
 ///   the branch's worktree back for an integration the quit cut off
 ///   (`session_runner::integration::recover_interrupted_integrations`).
-/// - **Integrated** is left alone: nothing of it is left to run.
+/// - **Integrated** is left alone: nothing of it was left to run. It can
+///   be continued, which starts it over in a new side worktree.
 pub(crate) fn action_for(candidate: &LaunchCandidate) -> LaunchAction {
     if candidate.kind == CandidateKind::Repo {
         match candidate.independent_phase {

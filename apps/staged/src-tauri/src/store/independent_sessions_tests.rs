@@ -808,34 +808,155 @@ fn the_paused_requeue_takes_only_a_row_still_paused_for_a_limit() {
     }
 }
 
+/// Give `session` the commit row a landed session has: one with a SHA.
+fn land_commit(f: &Fixture, session: &Session, sha: &str) -> Commit {
+    let commit = Commit::new_with_sha(&f.branch.id, sha).with_session(&session.id);
+    f.store.create_commit(&commit).unwrap();
+    commit
+}
+
+/// A landed session whose restart was claimed and then stopped before its
+/// new worktree was ready: at rest, implementing, with no base.
+fn stopped_restart(f: &Fixture) -> Session {
+    let session = f.integrated();
+    land_commit(f, &session, LANDED);
+    assert!(f
+        .store
+        .claim_independent_session_restart(&session.id)
+        .unwrap());
+    f.end(
+        &session.id,
+        SessionStatus::Cancelled,
+        CompletionReason::Interrupted,
+    );
+    session
+}
+
+const LANDED: &str = "3333333333333333333333333333333333333333";
+
 #[test]
-fn restart_takes_a_landed_session_back_to_implementing_with_a_new_base() {
+fn restart_claims_a_landed_session_as_running_and_implementing_with_no_base() {
     let f = fixture();
     let session = f.integrated();
+    assert_eq!(
+        f.session(&session.id).independent_base_sha.as_deref(),
+        Some(BASE),
+        "a landed session keeps the base it landed from"
+    );
 
     assert!(f
         .store
-        .restart_independent_session_implementation(&session.id, NEW_BASE)
+        .claim_independent_session_restart(&session.id)
         .unwrap());
 
     let restarted = f.session(&session.id);
+    assert_eq!(restarted.status, SessionStatus::Running);
     assert_eq!(
         restarted.independent_phase,
         Some(IndependentPhase::Implementing)
     );
-    assert_eq!(restarted.independent_base_sha.as_deref(), Some(NEW_BASE));
     assert_eq!(
-        restarted.status,
-        SessionStatus::Completed,
-        "the ordinary resume moves the status"
+        restarted.independent_base_sha, None,
+        "no base is how the row says its worktree is still being prepared"
+    );
+    assert_eq!(restarted.owner_pid, Some(std::process::id()));
+    assert_eq!(restarted.completion_reason, None);
+    assert_eq!(
+        restarted.agent_id.as_deref(),
+        Some("agent-1"),
+        "the conversation is the one the restart continues"
     );
     assert_eq!(restarted.created_at, 1000);
     assert!(restarted.updated_at > 2000);
 
-    assert!(!f
+    assert!(
+        !f.store
+            .claim_independent_session_restart(&session.id)
+            .unwrap(),
+        "a second claim of the same row loses"
+    );
+}
+
+#[test]
+fn restart_claims_a_landed_session_however_its_row_ended() {
+    for status in [
+        SessionStatus::Completed,
+        SessionStatus::Cancelled,
+        SessionStatus::Error,
+    ] {
+        let f = fixture();
+        let session = f.integrating();
+        assert!(f
+            .store
+            .mark_independent_session_integrated(&session.id)
+            .unwrap());
+        f.end(&session.id, status.clone(), CompletionReason::Interrupted);
+
+        assert!(
+            f.store
+                .claim_independent_session_restart(&session.id)
+                .unwrap(),
+            "{status:?}"
+        );
+        assert_eq!(f.session(&session.id).error_message, None, "{status:?}");
+    }
+}
+
+#[test]
+fn restart_refuses_sessions_that_have_not_landed_or_are_still_running() {
+    let f = fixture();
+
+    let implementing = f.implementing();
+    let waiting = f.awaiting_integration();
+    let integrating = f.integrating();
+    let serial = f.serial_running();
+    // Landed, with the run that landed it still to write its end.
+    let landing = f.integrating();
+    assert!(f
         .store
-        .restart_independent_session_implementation(&session.id, BASE)
+        .mark_independent_session_integrated(&landing.id)
         .unwrap());
+    for id in [
+        &implementing.id,
+        &waiting.id,
+        &integrating.id,
+        &serial.id,
+        &landing.id,
+    ] {
+        let before = f.session(id);
+        assert!(!f.store.claim_independent_session_restart(id).unwrap());
+        let after = f.session(id);
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.independent_phase, before.independent_phase);
+        assert_eq!(after.independent_base_sha, before.independent_base_sha);
+    }
+}
+
+#[test]
+fn finishing_a_restart_records_the_base_once_on_the_claimed_row() {
+    let f = fixture();
+    let session = f.integrated();
+    assert!(f
+        .store
+        .claim_independent_session_restart(&session.id)
+        .unwrap());
+    f.backdate(&session.id);
+
+    assert!(f
+        .store
+        .finish_independent_session_restart(&session.id, NEW_BASE)
+        .unwrap());
+    let finished = f.session(&session.id);
+    assert_eq!(finished.independent_base_sha.as_deref(), Some(NEW_BASE));
+    assert_eq!(finished.status, SessionStatus::Running);
+    assert_eq!(finished.updated_at, 2000, "the base is bookkeeping");
+
+    assert!(
+        !f.store
+            .finish_independent_session_restart(&session.id, BASE)
+            .unwrap(),
+        "a row that has its base is no longer a restart in progress"
+    );
     assert_eq!(
         f.session(&session.id).independent_base_sha.as_deref(),
         Some(NEW_BASE)
@@ -843,23 +964,201 @@ fn restart_takes_a_landed_session_back_to_implementing_with_a_new_base() {
 }
 
 #[test]
-fn restart_refuses_sessions_that_have_not_landed() {
+fn finishing_a_restart_loses_to_a_stop() {
+    let f = fixture();
+    let session = stopped_restart(&f);
+
+    assert!(!f
+        .store
+        .finish_independent_session_restart(&session.id, NEW_BASE)
+        .unwrap());
+    let stopped = f.session(&session.id);
+    assert_eq!(stopped.status, SessionStatus::Cancelled);
+    assert_eq!(stopped.independent_base_sha, None);
+}
+
+#[test]
+fn abandoning_a_stopped_restart_puts_the_session_back_as_landed() {
+    let f = fixture();
+    let session = stopped_restart(&f);
+    f.backdate(&session.id);
+
+    assert!(f
+        .store
+        .abandon_independent_session_restart(&session.id)
+        .unwrap());
+    let abandoned = f.session(&session.id);
+    assert_eq!(
+        abandoned.independent_phase,
+        Some(IndependentPhase::Integrated)
+    );
+    assert_eq!(
+        abandoned.status,
+        SessionStatus::Cancelled,
+        "the row keeps how the restart ended"
+    );
+    assert!(abandoned.updated_at > 2000);
+
+    // And is continued by starting over again.
+    assert!(f
+        .store
+        .claim_independent_session_restart(&session.id)
+        .unwrap());
+}
+
+#[test]
+fn abandoning_leaves_a_live_restart_and_every_other_row_alone() {
     let f = fixture();
 
-    let implementing = f.implementing();
-    let waiting = f.awaiting_integration();
-    let integrating = f.integrating();
+    // Claimed and still being prepared.
+    let live = f.integrated();
+    land_commit(&f, &live, LANDED);
+    assert!(f.store.claim_independent_session_restart(&live.id).unwrap());
+
+    // Restarted, worktree ready, then stopped: an implementing session to
+    // resume in place.
+    let ready = f.integrated();
+    land_commit(&f, &ready, "4444444444444444444444444444444444444444");
+    assert!(f
+        .store
+        .claim_independent_session_restart(&ready.id)
+        .unwrap());
+    assert!(f
+        .store
+        .finish_independent_session_restart(&ready.id, NEW_BASE)
+        .unwrap());
+    f.end(
+        &ready.id,
+        SessionStatus::Cancelled,
+        CompletionReason::Interrupted,
+    );
+
+    // On its first round, with a worktree that was never made: its commit
+    // is pending, so it has not landed.
+    let first_round = Session::new_running("work", Path::new("/tmp/side"))
+        .with_branch(&f.branch.id)
+        .as_independent();
+    f.store.create_session(&first_round).unwrap();
+    f.store
+        .create_commit(&Commit::new_pending(&f.branch.id).with_session(&first_round.id))
+        .unwrap();
+    f.end(
+        &first_round.id,
+        SessionStatus::Error,
+        CompletionReason::Crashed,
+    );
+
+    let landed = f.integrated();
     let serial = f.serial_running();
-    for id in [&implementing.id, &waiting.id, &integrating.id, &serial.id] {
+
+    for id in [&live.id, &ready.id, &first_round.id, &landed.id, &serial.id] {
         let before = f.session(id);
-        assert!(!f
-            .store
-            .restart_independent_session_implementation(id, NEW_BASE)
-            .unwrap());
+        assert!(
+            !f.store.abandon_independent_session_restart(id).unwrap(),
+            "{before:?}"
+        );
         let after = f.session(id);
         assert_eq!(after.independent_phase, before.independent_phase);
-        assert_eq!(after.independent_base_sha, before.independent_base_sha);
+        assert_eq!(after.status, before.status);
     }
+    assert_eq!(
+        f.store
+            .abandon_interrupted_independent_session_restarts()
+            .unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn the_launch_pass_abandons_every_restart_that_was_cut_off() {
+    let f = fixture();
+    let mut cut_off = vec![stopped_restart(&f).id];
+    let second = f.integrated();
+    land_commit(&f, &second, "5555555555555555555555555555555555555555");
+    assert!(f
+        .store
+        .claim_independent_session_restart(&second.id)
+        .unwrap());
+    f.end(
+        &second.id,
+        SessionStatus::Cancelled,
+        CompletionReason::AppQuit,
+    );
+    cut_off.push(second.id);
+    cut_off.sort();
+    let untouched = f.implementing();
+
+    assert_eq!(
+        f.store
+            .abandon_interrupted_independent_session_restarts()
+            .unwrap(),
+        cut_off
+    );
+    for id in &cut_off {
+        assert_eq!(
+            f.session(id).independent_phase,
+            Some(IndependentPhase::Integrated)
+        );
+    }
+    assert_eq!(
+        f.session(&untouched.id).independent_phase,
+        Some(IndependentPhase::Implementing)
+    );
+}
+
+#[test]
+fn a_round_with_nothing_to_land_returns_a_landed_session_to_integrated() {
+    let f = fixture();
+    let session = f.integrated();
+    land_commit(&f, &session, LANDED);
+    assert!(f
+        .store
+        .claim_independent_session_restart(&session.id)
+        .unwrap());
+    assert!(f
+        .store
+        .finish_independent_session_restart(&session.id, NEW_BASE)
+        .unwrap());
+
+    assert!(f
+        .store
+        .return_independent_session_to_integrated(&session.id)
+        .unwrap());
+    let returned = f.session(&session.id);
+    assert_eq!(
+        returned.independent_phase,
+        Some(IndependentPhase::Integrated)
+    );
+    assert_eq!(
+        returned.status,
+        SessionStatus::Running,
+        "the run's own terminal write ends the row"
+    );
+}
+
+#[test]
+fn a_first_round_with_nothing_to_land_stays_implementing() {
+    let f = fixture();
+    let session = f.implementing();
+    f.store
+        .create_commit(&Commit::new_pending(&f.branch.id).with_session(&session.id))
+        .unwrap();
+
+    assert!(!f
+        .store
+        .return_independent_session_to_integrated(&session.id)
+        .unwrap());
+    assert_eq!(
+        f.session(&session.id).independent_phase,
+        Some(IndependentPhase::Implementing)
+    );
+
+    // Nor does a restarted session that is no longer running.
+    let stopped = stopped_restart(&f);
+    assert!(!f
+        .store
+        .return_independent_session_to_integrated(&stopped.id)
+        .unwrap());
 }
 
 #[test]
@@ -870,12 +1169,15 @@ fn a_session_goes_round_the_whole_life() {
     assert_eq!(landed.status, SessionStatus::Completed);
     assert_eq!(landed.independent_phase, Some(IndependentPhase::Integrated));
 
-    // Continue: a new worktree, and the ordinary resume.
+    // Continue: the claim, a new worktree, and its base.
     assert!(f
         .store
-        .restart_independent_session_implementation(&session.id, NEW_BASE)
+        .claim_independent_session_restart(&session.id)
         .unwrap());
-    assert!(f.store.transition_to_running(&session.id).unwrap());
+    assert!(f
+        .store
+        .finish_independent_session_restart(&session.id, NEW_BASE)
+        .unwrap());
     assert!(f
         .store
         .park_independent_session_for_integration(&session.id)

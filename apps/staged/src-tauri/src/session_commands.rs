@@ -57,6 +57,7 @@ mod delivered_row;
 mod independent;
 mod integration;
 pub(crate) mod project_stagedctl;
+mod restart;
 mod schedule;
 
 #[cfg(test)]
@@ -64,6 +65,7 @@ pub(crate) use independent::independent_mode_refusal;
 pub use independent::CommitMode;
 pub(crate) use independent::{resolve_commit_mode_or_serial, ResolvedCommitMode};
 pub(crate) use integration::{announce_integration_requeued, integrates_through_queue};
+pub(crate) use restart::abandon_interrupted_restarts;
 pub(crate) use schedule::independent_implement_slot_free;
 #[cfg(test)]
 pub(crate) use schedule::should_queue_branch_session_start;
@@ -1950,6 +1952,41 @@ pub(crate) async fn resume_session_for_store(
         crate::project_transfer::ensure_branch_not_transferring(covered)?;
     }
 
+    // An independent commit session whose commits have landed has no
+    // worktree to be resumed in: it starts its implementation over (see
+    // `restart`). It is claimed through the continue gate, which holds it
+    // to the branch's parallel cap under the launch lock, and prepared on a
+    // task of its own, so this returns once the row is claimed. A caller
+    // that claimed the row itself has an ordinary claim, which the
+    // preparation below refuses.
+    if restart::restarts_implementation(&session) && claim == ResumeClaim::Transition {
+        let claimed = match continue_resume_gate(&store, &registry, session)? {
+            Ok(claimed) => claimed,
+            Err(refused) => {
+                let reason = refused.reason().unwrap_or("it could not be claimed");
+                return Err(format!(
+                    "Session {session_id} cannot be continued: {reason}"
+                ));
+            }
+        };
+        restart::spawn_restart(
+            store,
+            registry,
+            action_executor,
+            action_registry,
+            app_handle,
+            claimed,
+            restart::RestartMessage {
+                prompt,
+                image_ids: image_ids.unwrap_or_default(),
+                queued_message_id,
+                branch_id,
+                acp_config_selection,
+            },
+        );
+        return Ok(());
+    }
+
     let plan = prepare_resume(&store, &session, branch_id, acp_config_selection).await?;
     // Held until this returns, by when the row is `running` and visible to
     // any checkout that would otherwise run in the clone.
@@ -2159,11 +2196,18 @@ async fn prepare_resume(
 ) -> Result<ResumePlan, String> {
     let session_id = session.id.clone();
     // An independent commit session that has implemented runs again only
-    // from its branch's queue, and one that has landed not at all. Every
-    // resume prepares here, so this is where one that came another way
-    // stops, before anything is claimed or launched.
+    // from its branch's queue, and one that has landed only by starting its
+    // implementation over, which prepares here once its row says so (see
+    // `restart`). Every resume prepares here, so this is where one that
+    // came another way stops, before anything is claimed or launched.
     if let Some(refusal) = integration::direct_resume_refusal(session) {
         return Err(format!("Session {session_id} cannot be resumed: {refusal}"));
+    }
+    if restart::restarts_implementation(session) {
+        return Err(format!(
+            "Session {session_id} cannot be resumed: {}",
+            restart::RESUME_IN_PLACE_REFUSAL
+        ));
     }
     // One that is still implementing runs in its side worktree, and says
     // so when that is not there, rather than failing to start an agent.
@@ -2834,6 +2878,28 @@ pub(crate) async fn resume_claimed_session_for_store(
     message: String,
     image_ids: Vec<String>,
 ) -> Result<(), String> {
+    // A landed independent commit session was claimed to start its
+    // implementation over, not to be resumed where it stopped. The claim,
+    // with its hold, goes to the task that makes its worktree again; a
+    // failure there is recorded on the row, like one below.
+    if restart::restarts_implementation(&claim.session) {
+        restart::spawn_restart(
+            store,
+            registry,
+            action_executor,
+            action_registry,
+            app_handle,
+            claim,
+            restart::RestartMessage {
+                prompt: message,
+                image_ids,
+                queued_message_id: None,
+                branch_id: None,
+                acp_config_selection: None,
+            },
+        );
+        return Ok(());
+    }
     let ClaimedResume { session, _liveness } = claim;
     let prepared = match prepare_resume(&store, &session, None, None).await {
         Ok(plan) => ensure_resume_checkout(&app_handle, &store, &plan, &session.id)
@@ -3181,6 +3247,10 @@ pub(crate) fn wakeup_resume_gate(
 /// compare-and-swap that makes the row `running` (given the session and the
 /// temporary `agent_id` marker to clear), and `refused` is what the caller
 /// is told when it changed nothing.
+///
+/// An independent commit session that has landed is not claimed with
+/// `claim_row`: it starts its implementation over, and that claim is its own
+/// write (`Store::claim_independent_session_restart`).
 fn resume_gate_claiming(
     store: &Arc<Store>,
     registry: &Arc<session_runner::SessionRegistry>,
@@ -3189,9 +3259,8 @@ fn resume_gate_claiming(
     refused: &str,
 ) -> Result<Result<ClaimedResume, ContinueOutcome>, String> {
     // Launch resume, the continue route and a wake-up delivery all claim
-    // here. None may claim an independent commit session past its
-    // implementation: one that has yet to land runs again from the queue,
-    // and one that has landed has nothing to resume (see
+    // here. None may claim an independent commit session that has yet to
+    // land: it runs again from the queue (see
     // `integration::direct_resume_refusal`).
     if let Some(refusal) = integration::direct_resume_refusal(&session) {
         return Ok(Err(if integration::integrates_through_queue(&session) {
@@ -3200,6 +3269,11 @@ fn resume_gate_claiming(
             ContinueOutcome::not_resumable(refusal)
         }));
     }
+    // One that has landed is claimed to start its implementation over in a
+    // new side worktree (see `restart`). Its claim differs from a resume's
+    // in what is checked on disk, what it asks of the schedule, and the
+    // write itself.
+    let restarting = restart::restarts_implementation(&session);
     // Before the checks below, whose answers would not say what happened
     // to an independent commit session without its side worktree.
     if let Some(refusal) = independent::missing_side_worktree_refusal(&session) {
@@ -3215,7 +3289,19 @@ fn resume_gate_claiming(
     let is_remote = branch
         .as_ref()
         .is_some_and(|branch| branch.branch_type == store::BranchType::Remote);
-    if !is_remote && !Path::new(&session.working_dir).is_dir() {
+    if restarting {
+        // Its working directory is gone by design; what has to be there is
+        // the branch's worktree, to make it again from.
+        if let Err(refusal) = restart::restart_target(store, &session)? {
+            return Ok(Err(ContinueOutcome::not_resumable(refusal)));
+        }
+        if branch.is_none() || !matches!(session_type, Some(BranchSessionType::Commit)) {
+            return Ok(Err(ContinueOutcome::not_resumable(
+                "the session's commit is no longer on its branch's timeline; start a new \
+                 session instead",
+            )));
+        }
+    } else if !is_remote && !Path::new(&session.working_dir).is_dir() {
         return Ok(Err(ContinueOutcome::not_resumable(format!(
             "the session's working directory is gone ({}); start a new session instead",
             session.working_dir
@@ -3230,8 +3316,14 @@ fn resume_gate_claiming(
     // as `claim_row` requires) releases the hold again.
     let claim = || -> Result<Option<session_runner::LivenessHold>, String> {
         let liveness = registry.hold(&session.id);
-        let claimed =
-            claim_row(&session.id, pending_start_agent_id.as_deref()).map_err(|e| e.to_string())?;
+        let claimed = if restarting {
+            // `running` and the implementing phase in one write, before the
+            // worktree exists: see `Store::claim_independent_session_restart`.
+            store.claim_independent_session_restart(&session.id)
+        } else {
+            claim_row(&session.id, pending_start_agent_id.as_deref())
+        }
+        .map_err(|e| e.to_string())?;
         Ok(claimed.then_some(liveness))
     };
     let liveness = match (branch, session_type) {
@@ -3245,7 +3337,9 @@ fn resume_gate_claiming(
             }
             // The kind the row would run as, not the type alone: a stopped
             // independent session that was still implementing resumes in
-            // its side worktree, so the branch being busy does not hold it.
+            // its side worktree, and one that has landed implements again
+            // in a new one, so the branch being busy holds neither and the
+            // parallel cap holds both.
             let kind = continue_schedule_kind(&session_type, &session);
             if should_queue_branch_session_start_as(store, &branch.id, kind)? {
                 return Ok(Err(ContinueOutcome::blocked(continue_blocked_message(
@@ -3579,10 +3673,11 @@ pub(crate) async fn drain_queued_message_for_session(
     app_handle: tauri::AppHandle,
     session_id: String,
 ) -> Result<bool, String> {
-    // The follow-ups of an independent commit session past its
-    // implementation are not sent by a resume: one that has yet to land
-    // takes its oldest with the request to land, and one that has landed
-    // cannot be resumed. They stay queued, with no error put on them.
+    // The follow-ups of an independent commit session that has yet to
+    // land are not sent by a resume: it takes its oldest with the request
+    // to land. They stay queued, with no error put on them. Once it has
+    // landed the next one is sent like any session's, and the resume it is
+    // sent with starts the session's implementation over (see `restart`).
     if store
         .get_session(&session_id)
         .map_err(|e| e.to_string())?
@@ -4932,8 +5027,10 @@ unfinished work in that repository and is unlikely to touch the same files. A se
 builds on another session's output should wait for that session to finish, or stay serial. An \
 independent session is `queued` again after it has been `running`, while it waits its turn to \
 land; `wait_for_repo_session` reports its `phase`, and it is finished only when it is \
-`completed`, `cancelled`, or `failed`. Where the mode is not available the session runs serially \
-and the result of `start_repo_session` says so.";
+`completed`, `cancelled`, or `failed`. Continuing one after it has landed starts it again in a \
+new private worktree at the branch's tip, and it goes through the same phases to land what it \
+commits then. Where the mode is not available the session runs serially and the result of \
+`start_repo_session` says so.";
 
 /// The `wait_for_repo_session`, `wake_when_repo_sessions_end`,
 /// `cancel_repo_session`, and `continue_repo_session` bullets. They are the
@@ -15324,6 +15421,8 @@ mod tests {
             "should wait for that session to finish, or stay serial",
             "`queued` again after it has been `running`",
             "reports its `phase`",
+            "Continuing one after it has landed starts it again in a new private worktree",
+            "goes through the same phases to land what it commits then",
             "the session runs serially and the result of `start_repo_session` says so",
         ] {
             assert!(guidance.contains(phrase), "missing {phrase:?}: {guidance}");

@@ -948,6 +948,8 @@ A commit session started with --independent also has a phase:
 implementing (in its private worktree; queued until it can start),
 awaiting_integration (implemented, and queued again for its turn to land
 on the branch), integrating (landing its commits), or integrated (landed).
+A landed session that is continued goes back to implementing, in a new
+private worktree at the branch's tip, and through the phases again.
 
 disconnected means Staged lost its connection to a remote (Blox) session
 mid-turn. It is not finished: the remote turn may still be running, and

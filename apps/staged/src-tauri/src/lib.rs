@@ -2408,6 +2408,12 @@ pub fn run() {
                 // owner's integration was put back by the recovery above,
                 // before it ended the row.)
                 session_runner::integration::recover_interrupted_integrations(&store);
+                // A landed independent commit session that was being
+                // continued when the app went away, before its new side
+                // worktree was ready, is a landed session again. Before the
+                // launch resume reads the rows, and before the sweep of
+                // side worktrees below, which removes what it had made.
+                session_commands::abandon_interrupted_restarts(&store);
                 // Recovery has left every orphaned Blox turn `disconnected`;
                 // ask the workstations how each one ended.
                 session_runner::reconcile::reconcile_all();

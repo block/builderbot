@@ -1106,7 +1106,8 @@ fn claiming_a_serial_commit_is_unchanged() {
 // ── Continuing a stopped session ────────────────────────────────────────────
 
 /// A stopped session with a conversation and a working directory that
-/// exists, which is what the continue gate asks for before the schedule.
+/// exists (for an independent one, a side worktree that was made, so with
+/// its base), which is what the continue gate asks for before the schedule.
 fn stopped(f: &Fixture, session: store::Session, dir: &Path) -> store::Session {
     f.store
         .hold_connection()
@@ -1115,6 +1116,15 @@ fn stopped(f: &Fixture, session: store::Session, dir: &Path) -> store::Session {
             params![dir.to_string_lossy(), session.id],
         )
         .unwrap();
+    if session.independent_phase.is_some() {
+        assert!(f
+            .store
+            .set_session_independent_base_sha(
+                &session.id,
+                "1111111111111111111111111111111111111111"
+            )
+            .unwrap());
+    }
     f.stop(&session.id);
     f.session(&session.id)
 }

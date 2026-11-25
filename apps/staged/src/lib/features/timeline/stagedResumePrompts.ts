@@ -41,9 +41,15 @@ export const STAGED_RESUME_PROMPTS: Readonly<Record<string, string>> = {
  *   request to an independent commit session to land its commits on the
  *   branch. The rest names the session's worktrees and commits, and may end
  *   with a message the user queued while the session waited.
+ * - `RESTART_RESUME_PROMPT` (`session_commands/restart.rs`): what an
+ *   independent commit session is told when it is continued after its
+ *   commits landed. The rest names its new worktree and base, and ends with
+ *   the message it was continued with, when the user wrote one.
  */
 export const STAGED_RESUME_PROMPT_PREFIXES: Readonly<Record<string, string>> = {
   INTEGRATION_RESUME_PROMPT: 'Your implementation is ready to land on the branch.',
+  RESTART_RESUME_PROMPT:
+    'Your commits have landed on the branch, and this session is being continued.',
 };
 
 const RESUME_PROMPT_TEXTS = new Set(Object.values(STAGED_RESUME_PROMPTS));

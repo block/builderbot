@@ -1234,3 +1234,209 @@ fn the_prompt_says_when_nothing_has_landed() {
     assert!(prompt.contains("from /projects/p/widget/packages/api."));
     assert!(!prompt.contains("The user sent this"));
 }
+
+// ---------------------------------------------------------------------------
+// A session that lands a second time
+// ---------------------------------------------------------------------------
+
+impl Lab {
+    /// The fast path from start to end, for a branch that has not moved
+    /// since `config`'s base. The row is left `running`, as the run's
+    /// terminal write finds it.
+    fn fast_forward(&self, config: &IntegrationConfig) {
+        let prepared = match self.prepare_with(config) {
+            Preflight::FastForwarded(prepared) => prepared,
+            other => panic!("expected a fast-forward, got {other:?}"),
+        };
+        let ending = fast_forward_ending(config, &self.store, &self.turn(&prepared), || {
+            panic!("nothing stopped it")
+        });
+        assert_eq!(ending.status, SessionStatus::Completed);
+        assert_eq!(self.phase(), Some(IndependentPhase::Integrated));
+    }
+
+    /// The session's `commits` rows.
+    fn commit_rows(&self) -> Vec<store::Commit> {
+        self.store
+            .list_commits_for_branch(&self.branch.id)
+            .unwrap()
+            .into_iter()
+            .filter(|commit| commit.session_id.as_deref() == Some(&*self.session_id))
+            .collect()
+    }
+
+    /// The row the timeline shows for the git commit `sha`, if one of the
+    /// branch's `commits` rows is it.
+    fn timeline_row(&self, sha: &str) -> Option<store::Commit> {
+        self.store.get_commit_by_sha(&self.branch.id, sha).unwrap()
+    }
+}
+
+/// A session continued after it landed goes round again, and what it
+/// commits then lands like the first round's did. The session has one
+/// `commits` row throughout. During the second round it still names the
+/// first landing, an implementation turn leaves it alone, and the second
+/// landing re-points it at the branch's new `HEAD`, as a serial session's
+/// follow-up commit does. The first landing stays on the branch, and so on
+/// the timeline, as the git commit it is.
+#[test]
+fn a_second_landing_moves_the_sessions_commit_to_the_branchs_new_head() {
+    let lab = lab();
+    let id = lab.session_id.as_str();
+    let (_, first_landing) = lab.repo.implement();
+    lab.fast_forward(&lab.config());
+    assert!(lab
+        .store
+        .transition_from_running(
+            id,
+            SessionStatus::Completed,
+            None,
+            Some(&CompletionReason::TurnComplete)
+        )
+        .unwrap());
+    assert_eq!(lab.recorded_commit(), Some(first_landing.clone()));
+
+    // Continued: claimed, its worktree made again at the tip, then the
+    // base.
+    assert!(lab.store.claim_independent_session_restart(id).unwrap());
+    let created =
+        crate::branches::create_independent_worktree(&lab.repo.main, &lab.repo.side).unwrap();
+    assert_eq!(created.base_sha, first_landing);
+    assert!(lab
+        .store
+        .finish_independent_session_restart(id, &created.base_sha)
+        .unwrap());
+
+    // The second round's implementation turn commits in the side worktree.
+    let second_round = lab
+        .repo
+        .commit_file(&lab.repo.side, "more.txt", "more\n", "feat: more");
+    let implementing =
+        crate::session_runner::independent::implementing_session(&lab.store, id).unwrap();
+    assert_eq!(
+        crate::session_runner::independent::implementation_turn_end(&implementing, &lab.repo.side),
+        crate::session_runner::independent::ImplementationTurnEnd::ReadyToIntegrate
+    );
+    // Its hooks record nothing, so the row is the first landing's still.
+    assert_eq!(
+        crate::session_runner::turn_artifact_hooks(true, &CompletionReason::TurnComplete, true),
+        crate::session_runner::TurnArtifactHooks::Implementation
+    );
+    assert_eq!(lab.recorded_commit(), Some(first_landing.clone()));
+    assert!(lab
+        .store
+        .park_independent_session_for_integration(id)
+        .unwrap());
+    assert!(lab
+        .store
+        .claim_independent_session_for_integration(id)
+        .unwrap());
+
+    // It lands from its new base.
+    let mut config = lab.config();
+    config.base_sha = Some(created.base_sha.clone());
+    lab.fast_forward(&config);
+
+    assert_eq!(lab.main_head(), second_round);
+    assert_eq!(lab.recorded_commit(), Some(second_round.clone()));
+    let rows = lab.commit_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    // On the timeline the new commit is the session's, and the earlier
+    // one is a commit of the branch with no row of its own.
+    assert_eq!(
+        lab.timeline_row(&second_round).map(|row| row.id),
+        Some(rows[0].id.clone())
+    );
+    assert!(lab.timeline_row(&first_landing).is_none());
+    assert!(git::is_ancestor(&lab.repo.main, &first_landing, &second_round).unwrap());
+    assert_eq!(read(&lab.repo.main, "feature.txt"), "feature\n");
+    assert_eq!(read(&lab.repo.main, "more.txt"), "more\n");
+}
+
+/// The same through an agent turn: a branch that moved under the second
+/// round is landed over a conflict, and the hooks link the branch's new
+/// `HEAD` to the row that named the first landing.
+#[test]
+fn a_second_landing_through_a_turn_records_the_branchs_head() {
+    let lab = lab();
+    let id = lab.session_id.as_str();
+    let first_landing = lab.repo.commit_file(
+        &lab.repo.side,
+        "feature.txt",
+        "feature\n",
+        "feat: add feature",
+    );
+    lab.fast_forward(&lab.config());
+    assert!(lab
+        .store
+        .transition_from_running(
+            id,
+            SessionStatus::Completed,
+            None,
+            Some(&CompletionReason::TurnComplete)
+        )
+        .unwrap());
+    assert!(lab.store.claim_independent_session_restart(id).unwrap());
+    let created =
+        crate::branches::create_independent_worktree(&lab.repo.main, &lab.repo.side).unwrap();
+    assert!(lab
+        .store
+        .finish_independent_session_restart(id, &created.base_sha)
+        .unwrap());
+    lab.repo.commit_file(
+        &lab.repo.side,
+        "shared.txt",
+        "one\ntwo from the session\nthree\n",
+        "fix: change shared",
+    );
+    assert!(lab
+        .store
+        .park_independent_session_for_integration(id)
+        .unwrap());
+    assert!(lab
+        .store
+        .claim_independent_session_for_integration(id)
+        .unwrap());
+    let tip = lab.repo.land_a_conflicting_commit();
+
+    let mut config = lab.config();
+    config.base_sha = Some(created.base_sha.clone());
+    let prepared = match lab.prepare_with(&config) {
+        Preflight::Turn(prepared) => prepared,
+        other => panic!("expected a turn, got {other:?}"),
+    };
+    let turn = lab.turn(&prepared);
+    let range = format!("{}..{}", created.base_sha, lab.side_head());
+    try_git(&lab.repo.main, &["cherry-pick", &range]).unwrap_err();
+    write(
+        &lab.repo.main,
+        "shared.txt",
+        "one\ntwo from the branch and the session\nthree\n",
+    );
+    try_git(&lab.repo.main, &["add", "shared.txt"]).unwrap();
+    try_git(
+        &lab.repo.main,
+        &["-c", "core.editor=true", "cherry-pick", "--continue"],
+    )
+    .unwrap();
+    let landed = lab.main_head();
+    assert_ne!(landed, tip);
+
+    assert_eq!(settle_turn(&turn, id, &lab.store, completed()), completed());
+    assert_eq!(lab.phase(), Some(IndependentPhase::Integrated));
+    let run = turn_session_config(&config, prepared, turn);
+    crate::session_runner::detect_turn_artifacts(
+        &run,
+        true,
+        &CompletionReason::TurnComplete,
+        false,
+        &lab.store,
+        0,
+        None,
+    );
+
+    assert_eq!(lab.recorded_commit(), Some(landed.clone()));
+    assert_eq!(lab.commit_rows().len(), 1);
+    assert!(lab.timeline_row(&first_landing).is_none());
+    assert!(git::is_ancestor(&lab.repo.main, &first_landing, &landed).unwrap());
+}

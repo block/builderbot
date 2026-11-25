@@ -26,3 +26,15 @@ export function isImplementingPhase(phase: IndependentPhase | null | undefined):
 export function awaitsLanding(phase: IndependentPhase | null | undefined): boolean {
   return phase === 'awaiting_integration' || phase === 'integrating';
 }
+
+/**
+ * Whether a commit session in `phase` has landed its commits on the branch.
+ *
+ * Such a session gave up its side worktree when it landed, so it is not
+ * resumed where it stopped either. Continuing it starts its implementation
+ * over, in a new side worktree at the branch's tip, and it goes round the
+ * phases again from `implementing` (Rust `restarts_implementation`).
+ */
+export function hasLanded(phase: IndependentPhase | null | undefined): boolean {
+  return phase === 'integrated';
+}

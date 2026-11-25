@@ -1166,6 +1166,12 @@ fn continuing_without_a_side_worktree_says_what_became_of_it() {
         missing_side_worktree_refusal(&stopped_implementation(&there, Some(BASE), None)),
         None
     );
+    // A directory with no base is a worktree that was still being made
+    // when the session stopped: not ready, and not gone for good.
+    let unready =
+        missing_side_worktree_refusal(&stopped_implementation(&there, None, None)).unwrap();
+    assert!(unready.contains("still being prepared"), "{unready}");
+    assert!(unready.contains("try again in a moment"), "{unready}");
     // Past its implementation the session does not run in place at all,
     // and a serial session has no side worktree.
     let mut waiting = stopped_implementation(missing, Some(BASE), Some("conversation-1"));

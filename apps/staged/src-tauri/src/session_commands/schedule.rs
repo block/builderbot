@@ -266,14 +266,25 @@ pub(super) fn commit_session_schedule_kind(session: &store::Session) -> BranchSe
     }
 }
 
-/// The kind a stopped session of `session_type` runs as when it is continued
-/// in place: the type's own kind, except that a commit session's depends on
+/// The kind a stopped session of `session_type` runs as when it is
+/// continued: the type's own kind, except that a commit session's depends on
 /// its independent phase.
+///
+/// That differs from the kind its row counts as in one case. An independent
+/// session whose commits have landed is not continued in place: it starts
+/// its implementation over in a new side worktree (`restart`), so it asks
+/// for a parallel slot, where the row it leaves behind counted as an
+/// ordinary commit.
 pub(super) fn continue_schedule_kind(
     session_type: &BranchSessionType,
     session: &store::Session,
 ) -> BranchSessionScheduleKind {
     match session_type {
+        BranchSessionType::Commit
+            if session.independent_phase == Some(store::IndependentPhase::Integrated) =>
+        {
+            BranchSessionScheduleKind::IndependentImplement
+        }
         BranchSessionType::Commit => commit_session_schedule_kind(session),
         BranchSessionType::Note | BranchSessionType::Review => session_type.schedule_kind(),
     }
@@ -486,7 +497,9 @@ pub(super) fn independent_implement_slots_free(implementing: usize) -> usize {
 /// session continued through `continue_resume_gate`, and a rate-limit
 /// auto-resume. That is what makes the cap hold however those interleave.
 /// A resume the user asks for directly (`resume_session`) asks nothing of
-/// the schedule for any kind, this one included.
+/// the schedule for any kind, this one included; except for a session whose
+/// commits have landed, which every path restarts through
+/// `continue_resume_gate`.
 pub(crate) fn independent_implement_slot_free(
     store: &Store,
     branch_id: &str,

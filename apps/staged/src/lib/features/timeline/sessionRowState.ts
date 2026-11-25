@@ -9,7 +9,7 @@
  * sessions run side by side and have no such gate.
  */
 
-import { awaitsLanding, isImplementingPhase } from '../../shared/independentPhase';
+import { awaitsLanding, hasLanded, isImplementingPhase } from '../../shared/independentPhase';
 import { isSessionInFlight } from '../../shared/sessionStatus';
 import { isResumableReason, type IndependentPhase, type SessionWakeup } from '../../types';
 import { isWaitingOnWakeup } from '../sessions/sessionWakeup';
@@ -83,9 +83,8 @@ export type BranchRowResumeOffer = 'resume' | 'retry-integration';
  * What a branch timeline row offers to pick its session back up, or null
  * when it offers nothing.
  *
- * - A serial session, or one that is neither implementing nor landing, is
- *   resumed where it stopped, in the branch's worktree. That is withheld
- *   while another session is at work there.
+ * - A serial session is resumed where it stopped, in the branch's worktree.
+ *   That is withheld while another session is at work there.
  * - An independent commit session that stopped while implementing is resumed
  *   in its own worktree, beside whatever the branch is doing. It takes a
  *   parallel slot, so it is withheld while those are full.
@@ -93,7 +92,13 @@ export type BranchRowResumeOffer = 'resume' | 'retry-integration';
  *   resumed where it stopped. Retrying puts it back on the branch's queue,
  *   which is safe whatever the branch is doing, so it is never withheld. It
  *   is offered for any ending, not only a resumable one: a landing that did
- *   not pass its checks ends as an error with its turn complete.
+ *   not pass its checks ends as an error with its turn complete. The row
+ *   reads `failed` the first time a session lands, when it has no commit on
+ *   the branch yet, and `done` when it was continued after landing and is
+ *   landing again: the commit the row shows is the earlier one.
+ * - One that has landed is resumed by starting it over in a new worktree of
+ *   its own, so it is held to the parallel slots like one that is
+ *   implementing, and not to the branch's worktree.
  */
 export function branchRowResumeOffer(
   row: {
@@ -112,10 +117,10 @@ export function branchRowResumeOffer(
 ): BranchRowResumeOffer | null {
   if (!row.sessionId || row.deleting) return null;
   if (awaitsLanding(row.independentPhase)) {
-    return row.phase === 'failed' ? 'retry-integration' : null;
+    return row.phase === 'failed' || row.phase === 'done' ? 'retry-integration' : null;
   }
   if (!canResumeRow(row)) return null;
-  if (isImplementingPhase(row.independentPhase)) {
+  if (isImplementingPhase(row.independentPhase) || hasLanded(row.independentPhase)) {
     return branch.parallelSlotFree ? 'resume' : null;
   }
   return branch.worktreeSessionRunning ? null : 'resume';

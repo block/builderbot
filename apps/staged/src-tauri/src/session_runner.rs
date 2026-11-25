@@ -3075,7 +3075,8 @@ pub fn start_session(
                 .or(unread_settlement),
         );
         // Last, with the row's terminal state written and the agent gone:
-        // an independent commit session that landed, or whose row was
+        // an independent commit session that landed, that was continued
+        // after it landed and left nothing to land, or whose row was
         // deleted while it ran, gives up its side worktree here.
         crate::branches::independent_cleanup::remove_side_worktree_after_run(
             &store_after_run,
@@ -3696,6 +3697,20 @@ fn finish_session_run(
             false
         })
     } else {
+        // A session that was continued after it landed, and whose turn
+        // left nothing in its new side worktree, is a landed session again
+        // before it ends (see `independent::return_to_integrated`).
+        if let Some(session) = implementing_session.as_ref() {
+            if independent::left_nothing_behind(
+                implementation_turn_end,
+                new_status,
+                cancel_token.is_cancelled(),
+                session,
+                &config.working_dir,
+            ) {
+                independent::return_to_integrated(&store_for_status, &session_id_for_status);
+            }
+        }
         store_for_status
             .transition_from_running(
                 &session_id_for_status,
@@ -9632,7 +9647,8 @@ enum TurnArtifactHooks {
     CommitOnly,
     /// The turn completed in an independent commit session's side worktree:
     /// run the hooks without commit detection. The commits it made are not
-    /// on the branch, so the session's `commits` row is left pending, and
+    /// on the branch, so the session's `commits` row is left as it is
+    /// (pending, or naming what an earlier round landed), and
     /// what the turn left decides whether the session parks for integration
     /// (see [`independent`]).
     Implementation,

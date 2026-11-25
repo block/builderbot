@@ -33,9 +33,12 @@ pub(crate) struct IndependentWorktree {
 /// changes in the branch's worktree are not carried over. `post-checkout`
 /// fires from the add (see [`git::create_detached_worktree`]).
 ///
-/// A directory already at the path is what an earlier start of the same
-/// session left when it was cut off: the path is named by the session id,
-/// and this runs only for a session no agent has worked in yet. It is
+/// A directory already at the path is one of two things, because the path
+/// is named by the session id and this runs only for a session that has
+/// nothing there to keep. For a session no agent has worked in yet, it is
+/// what an earlier start left when it was cut off. For one that is
+/// continued after its commits landed, it is the worktree it landed from,
+/// which the run that landed it has not removed yet. Either way it is
 /// removed and the worktree made again at the branch's tip as it is now.
 /// An add that fails is removed too, so the next start begins from nothing.
 pub(crate) fn create_independent_worktree(

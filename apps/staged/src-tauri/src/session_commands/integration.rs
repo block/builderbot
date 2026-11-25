@@ -52,20 +52,16 @@ pub(crate) fn integrates_through_queue(session: &store::Session) -> bool {
 /// Why a session cannot be resumed in place, if it cannot.
 ///
 /// A session that has yet to land goes back through the queue (see the
-/// module doc). One that has landed has nothing left in its side worktree
-/// to continue from: its commits are on the branch, and a turn run in the
-/// worktree would record that worktree's `HEAD` as the session's commit.
+/// module doc). One that has landed is not refused here: it has no side
+/// worktree to be resumed in, and continuing it starts its implementation
+/// over in a new one (`super::restart`).
 pub(super) fn direct_resume_refusal(session: &store::Session) -> Option<&'static str> {
     match session.independent_phase {
         Some(IndependentPhase::AwaitingIntegration | IndependentPhase::Integrating) => Some(
             "the session is landing its commits on the branch and runs again from the branch's \
              queue",
         ),
-        Some(IndependentPhase::Integrated) => Some(
-            "the session's commits have landed on the branch; start a new session to continue \
-             the work",
-        ),
-        Some(IndependentPhase::Implementing) | None => None,
+        Some(IndependentPhase::Implementing | IndependentPhase::Integrated) | None => None,
     }
 }
 
@@ -278,7 +274,7 @@ pub(crate) fn queue_for_integration<R: tauri::Runtime>(
 
 /// Whether a resume's prompt is something the user wrote, as opposed to
 /// the fixed prompt every Resume button sends.
-fn carries_a_message(prompt: &str, image_ids: &[String]) -> bool {
+pub(super) fn carries_a_message(prompt: &str, image_ids: &[String]) -> bool {
     let prompt = prompt.trim();
     !image_ids.is_empty()
         || !(prompt.is_empty() || prompt == crate::rate_limit_scheduler::AUTO_RETRY_RESUME_PROMPT)

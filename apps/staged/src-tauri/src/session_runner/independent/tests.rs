@@ -462,3 +462,175 @@ fn finish_session_run_parks_in_place_of_the_terminal_write_and_then_stops() {
     // something else ended, and goes on like any lost terminal write.
     assert!(body[deregistered..announced].contains("if parks_for_integration && transitioned {"));
 }
+
+// ---------------------------------------------------------------------------
+// A continued round that left nothing
+// ---------------------------------------------------------------------------
+
+impl Fixture {
+    /// A session that landed `landed`, was continued, and is implementing
+    /// again in a side worktree created at `base_sha`.
+    fn implementing_again(&self, working_dir: &Path, base_sha: &str, landed: &str) -> Session {
+        let session = self.implementing(working_dir, base_sha);
+        let commit = self
+            .store
+            .get_commit_by_session(&session.id)
+            .unwrap()
+            .unwrap();
+        assert!(self
+            .store
+            .complete_pending_commit_sha(&commit.id, &self.branch.id, landed)
+            .unwrap());
+        session
+    }
+}
+
+const COMPLETED: &str = "completed";
+
+/// Only a completed turn that no Stop reached, with no commit to land and
+/// a clean worktree, left nothing. Uncommitted work is something: the
+/// session keeps its worktree for it, as a first round's does.
+#[test]
+fn only_a_clean_worktree_on_its_base_was_left_with_nothing() {
+    let f = fixture();
+    let repo = repo_with_base_commit();
+    let base = repo.run_git(&["rev-parse", "HEAD"]).trim().to_string();
+    let session = f.implementing_again(repo.path(), &base, BASE);
+    let nothing = Some(ImplementationTurnEnd::NothingToLand);
+    let left = |turn_end, status: &str, stopped| {
+        left_nothing_behind(turn_end, status, stopped, &session, repo.path())
+    };
+
+    assert!(left(nothing, COMPLETED, false));
+    // A Stop keeps the session as it is, whatever the turn made of it.
+    assert!(!left(nothing, COMPLETED, true));
+    assert!(!left(nothing, "cancelled", false));
+    assert!(!left(nothing, "error", false));
+    // A turn that did not complete was not read, and one with commits parks.
+    assert!(!left(None, COMPLETED, false));
+    assert!(!left(
+        Some(ImplementationTurnEnd::ReadyToIntegrate),
+        COMPLETED,
+        false
+    ));
+
+    // Untracked, modified or staged: each is work the agent left there.
+    repo.write_file("scratch.txt", "left behind");
+    assert!(!left(nothing, COMPLETED, false));
+    std::fs::remove_file(repo.path().join("scratch.txt")).unwrap();
+    assert!(left(nothing, COMPLETED, false));
+    repo.write_file("README.md", "edited");
+    assert!(!left(nothing, COMPLETED, false));
+    repo.run_git(&["add", "README.md"]);
+    assert!(!left(nothing, COMPLETED, false));
+}
+
+/// "Nothing to land" is also the answer for a worktree that cannot be
+/// read and for a session with no base. Neither is known to hold nothing,
+/// so neither is given up.
+#[test]
+fn a_worktree_that_cannot_be_read_was_not_left_with_nothing() {
+    let f = fixture();
+    let gone = Path::new("/nonexistent/independent/session-1");
+    let unreadable = f.implementing_again(gone, BASE, BASE);
+    let nothing = Some(ImplementationTurnEnd::NothingToLand);
+    assert!(!left_nothing_behind(
+        nothing,
+        COMPLETED,
+        false,
+        &unreadable,
+        gone
+    ));
+
+    let repo = repo_with_base_commit();
+    let mut no_base = f.implementing_again(
+        repo.path(),
+        BASE,
+        "2222222222222222222222222222222222222222",
+    );
+    no_base.independent_base_sha = None;
+    assert!(!left_nothing_behind(
+        nothing,
+        COMPLETED,
+        false,
+        &no_base,
+        repo.path()
+    ));
+}
+
+/// A session that had landed goes back to the integrated phase, still
+/// `running` for the terminal write that follows. With the phase back it
+/// no longer counts as implementing, or as unlanded work on its branch.
+#[test]
+fn a_continued_round_that_left_nothing_is_a_landed_session_again() {
+    let f = fixture();
+    let session = f.implementing_again(Path::new("/tmp/side"), BASE, BASE);
+
+    assert!(return_to_integrated(&f.store, &session.id));
+
+    let row = f.session(&session.id);
+    assert_eq!(row.status, SessionStatus::Running);
+    assert_eq!(row.independent_phase, Some(IndependentPhase::Integrated));
+    assert!(implementing_session(&f.store, &session.id).is_none());
+    assert!(f
+        .store
+        .get_unlanded_independent_sessions_for_branch(&f.branch.id)
+        .unwrap()
+        .is_empty());
+    assert!(f
+        .store
+        .transition_from_running(
+            &session.id,
+            SessionStatus::Completed,
+            None,
+            Some(&CompletionReason::TurnComplete),
+        )
+        .unwrap());
+    // Asked again, there is nothing to move.
+    assert!(!return_to_integrated(&f.store, &session.id));
+}
+
+/// A session on its first round has never landed. Ending with nothing, it
+/// stays implementing, with its worktree and its pending commit.
+#[test]
+fn a_first_round_that_left_nothing_stays_implementing() {
+    let f = fixture();
+    let session = f.implementing(Path::new("/tmp/side"), BASE);
+
+    assert!(!return_to_integrated(&f.store, &session.id));
+
+    assert_eq!(
+        f.session(&session.id).independent_phase,
+        Some(IndependentPhase::Implementing)
+    );
+}
+
+/// `finish_session_run` asks after the late-Stop check, on the way to the
+/// terminal write, and only where the session does not park or pause: the
+/// row has to be `running` for the phase to move, and what ends it is the
+/// ordinary write.
+#[test]
+fn finish_session_run_returns_the_session_before_its_terminal_write() {
+    let source = include_str!("../../session_runner.rs");
+    let start = "fn finish_session_run(";
+    let body = &source[source.find(start).expect(start)..];
+    let body = &body[..body.find("\n}\n").expect("end of finish_session_run")];
+    let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle}"));
+
+    let decided = at("independent::parks_for_integration(");
+    let parked = at("independent::park_for_integration(");
+    let asked = at("independent::left_nothing_behind(");
+    let returned = at("independent::return_to_integrated(");
+    let terminal_write = at(".transition_from_running(");
+
+    assert!(decided < parked && parked < asked);
+    assert!(asked < returned && returned < terminal_write);
+    assert!(body[asked..returned].contains("cancel_token.is_cancelled()"));
+    // The worktree is not removed there: the rule that removes side
+    // worktrees is applied once the run has ended, and reads the phase.
+    assert!(!body.contains("remove_side_worktree_after_run("));
+    let run_end = source
+        .find("independent_cleanup::remove_side_worktree_after_run(")
+        .expect("the removal at the end of a run");
+    assert!(source.find("\nfn finish_session_run(").unwrap() > run_end);
+}

@@ -290,29 +290,42 @@ pub(super) fn independent_session_working_dir(
 
 /// Why an independent commit session that is still implementing cannot be
 /// continued where it stopped, when its side worktree is why: there is no
-/// directory to run its agent in.
+/// directory to run its agent in, or not one that is ready for it.
 ///
 /// A session whose worktree could not be created never got a base commit
 /// and never reached its agent, so nothing of it is left to continue. One
 /// that has a base lost its worktree later. Neither is made again here: a
 /// continued turn sends only what the user wrote, not the task the session
 /// was started with, and what a lost worktree held is gone with it.
+///
+/// A session with no base whose directory is there was stopped while its
+/// worktree was being made. For a session continued after it landed that
+/// is a restart about to be taken back (`restart::give_up`), after which
+/// the session can be continued again; until then the directory may be
+/// half made, and a turn run in it would have no base to be landed from.
 pub(super) fn missing_side_worktree_refusal(session: &store::Session) -> Option<String> {
-    if session.independent_phase != Some(store::IndependentPhase::Implementing)
-        || Path::new(&session.working_dir).is_dir()
-    {
+    if session.independent_phase != Some(store::IndependentPhase::Implementing) {
         return None;
     }
-    Some(if session.independent_base_sha.is_none() {
-        format!(
-            "the session's private worktree was never created ({}), so it has nothing to              continue from; start a new session instead",
+    let has_base = session.independent_base_sha.is_some();
+    let on_disk = Path::new(&session.working_dir).is_dir();
+    Some(match (has_base, on_disk) {
+        (true, true) => return None,
+        (false, false) => format!(
+            "the session's private worktree was never created ({}), so it has nothing to \
+             continue from; start a new session instead",
             session.working_dir
-        )
-    } else {
-        format!(
-            "the session's private worktree is gone ({}), and the work it held with it; start              a new session instead",
+        ),
+        (false, true) => format!(
+            "the session's private worktree was still being prepared when it stopped ({}); \
+             try again in a moment, or start a new session instead",
             session.working_dir
-        )
+        ),
+        (true, false) => format!(
+            "the session's private worktree is gone ({}), and the work it held with it; start \
+             a new session instead",
+            session.working_dir
+        ),
     })
 }
 

@@ -41,11 +41,12 @@ mod connection_turn;
 mod disconnect;
 mod failed_run;
 mod independent;
+pub(crate) mod integration;
 mod late_stop;
 mod network_failure;
 pub(crate) mod reconcile;
-mod startup_restart;
 mod second_directory;
+mod startup_restart;
 
 pub(crate) use disconnect::may_still_run_on_workstation;
 pub(crate) mod remote_note_watchdog;
@@ -1295,6 +1296,23 @@ pub struct SessionConfig {
     /// session mode it needs for them, for this run only (see
     /// [`second_directory`]). Local sessions only.
     pub additional_directories: Vec<PathBuf>,
+    /// The checkout this run is expected to commit into, when that is not
+    /// `working_dir`: post-completion hooks read the commit the run made
+    /// from here. `None`, which is every run but an integration turn,
+    /// means the working directory. Not stored: derived when the turn
+    /// starts.
+    pub commit_dir: Option<PathBuf>,
+    /// Set for the run that lands an independent commit session: what the
+    /// end of the run needs to check the branch's worktree, or to put it
+    /// back (see [`integration`]).
+    pub integration: Option<integration::IntegrationTurn>,
+}
+
+impl SessionConfig {
+    /// The checkout whose `HEAD` says what this run committed.
+    fn commit_dir(&self) -> &std::path::Path {
+        self.commit_dir.as_deref().unwrap_or(&self.working_dir)
+    }
 }
 
 /// What a start request did with the session it was handed.
@@ -3518,6 +3536,33 @@ fn finish_session_run(
         error_msg
     };
 
+    // The turn that lands an independent commit session wrote in the
+    // branch's own worktree. Before anything is recorded, a turn that
+    // completed has that worktree checked, and one that did not land, by
+    // that check or by how it ended, has it put back, here, while the row
+    // still holds the branch's exclusive slot. A turn that fails the check
+    // is no longer a completed one for what follows.
+    let (new_status, error_msg, completion_reason, rate_limit_recovery) =
+        match config.integration.as_ref() {
+            Some(turn) => integration::settle_turn(
+                turn,
+                &session_id_for_status,
+                &store_for_status,
+                (
+                    new_status,
+                    error_msg,
+                    completion_reason,
+                    rate_limit_recovery,
+                ),
+            ),
+            None => (
+                new_status,
+                error_msg,
+                completion_reason,
+                rate_limit_recovery,
+            ),
+        };
+
     let completed_successfully =
         terminal_state_completed_successfully(new_status, &completion_reason);
 
@@ -3613,6 +3658,13 @@ fn finish_session_run(
     let transitioned = if parks_for_integration {
         independent::park_for_integration(&store_for_status, &session_id_for_status)
     } else if let Some(recovery) = rate_limit_recovery.as_ref() {
+        // A paused integration goes back to waiting for the branch: its
+        // row is about to stop counting as one of the branch's running
+        // sessions, and the branch's worktree has been put back for the
+        // next of them.
+        if config.integration.is_some() {
+            integration::wait_again(&store_for_status, &session_id_for_status);
+        }
         // Status flip and retry bookkeeping land in one write, so a
         // scheduler tick can never see a paused row without bookkeeping
         // and double-count the attempt.
@@ -5402,6 +5454,8 @@ pub fn start_pipeline_session(
                     parent_project_note_id: None,
                     background_hold: crate::session_commands::default_background_hold(),
                     additional_directories: Vec::new(),
+                    commit_dir: None,
+                    integration: None,
                 };
                 let handoff = start_session(
                     ai_config,
@@ -9589,6 +9643,11 @@ fn turn_artifact_hooks(
 /// Run the post-completion hooks a turn that has reached its terminal state
 /// calls for (see [`turn_artifact_hooks`]). Returns what the full hooks got
 /// done, `None` when they did not run.
+///
+/// The commit a turn made is read from the checkout it was expected to
+/// commit into ([`SessionConfig::commit_dir`]): the working directory,
+/// except for the turn that lands an independent commit session, which
+/// runs in the session's side worktree and commits in the branch's.
 fn detect_turn_artifacts(
     config: &SessionConfig,
     completed_successfully: bool,
@@ -9605,7 +9664,7 @@ fn detect_turn_artifacts(
     match turn_artifact_hooks(completed_successfully, completion_reason, implementing) {
         TurnArtifactHooks::All => Some(run_post_completion_hooks(
             &config.session_id,
-            &config.working_dir,
+            config.commit_dir(),
             config.pre_head_sha.as_deref(),
             config.workspace_name.as_deref(),
             remote_working_dir,
@@ -9616,7 +9675,7 @@ fn detect_turn_artifacts(
         // No pre-run HEAD is what turns commit detection off.
         TurnArtifactHooks::Implementation => Some(run_post_completion_hooks(
             &config.session_id,
-            &config.working_dir,
+            config.commit_dir(),
             None,
             config.workspace_name.as_deref(),
             remote_working_dir,
@@ -9627,7 +9686,7 @@ fn detect_turn_artifacts(
         TurnArtifactHooks::CommitOnly => {
             detect_session_commit(
                 &config.session_id,
-                &config.working_dir,
+                config.commit_dir(),
                 config.pre_head_sha.as_deref(),
                 config.workspace_name.as_deref(),
                 remote_working_dir,

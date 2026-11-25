@@ -32,6 +32,20 @@ impl Store {
         self.insert_queued_session_message(session_id, content, image_ids, branch_id, false)
     }
 
+    /// Queue a follow-up for an independent commit session that is not
+    /// running because it waits to land its commits, or is about to wait
+    /// again: the request to land carries it (see
+    /// `session_commands::integration`).
+    pub fn add_queued_session_message_for_integration(
+        &self,
+        session_id: &str,
+        content: &str,
+        image_ids: &[String],
+        branch_id: Option<&str>,
+    ) -> Result<QueuedSessionMessage, StoreError> {
+        self.insert_queued_session_message(session_id, content, image_ids, branch_id, false)
+    }
+
     fn insert_queued_session_message(
         &self,
         session_id: &str,

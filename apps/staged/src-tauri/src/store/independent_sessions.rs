@@ -207,6 +207,47 @@ impl Store {
         Ok(rows > 0)
     }
 
+    /// Put a session whose integration a rate-limit or network pause cut
+    /// short back on its branch's queue, now that the pause is over: move a
+    /// row that is still `paused` for that reason, in
+    /// [`IndependentPhase::AwaitingIntegration`] or
+    /// [`IndependentPhase::Integrating`], to `queued` in the waiting phase.
+    ///
+    /// This is [`Self::requeue_independent_session_for_integration`] for the
+    /// automatic resume, which must lose to a Stop that ended the pause
+    /// first: that one takes a `cancelled` row as well, because there the
+    /// user asked for the retry.
+    ///
+    /// `provider_metadata` is left as it is. It holds the pause's retry
+    /// bookkeeping, which the claim of the queued row carries over.
+    ///
+    /// Returns `false` if the row is no longer paused for a rate limit or a
+    /// network failure, or is not waiting to integrate.
+    pub fn requeue_paused_independent_session_for_integration(
+        &self,
+        id: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE sessions
+             SET status = 'queued', independent_phase = ?1, owner_pid = NULL,
+                 error_message = NULL, completion_reason = NULL,
+                 rate_limit_resets_at = NULL, rate_limit_kind = NULL, updated_at = ?2
+             WHERE id = ?3
+               AND status = 'paused'
+               AND completion_reason = 'rate_limited'
+               AND independent_phase IN (?1, ?4)
+               AND branch_id IS NOT NULL",
+            params![
+                IndependentPhase::AwaitingIntegration.as_str(),
+                now_timestamp(),
+                id,
+                IndependentPhase::Integrating.as_str(),
+            ],
+        )?;
+        Ok(rows > 0)
+    }
+
     /// Start a landed session round its life again: move the phase from
     /// [`IndependentPhase::Integrated`] back to
     /// [`IndependentPhase::Implementing`], with `base_sha` as the commit its

@@ -33,7 +33,7 @@ pub use driver::{
     carry_config_value_hint, integration_session_mode, is_config_selection_unavailable_error,
     is_missing_mcp_transport_error, is_remote_agent_detached_error, is_remote_agent_lost_error,
     is_remote_session_cut_off_error, is_transport_loss_error,
-    labeled_background_continuation_origin, recording_shows_held_work,
+    labeled_background_continuation_origin, recording_shows_held_work, session_reload_settle_time,
     sole_config_value_family_match_in, strip_code_fences, strip_config_value_hint,
     AcpAuthenticationSelection, AcpDriver, AcpEventMetadata, AcpInitializeMetadata,
     AcpPermissionDecision, AcpPermissionOption, AcpPermissionOptionKind, AcpPermissionRequest,

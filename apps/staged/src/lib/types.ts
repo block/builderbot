@@ -1193,9 +1193,10 @@ export interface SessionLiveDelivery {
 /**
  * How `send_session_message_now` delivered a message, or why it did not.
  * Mirrors the Rust `ContinueOutcome::delivery()` spellings, which the
- * `continue_repo_session` MCP tool shares; `resumed` and `not_resumable` are
- * only reached through the tool, since the command never resumes a stopped
- * session (it answers `not_running` instead).
+ * `continue_repo_session` MCP tool shares; `resumed`, `not_resumable` and
+ * `queued_for_integration` are only reached through the tool, since the
+ * command never resumes a stopped session (it answers `not_running` instead)
+ * and never queues for one that has not started (`rejected_queued`).
  */
 export type SessionMessageDeliveryKind =
   | 'injected'
@@ -1203,6 +1204,7 @@ export type SessionMessageDeliveryKind =
   | 'started_new_turn'
   | 'resumed'
   | 'rejected_queued'
+  | 'queued_for_integration'
   | 'blocked'
   | 'not_resumable'
   | 'not_running';

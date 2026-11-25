@@ -9,7 +9,7 @@
 
 use super::real_bridge::{install_logger, logged};
 use super::*;
-use crate::driver::integration_session_mode;
+use crate::driver::{integration_session_mode, session_reload_settle_time};
 use crate::types::{supports_independent_sessions, KNOWN_AGENTS};
 
 /// An ACP agent in `sh` that writes only where its session may: the working
@@ -490,4 +490,20 @@ fn the_independent_session_tables_agree() {
         assert!(!supports_independent_sessions(id), "{id}");
         assert_eq!(integration_session_mode(id), None, "{id}");
     }
+}
+
+/// A wait before a conversation is loaded again is for the harness that was
+/// seen refusing the load, and covers the longest it was seen refusing for.
+#[test]
+fn only_codex_waits_before_its_conversation_is_loaded_again() {
+    for agent in KNOWN_AGENTS.iter() {
+        match agent.id {
+            "codex" => assert!(
+                session_reload_settle_time(agent.id) > Some(Duration::from_secs(7)),
+                "codex's app-server was seen outliving its bridge by seven seconds"
+            ),
+            id => assert_eq!(session_reload_settle_time(id), None, "{id}"),
+        }
+    }
+    assert_eq!(session_reload_settle_time("unknown-harness"), None);
 }

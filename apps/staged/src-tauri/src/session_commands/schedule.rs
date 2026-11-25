@@ -568,6 +568,12 @@ pub(super) fn queued_start_allowed(
 /// write, so it is never seen `running` in the waiting phase. Every other
 /// row, an independent implementation included, keeps whatever phase it has.
 ///
+/// That claim clears the row's provider metadata, as a claim for a fresh
+/// turn does. One thing in it belongs to the session and not to a turn: the
+/// retry bookkeeping of an integration a provider limit or the network
+/// paused, which came back to the queue with it. It is put back, so a
+/// second pause counts as the second.
+///
 /// Returns `false` when the row was no longer queued.
 pub(super) fn claim_queued_session_row(
     store: &Store,
@@ -575,11 +581,34 @@ pub(super) fn claim_queued_session_row(
 ) -> Result<bool, String> {
     match session.independent_phase {
         Some(store::IndependentPhase::AwaitingIntegration) => {
-            store.claim_independent_session_for_integration(&session.id)
+            let claimed = store
+                .claim_independent_session_for_integration(&session.id)
+                .map_err(|e| e.to_string())?;
+            if claimed {
+                carry_auto_recovery_over(store, session);
+            }
+            Ok(claimed)
         }
-        _ => store.transition_queued_to_running(&session.id),
+        _ => store
+            .transition_queued_to_running(&session.id)
+            .map_err(|e| e.to_string()),
     }
-    .map_err(|e| e.to_string())
+}
+
+/// Put the retry bookkeeping `session` had before its claim back on its
+/// row. Best effort: without it the next pause counts from one again.
+fn carry_auto_recovery_over(store: &Store, session: &store::Session) {
+    let Some(preserved) = crate::rate_limit_scheduler::preserved_auto_recovery_metadata(
+        session.provider_metadata.as_ref(),
+    ) else {
+        return;
+    };
+    if let Err(e) = store.merge_session_provider_metadata(&session.id, &preserved) {
+        log::warn!(
+            "Session {}: could not carry its rate-limit retry state into its integration: {e}",
+            session.id
+        );
+    }
 }
 
 /// The two passes a drain makes over a branch's queued rows.

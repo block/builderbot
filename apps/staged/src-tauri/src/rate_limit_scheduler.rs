@@ -352,6 +352,23 @@ fn tick(
                 }
                 continue;
             }
+            Ok(AutoResumeClaim::Requeued { branch_id }) => {
+                log::info!(
+                    "[rate_limit_recovery] session {} was paused while integrating; back on \
+                     branch {branch_id}'s queue to integrate again (attempt {}/{})",
+                    session.id,
+                    state.attempt,
+                    state.max_attempts
+                );
+                scheduler.clear_in_flight(&session.id);
+                crate::session_commands::announce_integration_requeued(
+                    &store,
+                    &app_handle,
+                    &session.id,
+                    &branch_id,
+                );
+                continue;
+            }
             Ok(AutoResumeClaim::Lost) => {
                 log::info!(
                     "[rate_limit_recovery] skipping auto-resume for session {}: no longer paused by a rate limit",
@@ -1010,6 +1027,10 @@ enum AutoResumeClaim {
         reason: String,
         drainable_branch_id: Option<String>,
     },
+    /// The session was paused while it was landing on its branch. It is
+    /// not resumed where it stopped: its row is back on the branch's queue,
+    /// `queued`, to integrate again in its turn from the tip it finds then.
+    Requeued { branch_id: String },
     /// The row is no longer a paused rate-limited session: a manual resume, a
     /// cancel, or a delete won the race, and it keeps the session.
     Lost,
@@ -1063,17 +1084,36 @@ fn claim_for_auto_resume(store: &Arc<Store>, session_id: &str) -> Result<AutoRes
                 drainable_branch_id: None,
             });
         }
+        // An independent commit session paused while it was landing has had
+        // the branch's worktree put back and waits for the branch again
+        // (see `session_runner::integration`). Its turn to integrate is the
+        // queue's to give, so it goes back there whatever the branch is
+        // doing, with its retry bookkeeping left on the row for the queue's
+        // claim to carry over.
+        let session = store.get_session(session_id).map_err(|e| e.to_string())?;
+        if session
+            .as_ref()
+            .is_some_and(crate::session_commands::integrates_through_queue)
+        {
+            let requeued = store
+                .requeue_paused_independent_session_for_integration(session_id)
+                .map_err(|e| e.to_string())?;
+            return Ok(if requeued {
+                AutoResumeClaim::Requeued {
+                    branch_id: branch_id.to_string(),
+                }
+            } else {
+                AutoResumeClaim::Lost
+            });
+        }
         // An independent commit session paused while implementing resumes
         // in its side worktree, so the branch's own work neither holds it
         // nor is at risk from it. What it needs is a parallel slot: paused,
         // it stopped counting against the cap, and others may have started
         // since.
-        let resumes_in_side_worktree = store
-            .get_session(session_id)
-            .map_err(|e| e.to_string())?
-            .is_some_and(|session| {
-                session.independent_phase == Some(crate::store::IndependentPhase::Implementing)
-            });
+        let resumes_in_side_worktree = session.is_some_and(|session| {
+            session.independent_phase == Some(crate::store::IndependentPhase::Implementing)
+        });
         let in_flight = if resumes_in_side_worktree {
             if !crate::session_commands::independent_implement_slot_free(store, branch_id)? {
                 return Ok(AutoResumeClaim::Deferred {
@@ -1184,7 +1224,9 @@ fn queued_rows_all_depend_on(queued: &[Session], session_id: &str) -> bool {
         .all(|row| dependents.contains(row.id.as_str()))
 }
 
-fn preserved_auto_recovery_metadata(
+/// The retry bookkeeping in a session's provider metadata, as metadata of
+/// its own: what a claim that clears the metadata puts back.
+pub(crate) fn preserved_auto_recovery_metadata(
     metadata: Option<&serde_json::Value>,
 ) -> Option<serde_json::Value> {
     auto_recovery_from_metadata(metadata.as_ref().copied()).map(|state| metadata_for_state(&state))
@@ -1612,6 +1654,148 @@ mod tests {
             claim_for_auto_resume(&store, &paused.id).unwrap(),
             AutoResumeClaim::Claimed(_)
         ));
+    }
+
+    /// An independent commit session whose integration turn a provider
+    /// limit paused, as the runner leaves it: the branch's worktree put
+    /// back, the phase back to waiting, the row `paused` with its retry
+    /// bookkeeping.
+    fn paused_integration(store: &Arc<Store>, branch: &crate::store::Branch, now: i64) -> Session {
+        let session = running_implementation(store, branch);
+        assert!(store
+            .set_session_independent_base_sha(
+                &session.id,
+                "1111111111111111111111111111111111111111"
+            )
+            .unwrap());
+        assert!(store
+            .park_independent_session_for_integration(&session.id)
+            .unwrap());
+        assert!(store
+            .claim_independent_session_for_integration(&session.id)
+            .unwrap());
+        pause_integration(store, &session.id, now);
+        session
+    }
+
+    fn pause_integration(store: &Store, session_id: &str, now: i64) {
+        assert!(store
+            .return_independent_session_to_awaiting_integration(session_id)
+            .unwrap());
+        assert!(
+            pause_for_rate_limit(store, None, session_id, Some("rate limit"), None, None, now)
+                .unwrap()
+        );
+    }
+
+    fn recovery_attempt(store: &Store, session_id: &str) -> u32 {
+        let session = store.get_session(session_id).unwrap().unwrap();
+        auto_recovery_from_metadata(session.provider_metadata.as_ref())
+            .expect("retry bookkeeping")
+            .attempt
+    }
+
+    /// A paused integration is not resumed where it stopped: the branch's
+    /// worktree was put back and may be someone else's by now. When its
+    /// pause is over it goes back on the branch's queue, whatever the
+    /// branch is doing, and the queue's claim carries its retry count into
+    /// the next attempt, so a second pause is the second.
+    #[test]
+    fn a_paused_integration_goes_back_on_the_queue_with_its_retry_count() {
+        use crate::store::{CompletionReason, IndependentPhase, SessionStatus};
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        // The branch moved on to its next session when this one paused.
+        let (branch, busy) = branch_with_running_session(&store);
+        let paused = paused_integration(&store, &branch, 10_000);
+        assert_eq!(recovery_attempt(&store, &paused.id), 1);
+
+        match claim_for_auto_resume(&store, &paused.id).unwrap() {
+            AutoResumeClaim::Requeued { branch_id } => assert_eq!(branch_id, branch.id),
+            _ => panic!("expected the paused integration to be re-queued"),
+        }
+        let row = store.get_session(&paused.id).unwrap().unwrap();
+        assert_eq!(row.status, SessionStatus::Queued);
+        assert_eq!(
+            row.independent_phase,
+            Some(IndependentPhase::AwaitingIntegration)
+        );
+        assert_eq!(row.rate_limit_resets_at, None);
+        assert_eq!(row.error_message, None);
+        assert_eq!(recovery_attempt(&store, &paused.id), 1);
+
+        // It waits its turn like any exclusive row.
+        assert!(
+            crate::session_commands::claim_startable_queued_sessions(&store, &branch.id)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store
+            .transition_from_running(
+                &busy.id,
+                SessionStatus::Completed,
+                None,
+                Some(&CompletionReason::TurnComplete),
+            )
+            .unwrap());
+        assert_eq!(
+            crate::session_commands::claim_startable_queued_sessions(&store, &branch.id).unwrap(),
+            vec![paused.id.clone()]
+        );
+        let row = store.get_session(&paused.id).unwrap().unwrap();
+        assert_eq!(row.status, SessionStatus::Running);
+        assert_eq!(row.independent_phase, Some(IndependentPhase::Integrating));
+        assert_eq!(recovery_attempt(&store, &paused.id), 1);
+
+        pause_integration(&store, &paused.id, 20_000);
+        assert_eq!(recovery_attempt(&store, &paused.id), 2);
+    }
+
+    /// A Stop during the pause keeps the session: the automatic re-queue
+    /// takes only a row that is still paused, and Retry is the user's.
+    #[test]
+    fn a_stopped_paused_integration_is_not_requeued() {
+        use crate::store::{CompletionReason, IndependentPhase, SessionStatus};
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let (branch, _) = branch_with_running_session(&store);
+        let paused = paused_integration(&store, &branch, 10_000);
+        store
+            .update_session_status(
+                &paused.id,
+                SessionStatus::Cancelled,
+                None,
+                Some(&CompletionReason::Interrupted),
+            )
+            .unwrap();
+
+        assert!(matches!(
+            claim_for_auto_resume(&store, &paused.id).unwrap(),
+            AutoResumeClaim::Lost
+        ));
+        let row = store.get_session(&paused.id).unwrap().unwrap();
+        assert_eq!(row.status, SessionStatus::Cancelled);
+        assert_eq!(
+            row.independent_phase,
+            Some(IndependentPhase::AwaitingIntegration)
+        );
+    }
+
+    /// The tick does not launch a re-queued integration: it announces the
+    /// row and kicks the branch, and the queue starts it.
+    #[test]
+    fn the_tick_hands_a_requeued_integration_to_the_branch_queue() {
+        let source = include_str!("rate_limit_scheduler.rs");
+        let arm = &source[source
+            .find("Ok(AutoResumeClaim::Requeued { branch_id }) => {")
+            .expect("the tick's arm")..];
+        let arm = &arm[..arm
+            .find("Ok(AutoResumeClaim::Lost) => {")
+            .expect("next arm")];
+        assert!(arm.contains("scheduler.clear_in_flight(&session.id);"));
+        assert!(arm.contains("crate::session_commands::announce_integration_requeued("));
+        assert!(arm.contains("continue;"));
+        assert!(!arm.contains("auto_resume_rate_limited_session"));
     }
 
     /// A queued push pipeline on `branch` gated on `depends_on`.

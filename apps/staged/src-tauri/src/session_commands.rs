@@ -55,10 +55,12 @@ use crate::store::{self, Store};
 
 mod delivered_row;
 mod independent;
+mod integration;
 pub(crate) mod project_stagedctl;
 mod schedule;
 
 pub use independent::CommitMode;
+pub(crate) use integration::{announce_integration_requeued, integrates_through_queue};
 pub(crate) use schedule::independent_implement_slot_free;
 #[cfg(test)]
 pub(crate) use schedule::should_queue_branch_session_start;
@@ -1662,6 +1664,8 @@ pub async fn start_session(
             parent_project_note_id: None,
             background_hold: default_background_hold(),
             additional_directories: Vec::new(),
+            commit_dir: None,
+            integration: None,
         },
         Arc::clone(&store),
         app_handle.clone(),
@@ -1731,6 +1735,14 @@ pub enum ResumeSessionOutcome {
     QueuedForTransfer {
         message: Box<store::QueuedSessionMessage>,
     },
+    /// The session is an independent commit session that has yet to land
+    /// its commits, so it was not resumed where it stopped: it is on its
+    /// branch's queue to land, and the prompt, if the user wrote one, was
+    /// queued as a follow-up that goes with the request to land (see
+    /// `integration::queue_for_integration`).
+    QueuedForIntegration {
+        message: Option<Box<store::QueuedSessionMessage>>,
+    },
 }
 
 /// [`resume_session_for_store`], unless the session's branch is being
@@ -1755,6 +1767,20 @@ pub(crate) async fn resume_or_queue_session_for_store(
         .get_session(&session_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Session not found: {session_id}"))?;
+    // A transfer is refused while a session on the branch has yet to land,
+    // so there is none to hold this for.
+    if integration::integrates_through_queue(&session) {
+        let queued = integration::queue_for_integration(
+            &store,
+            &app_handle,
+            &session,
+            &prompt,
+            &image_ids.unwrap_or_default(),
+        )?;
+        return Ok(ResumeSessionOutcome::QueuedForIntegration {
+            message: queued.map(Box::new),
+        });
+    }
     let covered = session.branch_id.clone().or_else(|| branch_id.clone());
     if let Some(covered) = covered.as_deref() {
         let launch_lock = branch_session_launch_lock_for(covered);
@@ -2115,6 +2141,8 @@ impl ResumePlan {
             parent_project_note_id: self.parent_project_note_id,
             background_hold: default_background_hold(),
             additional_directories: Vec::new(),
+            commit_dir: None,
+            integration: None,
         }
     }
 }
@@ -2126,6 +2154,13 @@ async fn prepare_resume(
     acp_config_selection: Option<store::AcpConfigSelection>,
 ) -> Result<ResumePlan, String> {
     let session_id = session.id.clone();
+    // An independent commit session that has implemented runs again only
+    // from its branch's queue, and one that has landed not at all. Every
+    // resume prepares here, so this is where one that came another way
+    // stops, before anything is claimed or launched.
+    if let Some(refusal) = integration::direct_resume_refusal(session) {
+        return Err(format!("Session {session_id} cannot be resumed: {refusal}"));
+    }
     // A Stop on a Blox turn ends the row before its backfill of the stopped
     // turn is done; the turn this starts must come after that in the
     // transcript.
@@ -2309,6 +2344,8 @@ pub(crate) async fn reattach_session_config(
         parent_project_note_id: plan.parent_project_note_id,
         background_hold: None,
         additional_directories: Vec::new(),
+        commit_dir: None,
+        integration: None,
     })
 }
 
@@ -2540,6 +2577,11 @@ pub(crate) enum ContinueOutcome {
     /// The session has not started yet; delivering would claim it out of
     /// FIFO order, so the message was refused.
     RejectedQueued,
+    /// The session is an independent commit session that has yet to land
+    /// its commits. The message was queued as a follow-up for the request
+    /// to land, and a session whose integration had stopped or failed went
+    /// back on its branch's queue (`integration::queue_for_integration`).
+    QueuedForIntegration,
     /// Not delivered now, but a retry may succeed: the session is still
     /// starting, its connection went away under the request, the branch is
     /// busy, another start won the race, or the session runs in another
@@ -2562,6 +2604,7 @@ impl ContinueOutcome {
             ContinueOutcome::StartedNewTurn => "started_new_turn",
             ContinueOutcome::Resumed => "resumed",
             ContinueOutcome::RejectedQueued => "rejected_queued",
+            ContinueOutcome::QueuedForIntegration => "queued_for_integration",
             ContinueOutcome::Blocked { .. } => "blocked",
             ContinueOutcome::NotResumable { .. } => "not_resumable",
             ContinueOutcome::NotRunning { .. } => "not_running",
@@ -2642,6 +2685,12 @@ pub(crate) enum ContinueRoute {
     /// `running` for it: the caller resumes it with the message as the next
     /// prompt.
     Resume(Box<ClaimedResume>),
+    /// An independent commit session that has yet to land and is not
+    /// running, under [`StoppedSessionPolicy::Resume`]: the caller queues
+    /// the message for its integration and sends the row back to its
+    /// branch's queue (`integration::queue_for_integration`). The row is
+    /// not claimed.
+    QueueForIntegration(Box<store::Session>),
 }
 
 /// Deliver `message` to a session now, whatever state it is in.
@@ -2683,6 +2732,16 @@ pub(crate) async fn continue_session_for_store(
     let claim = match route {
         ContinueRoute::Delivered(outcome) => return Ok(outcome),
         ContinueRoute::Resume(claim) => *claim,
+        ContinueRoute::QueueForIntegration(session) => {
+            integration::queue_for_integration(
+                &store,
+                &app_handle,
+                &session,
+                &message,
+                &image_ids,
+            )?;
+            return Ok(ContinueOutcome::QueuedForIntegration);
+        }
     };
 
     resume_claimed_session_for_store(
@@ -2729,6 +2788,11 @@ pub(crate) async fn send_session_message_now_for_store(
             "send_session_message_now: session {} was claimed for a resume under the refuse \
              policy",
             claim.session.id
+        )),
+        ContinueRoute::QueueForIntegration(session) => Err(format!(
+            "send_session_message_now: session {} was routed to its branch's queue under the \
+             refuse policy",
+            session.id
         )),
     }
 }
@@ -2828,6 +2892,15 @@ pub(crate) async fn route_continue_session(
             .ok_or_else(|| format!("Session not found: {session_id}"))?;
 
         match session.status {
+            // A session waiting to land can take a message where a row
+            // that has not started cannot: it goes with the request to
+            // land, and the row keeps its place in the queue.
+            store::SessionStatus::Queued
+                if stopped == StoppedSessionPolicy::Resume
+                    && integration::integrates_through_queue(&session) =>
+            {
+                return Ok(ContinueRoute::QueueForIntegration(Box::new(session)));
+            }
             store::SessionStatus::Queued => {
                 return Ok(ContinueRoute::Delivered(ContinueOutcome::RejectedQueued));
             }
@@ -2910,6 +2983,11 @@ pub(crate) async fn route_continue_session(
                     return Ok(ContinueRoute::Delivered(ContinueOutcome::not_running(
                         format!("the session is {}", session.status.as_str()),
                     )));
+                }
+                // Stopped, failed or paused while landing: back through the
+                // queue, never resumed where it stopped.
+                if integration::integrates_through_queue(&session) {
+                    return Ok(ContinueRoute::QueueForIntegration(Box::new(session)));
                 }
                 return Ok(match continue_resume_gate(store, registry, session)? {
                     Ok(claim) => ContinueRoute::Resume(Box::new(claim)),
@@ -3101,6 +3179,18 @@ fn resume_gate_claiming(
     claim_row: impl Fn(&str, Option<&str>) -> Result<bool, store::StoreError>,
     refused: &str,
 ) -> Result<Result<ClaimedResume, ContinueOutcome>, String> {
+    // Launch resume, the continue route and a wake-up delivery all claim
+    // here. None may claim an independent commit session past its
+    // implementation: one that has yet to land runs again from the queue,
+    // and one that has landed has nothing to resume (see
+    // `integration::direct_resume_refusal`).
+    if let Some(refusal) = integration::direct_resume_refusal(&session) {
+        return Ok(Err(if integration::integrates_through_queue(&session) {
+            ContinueOutcome::blocked(refusal)
+        } else {
+            ContinueOutcome::not_resumable(refusal)
+        }));
+    }
     if resumable_agent_session_id(session.agent_id.as_deref()).is_none() {
         return Ok(Err(ContinueOutcome::not_resumable(
             "the session has no agent conversation to resume; start a new session instead",
@@ -3430,6 +3520,19 @@ pub(crate) async fn send_queued_session_message_for_store(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Queued message is no longer available or session is running".to_string())?;
 
+    // A follow-up for an independent commit session that has yet to land
+    // is not sent on its own: it stays queued for the request to land, and
+    // sending it "now" sends the session back to its branch's queue.
+    if let Some(session) = store
+        .get_session(&message.session_id)
+        .map_err(|e| e.to_string())?
+        .filter(integration::integrates_through_queue)
+    {
+        let _ = store.release_queued_session_message(&message.id, None);
+        return integration::queue_for_integration(&store, &app_handle, &session, "", &[])
+            .map(|_| ());
+    }
+
     let result = resume_session_for_store(
         Arc::clone(&store),
         registry,
@@ -3462,6 +3565,17 @@ pub(crate) async fn drain_queued_message_for_session(
     app_handle: tauri::AppHandle,
     session_id: String,
 ) -> Result<bool, String> {
+    // The follow-ups of an independent commit session past its
+    // implementation are not sent by a resume: one that has yet to land
+    // takes its oldest with the request to land, and one that has landed
+    // cannot be resumed. They stay queued, with no error put on them.
+    if store
+        .get_session(&session_id)
+        .map_err(|e| e.to_string())?
+        .is_some_and(|session| integration::direct_resume_refusal(&session).is_some())
+    {
+        return Ok(false);
+    }
     let Some(message) = store
         .claim_oldest_queued_session_message(&session_id)
         .map_err(|e| e.to_string())?
@@ -5013,6 +5127,8 @@ pub(crate) fn project_session_config(
         parent_project_note_id: Some(project_note_id.to_string()),
         background_hold: default_background_hold(),
         additional_directories: Vec::new(),
+        commit_dir: None,
+        integration: None,
     }
 }
 
@@ -5713,6 +5829,8 @@ fn launch_running_branch_session(
             parent_project_note_id: None,
             background_hold: default_background_hold(),
             additional_directories: Vec::new(),
+            commit_dir: None,
+            integration: None,
         },
         store,
         app_handle,
@@ -6976,14 +7094,18 @@ async fn start_queued_session_for_branch(
     provider: Option<String>,
     mode: QueuedSessionStartMode,
 ) -> Result<QueuedSessionStart, String> {
-    // An independent session that has implemented waits on the queue to
-    // integrate, and nothing integrates one yet: it stays where it is, and
-    // the rows behind it are looked at as if it had left the queue.
-    if independent::waits_for_integration(&session) {
-        return Ok(QueuedSessionStart::Skipped);
-    }
-
     let claim = QueuedSessionClaim::new(&branch_id, &session.id, schedule.kind, mode);
+
+    // An independent session that has implemented waits on the queue to
+    // land its commits. It has a conversation to load, so the path for
+    // re-queued rows below would otherwise resume it in its side worktree
+    // with the prompt for a session a quit cut off.
+    if independent::waits_for_integration(&session) {
+        return integration::start_queued_integration(
+            store, registry, app_handle, branch_id, session, claim,
+        )
+        .await;
+    }
 
     // A row launch resume put back on the queue with its conversation intact
     // is resumed in its turn, not started over (see `QueuedStartKind`). That
@@ -7328,6 +7450,8 @@ async fn start_queued_session_for_branch(
             parent_project_note_id: None,
             background_hold: default_background_hold(),
             additional_directories: Vec::new(),
+            commit_dir: None,
+            integration: None,
         },
         store,
         app_handle,
@@ -9551,6 +9675,13 @@ mod tests {
                 "async fn start_queued_implementation(",
                 "tauri::async_runtime::spawn(complete_running_branch_session_start(",
             ),
+            // The integration of one is handed to a runner thread that owns
+            // the row through its mechanical steps and its agent turn.
+            (
+                include_str!("session_commands/integration.rs"),
+                "async fn start_queued_integration(",
+                "session_runner::integration::start_integration_session(",
+            ),
         ];
         for (source, start, launch) in starts {
             let body = &source[source.find(start).expect(start)..];
@@ -9597,6 +9728,11 @@ mod tests {
             (
                 include_str!("session_commands/independent.rs"),
                 "async fn start_queued_implementation(",
+                "registry.hold(&session_id)",
+            ),
+            (
+                include_str!("session_commands/integration.rs"),
+                "async fn start_queued_integration(",
                 "registry.hold(&session_id)",
             ),
         ];
@@ -10420,6 +10556,9 @@ mod tests {
             ContinueRoute::Delivered(outcome) => outcome,
             ContinueRoute::Resume(claim) => {
                 panic!("expected a delivery, got a resume of {}", claim.session.id)
+            }
+            ContinueRoute::QueueForIntegration(session) => {
+                panic!("expected a delivery, got {} sent to its queue", session.id)
             }
         }
     }

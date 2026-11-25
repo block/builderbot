@@ -2314,6 +2314,14 @@
         case 'rejected_queued':
           sendError = 'The session has not started yet; queue the message instead.';
           break;
+        case 'queued_for_integration':
+          // Defensive, like `resumed`: the command answers `rejected_queued`
+          // or `not_running` for a session waiting to land, and the kind
+          // belongs to the shared MCP spelling. Should it ever arrive, the
+          // message is queued to go with the session's request to land.
+          session = { ...session, status: 'queued' };
+          await refreshQueuedMessages();
+          return true;
         case 'blocked':
           // The connection may have gone under the request: ask again before
           // offering "Send" next time. Now, since no frame need follow.
@@ -2390,6 +2398,14 @@
         // Held by the backend until the project's transfer completes; the
         // session is still idle, so there is no turn to show. The queue shows
         // the message, labelled as waiting for the transfer.
+        await refreshQueuedMessages();
+        return true;
+      }
+      if (outcome.outcome === 'queuedForIntegration') {
+        // An independent commit session that has yet to land its commits is
+        // not resumed where it stopped: it is on its branch's queue to land,
+        // and the message, if there was one, is queued to go with that.
+        session = { ...session, status: 'queued' };
         await refreshQueuedMessages();
         return true;
       }

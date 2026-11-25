@@ -16,9 +16,10 @@
 //!   whether its uncommitted changes are to files the session's commits
 //!   touch, and [`snapshot_uncommitted_changes`] records what is there.
 //!   [`list_range_commits`] lists the commits to name in the prompt.
-//! - **After it.** [`is_ancestor`] is the check that the branch still
-//!   descends from where it was, and [`restore_worktree_to_snapshot`] puts
-//!   the main worktree back when the turn did not end well.
+//! - **After it.** [`validate_integrated_worktree`] tells whether the main
+//!   worktree is what a turn that landed its commits leaves, and
+//!   [`restore_worktree_to_snapshot`] puts it back when it is not, or when
+//!   the turn did not end well.
 //!
 //! Everything runs with the worktree's captured shell environment, reads
 //! included: each sits next to a command in the same worktree that needs
@@ -27,7 +28,6 @@
 //! [`independent_worktree_path_for`]: super::independent_worktree_path_for
 //! [`create_detached_worktree`]: super::create_detached_worktree
 //! [`remove_worktree_keeping_branch`]: super::remove_worktree_keeping_branch
-//! [`is_ancestor`]: super::is_ancestor
 
 mod operation;
 mod range;
@@ -36,7 +36,10 @@ mod restore;
 mod restore_tests;
 mod snapshot;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+mod validate;
+#[cfg(test)]
+mod validate_tests;
 
 use std::path::{Path, PathBuf};
 
@@ -51,6 +54,19 @@ pub use snapshot::{
     pinned_integration_snapshot, snapshot_uncommitted_changes, PinnedSnapshot, UncommittedPaths,
     WorktreeSnapshot,
 };
+pub use validate::{validate_integrated_worktree, IntegratedWorktree, IntegrationInvalid};
+
+/// The git directory the worktrees of `worktree`'s clone share, by absolute
+/// path: where every one of them writes its objects and refs, and under
+/// which each keeps its own index. A session that commits in a worktree
+/// other than the one it runs in writes here.
+pub fn shared_git_dir(worktree: &Path) -> Result<PathBuf, GitError> {
+    let dir = super::cli::run(
+        worktree,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    Ok(PathBuf::from(dir.trim()))
+}
 
 /// A directory under a project's `independent/` folder, named by the
 /// session whose side worktree it is, or was.

@@ -727,6 +727,87 @@ fn requeue_refuses_rows_with_no_integration_to_retry() {
         .unwrap());
 }
 
+/// The automatic resume's requeue takes only a row that is still paused
+/// for a rate limit or a network failure. A Stop that ended the pause first
+/// keeps its `cancelled`, and the pause's retry bookkeeping stays on the
+/// row for the claim to carry over.
+#[test]
+fn the_paused_requeue_takes_only_a_row_still_paused_for_a_limit() {
+    let f = fixture();
+    let pause = |session: &Session| {
+        assert!(f
+            .store
+            .return_independent_session_to_awaiting_integration(&session.id)
+            .unwrap());
+        assert!(f
+            .store
+            .transition_running_to_rate_limited(
+                &session.id,
+                Some("limit"),
+                Some("2026-01-01T00:00:00Z"),
+                Some("network"),
+            )
+            .unwrap());
+    };
+
+    let paused = f.integrating();
+    pause(&paused);
+    let bookkeeping =
+        serde_json::json!({ "staged": { "rateLimitAutoRecovery": { "attempt": 2 } } });
+    f.store
+        .merge_session_provider_metadata(&paused.id, &bookkeeping)
+        .unwrap();
+    f.backdate(&paused.id);
+    assert!(f
+        .store
+        .requeue_paused_independent_session_for_integration(&paused.id)
+        .unwrap());
+    let requeued = f.session(&paused.id);
+    assert_eq!(requeued.status, SessionStatus::Queued);
+    assert_eq!(
+        requeued.independent_phase,
+        Some(IndependentPhase::AwaitingIntegration)
+    );
+    assert_eq!(requeued.completion_reason, None);
+    assert_eq!(requeued.rate_limit_resets_at, None);
+    assert_eq!(requeued.rate_limit_kind, None);
+    assert_eq!(requeued.created_at, 1000, "the row keeps its place");
+    assert_eq!(requeued.provider_metadata, Some(bookkeeping));
+
+    // Paused, then stopped: the Stop stands.
+    let stopped = f.integrating();
+    pause(&stopped);
+    f.store
+        .update_session_status(
+            &stopped.id,
+            SessionStatus::Cancelled,
+            None,
+            Some(&CompletionReason::Interrupted),
+        )
+        .unwrap();
+    // Failed, not paused: Retry is the user's to ask for.
+    let failed = f.integrating();
+    f.end(&failed.id, SessionStatus::Error, CompletionReason::Crashed);
+    // Paused while implementing: it resumes in its side worktree.
+    let implementing = f.implementing();
+    assert!(f
+        .store
+        .transition_running_to_rate_limited(&implementing.id, Some("limit"), None, None)
+        .unwrap());
+    // And the first row, which is already back on the queue.
+    for id in [&stopped.id, &failed.id, &implementing.id, &paused.id] {
+        let before = f.session(id);
+        assert!(
+            !f.store
+                .requeue_paused_independent_session_for_integration(id)
+                .unwrap(),
+            "{before:?}"
+        );
+        assert_eq!(f.session(id).status, before.status);
+        assert_eq!(f.session(id).independent_phase, before.independent_phase);
+    }
+}
+
 #[test]
 fn restart_takes_a_landed_session_back_to_implementing_with_a_new_base() {
     let f = fixture();

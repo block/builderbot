@@ -46,6 +46,8 @@ export async function resumeSessionFromRow(
       // The project is being transferred: the backend holds the resume as a
       // queued follow-up and sends it once the project has moved.
       if (outcome.outcome === 'queuedForTransfer') toast.info(QUEUED_FOR_TRANSFER_LABEL);
+      // `queuedForIntegration` needs no word here: the session went back on
+      // its branch's queue to land, and the caller's refresh shows it there.
     } catch (e) {
       console.error('Failed to resume session:', e);
       toast.error('Resume failed', {

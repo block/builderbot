@@ -1699,12 +1699,18 @@ export function startSession(
 }
 
 /**
- * Rust `ResumeSessionOutcome`: the follow-up started a new turn, or the
+ * Rust `ResumeSessionOutcome`: the follow-up started a new turn; or the
  * session's project is being transferred and the backend held the message as
- * a queued follow-up it sends once the transfer completes.
+ * a queued follow-up it sends once the transfer completes; or the session is
+ * an independent commit session that has yet to land its commits, so it is
+ * on its branch's queue to land instead of running again where it stopped.
+ * Its `message` is the follow-up queued to go with the request to land, and
+ * null when the resume carried no message of the user's (a Resume button).
  */
 export type ResumeSessionOutcome =
-  { outcome: 'started' } | { outcome: 'queuedForTransfer'; message: QueuedSessionMessage };
+  | { outcome: 'started' }
+  | { outcome: 'queuedForTransfer'; message: QueuedSessionMessage }
+  | { outcome: 'queuedForIntegration'; message: QueuedSessionMessage | null };
 
 /** Send a follow-up message to an existing session.
  *  The backend uses the provider that originally created the session. */

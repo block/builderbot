@@ -1,9 +1,14 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import launchResumePlanSource from '../../../../src-tauri/src/launch_resume/plan.rs?raw';
 import rateLimitSchedulerSource from '../../../../src-tauri/src/rate_limit_scheduler.rs?raw';
+import integrationPromptSource from '../../../../src-tauri/src/session_runner/integration/prompt.rs?raw';
 import { RESUME_PROMPT } from '../../shared/resumePrompt';
 import { RESUME_ROW_PROMPT } from './sessionRowState';
-import { STAGED_RESUME_PROMPTS, isStagedResumePrompt } from './stagedResumePrompts';
+import {
+  STAGED_RESUME_PROMPT_PREFIXES,
+  STAGED_RESUME_PROMPTS,
+  isStagedResumePrompt,
+} from './stagedResumePrompts';
 
 // The backend persists a resume prompt as a plain user row, and the live hint
 // keeps it out of a session's subtitle by matching its text
@@ -71,7 +76,57 @@ describe('STAGED_RESUME_PROMPTS', () => {
   });
 });
 
+describe('STAGED_RESUME_PROMPT_PREFIXES', () => {
+  // The integration prompt is built per session, so only its first sentence
+  // is a constant, and only that is compared.
+  let backend: Record<string, string>;
+
+  beforeAll(() => {
+    backend = rustResumePrompts(integrationPromptSource);
+  });
+
+  it('finds the prompt openings in the Rust sources', () => {
+    expect(Object.keys(backend)).toEqual(['INTEGRATION_RESUME_PROMPT']);
+  });
+
+  it('reads each Rust literal without an escape it cannot decode', () => {
+    const undecoded = Object.keys(backend).filter((name) => backend[name].includes('\\'));
+    expect(undecoded).toEqual([]);
+  });
+
+  it('matches the backend word for word, with nothing missing on either side', () => {
+    expect({ ...STAGED_RESUME_PROMPT_PREFIXES }).toEqual(backend);
+  });
+
+  it('shares no name with the whole-text prompts', () => {
+    const shared = Object.keys(STAGED_RESUME_PROMPT_PREFIXES).filter(
+      (name) => name in STAGED_RESUME_PROMPTS
+    );
+    expect(shared).toEqual([]);
+  });
+});
+
 describe('isStagedResumePrompt', () => {
+  it('recognises a prompt built on a fixed opening, whatever follows it', () => {
+    const opening = STAGED_RESUME_PROMPT_PREFIXES.INTEGRATION_RESUME_PROMPT;
+    expect(isStagedResumePrompt(opening)).toBe(true);
+    expect(
+      isStagedResumePrompt(
+        `${opening} You have been working in a private worktree.\n\n` +
+          'Branch worktree (integrate here):  /projects/p/widget\n\n' +
+          'The user sent this while you were waiting to land. Take it into account:\n\n' +
+          'also update the docs\n'
+      )
+    ).toBe(true);
+  });
+
+  it('does not match a reply that only starts with the same words', () => {
+    expect(
+      isStagedResumePrompt('Your implementation is ready to land on the branch.txt, is it not?')
+    ).toBe(false);
+    expect(isStagedResumePrompt('Your implementation is ready')).toBe(false);
+  });
+
   it('recognises each resume prompt', () => {
     for (const prompt of Object.values(STAGED_RESUME_PROMPTS)) {
       expect(isStagedResumePrompt(prompt)).toBe(true);

@@ -65,6 +65,9 @@ pub(crate) enum KickSource {
     /// the queue to integrate: a parallel slot is free, and the branch has a
     /// row to land.
     IndependentParked,
+    /// An independent commit session whose integration was stopped, failed
+    /// or was paused went back on the queue to integrate again.
+    IntegrationRequeued,
 }
 
 impl KickSource {
@@ -91,6 +94,7 @@ impl KickSource {
             Self::ProjectSessionEnded => "project session ended",
             Self::RateLimitRecovery => "rate limit recovery",
             Self::IndependentParked => "independent session parked",
+            Self::IntegrationRequeued => "integration requeued",
         }
     }
 }

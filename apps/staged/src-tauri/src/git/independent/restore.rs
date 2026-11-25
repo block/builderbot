@@ -232,13 +232,13 @@ pub(super) fn restore_with(
     })
 }
 
-fn head_commit(worktree: &Path) -> Result<String, GitError> {
+pub(super) fn head_commit(worktree: &Path) -> Result<String, GitError> {
     let head = cli::run(worktree, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     Ok(head.trim().to_string())
 }
 
 /// The branch `worktree` has checked out, or `None` on a detached `HEAD`.
-fn checked_out_branch(worktree: &Path) -> Result<Option<String>, GitError> {
+pub(super) fn checked_out_branch(worktree: &Path) -> Result<Option<String>, GitError> {
     let output = cli::run_output(worktree, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
     match output.code {
         Some(0) => Ok(Some(output.stdout.trim().to_string())),

@@ -1,0 +1,1236 @@
+//! Tests for landing an independent commit session: what is checked and
+//! done to the branch's worktree before a turn, what the turn is started
+//! with, and what the end of the turn records or puts back.
+//!
+//! They run on a real clone with the two worktrees a session has, and a
+//! store with the session's row claimed for its integration. The agent is
+//! played by git commands run in the branch's worktree, as the prompt
+//! tells an agent to run them. The harness side of the turn (the
+//! conversation loaded in the side worktree with a second directory
+//! granted on that load only) is tested against the fake ACP agent in
+//! `acp-client`.
+//!
+//! `start_session` and `finish_session_run` need the app's own handle,
+//! which no test can build, so the ends of a turn are driven through
+//! [`settle_turn`], the one call `finish_session_run` makes for them, and
+//! where that call sits is pinned on the source.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio_util::sync::CancellationToken;
+
+use super::preflight::{self, Preflight, PreparedTurn};
+use super::prompt::INTEGRATION_RESUME_PROMPT;
+use super::*;
+use crate::git;
+use crate::git::independent_fixture::{read, try_git, write, Fixture as Repo, State};
+use crate::session_runner::late_stop::TerminalDecision;
+use crate::session_runner::RateLimitRecovery;
+use crate::store::{self, IndependentPhase, Session};
+
+/// A session claimed for its integration, with its clone.
+struct Lab {
+    repo: Repo,
+    store: Arc<Store>,
+    branch: store::Branch,
+    session_id: String,
+}
+
+fn lab() -> Lab {
+    let repo = Repo::new();
+    let store = Arc::new(Store::in_memory().unwrap());
+    let project = store::Project::new("owner/repo");
+    store.create_project(&project).unwrap();
+    let branch = store::Branch::new(&project.id, "feature", "main");
+    store.create_branch(&branch).unwrap();
+    let workdir = store::Workdir::new(&branch.project_id, repo.main.to_str().unwrap())
+        .with_branch(&branch.id);
+    store.create_workdir(&workdir).unwrap();
+
+    let session = Session::new_running("parallel", &repo.side)
+        .with_agent("conversation-1")
+        .as_independent()
+        .with_branch(&branch.id);
+    store.create_session(&session).unwrap();
+    let commit = store::Commit::new_pending(&branch.id).with_session(&session.id);
+    store.create_commit(&commit).unwrap();
+    assert!(store
+        .set_session_independent_base_sha(&session.id, &repo.base)
+        .unwrap());
+    // Its implementation turn ended, and the queue has reached it.
+    assert!(store
+        .park_independent_session_for_integration(&session.id)
+        .unwrap());
+    assert!(store
+        .claim_independent_session_for_integration(&session.id)
+        .unwrap());
+
+    Lab {
+        repo,
+        store,
+        branch,
+        session_id: session.id,
+    }
+}
+
+impl Lab {
+    fn config(&self) -> IntegrationConfig {
+        IntegrationConfig {
+            session_id: self.session_id.clone(),
+            branch_id: self.branch.id.clone(),
+            project_id: self.branch.project_id.clone(),
+            branch_name: "feature".to_string(),
+            working_dir: self.repo.side.clone(),
+            main_worktree: self.repo.main.clone(),
+            commit_dir: self.repo.main.clone(),
+            base_sha: Some(self.repo.base.clone()),
+            agent_session_id: "conversation-1".to_string(),
+            provider: Some("claude".to_string()),
+            extra_env: Vec::new(),
+            acp_config_selection: None,
+            queued_message: None,
+            load_not_before: None,
+        }
+    }
+
+    fn prepare(&self) -> Preflight {
+        self.prepare_with(&self.config())
+    }
+
+    fn prepare_with(&self, config: &IntegrationConfig) -> Preflight {
+        preflight::prepare(config, &self.store, &CancellationToken::new())
+    }
+
+    /// The preparation of a session that needs an agent turn.
+    fn prepared_turn(&self) -> PreparedTurn {
+        match self.prepare() {
+            Preflight::Turn(prepared) => prepared,
+            other => panic!("expected a turn, got {other:?}"),
+        }
+    }
+
+    fn turn(&self, prepared: &PreparedTurn) -> IntegrationTurn {
+        IntegrationTurn {
+            main_worktree: self.repo.main.clone(),
+            branch_name: "feature".to_string(),
+            snapshot: prepared.snapshot.clone(),
+        }
+    }
+
+    fn settle(&self, prepared: &PreparedTurn, decided: TerminalDecision) -> TerminalDecision {
+        settle_turn(&self.turn(prepared), &self.session_id, &self.store, decided)
+    }
+
+    fn row(&self) -> Session {
+        self.store.get_session(&self.session_id).unwrap().unwrap()
+    }
+
+    fn phase(&self) -> Option<IndependentPhase> {
+        self.row().independent_phase
+    }
+
+    fn pinned(&self) -> bool {
+        git::pinned_integration_snapshot(&self.repo.main, &self.session_id)
+            .unwrap()
+            .is_some()
+    }
+
+    fn main_head(&self) -> String {
+        git::get_head_sha(&self.repo.main).unwrap()
+    }
+
+    fn side_head(&self) -> String {
+        git::get_head_sha(&self.repo.side).unwrap()
+    }
+
+    fn main_state(&self) -> State {
+        State::of(&self.repo.main)
+    }
+
+    fn recorded_commit(&self) -> Option<String> {
+        self.store
+            .get_commit_by_session(&self.session_id)
+            .unwrap()
+            .unwrap()
+            .sha
+    }
+
+    /// The agent's step 1: pick the session's commits onto the branch.
+    fn agent_picks(&self) -> Result<String, String> {
+        let range = format!("{}..{}", self.repo.base, self.side_head());
+        try_git(&self.repo.main, &["cherry-pick", &range])
+    }
+
+    /// The agent's whole turn on a branch that moved under the session:
+    /// pick, resolve the conflict keeping both changes, continue.
+    fn agent_lands_over_the_conflict(&self) {
+        self.agent_picks().unwrap_err();
+        write(
+            &self.repo.main,
+            "shared.txt",
+            "one\ntwo from the branch and the session\nthree\n",
+        );
+        try_git(&self.repo.main, &["add", "shared.txt"]).unwrap();
+        try_git(
+            &self.repo.main,
+            &["-c", "core.editor=true", "cherry-pick", "--continue"],
+        )
+        .unwrap();
+    }
+
+    /// The refusal of a session that must end without a turn, having
+    /// checked that it left nothing behind.
+    fn refusal(&self, config: &IntegrationConfig) -> String {
+        let before = self.main_state();
+        let refusal = match self.prepare_with(config) {
+            Preflight::Refused(refusal) => refusal,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        assert_eq!(self.main_state(), before, "a refusal changes nothing");
+        assert!(!self.pinned(), "a refusal pins nothing");
+        refusal
+    }
+}
+
+fn completed() -> TerminalDecision {
+    ("completed", None, CompletionReason::TurnComplete, None)
+}
+
+fn stopped() -> TerminalDecision {
+    ("cancelled", None, CompletionReason::Interrupted, None)
+}
+
+/// Uncommitted work of the user's in the branch's worktree that none of
+/// the session's commits touch: staged, unstaged and untracked.
+fn leave_unrelated_changes(main: &Path, staged: bool) {
+    write(main, "keep.txt", "keep, edited\n");
+    write(main, "notes.txt", "untracked\n");
+    if staged {
+        write(main, "other.txt", "other, staged\n");
+        try_git(main, &["add", "other.txt"]).unwrap();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The fast path
+// ---------------------------------------------------------------------------
+
+/// A branch that has not moved since the session's base takes the commits
+/// by fast-forward, with no agent turn, and the session's commit is the
+/// branch's new `HEAD`.
+#[test]
+fn a_branch_that_has_not_moved_is_fast_forwarded_without_a_turn() {
+    let lab = lab();
+    let (_, second) = lab.repo.implement();
+
+    let prepared = match lab.prepare() {
+        Preflight::FastForwarded(prepared) => prepared,
+        other => panic!("expected a fast-forward, got {other:?}"),
+    };
+    assert_eq!(prepared.tip, lab.repo.base);
+    assert_eq!(lab.main_head(), second);
+    assert_eq!(lab.row().pre_head_sha.as_deref(), Some(&*lab.repo.base));
+    // Until the fast-forward is recorded it can still be taken back.
+    assert!(lab.pinned());
+
+    let ending = fast_forward_ending(&lab.config(), &lab.store, &lab.turn(&prepared), || {
+        panic!("nothing stopped it")
+    });
+    assert_eq!(
+        ending,
+        Ending {
+            status: SessionStatus::Completed,
+            error: None,
+            reason: CompletionReason::TurnComplete,
+        }
+    );
+    assert_eq!(lab.phase(), Some(IndependentPhase::Integrated));
+    assert_eq!(lab.recorded_commit(), Some(second.clone()));
+    assert_eq!(lab.main_head(), second);
+    assert!(!lab.pinned());
+    assert_eq!(read(&lab.repo.main, "feature.txt"), "feature\n");
+}
+
+/// The user's uncommitted work in the branch's worktree, staged included,
+/// is carried across the fast-forward as it was.
+#[test]
+fn the_fast_path_leaves_unrelated_uncommitted_changes_as_they_were() {
+    let lab = lab();
+    lab.repo.implement();
+    leave_unrelated_changes(&lab.repo.main, true);
+    let status_before = try_git(&lab.repo.main, &["status", "--porcelain=1"]).unwrap();
+
+    let prepared = match lab.prepare() {
+        Preflight::FastForwarded(prepared) => prepared,
+        other => panic!("expected a fast-forward, got {other:?}"),
+    };
+    let ending = fast_forward_ending(&lab.config(), &lab.store, &lab.turn(&prepared), || {
+        panic!("nothing stopped it")
+    });
+
+    assert_eq!(ending.status, SessionStatus::Completed);
+    assert_eq!(
+        try_git(&lab.repo.main, &["status", "--porcelain=1"]).unwrap(),
+        status_before
+    );
+    assert_eq!(read(&lab.repo.main, "keep.txt"), "keep, edited\n");
+    assert_eq!(read(&lab.repo.main, "other.txt"), "other, staged\n");
+    assert_eq!(read(&lab.repo.main, "notes.txt"), "untracked\n");
+    assert!(!lab.pinned());
+}
+
+/// A Stop that ended the row while the branch was being fast-forwarded
+/// wins: the commits come back off the branch and nothing is recorded.
+#[test]
+fn a_fast_forward_a_stop_beat_is_taken_back_off_the_branch() {
+    let lab = lab();
+    lab.repo.implement();
+    leave_unrelated_changes(&lab.repo.main, true);
+    let before = lab.main_state();
+    let prepared = match lab.prepare() {
+        Preflight::FastForwarded(prepared) => prepared,
+        other => panic!("expected a fast-forward, got {other:?}"),
+    };
+    // The Stop's own write.
+    assert!(lab
+        .store
+        .transition_from_running(
+            &lab.session_id,
+            SessionStatus::Cancelled,
+            None,
+            Some(&CompletionReason::Interrupted),
+        )
+        .unwrap());
+
+    let ending = fast_forward_ending(&lab.config(), &lab.store, &lab.turn(&prepared), || {
+        CompletionReason::Interrupted
+    });
+
+    assert_eq!(
+        ending,
+        Ending {
+            status: SessionStatus::Cancelled,
+            error: None,
+            reason: CompletionReason::Interrupted,
+        }
+    );
+    assert_eq!(lab.main_state(), before);
+    assert_eq!(lab.phase(), Some(IndependentPhase::Integrating));
+    assert_eq!(lab.recorded_commit(), None);
+    assert!(!lab.pinned());
+}
+
+/// What is left uncommitted in the side worktree, and a message the user
+/// queued for the turn, are an agent's to deal with: neither goes by
+/// fast-forward.
+#[test]
+fn leftovers_and_a_follow_up_each_take_the_turn_over_the_fast_path() {
+    let lab = lab();
+    lab.repo.implement();
+    write(&lab.repo.side, "scratch.txt", "left behind\n");
+    let prepared = lab.prepared_turn();
+    assert_eq!(lab.main_head(), lab.repo.base);
+    assert!(prepared
+        .prompt
+        .contains("1. Your worktree has uncommitted changes:\n    scratch.txt\n"));
+    assert!(prepared
+        .prompt
+        .contains("2. Apply your commits to the branch"));
+    git::discard_integration_snapshot(&lab.repo.main, &lab.session_id).unwrap();
+
+    std::fs::remove_file(lab.repo.side.join("scratch.txt")).unwrap();
+    let mut config = lab.config();
+    config.queued_message = Some(store::QueuedSessionMessage::new(
+        &lab.session_id,
+        Some(&lab.branch.id),
+        "  also rename the flag to --dry-run  ",
+        &[],
+    ));
+    let prepared = match lab.prepare_with(&config) {
+        Preflight::Turn(prepared) => prepared,
+        other => panic!("expected a turn, got {other:?}"),
+    };
+    assert_eq!(lab.main_head(), lab.repo.base);
+    assert!(prepared
+        .prompt
+        .contains("1. Apply your commits to the branch"));
+    assert!(prepared.prompt.ends_with(
+        "The user sent this while you were waiting to land. Take it into account:\n\n\
+         also rename the flag to --dry-run\n"
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Refusals before any turn
+// ---------------------------------------------------------------------------
+
+/// Uncommitted changes in the branch's worktree to a file the session's
+/// commits change end the session up front, naming the files, whether the
+/// branch moved or not.
+#[test]
+fn uncommitted_changes_to_the_sessions_files_refuse_before_any_turn() {
+    for branch_moved in [false, true] {
+        let lab = lab();
+        lab.repo.implement();
+        if branch_moved {
+            lab.repo
+                .commit_file(&lab.repo.main, "other.txt", "landed\n", "chore: landed");
+        }
+        write(&lab.repo.main, "shared.txt", "one\ntwo, mid-edit\nthree\n");
+        write(&lab.repo.main, "feature.txt", "the user's own, untracked\n");
+        write(&lab.repo.main, "keep.txt", "keep, edited\n");
+
+        let refusal = lab.refusal(&lab.config());
+
+        assert!(
+            refusal.contains("uncommitted changes to files this session's commits also change"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("(feature.txt, shared.txt)"), "{refusal}");
+        assert!(!refusal.contains("keep.txt"), "{refusal}");
+        assert_eq!(lab.phase(), Some(IndependentPhase::Integrating));
+    }
+}
+
+/// An operation someone else left in progress in the branch's worktree is
+/// named and left exactly as it is: Staged does not abort it.
+#[test]
+fn an_operation_in_progress_in_the_branch_worktree_refuses_and_is_left_alone() {
+    let lab = lab();
+    lab.repo.implement();
+    // The user's own cherry-pick, stopped on a conflict.
+    let theirs = lab.repo.commit_file(
+        lab.repo.clone.path(),
+        "shared.txt",
+        "one\ntwo from elsewhere\nthree\n",
+        "fix: elsewhere",
+    );
+    lab.repo.land_a_conflicting_commit();
+    try_git(&lab.repo.main, &["cherry-pick", &theirs]).unwrap_err();
+
+    let refusal = lab.refusal(&lab.config());
+
+    assert!(
+        refusal.contains("has a cherry-pick in progress that this session did not start"),
+        "{refusal}"
+    );
+    assert_eq!(
+        git::operation_in_progress(&lab.repo.main).unwrap(),
+        Some(git::GitOperation::CherryPick)
+    );
+}
+
+/// `git cherry-pick` will not start with anything staged, so a turn is
+/// refused for staged changes, and what was pinned for the fast-forward
+/// that came first is let go.
+#[test]
+fn staged_changes_refuse_a_turn_and_name_what_is_staged() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    leave_unrelated_changes(&lab.repo.main, true);
+
+    let refusal = lab.refusal(&lab.config());
+
+    assert!(
+        refusal.contains("has staged changes (other.txt)"),
+        "{refusal}"
+    );
+    assert!(refusal.contains("Commit or unstage them"), "{refusal}");
+}
+
+/// A side worktree deleted by hand has nothing to load the conversation in
+/// and nothing to read the commits from. The session says so, and the
+/// branch's worktree is not looked at, let alone changed.
+#[test]
+fn a_missing_side_worktree_refuses_and_leaves_the_branch_worktree_untouched() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    leave_unrelated_changes(&lab.repo.main, false);
+    std::fs::remove_dir_all(&lab.repo.side).unwrap();
+
+    let refusal = lab.refusal(&lab.config());
+
+    assert!(refusal.contains("private worktree at"), "{refusal}");
+    assert!(refusal.contains("is gone"), "{refusal}");
+    assert!(
+        refusal.contains("Nothing was changed in the branch worktree"),
+        "{refusal}"
+    );
+    assert_eq!(lab.row().pre_head_sha, None);
+}
+
+#[test]
+fn a_session_with_no_base_or_no_commits_is_refused() {
+    let lab = lab();
+    let refusal = lab.refusal(&lab.config());
+    assert!(
+        refusal.contains("has no commits on top of its base"),
+        "{refusal}"
+    );
+
+    lab.repo.implement();
+    let mut config = lab.config();
+    config.base_sha = None;
+    let refusal = lab.refusal(&config);
+    assert!(refusal.contains("has no base commit recorded"), "{refusal}");
+}
+
+/// The branch's worktree has to have the branch checked out: the commits
+/// go where its `HEAD` is.
+#[test]
+fn a_branch_worktree_that_is_off_its_branch_refuses() {
+    let lab = lab();
+    lab.repo.implement();
+    try_git(&lab.repo.main, &["checkout", "-q", "--detach"]).unwrap();
+    let refusal = lab.refusal(&lab.config());
+    assert!(
+        refusal.contains("is on a detached HEAD, not on feature"),
+        "{refusal}"
+    );
+
+    try_git(&lab.repo.main, &["checkout", "-q", "-b", "elsewhere"]).unwrap();
+    let refusal = lab.refusal(&lab.config());
+    assert!(
+        refusal.contains("has elsewhere checked out, not feature"),
+        "{refusal}"
+    );
+}
+
+/// A Stop that lands before the preparation, or while it waits for the
+/// harness, ends it with the branch's worktree untouched.
+#[test]
+fn a_stop_ends_the_preparation_with_nothing_touched() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    let before = lab.main_state();
+
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    assert!(matches!(
+        preflight::prepare(&lab.config(), &lab.store, &cancel),
+        Preflight::Cancelled
+    ));
+
+    // Mid-wait: the harness is not ready for a minute, and the Stop comes
+    // long before.
+    let mut config = lab.config();
+    config.load_not_before = Some(Instant::now() + Duration::from_secs(60));
+    let cancel = CancellationToken::new();
+    let stopper = {
+        let cancel = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            cancel.cancel();
+        })
+    };
+    let started = Instant::now();
+    assert!(matches!(
+        preflight::prepare(&config, &lab.store, &cancel),
+        Preflight::Cancelled
+    ));
+    stopper.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(30));
+
+    assert_eq!(lab.main_state(), before);
+    assert!(!lab.pinned());
+}
+
+/// A harness that refuses to load a conversation straight after its last
+/// turn is waited for before a turn, and not before a fast-forward, which
+/// loads nothing.
+#[test]
+fn a_turn_waits_for_the_harness_and_a_fast_forward_does_not() {
+    let wait = Duration::from_millis(400);
+
+    let lab = lab();
+    lab.repo.implement();
+    let mut config = lab.config();
+    config.load_not_before = Some(Instant::now() + Duration::from_secs(600));
+    assert!(matches!(
+        lab.prepare_with(&config),
+        Preflight::FastForwarded(_)
+    ));
+
+    let lab = self::lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    let mut config = lab.config();
+    let not_before = Instant::now() + wait;
+    config.load_not_before = Some(not_before);
+    assert!(matches!(lab.prepare_with(&config), Preflight::Turn(_)));
+    assert!(Instant::now() >= not_before);
+}
+
+// ---------------------------------------------------------------------------
+// The turn
+// ---------------------------------------------------------------------------
+
+/// A branch that moved gets an agent turn. The tip is on the row, the
+/// worktree's state is pinned, and the prompt carries what the agent needs
+/// to land the commits from where it is.
+#[test]
+fn a_branch_that_moved_gets_a_turn_with_what_it_needs_in_the_prompt() {
+    let lab = lab();
+    let (first, second) = lab.repo.implement();
+    let tip = lab.repo.land_a_conflicting_commit();
+    leave_unrelated_changes(&lab.repo.main, false);
+    let before = lab.main_state();
+
+    let prepared = lab.prepared_turn();
+
+    assert_eq!(prepared.tip, tip);
+    assert_eq!(lab.row().pre_head_sha.as_deref(), Some(&*tip));
+    assert!(lab.pinned());
+    assert_eq!(prepared.snapshot.tip, tip);
+    assert_eq!(lab.main_state(), before, "preparing a turn changes nothing");
+    // The clone's own git directory, which the worktrees share.
+    assert_eq!(
+        prepared.git_dir.canonicalize().unwrap(),
+        lab.repo.clone.path().join(".git").canonicalize().unwrap()
+    );
+
+    let prompt = &prepared.prompt;
+    let main = lab.repo.main.display();
+    let base = &lab.repo.base;
+    assert!(prompt.starts_with(INTEGRATION_RESUME_PROMPT), "{prompt}");
+    assert!(prompt.contains("it has moved on while you worked"));
+    assert!(prompt.contains(&format!("Branch worktree (integrate here):  {main}\n")));
+    assert!(prompt.contains(&format!(
+        "Your worktree (working directory):  {}\n",
+        lab.repo.side.display()
+    )));
+    assert!(prompt.contains(&format!("{base}..{second}   (2 commits)\n")));
+    assert!(prompt.contains(&format!("    {} fix: change shared\n", &second[..12])));
+    assert!(prompt.contains(&format!("    {} feat: add feature\n", &first[..12])));
+    assert!(prompt.contains(&format!("Branch tip now:                     {tip}\n")));
+    assert!(prompt.contains(&format!("    {} fix: landed meanwhile\n", &tip[..12])));
+    assert!(prompt.contains(&format!("git -C {main} cherry-pick {base}..{second}\n")));
+    assert!(prompt.contains(
+        "They are not yours.\nLeave them exactly as they are:\n    keep.txt\n    notes.txt\n"
+    ));
+    assert!(prompt.contains(&format!(
+        "- HEAD descends from {tip} and contains your work."
+    )));
+    // A harness that refuses a write outside the working directory is to
+    // be asked again, not given up on.
+    assert!(prompt.contains(
+        "If a command there is blocked or refused, ask for the\n\
+         permission it needs and run the same command again."
+    ));
+    assert!(!prompt.contains("stop and"), "{prompt}");
+}
+
+/// The integration turn is the same session's conversation, still in its
+/// side worktree, and the one run that names the branch's worktree and
+/// the clone's git directory as additional directories. Its commit is read
+/// from the branch's worktree.
+#[test]
+fn the_turn_is_the_sessions_own_run_with_the_two_directories_added() {
+    let lab = lab();
+    lab.repo.implement();
+    let tip = lab.repo.land_a_conflicting_commit();
+    let mut config = lab.config();
+    let mut follow_up = store::QueuedSessionMessage::new(
+        &lab.session_id,
+        Some(&lab.branch.id),
+        "and update the docs",
+        &["image-1".to_string()],
+    );
+    follow_up.id = "follow-up-1".to_string();
+    config.queued_message = Some(follow_up);
+    let prepared = match lab.prepare_with(&config) {
+        Preflight::Turn(prepared) => prepared,
+        other => panic!("expected a turn, got {other:?}"),
+    };
+    let git_dir = prepared.git_dir.clone();
+    let turn = lab.turn(&prepared);
+
+    let run = turn_session_config(&config, prepared, turn);
+
+    assert_eq!(run.session_id, lab.session_id);
+    assert_eq!(run.working_dir, lab.repo.side);
+    assert_eq!(run.agent_session_id.as_deref(), Some("conversation-1"));
+    assert_eq!(run.pre_head_sha.as_deref(), Some(&*tip));
+    assert_eq!(
+        run.additional_directories,
+        vec![lab.repo.main.clone(), git_dir.clone()]
+    );
+    assert_eq!(run.commit_dir.as_deref(), Some(&*lab.repo.main));
+    assert!(run.integration.is_some());
+    assert_eq!(run.workspace_name, None);
+    assert_eq!(run.queued_message_id.as_deref(), Some("follow-up-1"));
+    assert_eq!(run.image_ids, vec!["image-1".to_string()]);
+    assert!(run.prompt.starts_with(INTEGRATION_RESUME_PROMPT));
+
+    // What the runner grants from it.
+    let access = crate::session_runner::second_directory::access_for(&run, Some("claude"))
+        .expect("the turn is given its second directory");
+    assert_eq!(access.directories, vec![lab.repo.main.clone(), git_dir]);
+}
+
+/// No other run is built with additional directories: the branch's
+/// worktree stays out of a session's reach while it implements, and after.
+#[test]
+fn no_other_run_is_built_with_additional_directories() {
+    let sources = [
+        ("session_runner.rs", include_str!("../../session_runner.rs")),
+        (
+            "session_commands.rs",
+            include_str!("../../session_commands.rs"),
+        ),
+        ("web_server.rs", include_str!("../../web_server.rs")),
+        (
+            "session_commands/independent.rs",
+            include_str!("../../session_commands/independent.rs"),
+        ),
+        (
+            "session_commands/integration.rs",
+            include_str!("../../session_commands/integration.rs"),
+        ),
+    ];
+    for (name, source) in sources {
+        let production = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        for (at, _) in production.match_indices("additional_directories:") {
+            let line = production[at..].lines().next().unwrap();
+            assert!(
+                line.starts_with("additional_directories: Vec::new(),")
+                    || line.starts_with("additional_directories: Vec<PathBuf>,"),
+                "{name} builds a run with additional directories: {line}"
+            );
+        }
+    }
+    let integration = include_str!("../integration.rs");
+    assert_eq!(
+        integration.matches("additional_directories:").count(),
+        1,
+        "the integration turn's config is the one place they are set"
+    );
+    assert!(integration
+        .contains("additional_directories: vec![config.main_worktree.clone(), prepared.git_dir],"));
+}
+
+// ---------------------------------------------------------------------------
+// The end of the turn
+// ---------------------------------------------------------------------------
+
+/// A turn that landed the commits is recorded: the phase moves on, the
+/// snapshot is let go, the decision stands, and the hooks link the
+/// branch's `HEAD`, not the side worktree's, to the session's commit.
+#[test]
+fn a_turn_that_landed_is_recorded_and_its_commit_is_the_branchs_head() {
+    let lab = lab();
+    lab.repo.implement();
+    let tip = lab.repo.land_a_conflicting_commit();
+    leave_unrelated_changes(&lab.repo.main, false);
+    let config = lab.config();
+    let prepared = lab.prepared_turn();
+    let turn = lab.turn(&prepared);
+    lab.agent_lands_over_the_conflict();
+    let landed = lab.main_head();
+    assert_ne!(landed, tip);
+
+    let decided = settle_turn(&turn, &lab.session_id, &lab.store, completed());
+
+    assert_eq!(decided, completed());
+    assert_eq!(lab.phase(), Some(IndependentPhase::Integrated));
+    assert_eq!(lab.row().status, SessionStatus::Running);
+    assert!(!lab.pinned());
+    assert_eq!(lab.main_head(), landed);
+    assert_eq!(read(&lab.repo.main, "keep.txt"), "keep, edited\n");
+
+    let run = turn_session_config(&config, prepared, turn);
+    let implementing =
+        crate::session_runner::independent::implementing_session(&lab.store, &lab.session_id);
+    assert!(implementing.is_none());
+    crate::session_runner::detect_turn_artifacts(
+        &run,
+        true,
+        &CompletionReason::TurnComplete,
+        false,
+        &lab.store,
+        0,
+        None,
+    );
+    assert_eq!(lab.recorded_commit(), Some(landed.clone()));
+    assert_ne!(Some(lab.side_head()), lab.recorded_commit());
+}
+
+/// The same run without a `commit_dir` is every other run: its commit is
+/// read from its working directory.
+#[test]
+fn a_run_without_a_commit_dir_reads_its_commit_from_its_working_directory() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    let config = lab.config();
+    let prepared = lab.prepared_turn();
+    let turn = lab.turn(&prepared);
+    let mut run = turn_session_config(&config, prepared, turn);
+    run.commit_dir = None;
+    run.pre_head_sha = Some(lab.repo.base.clone());
+
+    crate::session_runner::detect_turn_artifacts(
+        &run,
+        true,
+        &CompletionReason::TurnComplete,
+        false,
+        &lab.store,
+        0,
+        None,
+    );
+
+    assert_eq!(lab.recorded_commit(), Some(lab.side_head()));
+}
+
+/// A turn that did not complete links nothing, wherever it left `HEAD`.
+#[test]
+fn a_turn_that_did_not_complete_links_no_commit() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    let config = lab.config();
+    let prepared = lab.prepared_turn();
+    let turn = lab.turn(&prepared);
+    lab.agent_lands_over_the_conflict();
+    let run = turn_session_config(&config, prepared, turn);
+
+    for reason in [CompletionReason::Interrupted, CompletionReason::Crashed] {
+        let hooks = crate::session_runner::detect_turn_artifacts(
+            &run, false, &reason, false, &lab.store, 0, None,
+        );
+        assert!(hooks.is_none());
+        assert_eq!(lab.recorded_commit(), None);
+    }
+}
+
+/// A Stop mid-pick: the pick is aborted, the branch is back at its tip
+/// with the user's uncommitted work as it was, and the session stays in
+/// the integrating phase for Retry.
+#[test]
+fn a_stop_puts_the_branch_worktree_back() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    leave_unrelated_changes(&lab.repo.main, false);
+    let before = lab.main_state();
+    let prepared = lab.prepared_turn();
+    // Stopped on the conflict, with the first commit already applied.
+    lab.agent_picks().unwrap_err();
+    assert_ne!(lab.main_state(), before);
+
+    let decided = lab.settle(&prepared, stopped());
+
+    assert_eq!(decided, stopped());
+    assert_eq!(lab.main_state(), before);
+    assert_eq!(lab.phase(), Some(IndependentPhase::Integrating));
+    assert_eq!(lab.recorded_commit(), None);
+    assert!(!lab.pinned());
+}
+
+/// A turn that failed after it had landed commits and left a mess: all of
+/// it comes back off, and the row's error says what was done.
+#[test]
+fn an_error_puts_the_branch_worktree_back_and_says_so() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    leave_unrelated_changes(&lab.repo.main, false);
+    let before = lab.main_state();
+    let prepared = lab.prepared_turn();
+    lab.agent_lands_over_the_conflict();
+    let landed = lab.main_head();
+    write(&lab.repo.main, "keep.txt", "keep, edited by the agent\n");
+    write(&lab.repo.main, "debug.log", "left behind\n");
+
+    let (status, error, reason, recovery) = lab.settle(
+        &prepared,
+        (
+            "error",
+            Some("The agent process exited.".to_string()),
+            CompletionReason::Crashed,
+            None,
+        ),
+    );
+
+    assert_eq!(status, "error");
+    assert_eq!(reason, CompletionReason::Crashed);
+    assert_eq!(recovery, None);
+    let error = error.unwrap();
+    assert!(error.starts_with("The agent process exited. The branch worktree was put back to"));
+    assert!(error.contains(&format!("can still be reached from {landed}")));
+    assert_eq!(lab.main_state(), before);
+    assert_eq!(lab.phase(), Some(IndependentPhase::Integrating));
+    assert!(!lab.pinned());
+}
+
+/// A provider limit or the network pausing the turn: the worktree is put
+/// back like any turn that did not land, and the session goes back to
+/// waiting for the branch, so the branch's next session can start and the
+/// pause's end re-queues this one.
+#[test]
+fn a_pause_puts_the_branch_worktree_back_and_the_session_waits_again() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    leave_unrelated_changes(&lab.repo.main, false);
+    let before = lab.main_state();
+    let prepared = lab.prepared_turn();
+    lab.agent_picks().unwrap_err();
+    let paused: TerminalDecision = (
+        "paused",
+        Some("You have hit your usage limit.".to_string()),
+        CompletionReason::RateLimited,
+        Some(RateLimitRecovery::default()),
+    );
+
+    let decided = lab.settle(&prepared, paused.clone());
+
+    // The pause stands as decided, recovery details and all: they are what
+    // makes the write that follows a pause.
+    assert_eq!(decided, paused);
+    assert_eq!(lab.main_state(), before);
+    assert!(!lab.pinned());
+
+    // What `finish_session_run` does next for a paused integration.
+    wait_again(&lab.store, &lab.session_id);
+    assert!(lab
+        .store
+        .transition_running_to_rate_limited(&lab.session_id, decided.1.as_deref(), None, None)
+        .unwrap());
+    let row = lab.row();
+    assert_eq!(row.status, SessionStatus::Paused);
+    assert_eq!(
+        row.independent_phase,
+        Some(IndependentPhase::AwaitingIntegration)
+    );
+    // And when the pause clears, the row is the queue's again.
+    assert!(lab
+        .store
+        .requeue_paused_independent_session_for_integration(&lab.session_id)
+        .unwrap());
+    assert_eq!(lab.row().status, SessionStatus::Queued);
+}
+
+/// A turn that ended "completed" without the commits properly on the
+/// branch fails, whatever it left, and the worktree is put back.
+#[test]
+fn a_completed_turn_that_did_not_land_fails_and_is_put_back() {
+    type Agent = fn(&Lab);
+    let cases: [(&str, Agent, &str); 5] = [
+        ("did nothing", |_| {}, "no commit on the branch"),
+        (
+            "stopped on the conflict",
+            |lab| {
+                lab.agent_picks().unwrap_err();
+            },
+            "cherry-pick",
+        ),
+        (
+            "left a new untracked file",
+            |lab| {
+                lab.agent_lands_over_the_conflict();
+                write(&lab.repo.main, "debug.log", "left behind\n");
+            },
+            "debug.log",
+        ),
+        (
+            "changed the user's uncommitted work",
+            |lab| {
+                lab.agent_lands_over_the_conflict();
+                write(&lab.repo.main, "keep.txt", "keep, edited by the agent\n");
+            },
+            "keep.txt",
+        ),
+        (
+            "left the branch",
+            |lab| {
+                lab.agent_lands_over_the_conflict();
+                try_git(&lab.repo.main, &["checkout", "-q", "--detach"]).unwrap();
+            },
+            "detached",
+        ),
+    ];
+    for (name, agent, why) in cases {
+        let lab = lab();
+        lab.repo.implement();
+        lab.repo.land_a_conflicting_commit();
+        leave_unrelated_changes(&lab.repo.main, false);
+        let before = lab.main_state();
+        let prepared = lab.prepared_turn();
+        agent(&lab);
+
+        let (status, error, reason, recovery) = lab.settle(&prepared, completed());
+
+        let error = error.unwrap_or_default();
+        assert_eq!(status, "error", "{name}");
+        assert_eq!(reason, CompletionReason::TurnComplete, "{name}");
+        assert_eq!(recovery, None, "{name}");
+        assert!(
+            error.starts_with("The integration did not land: "),
+            "{name}: {error}"
+        );
+        assert!(error.contains(why), "{name}: {error}");
+        assert_eq!(lab.phase(), Some(IndependentPhase::Integrating), "{name}");
+        assert_eq!(lab.recorded_commit(), None, "{name}");
+        if name == "left the branch" {
+            // Not on the branch, so nothing there is the integration's to
+            // reset: it is left, and the row says it needs attention.
+            assert!(error.contains("needs attention"), "{name}: {error}");
+            assert!(lab.pinned(), "{name}");
+        } else {
+            assert_eq!(lab.main_state(), before, "{name}");
+            assert!(!lab.pinned(), "{name}");
+        }
+    }
+}
+
+/// The user reset the branch during the turn. Validation fails, because
+/// `HEAD` no longer descends from the tip, and the restore leaves the
+/// branch where the user put it.
+#[test]
+fn a_branch_reset_under_the_turn_is_left_where_it_was_put() {
+    let lab = lab();
+    lab.repo.implement();
+    let tip = lab.repo.land_a_conflicting_commit();
+    let prepared = lab.prepared_turn();
+    lab.agent_lands_over_the_conflict();
+    try_git(&lab.repo.main, &["reset", "-q", "--hard", &lab.repo.base]).unwrap();
+
+    let (status, error, ..) = lab.settle(&prepared, completed());
+
+    let error = error.unwrap();
+    assert_eq!(status, "error");
+    assert!(error.contains("was moved to"), "{error}");
+    assert!(error.contains("needs attention"), "{error}");
+    assert!(
+        error.contains(&format!("It was at {}", &tip[..12])),
+        "{error}"
+    );
+    assert_eq!(lab.main_head(), lab.repo.base);
+    assert_eq!(lab.phase(), Some(IndependentPhase::Integrating));
+}
+
+/// A Stop whose own write ended the row after the turn completed and
+/// before it was recorded wins: the commits come back off the branch.
+#[test]
+fn a_stop_that_ended_the_row_before_it_was_recorded_takes_the_commits_back() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    let before = lab.main_state();
+    let prepared = lab.prepared_turn();
+    lab.agent_lands_over_the_conflict();
+    assert!(lab
+        .store
+        .transition_from_running(
+            &lab.session_id,
+            SessionStatus::Cancelled,
+            None,
+            Some(&CompletionReason::Interrupted),
+        )
+        .unwrap());
+
+    let decided = lab.settle(&prepared, completed());
+
+    assert_eq!(decided, stopped());
+    assert_eq!(lab.main_state(), before);
+    assert_eq!(lab.phase(), Some(IndependentPhase::Integrating));
+    assert!(!lab.pinned());
+}
+
+// ---------------------------------------------------------------------------
+// Retry
+// ---------------------------------------------------------------------------
+
+/// A retry after a turn that failed starts from the branch as it is then:
+/// nothing of the failed attempt is left, and the next preparation takes a
+/// new snapshot at the tip it finds.
+#[test]
+fn a_retry_starts_again_from_the_tip_it_finds() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    let prepared = lab.prepared_turn();
+    lab.agent_picks().unwrap_err();
+    lab.settle(&prepared, stopped());
+    // More lands before the retry.
+    let tip = lab.repo.commit_file(
+        &lab.repo.main,
+        "other.txt",
+        "landed later\n",
+        "chore: later",
+    );
+
+    let prepared = lab.prepared_turn();
+
+    assert_eq!(prepared.tip, tip);
+    assert_eq!(lab.row().pre_head_sha.as_deref(), Some(&*tip));
+    assert!(prepared.prompt.contains("chore: later"));
+}
+
+/// A worktree an earlier attempt left owed a restore (the app went away
+/// mid-turn) is restored before anything else is looked at.
+#[test]
+fn an_earlier_attempts_unrestored_worktree_is_restored_first() {
+    let lab = lab();
+    lab.repo.implement();
+    let tip = lab.repo.land_a_conflicting_commit();
+    leave_unrelated_changes(&lab.repo.main, false);
+    let before = lab.main_state();
+    let abandoned = lab.prepared_turn();
+    lab.agent_picks().unwrap_err();
+    drop(abandoned);
+    assert!(lab.pinned());
+
+    let prepared = lab.prepared_turn();
+
+    assert_eq!(prepared.tip, tip);
+    assert_eq!(lab.main_state(), before);
+    assert!(lab.pinned(), "the new attempt's own snapshot");
+    assert_eq!(read(&lab.repo.main, "keep.txt"), "keep, edited\n");
+}
+
+/// A snapshot from an attempt the branch was since moved away from can
+/// never be restored onto it. It is dropped, and the attempt starts from
+/// the branch as it is.
+#[test]
+fn a_stale_snapshot_on_a_branch_that_was_moved_is_dropped() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    let abandoned = lab.prepared_turn();
+    drop(abandoned);
+    // The user reset the branch to before the commit that had landed.
+    try_git(&lab.repo.main, &["reset", "-q", "--hard", &lab.repo.base]).unwrap();
+
+    let prepared = match lab.prepare() {
+        Preflight::FastForwarded(prepared) => prepared,
+        other => panic!("expected a fast-forward, got {other:?}"),
+    };
+
+    assert_eq!(prepared.tip, lab.repo.base);
+    assert_eq!(prepared.snapshot.tip, lab.repo.base);
+    assert_eq!(lab.main_head(), lab.side_head());
+}
+
+// ---------------------------------------------------------------------------
+// Where the runner calls these
+// ---------------------------------------------------------------------------
+
+fn function_body<'a>(source: &'a str, start: &str) -> &'a str {
+    let body = &source[source.find(start).unwrap_or_else(|| panic!("{start}"))..];
+    &body[..body.find("\n}\n").expect("end of function")]
+}
+
+/// The end of an integration turn is settled while the row is still
+/// `running`, so the branch's exclusive slot covers the restore: before the
+/// run decides whether it completed, before the hooks read the branch's
+/// `HEAD`, and before the terminal write. A pause returns the session to
+/// the waiting phase before the row is paused.
+#[test]
+fn finish_session_run_settles_the_turn_before_it_records_anything() {
+    let body = function_body(
+        include_str!("../../session_runner.rs"),
+        "\nfn finish_session_run(",
+    );
+    let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle}"));
+
+    let settle = at("integration::settle_turn(");
+    let completed = at("let completed_successfully =");
+    let hooks = at("let hooks = detect_turn_artifacts(");
+    let finished = at("registry.mark_finished(&session_id_for_status, registration);");
+    let wait_again = at("integration::wait_again(&store_for_status, &session_id_for_status);");
+    let pause = at("crate::rate_limit_scheduler::pause_for_rate_limit(");
+    let terminal = at(".transition_from_running(");
+    assert!(settle < completed && completed < hooks && hooks < finished);
+    assert!(finished < wait_again && wait_again < pause && pause < terminal);
+    assert_eq!(body.matches("integration::settle_turn(").count(), 1);
+}
+
+/// The mechanical steps run on a thread that owns the row from the moment
+/// the caller hands it over: the registry entry is made before the thread
+/// is spawned, under the caller's liveness hold, so the stranded-row sweep
+/// never sees a `running` integration nobody owns. Every way the thread
+/// can come out of the preparation ends the row or hands it on.
+#[test]
+fn the_integration_owns_its_row_before_its_thread_starts() {
+    let body = function_body(
+        include_str!("../integration.rs"),
+        "pub fn start_integration_session(",
+    );
+    let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle}"));
+
+    let registered = at("registry.register(&config.session_id)");
+    let spawned = at("std::thread::spawn(");
+    assert!(at("is_quitting(&app_handle)") < registered && registered < spawned);
+    assert!(!body.contains(".await"));
+    for outcome in [
+        "Preflight::Refused(error) =>",
+        "Preflight::Cancelled =>",
+        "Preflight::FastForwarded(prepared) => run.finish_fast_forward(prepared)",
+        "Preflight::Turn(prepared) => run.start_turn(prepared)",
+    ] {
+        assert!(at(outcome) > spawned, "{outcome}");
+    }
+    assert_eq!(body.matches("run.end(").count(), 2);
+}
+
+/// A registered integration is not stranded, however long its mechanical
+/// steps take; one whose entry is gone without a terminal write is.
+#[test]
+fn the_sweep_leaves_a_registered_integration_alone() {
+    use crate::session_queue::sweep::reconcile_stranded_running_sessions;
+    use tauri::Manager;
+
+    let lab = lab();
+    let registry = Arc::new(SessionRegistry::new());
+    let kicker = Arc::new(crate::session_queue::kick::BranchQueueKicker::recording());
+    let app = tauri::test::mock_builder()
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .expect("failed to build mock app");
+    app.manage(Arc::clone(&kicker));
+
+    let (_cancel, registration) = registry.register(&lab.session_id);
+    assert!(reconcile_stranded_running_sessions(&lab.store, &registry, app.handle()).is_empty());
+    assert_eq!(lab.row().status, SessionStatus::Running);
+
+    registry.deregister(&lab.session_id, registration);
+    assert_eq!(
+        reconcile_stranded_running_sessions(&lab.store, &registry, app.handle()),
+        vec![lab.session_id.clone()]
+    );
+}
+
+#[test]
+fn the_prompt_says_when_nothing_has_landed() {
+    let prompt = super::prompt::IntegrationPrompt {
+        main_worktree: Path::new("/projects/p/widget"),
+        checks_dir: Path::new("/projects/p/widget/packages/api"),
+        working_dir: &PathBuf::from("/projects/p/independent/s/packages/api"),
+        base: "base",
+        side_head: "side",
+        tip: "base",
+        commits: &[git::RangeCommit {
+            sha: "0123456789abcdef0123".to_string(),
+            subject: "feat: one".to_string(),
+        }],
+        landed: &[],
+        uncommitted: &[],
+        leftovers: &["scratch.txt".to_string()],
+        follow_up: None,
+    }
+    .build();
+
+    assert!(prompt.starts_with(INTEGRATION_RESUME_PROMPT));
+    assert!(prompt.contains("nothing has landed on it since your base"));
+    assert!(prompt.contains("base..side   (1 commit)\n    0123456789ab feat: one\n"));
+    assert!(prompt.contains("Landed on the branch since your base: nothing\n"));
+    assert!(prompt.contains("Uncommitted changes already in the branch worktree: none\n"));
+    assert!(prompt.contains("from /projects/p/widget/packages/api."));
+    assert!(!prompt.contains("The user sent this"));
+}

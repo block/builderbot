@@ -3433,6 +3433,8 @@ pub(crate) async fn dispatch(
                     parent_project_note_id: None,
                     background_hold: session_commands::default_background_hold(),
                     additional_directories: Vec::new(),
+                    commit_dir: None,
+                    integration: None,
                 },
                 store,
                 app_handle.clone(),

@@ -17,7 +17,8 @@ import { RESUME_PROMPT } from '../../shared/resumePrompt';
  *
  * Nothing at runtime connects these strings to the backend's;
  * `stagedResumePrompts.test.ts` reads the Rust sources and fails when a
- * prompt is reworded or a new one is added on one side only.
+ * prompt is reworded or a new one is added on one side only. The same goes
+ * for {@link STAGED_RESUME_PROMPT_PREFIXES}.
  */
 export const STAGED_RESUME_PROMPTS: Readonly<Record<string, string>> = {
   AUTO_RETRY_RESUME_PROMPT: RESUME_PROMPT,
@@ -31,9 +32,33 @@ export const STAGED_RESUME_PROMPTS: Readonly<Record<string, string>> = {
     'Staged was closed and relaunched while you were working. The repo sessions you started were restarted where possible; check any handle you were waiting on with `wait_for_repo_session`. For sessions that will take more than a few minutes, call `wake_when_repo_sessions_end` with their handles and end your turn instead of waiting in a loop. The wake-up you asked for before Staged was closed is still in place; calling the tool again replaces it. A handle that reports `cancelled` or `failed` with reason `app_quit` could not be restarted and may be continued with `continue_repo_session` to finish its own goal, or started again. Then continue where you left off.',
 };
 
-const RESUME_PROMPT_TEXTS = new Set(Object.values(STAGED_RESUME_PROMPTS));
+/**
+ * The prompts Staged sends on its own whose text is built for the session
+ * they go to, so only how they start is fixed. Keyed like
+ * {@link STAGED_RESUME_PROMPTS}; each value is the prompt's first sentence.
+ *
+ * - `INTEGRATION_RESUME_PROMPT` (`session_runner/integration/prompt.rs`): the
+ *   request to an independent commit session to land its commits on the
+ *   branch. The rest names the session's worktrees and commits, and may end
+ *   with a message the user queued while the session waited.
+ */
+export const STAGED_RESUME_PROMPT_PREFIXES: Readonly<Record<string, string>> = {
+  INTEGRATION_RESUME_PROMPT: 'Your implementation is ready to land on the branch.',
+};
 
-/** Whether `text`, with its whitespace collapsed, is one of Staged's resume prompts. */
+const RESUME_PROMPT_TEXTS = new Set(Object.values(STAGED_RESUME_PROMPTS));
+const RESUME_PROMPT_PREFIXES = Object.values(STAGED_RESUME_PROMPT_PREFIXES);
+
+/**
+ * Whether `text`, with its whitespace collapsed, is one of Staged's resume
+ * prompts, or starts with the fixed sentence of one that is built per
+ * session. The sentence has to end there: a reply that only begins with the
+ * same words is the user's.
+ */
 export function isStagedResumePrompt(text: string): boolean {
-  return RESUME_PROMPT_TEXTS.has(text.replace(/\s+/g, ' ').trim());
+  const collapsed = text.replace(/\s+/g, ' ').trim();
+  if (RESUME_PROMPT_TEXTS.has(collapsed)) return true;
+  return RESUME_PROMPT_PREFIXES.some(
+    (prefix) => collapsed === prefix || collapsed.startsWith(`${prefix} `)
+  );
 }

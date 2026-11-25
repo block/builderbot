@@ -28,6 +28,8 @@ fn config(additional_directories: Vec<PathBuf>) -> SessionConfig {
         parent_project_note_id: None,
         background_hold: None,
         additional_directories,
+        commit_dir: None,
+        integration: None,
     }
 }
 

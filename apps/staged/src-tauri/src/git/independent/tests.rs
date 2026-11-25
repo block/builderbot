@@ -14,24 +14,24 @@ use crate::git::{
 };
 use crate::test_utils::{run_git_in, TempDir, TempGitRepo};
 
-pub(super) const SESSION: &str = "5b6270eb-c40a-412a-a5c5-d13c1e2f2ab6";
-pub(super) const BRANCH: &str = "feature";
+pub(crate) const SESSION: &str = "5b6270eb-c40a-412a-a5c5-d13c1e2f2ab6";
+pub(crate) const BRANCH: &str = "feature";
 
 /// A clone, the branch's worktree with [`BRANCH`] checked out, and a side
 /// worktree detached at the commit the branch was at when it was made.
-pub(super) struct Fixture {
-    pub(super) clone: TempGitRepo,
+pub(crate) struct Fixture {
+    pub(crate) clone: TempGitRepo,
     root: TempDir,
     /// The branch's worktree.
-    pub(super) main: PathBuf,
+    pub(crate) main: PathBuf,
     /// The session's worktree.
-    pub(super) side: PathBuf,
+    pub(crate) side: PathBuf,
     /// The commit the side worktree was created at.
-    pub(super) base: String,
+    pub(crate) base: String,
 }
 
 impl Fixture {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let clone = TempGitRepo::new();
         clone.write_file("shared.txt", "one\ntwo\nthree\n");
         clone.write_file("keep.txt", "keep\n");
@@ -66,12 +66,12 @@ impl Fixture {
     }
 
     /// Where the fixture's worktrees are, for a test that adds one.
-    pub(super) fn root(&self) -> &Path {
+    pub(crate) fn root(&self) -> &Path {
         self.root.path()
     }
 
     /// Commit `content` to `file` in `worktree`. Returns the commit.
-    pub(super) fn commit_file(
+    pub(crate) fn commit_file(
         &self,
         worktree: &Path,
         file: &str,
@@ -87,7 +87,7 @@ impl Fixture {
     /// The session's two commits in the side worktree: a new file, then a
     /// change to the middle line of `shared.txt`. Returns them, oldest
     /// first.
-    pub(super) fn implement(&self) -> (String, String) {
+    pub(crate) fn implement(&self) -> (String, String) {
         let first = self.commit_file(&self.side, "feature.txt", "feature\n", "feat: add feature");
         let second = self.commit_file(
             &self.side,
@@ -100,7 +100,7 @@ impl Fixture {
 
     /// A commit on the branch since the base that the session's change to
     /// `shared.txt` conflicts with. Returns it: the tip.
-    pub(super) fn land_a_conflicting_commit(&self) -> String {
+    pub(crate) fn land_a_conflicting_commit(&self) -> String {
         self.commit_file(
             &self.main,
             "shared.txt",
@@ -110,19 +110,19 @@ impl Fixture {
     }
 }
 
-pub(super) fn write(worktree: &Path, file: &str, content: &str) {
+pub(crate) fn write(worktree: &Path, file: &str, content: &str) {
     let path = worktree.join(file);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, content).unwrap();
 }
 
-pub(super) fn read(worktree: &Path, file: &str) -> String {
+pub(crate) fn read(worktree: &Path, file: &str) -> String {
     std::fs::read_to_string(worktree.join(file)).unwrap()
 }
 
 /// Git as the agent runs it, which may fail: a cherry-pick that stops on a
 /// conflict, say. `Err` is stderr.
-pub(super) fn try_git(worktree: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn try_git(worktree: &Path, args: &[&str]) -> Result<String, String> {
     let mut command = Command::new("git");
     command
         .args(["-c", "core.hooksPath=/dev/null", "-C"])
@@ -139,7 +139,7 @@ pub(super) fn try_git(worktree: &Path, args: &[&str]) -> Result<String, String> 
 
 /// Everything about a worktree that a restore has to bring back.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct State {
+pub(crate) struct State {
     head: String,
     checked_out: String,
     status: String,
@@ -149,7 +149,7 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn of(worktree: &Path) -> Self {
+    pub(crate) fn of(worktree: &Path) -> Self {
         let mut files = BTreeMap::new();
         read_files(worktree, worktree, &mut files);
         Self {

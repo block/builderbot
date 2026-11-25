@@ -572,7 +572,8 @@ fn the_base_is_recorded_before_anything_runs_in_the_side_worktree() {
 
 /// A queued implementation is started by its own path, never by the one
 /// that would run it in the branch's worktree, and a session waiting to
-/// integrate is left on the queue by every start path.
+/// integrate is taken by the integration start before the path that
+/// resumes a re-queued row.
 #[test]
 fn the_queued_start_routes_independent_rows_before_the_serial_path() {
     let body = function_body(
@@ -581,13 +582,13 @@ fn the_queued_start_routes_independent_rows_before_the_serial_path() {
     );
     let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle}"));
 
-    let waits = at("independent::waits_for_integration(&session)");
     let claim_built = at("QueuedSessionClaim::new(");
+    let waits = at("independent::waits_for_integration(&session)");
+    let integration = at("integration::start_queued_integration(");
     let resume = at("start_requeued_session_for_branch(");
     let implementation = at("independent::start_queued_implementation(");
     let serial = at("session_runner::start_session(");
-    assert!(waits < claim_built && claim_built < resume);
-    assert!(body[waits..claim_built].contains("return Ok(QueuedSessionStart::Skipped)"));
+    assert!(claim_built < waits && waits < integration && integration < resume);
     assert!(resume < implementation && implementation < serial);
 }
 

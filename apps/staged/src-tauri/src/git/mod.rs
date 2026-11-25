@@ -49,13 +49,18 @@ pub use github::{
     CreatePrResult, FailedCheck, GitHubAuthStatus, GitHubCommentResult, GitHubRepo, HeadBranchPr,
     Issue, PrListState, PrStatus, PullRequest,
 };
+/// The two-worktree fixture of the independent session helpers, for tests
+/// elsewhere that need a branch worktree and a side worktree.
+#[cfg(test)]
+pub(crate) use independent::tests as independent_fixture;
 pub use independent::{
     abort_operation, discard_integration_snapshot, integration_snapshot_namespace,
     list_independent_worktrees, list_independent_worktrees_in, list_range_changed_paths,
     list_range_commits, list_uncommitted_paths, operation_in_progress, pinned_integration_snapshot,
-    restore_worktree_to_snapshot, snapshot_uncommitted_changes, GitOperation, HeadLeftAlone,
-    IndependentWorktreeDir, PinnedSnapshot, RangeCommit, RestoreOutcome, UncommittedPaths,
-    WorktreeSnapshot,
+    restore_worktree_to_snapshot, shared_git_dir, snapshot_uncommitted_changes,
+    validate_integrated_worktree, GitOperation, HeadLeftAlone, IndependentWorktreeDir,
+    IntegratedWorktree, IntegrationInvalid, PinnedSnapshot, RangeCommit, RestoreOutcome,
+    UncommittedPaths, WorktreeSnapshot,
 };
 #[cfg(test)]
 pub(crate) use post_checkout_hook::STOCK_GIT_LFS_POST_CHECKOUT;

@@ -129,10 +129,10 @@ pub(super) fn independent_session_working_dir(
 /// Whether a queued row is an independent session waiting for its turn to
 /// integrate.
 ///
-/// Nothing starts an integration yet, so a start path leaves such a row
-/// where it is. It has a conversation to load, and the path for re-queued
-/// rows would otherwise resume it with the prompt for a session a quit cut
-/// off.
+/// A start path hands such a row to `integration::start_queued_integration`
+/// before any other. It has a conversation to load, and the path for
+/// re-queued rows would otherwise resume it with the prompt for a session a
+/// quit cut off.
 pub(super) fn waits_for_integration(session: &store::Session) -> bool {
     session.independent_phase == Some(store::IndependentPhase::AwaitingIntegration)
 }

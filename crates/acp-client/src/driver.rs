@@ -1691,6 +1691,33 @@ pub fn integration_session_mode(agent_id: &str) -> Option<&'static str> {
 /// the candidate the design names for it; Amp has not been run.
 const INTEGRATION_SESSION_MODES: &[(&str, &str)] = &[];
 
+/// How long after one of its turns ends a local harness may refuse to load
+/// the same conversation again, or `None` for a harness that takes a load
+/// at once.
+///
+/// The driver stops a local bridge as one process, and what the bridge
+/// started can outlive it. While that is still running, a `session/load`
+/// of its session is refused. A caller that loads a session right after
+/// its last turn (the turn that lands an independent commit session
+/// follows the one that implemented it) waits this long from the end of
+/// that turn first.
+pub fn session_reload_settle_time(agent_id: &str) -> Option<Duration> {
+    SESSION_RELOAD_SETTLE_TIMES
+        .iter()
+        .find(|(id, _)| *id == agent_id)
+        .map(|(_, time)| *time)
+}
+
+/// See [`session_reload_settle_time`]: `(agent id, time)`.
+///
+/// Codex's `app-server` outlived its bridge by four and a half to seven
+/// seconds in the runs of the two-directory test
+/// (`driver/tests/real_bridge/two_directories.rs`), and until it is gone a
+/// load is refused with `thread_active_writer` ("This Codex session is in
+/// use by another Codex client"). The entry leaves a margin over the
+/// longest seen. The other harnesses that were run took a load at once.
+const SESSION_RELOAD_SETTLE_TIMES: &[(&str, Duration)] = &[("codex", Duration::from_secs(12))];
+
 /// Whether `agent_id` runs on Blox without asking permission: Goose through
 /// [`blox_acp_env_vars`]' `GOOSE_MODE=auto`, Claude through
 /// [`blox_unattended_session_mode`]'s `bypassPermissions` (best-effort: the

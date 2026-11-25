@@ -49,6 +49,14 @@ pub enum CommitMode {
 }
 
 impl CommitMode {
+    /// The wire spelling, as the mode deserializes.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            CommitMode::Serial => "serial",
+            CommitMode::Independent => "independent",
+        }
+    }
+
     /// The schedule kind a start in this mode asks the branch for.
     pub(super) fn schedule_kind(
         self,
@@ -64,9 +72,8 @@ impl CommitMode {
 /// Why `branch` cannot take an independent commit session, if it cannot.
 ///
 /// A remote branch has one clone on its workstation and no worktrees, so
-/// there is nowhere to implement beside it. A caller with a serial
-/// fallback (the project MCP tool) asks this first and says which mode it
-/// used; a caller without one gets the reason as its error.
+/// there is nowhere to implement beside it. The harness is the other half
+/// of the answer: see [`independent_mode_availability`].
 pub(crate) fn independent_mode_refusal(branch: &store::Branch) -> Option<&'static str> {
     branch
         .workspace_name
@@ -74,19 +81,111 @@ pub(crate) fn independent_mode_refusal(branch: &store::Branch) -> Option<&'stati
         .then_some("Running a commit session in parallel is not available on a remote branch")
 }
 
+/// Whether a commit session on a branch can be an independent one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IndependentModeAvailability {
+    /// It can, run by this harness.
+    Available { provider: String },
+    /// It cannot. The sentence says why, for the user or the calling agent.
+    Unavailable(String),
+}
+
+/// Whether a commit session on `branch`, run by `provider`, can be an
+/// independent one.
+///
+/// Two things rule it out: a remote branch ([`independent_mode_refusal`]),
+/// and a harness that has not passed the two-directory test, so nothing
+/// says it can land its commits from its side worktree
+/// (`acp_client::supports_independent_sessions`).
+///
+/// A session started with no provider runs on the first one installed,
+/// which the runner works out when the session starts. That is too late to
+/// decide a mode by, so `first_installed` is asked for it here, and only
+/// here: it probes every known agent through a login shell. The answer is
+/// returned so the caller can put it on the row, which makes the harness
+/// that was checked the one that runs.
+pub(crate) fn independent_mode_availability(
+    branch: &store::Branch,
+    provider: Option<&str>,
+    first_installed: impl FnOnce() -> Option<String>,
+) -> IndependentModeAvailability {
+    use IndependentModeAvailability::{Available, Unavailable};
+
+    if let Some(refusal) = independent_mode_refusal(branch) {
+        return Unavailable(refusal.to_string());
+    }
+    let Some(provider) = super::explicit_provider_id(provider).or_else(first_installed) else {
+        return Unavailable(
+            "Running a commit session in parallel is not available: no installed agent was found"
+                .to_string(),
+        );
+    };
+    if !acp_client::supports_independent_sessions(&provider) {
+        return Unavailable(format!(
+            "Running a commit session in parallel is not available with the `{provider}` agent"
+        ));
+    }
+    Available { provider }
+}
+
+/// The first installed provider, which is what a session started without
+/// one runs on (see `start_session`). Probes through login shells, so it
+/// belongs on a blocking thread.
+pub(super) fn first_installed_provider() -> Option<String> {
+    crate::agent::discover_providers()
+        .into_iter()
+        .next()
+        .map(|provider| provider.id)
+}
+
+/// What a start runs as: its mode, and the provider that goes on its row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedCommitMode {
+    pub mode: CommitMode,
+    /// The provider the start was given. An independent session always has
+    /// one: where none was given, the one it would have run on anyway.
+    pub provider: Option<String>,
+    /// Why a start that asked for independent runs serially instead. Only
+    /// [`UnavailableMode::RunSerially`] sets it.
+    pub serial_fallback_reason: Option<String>,
+}
+
+/// What a start that asked for independent does where the mode is not
+/// available (see [`independent_mode_availability`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnavailableMode {
+    /// Fail with the reason. For the app's own clients, which do not offer
+    /// the mode where it is unavailable.
+    Refuse,
+    /// Run the session serially and report the reason. For a caller that
+    /// cannot tell beforehand: a project session's `start_repo_session`
+    /// and `stagedctl`.
+    RunSerially,
+}
+
 /// The mode a start runs in, from what it asked for.
 ///
 /// Asking for nothing is serial. Asking for independent is refused for a
-/// note or a review, which make no commit to land, and on a branch that
-/// cannot take it ([`independent_mode_refusal`]).
-pub(super) fn resolve_commit_mode(
+/// note or a review, which make no commit to land, whatever `unavailable`
+/// says: that is a mistake in the request, not something about the branch.
+/// On a branch or a harness that cannot take the mode, `unavailable`
+/// decides between an error and a serial session.
+pub(crate) fn resolve_commit_mode_with(
     store: &Store,
     branch_id: &str,
     session_type: &BranchSessionType,
     requested: Option<CommitMode>,
-) -> Result<CommitMode, String> {
+    provider: Option<String>,
+    unavailable: UnavailableMode,
+    first_installed: impl FnOnce() -> Option<String>,
+) -> Result<ResolvedCommitMode, String> {
+    let serial = |provider, serial_fallback_reason| ResolvedCommitMode {
+        mode: CommitMode::Serial,
+        provider,
+        serial_fallback_reason,
+    };
     match requested.unwrap_or_default() {
-        CommitMode::Serial => Ok(CommitMode::Serial),
+        CommitMode::Serial => Ok(serial(provider, None)),
         CommitMode::Independent => {
             if !matches!(session_type, BranchSessionType::Commit) {
                 return Err("Only a commit session can run in parallel".to_string());
@@ -95,12 +194,75 @@ pub(super) fn resolve_commit_mode(
                 .get_branch(branch_id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
-            match independent_mode_refusal(&branch) {
-                Some(refusal) => Err(refusal.to_string()),
-                None => Ok(CommitMode::Independent),
+            match independent_mode_availability(&branch, provider.as_deref(), first_installed) {
+                IndependentModeAvailability::Available { provider } => Ok(ResolvedCommitMode {
+                    mode: CommitMode::Independent,
+                    provider: Some(provider),
+                    serial_fallback_reason: None,
+                }),
+                IndependentModeAvailability::Unavailable(reason) => match unavailable {
+                    UnavailableMode::Refuse => Err(reason),
+                    UnavailableMode::RunSerially => Ok(serial(provider, Some(reason))),
+                },
             }
         }
     }
+}
+
+/// [`resolve_commit_mode_with`] against the installed agents.
+pub(super) fn resolve_commit_mode(
+    store: &Store,
+    branch_id: &str,
+    session_type: &BranchSessionType,
+    requested: Option<CommitMode>,
+    provider: Option<String>,
+    unavailable: UnavailableMode,
+) -> Result<ResolvedCommitMode, String> {
+    resolve_commit_mode_with(
+        store,
+        branch_id,
+        session_type,
+        requested,
+        provider,
+        unavailable,
+        first_installed_provider,
+    )
+}
+
+/// The mode a commit session runs in for a caller that runs it serially
+/// where it cannot be independent ([`UnavailableMode::RunSerially`]).
+///
+/// Off the async runtime, because a request without a provider looks for
+/// the installed agents. The caller starts the session with the mode and
+/// the provider this returns, and tells whoever asked about
+/// `serial_fallback_reason`.
+pub(crate) async fn resolve_commit_mode_or_serial(
+    store: Arc<Store>,
+    branch_id: String,
+    session_type: BranchSessionType,
+    requested: Option<CommitMode>,
+    provider: Option<String>,
+) -> Result<ResolvedCommitMode, String> {
+    // Nothing to look up, so nothing to leave the runtime for.
+    if requested.unwrap_or_default() == CommitMode::Serial {
+        return Ok(ResolvedCommitMode {
+            mode: CommitMode::Serial,
+            provider,
+            serial_fallback_reason: None,
+        });
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        resolve_commit_mode(
+            &store,
+            &branch_id,
+            &session_type,
+            requested,
+            provider,
+            UnavailableMode::RunSerially,
+        )
+    })
+    .await
+    .map_err(|e| format!("Failed to resolve the commit mode: {e}"))?
 }
 
 /// The directory an independent session's agent runs in: its side worktree

@@ -59,7 +59,10 @@ mod integration;
 pub(crate) mod project_stagedctl;
 mod schedule;
 
+#[cfg(test)]
+pub(crate) use independent::independent_mode_refusal;
 pub use independent::CommitMode;
+pub(crate) use independent::{resolve_commit_mode_or_serial, ResolvedCommitMode};
 pub(crate) use integration::{announce_integration_requeued, integrates_through_queue};
 pub(crate) use schedule::independent_implement_slot_free;
 #[cfg(test)]
@@ -4883,6 +4886,12 @@ pub struct BranchSessionResponse {
     /// The ID of the artifact created (commit or note).
     pub artifact_id: String,
     pub session_status: BranchSessionLaunchStatus,
+    /// Why a start that asked for an independent commit session runs
+    /// serially instead. Only a caller that asked for that fallback gets
+    /// one (see `independent::UnavailableMode`); every other start leaves
+    /// it off the wire.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial_fallback_reason: Option<String>,
 }
 
 /// Response from starting a project session.
@@ -4909,6 +4918,21 @@ follows directly from an earlier session: a next step, a follow-up note, another
 of a commit, or applying review feedback as a new commit. Notes and other earlier artifacts are \
 already in the branch history of new repo sessions in the same repo; point to them with hashtag \
 references, so reusing a session is not needed for its context.";
+
+/// When a commit session may run beside the repository's other sessions.
+/// Local prompt only: a remote workspace has one checkout and no worktrees,
+/// so every session there is serial whatever the call asks for.
+const PROJECT_SESSION_INDEPENDENT_COMMIT_GUIDANCE: &str = "Commit sessions in one repository run \
+one at a time, in the order they were started, each seeing the work of the ones before it. \
+Passing `commit_mode: \"independent\"` to `start_repo_session` with \
+`expected_outcome=\"commit\"` lets a change be implemented in parallel, in a private worktree, \
+and then landed on the branch in start order. It suits a change that does not depend on other \
+unfinished work in that repository and is unlikely to touch the same files. A session that \
+builds on another session's output should wait for that session to finish, or stay serial. An \
+independent session is `queued` again after it has been `running`, while it waits its turn to \
+land; `wait_for_repo_session` reports its `phase`, and it is finished only when it is \
+`completed`, `cancelled`, or `failed`. Where the mode is not available the session runs serially \
+and the result of `start_repo_session` says so.";
 
 /// The `wait_for_repo_session`, `wake_when_repo_sessions_end`,
 /// `cancel_repo_session`, and `continue_repo_session` bullets. They are the
@@ -5014,6 +5038,12 @@ You MUST NOT write files directly — all file writes MUST go through start_repo
 expected_outcome=\"commit\"."
     };
 
+    let independent_commit_guidance = if is_remote {
+        String::new()
+    } else {
+        format!("{PROJECT_SESSION_INDEPENDENT_COMMIT_GUIDANCE}\n\n")
+    };
+
     let coordinator_reminder = if is_remote {
         "\n\nKeep this project session focused on coordination and synthesis. Do not perform \
 repository edits directly here; use `start_repo_session` for implementation work."
@@ -5036,6 +5066,7 @@ actions taken.\n\n\
 {start_repo_session_desc}\n\
 {PROJECT_SESSION_REPO_SESSION_FOLLOW_UP_TOOLS}\n\n\
 {PROJECT_SESSION_REPO_SESSION_SCOPE_GUIDANCE}\n\n\
+{independent_commit_guidance}\
 {PROJECT_SESSION_TIMELINE_REFERENCE_GUIDANCE}\n\n\
 {pikchr_guidance}\n\n{media_guidance}\n\n\
 - add_project_repo: Use this when the task requires a repository that isn't yet in the \
@@ -5403,6 +5434,34 @@ fn resolve_branch_session_provider(
     } else {
         Ok(provider)
     }
+}
+
+/// The mode a branch session starts in and the provider that goes on its
+/// row, for the app's own start commands: a request for the independent
+/// mode on a branch or a harness that cannot take it is an error
+/// (`independent::UnavailableMode::Refuse`).
+///
+/// May look for the installed agents through login shells (a review, or an
+/// independent commit session, started without a provider), so it runs on
+/// a blocking thread.
+fn resolve_branch_session_mode_and_provider(
+    store: &Arc<Store>,
+    branch_id: &str,
+    session_type: &BranchSessionType,
+    commit_mode: Option<CommitMode>,
+    provider: Option<String>,
+) -> Result<(CommitMode, Option<String>), String> {
+    let resolved = independent::resolve_commit_mode(
+        store,
+        branch_id,
+        session_type,
+        commit_mode,
+        provider,
+        independent::UnavailableMode::Refuse,
+    )?;
+    let provider =
+        resolve_branch_session_provider(store, branch_id, session_type, resolved.provider)?;
+    Ok((resolved.mode, provider))
 }
 
 /// A commit session's `pre_head_sha`, read off the branch's own checkout.
@@ -5796,6 +5855,7 @@ fn insert_queued_branch_session(
         session_id: session.id,
         artifact_id,
         session_status: BranchSessionLaunchStatus::Queued,
+        serial_fallback_reason: None,
     })
 }
 
@@ -6206,17 +6266,22 @@ pub async fn start_or_queue_branch_session_for_store(
     started_by: Option<String>,
 ) -> Result<BranchSessionResponse, String> {
     let image_ids = image_ids.unwrap_or_default();
-    let commit_mode =
-        independent::resolve_commit_mode(&store, &branch_id, &session_type, commit_mode)?;
 
-    // A review without a provider discovers the installed agents through
-    // login shells, so this runs on the blocking pool.
-    let provider = {
+    // A review without a provider, and an independent commit session
+    // without one, discover the installed agents through login shells, so
+    // this runs on the blocking pool.
+    let (commit_mode, provider) = {
         let store = Arc::clone(&store);
         let branch_id = branch_id.clone();
         let session_type = session_type.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            resolve_branch_session_provider(&store, &branch_id, &session_type, provider)
+            resolve_branch_session_mode_and_provider(
+                &store,
+                &branch_id,
+                &session_type,
+                commit_mode,
+                provider,
+            )
         })
         .await
         .map_err(|e| e.to_string())??
@@ -6279,6 +6344,7 @@ pub async fn start_or_queue_branch_session_for_store(
         session_id: created.session.id.clone(),
         artifact_id: created.artifact_id.clone(),
         session_status: BranchSessionLaunchStatus::Running,
+        serial_fallback_reason: None,
     };
 
     tauri::async_runtime::spawn(complete_running_branch_session_start(
@@ -6314,26 +6380,48 @@ pub fn queue_branch_session_for_store(
     acp_config_selection: Option<store::AcpConfigSelection>,
 ) -> Result<BranchSessionResponse, String> {
     let image_ids = image_ids.unwrap_or_default();
-    let commit_mode =
-        independent::resolve_commit_mode(&store, &branch_id, &session_type, commit_mode)?;
-
-    let provider = resolve_branch_session_provider(&store, &branch_id, &session_type, provider)?;
-    let launch_lock = branch_session_launch_lock_for(&branch_id);
-    let _guard = launch_lock.lock().unwrap();
-    // Queued is where a start on a branch being transferred goes anyway.
-    insert_queued_branch_session(
+    let (commit_mode, provider) = resolve_branch_session_mode_and_provider(
         &store,
-        app_handle,
         &branch_id,
-        &prompt,
         &session_type,
         commit_mode,
         provider,
-        &image_ids,
-        launch_context.as_ref(),
-        acp_config_selection,
-        None,
-    )
+    )?;
+
+    let response = {
+        let launch_lock = branch_session_launch_lock_for(&branch_id);
+        let _guard = launch_lock.lock().unwrap();
+        // Queued is where a start on a branch being transferred goes anyway.
+        insert_queued_branch_session(
+            &store,
+            app_handle,
+            &branch_id,
+            &prompt,
+            &session_type,
+            commit_mode,
+            provider,
+            &image_ids,
+            launch_context.as_ref(),
+            acp_config_selection,
+            None,
+        )?
+    };
+
+    // A serial row waits for the work it was queued behind, and that work
+    // kicks the branch when it ends. An independent one waits for nothing
+    // but a parallel slot, which may be free now, so nothing else would
+    // come along to start it.
+    if commit_mode == CommitMode::Independent {
+        if let Some(app_handle) = app_handle {
+            crate::session_queue::kick(
+                app_handle,
+                &branch_id,
+                crate::session_queue::KickSource::IndependentQueued,
+            );
+        }
+    }
+
+    Ok(response)
 }
 
 /// Start or queue a branch-scoped session.
@@ -6349,6 +6437,7 @@ pub async fn start_branch_session(
     branch_id: String,
     prompt: String,
     session_type: BranchSessionType,
+    commit_mode: Option<CommitMode>,
     provider: Option<String>,
     image_ids: Option<Vec<String>>,
     launch_context: Option<BranchSessionLaunchContext>,
@@ -6362,7 +6451,7 @@ pub async fn start_branch_session(
         branch_id,
         prompt,
         session_type,
-        None,
+        commit_mode,
         provider,
         image_ids,
         launch_context,
@@ -6381,6 +6470,7 @@ pub async fn start_or_queue_branch_session(
     branch_id: String,
     prompt: String,
     session_type: BranchSessionType,
+    commit_mode: Option<CommitMode>,
     provider: Option<String>,
     image_ids: Option<Vec<String>>,
     launch_context: Option<BranchSessionLaunchContext>,
@@ -6394,7 +6484,7 @@ pub async fn start_or_queue_branch_session(
         branch_id,
         prompt,
         session_type,
-        None,
+        commit_mode,
         provider,
         image_ids,
         launch_context,
@@ -6423,6 +6513,7 @@ pub async fn queue_branch_session(
     branch_id: String,
     prompt: String,
     session_type: BranchSessionType,
+    commit_mode: Option<CommitMode>,
     provider: Option<String>,
     image_ids: Option<Vec<String>>,
     launch_context: Option<BranchSessionLaunchContext>,
@@ -6436,7 +6527,7 @@ pub async fn queue_branch_session(
             branch_id,
             prompt,
             session_type,
-            None,
+            commit_mode,
             provider,
             image_ids,
             launch_context,
@@ -15213,6 +15304,52 @@ mod tests {
         assert_project_session_outcome_guidance(&prompt);
         assert_pikchr_note_guidance(&prompt, PIKCHR_GRAMMAR_URL);
         assert_note_standalone_output_guidance(&prompt);
+    }
+
+    /// A local coordinator is told when a commit session may run beside
+    /// the others, and when it should not. A remote one is not: every
+    /// session on a remote workspace is serial whatever the call asks for.
+    #[test]
+    fn only_the_local_project_session_prompt_explains_independent_commit_sessions() {
+        let guidance = PROJECT_SESSION_INDEPENDENT_COMMIT_GUIDANCE;
+        for phrase in [
+            "run one at a time, in the order they were started",
+            "`commit_mode: \"independent\"`",
+            "`expected_outcome=\"commit\"`",
+            "in parallel, in a private worktree",
+            "landed on the branch in start order",
+            "does not depend on other unfinished work in that repository",
+            "unlikely to touch the same files",
+            "should wait for that session to finish, or stay serial",
+            "`queued` again after it has been `running`",
+            "reports its `phase`",
+            "the session runs serially and the result of `start_repo_session` says so",
+        ] {
+            assert!(guidance.contains(phrase), "missing {phrase:?}: {guidance}");
+        }
+
+        let local = build_project_session_action_instructions_with_pikchr_reference(
+            false,
+            PIKCHR_GRAMMAR_URL,
+            TEST_NOTE_DRAFT_PATH,
+        );
+        assert!(local.contains(guidance));
+        // Its own paragraph, between the scope and the reference guidance.
+        assert!(local.contains(&format!(
+            "{PROJECT_SESSION_REPO_SESSION_SCOPE_GUIDANCE}\n\n{guidance}\n\n\
+             {PROJECT_SESSION_TIMELINE_REFERENCE_GUIDANCE}"
+        )));
+
+        let remote = build_project_session_action_instructions_with_pikchr_reference(
+            true,
+            PIKCHR_GRAMMAR_URL,
+            TEST_NOTE_DRAFT_PATH,
+        );
+        assert!(!remote.contains("commit_mode"));
+        assert!(remote.contains(&format!(
+            "{PROJECT_SESSION_REPO_SESSION_SCOPE_GUIDANCE}\n\n\
+             {PROJECT_SESSION_TIMELINE_REFERENCE_GUIDANCE}"
+        )));
     }
 
     #[test]

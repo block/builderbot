@@ -16,7 +16,8 @@ use tauri::Manager;
 
 use super::super::{
     build_full_prompt_with_pikchr_reference, insert_queued_branch_session,
-    insert_running_branch_session, queued_start_kind, should_queue_branch_session_start_as,
+    insert_running_branch_session, queue_branch_session_for_store, queued_start_kind,
+    should_queue_branch_session_start_as, BranchSessionLaunchStatus, BranchSessionResponse,
     QueuedSessionStartMode, QueuedStartKind, PENDING_BRANCH_START_AGENT_ID_PREFIX,
 };
 use super::*;
@@ -26,6 +27,9 @@ use crate::session_runner::SessionRegistry;
 use crate::store::{IndependentPhase, SessionStatus};
 
 const BASE: &str = "1111111111111111111111111111111111111111";
+
+/// The agent a start without a provider is taken to run on in these tests.
+const INSTALLED: &str = "codex";
 
 struct Fixture {
     store: Arc<Store>,
@@ -61,12 +65,41 @@ impl Fixture {
         self.store.get_session(id).unwrap().unwrap()
     }
 
+    /// The mode a start by the app's own clients runs in, with Claude as
+    /// its agent: an unavailable mode is an error.
     fn resolve(
         &self,
         session_type: &BranchSessionType,
         requested: Option<CommitMode>,
     ) -> Result<CommitMode, String> {
-        resolve_commit_mode(&self.store, &self.branch.id, session_type, requested)
+        self.resolve_as(
+            session_type,
+            requested,
+            Some("claude"),
+            UnavailableMode::Refuse,
+        )
+        .map(|resolved| resolved.mode)
+    }
+
+    /// The whole answer, for `provider` and either way of handling an
+    /// unavailable mode. No agent is installed as far as these tests go:
+    /// a start without a provider finds [`INSTALLED`] or nothing.
+    fn resolve_as(
+        &self,
+        session_type: &BranchSessionType,
+        requested: Option<CommitMode>,
+        provider: Option<&str>,
+        unavailable: UnavailableMode,
+    ) -> Result<ResolvedCommitMode, String> {
+        resolve_commit_mode_with(
+            &self.store,
+            &self.branch.id,
+            session_type,
+            requested,
+            provider.map(str::to_string),
+            unavailable,
+            || Some(INSTALLED.to_string()),
+        )
     }
 
     fn insert_running(&self, commit_mode: CommitMode) -> CreatedBranchSession {
@@ -135,7 +168,7 @@ fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
 // The mode
 // ---------------------------------------------------------------------------
 
-/// No caller passes a mode yet, and none of them may change what it starts.
+/// A start that passes no mode starts what it always did.
 #[test]
 fn a_start_that_asks_for_no_mode_is_serial() {
     let f = fixture();
@@ -187,7 +220,469 @@ fn only_a_commit_session_on_a_local_branch_runs_in_parallel() {
         .is_empty());
 }
 
-/// The mode is spelled the way the tool arguments will spell it.
+/// The harness is the other thing that can rule the mode out: one that has
+/// not been seen to land commits from a side worktree stays serial.
+#[test]
+fn only_a_harness_that_passed_the_two_directory_test_runs_in_parallel() {
+    let f = fixture();
+    let independent = |provider: Option<&str>| {
+        f.resolve_as(
+            &BranchSessionType::Commit,
+            Some(CommitMode::Independent),
+            provider,
+            UnavailableMode::Refuse,
+        )
+    };
+
+    for provider in ["claude", "codex", "goose"] {
+        let resolved = independent(Some(provider)).unwrap();
+        assert_eq!(resolved.mode, CommitMode::Independent, "{provider}");
+        assert_eq!(resolved.provider.as_deref(), Some(provider));
+        assert_eq!(resolved.serial_fallback_reason, None);
+    }
+    for provider in ["amp", "pi", "something-new"] {
+        let error = independent(Some(provider)).unwrap_err();
+        assert!(
+            error.contains(&format!("not available with the `{provider}` agent")),
+            "{error}"
+        );
+    }
+    // A serial session runs on any of them.
+    assert_eq!(
+        f.resolve_as(
+            &BranchSessionType::Commit,
+            None,
+            Some("amp"),
+            UnavailableMode::Refuse
+        )
+        .unwrap()
+        .mode,
+        CommitMode::Serial
+    );
+}
+
+/// A session started without a provider runs on the first one installed,
+/// worked out when it starts. The mode has to be decided before that, so
+/// the same agent is looked up for the decision and put on the row: the
+/// harness that was checked is the one that runs.
+#[test]
+fn a_start_without_a_provider_is_decided_by_the_agent_it_would_run_on() {
+    let f = fixture();
+    let resolve = |first_installed: Option<&str>, provider: Option<&str>| {
+        let looked_up = std::cell::Cell::new(false);
+        let result = resolve_commit_mode_with(
+            &f.store,
+            &f.branch.id,
+            &BranchSessionType::Commit,
+            Some(CommitMode::Independent),
+            provider.map(str::to_string),
+            UnavailableMode::Refuse,
+            || {
+                looked_up.set(true);
+                first_installed.map(str::to_string)
+            },
+        );
+        (result, looked_up.get())
+    };
+
+    let (resolved, looked_up) = resolve(Some("claude"), None);
+    let resolved = resolved.unwrap();
+    assert!(looked_up);
+    assert_eq!(resolved.mode, CommitMode::Independent);
+    assert_eq!(resolved.provider.as_deref(), Some("claude"));
+
+    // A blank provider is no provider.
+    let (resolved, looked_up) = resolve(Some("claude"), Some("  "));
+    assert!(looked_up);
+    assert_eq!(resolved.unwrap().provider.as_deref(), Some("claude"));
+
+    // The agent it would run on cannot take the mode.
+    let (resolved, _) = resolve(Some("amp"), None);
+    assert!(resolved.unwrap_err().contains("`amp`"));
+
+    // Nothing is installed: there is no harness to say yes.
+    let (resolved, _) = resolve(None, None);
+    assert!(resolved.unwrap_err().contains("no installed agent"));
+
+    // A start that names its provider never looks: the lookup runs every
+    // known agent through a login shell.
+    let (resolved, looked_up) = resolve(Some("amp"), Some("claude"));
+    assert!(!looked_up);
+    assert_eq!(resolved.unwrap().provider.as_deref(), Some("claude"));
+}
+
+/// Nothing but an independent request looks for the installed agents, and
+/// a serial start keeps the provider it was given, none included.
+#[test]
+fn a_serial_start_never_looks_for_an_agent() {
+    let f = fixture();
+    for (requested, provider) in [
+        (None, None),
+        (Some(CommitMode::Serial), None),
+        (None, Some("amp")),
+    ] {
+        let resolved = resolve_commit_mode_with(
+            &f.store,
+            &f.branch.id,
+            &BranchSessionType::Commit,
+            requested,
+            provider.map(str::to_string),
+            UnavailableMode::RunSerially,
+            || panic!("a serial start has no use for the installed agents"),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved,
+            ResolvedCommitMode {
+                mode: CommitMode::Serial,
+                provider: provider.map(str::to_string),
+                serial_fallback_reason: None,
+            }
+        );
+    }
+}
+
+/// A caller that cannot see the branch or the agent beforehand gets a
+/// serial session and the reason, where the app's own clients get an
+/// error: a remote branch, and a harness that cannot land from a second
+/// worktree.
+#[test]
+fn a_caller_with_a_fallback_runs_serially_where_the_mode_is_unavailable() {
+    let or_serial = |f: &Fixture, provider: Option<&str>| {
+        f.resolve_as(
+            &BranchSessionType::Commit,
+            Some(CommitMode::Independent),
+            provider,
+            UnavailableMode::RunSerially,
+        )
+        .unwrap()
+    };
+
+    let remote = remote_fixture();
+    let resolved = or_serial(&remote, Some("claude"));
+    assert_eq!(resolved.mode, CommitMode::Serial);
+    assert_eq!(
+        resolved.serial_fallback_reason.as_deref(),
+        independent_mode_refusal(&remote.branch)
+    );
+    // The provider is the caller's, as for any serial start.
+    assert_eq!(resolved.provider.as_deref(), Some("claude"));
+
+    let local = fixture();
+    let resolved = or_serial(&local, Some("amp"));
+    assert_eq!(resolved.mode, CommitMode::Serial);
+    assert_eq!(resolved.provider.as_deref(), Some("amp"));
+    let reason = resolved.serial_fallback_reason.expect("a reason");
+    assert!(
+        reason.contains("not available with the `amp` agent"),
+        "{reason}"
+    );
+
+    // A fallback that looked up the agent does not pin it on a serial row:
+    // a serial session without a provider is left to pick its own.
+    let unsupported_default = resolve_commit_mode_with(
+        &local.store,
+        &local.branch.id,
+        &BranchSessionType::Commit,
+        Some(CommitMode::Independent),
+        None,
+        UnavailableMode::RunSerially,
+        || Some("pi".to_string()),
+    )
+    .unwrap();
+    assert_eq!(unsupported_default.mode, CommitMode::Serial);
+    assert_eq!(unsupported_default.provider, None);
+    assert!(unsupported_default.serial_fallback_reason.is_some());
+
+    // Where the mode is available there is nothing to fall back from.
+    let resolved = or_serial(&local, Some("claude"));
+    assert_eq!(resolved.mode, CommitMode::Independent);
+    assert_eq!(resolved.serial_fallback_reason, None);
+}
+
+/// Asking a note or a review to run in parallel is a mistake in the
+/// request, not something about the branch, so it is an error for a caller
+/// with a fallback too.
+#[test]
+fn a_note_or_a_review_is_refused_even_with_a_fallback() {
+    let f = fixture();
+    for session_type in [BranchSessionType::Note, BranchSessionType::Review] {
+        for unavailable in [UnavailableMode::Refuse, UnavailableMode::RunSerially] {
+            let error = f
+                .resolve_as(
+                    &session_type,
+                    Some(CommitMode::Independent),
+                    Some("claude"),
+                    unavailable,
+                )
+                .unwrap_err();
+            assert_eq!(error, "Only a commit session can run in parallel");
+        }
+    }
+}
+
+/// The async entry the fallback callers use answers a serial request
+/// without leaving the runtime, and an independent one with the same
+/// decision as the function it wraps.
+#[tokio::test]
+async fn the_fallback_entry_resolves_both_requests() {
+    let remote = remote_fixture();
+    let resolved = resolve_commit_mode_or_serial(
+        Arc::clone(&remote.store),
+        remote.branch.id.clone(),
+        BranchSessionType::Commit,
+        Some(CommitMode::Independent),
+        Some("claude".to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolved.mode, CommitMode::Serial);
+    assert_eq!(
+        resolved.serial_fallback_reason.as_deref(),
+        independent_mode_refusal(&remote.branch)
+    );
+
+    let local = fixture();
+    let resolved = resolve_commit_mode_or_serial(
+        Arc::clone(&local.store),
+        local.branch.id.clone(),
+        BranchSessionType::Commit,
+        Some(CommitMode::Independent),
+        Some("claude".to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolved.mode, CommitMode::Independent);
+    assert_eq!(resolved.provider.as_deref(), Some("claude"));
+
+    let resolved = resolve_commit_mode_or_serial(
+        Arc::clone(&local.store),
+        "no-such-branch".to_string(),
+        BranchSessionType::Note,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resolved,
+        ResolvedCommitMode {
+            mode: CommitMode::Serial,
+            provider: None,
+            serial_fallback_reason: None,
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The entry points
+// ---------------------------------------------------------------------------
+
+fn queue_only(
+    f: &Fixture,
+    session_type: BranchSessionType,
+    commit_mode: Option<CommitMode>,
+    provider: Option<&str>,
+) -> Result<BranchSessionResponse, String> {
+    queue_branch_session_for_store(
+        Arc::clone(&f.store),
+        None,
+        f.branch.id.clone(),
+        "make the change".to_string(),
+        session_type,
+        commit_mode,
+        provider.map(str::to_string),
+        None,
+        None,
+        None,
+    )
+}
+
+/// The queue-only entry, which is what the `queue_branch_session` command
+/// and its dispatcher arm run: asked for the independent mode it writes an
+/// implementing row with its pending commit, on the provider it checked.
+#[test]
+fn the_queue_entry_writes_an_implementing_row_for_the_independent_mode() {
+    let f = fixture();
+    let response = queue_only(
+        &f,
+        BranchSessionType::Commit,
+        Some(CommitMode::Independent),
+        Some("claude"),
+    )
+    .unwrap();
+    assert_eq!(response.session_status, BranchSessionLaunchStatus::Queued);
+    assert_eq!(response.serial_fallback_reason, None);
+
+    let session = f.session(&response.session_id);
+    assert_eq!(session.status, SessionStatus::Queued);
+    assert_eq!(
+        session.independent_phase,
+        Some(IndependentPhase::Implementing)
+    );
+    assert_eq!(session.provider.as_deref(), Some("claude"));
+    let commit = f
+        .store
+        .get_commit_by_session(&session.id)
+        .unwrap()
+        .expect("a pending commit");
+    assert_eq!(commit.id, response.artifact_id);
+
+    // Without the mode the same call writes the serial row it always did.
+    let response = queue_only(&f, BranchSessionType::Commit, None, None).unwrap();
+    let session = f.session(&response.session_id);
+    assert_eq!(session.independent_phase, None);
+    assert_eq!(session.provider, None);
+}
+
+/// The app's own entry points refuse the mode where it cannot run, and
+/// write nothing: a note, a review, a remote branch and a harness that
+/// cannot land from a second worktree.
+#[test]
+fn the_app_entry_points_refuse_the_mode_where_it_cannot_run() {
+    let f = fixture();
+    let independent = Some(CommitMode::Independent);
+    for session_type in [BranchSessionType::Note, BranchSessionType::Review] {
+        let error = queue_only(&f, session_type, independent, Some("claude")).unwrap_err();
+        assert_eq!(error, "Only a commit session can run in parallel");
+    }
+    let error = queue_only(&f, BranchSessionType::Commit, independent, Some("amp")).unwrap_err();
+    assert!(
+        error.contains("not available with the `amp` agent"),
+        "{error}"
+    );
+    assert!(f
+        .store
+        .get_queued_sessions_for_branch(&f.branch.id)
+        .unwrap()
+        .is_empty());
+
+    let remote = remote_fixture();
+    let error = queue_only(
+        &remote,
+        BranchSessionType::Commit,
+        independent,
+        Some("claude"),
+    )
+    .unwrap_err();
+    assert_eq!(
+        Some(error.as_str()),
+        independent_mode_refusal(&remote.branch)
+    );
+    assert!(remote
+        .store
+        .get_queued_sessions_for_branch(&remote.branch.id)
+        .unwrap()
+        .is_empty());
+}
+
+/// Both store-level entries resolve the mode through the refusing path and
+/// before they insert, and the start entry does it off the async runtime:
+/// an independent start without a provider looks for the installed agents.
+#[test]
+fn both_entries_resolve_the_mode_before_they_insert() {
+    let source = include_str!("../../session_commands.rs");
+
+    let shared = function_body(source, "fn resolve_branch_session_mode_and_provider(");
+    assert!(shared.contains("independent::resolve_commit_mode("));
+    assert!(shared.contains("independent::UnavailableMode::Refuse"));
+    // The mode first: it can fill in the provider the rest then uses.
+    assert!(
+        shared.find("independent::resolve_commit_mode(").unwrap()
+            < shared.find("resolve_branch_session_provider(").unwrap()
+    );
+
+    let start = function_body(
+        source,
+        "pub async fn start_or_queue_branch_session_for_store(",
+    );
+    let resolved = start
+        .find("resolve_branch_session_mode_and_provider(")
+        .expect("the start resolves its mode");
+    assert!(start.find("spawn_blocking(").unwrap() < resolved);
+    assert!(resolved < start.find("insert_queued_branch_session(").unwrap());
+    assert!(resolved < start.find("insert_running_branch_session(").unwrap());
+
+    let queue = function_body(source, "pub fn queue_branch_session_for_store(");
+    assert!(
+        queue
+            .find("resolve_branch_session_mode_and_provider(")
+            .unwrap()
+            < queue.find("insert_queued_branch_session(").unwrap()
+    );
+}
+
+/// A row queued by a caller that does not start it would wait for a kick
+/// that has no reason to come: an independent row waits for nothing but a
+/// parallel slot. So the queue entry kicks the branch for one, after the
+/// launch lock is released, and only for one.
+#[test]
+fn the_queue_entry_kicks_the_branch_for_an_independent_row() {
+    let source = include_str!("../../session_commands.rs");
+    let queue = function_body(source, "pub fn queue_branch_session_for_store(");
+    let inserted = queue.find("insert_queued_branch_session(").unwrap();
+    let guarded = queue
+        .find("if commit_mode == CommitMode::Independent {")
+        .expect("the kick is for an independent row only");
+    let kicked = queue
+        .find("crate::session_queue::KickSource::IndependentQueued")
+        .expect("the queue entry kicks the branch");
+    assert!(inserted < guarded && guarded < kicked);
+    // The insert's block, which holds the launch lock, has closed by then.
+    let lock_released = queue[inserted..].find("\n    };\n").unwrap() + inserted;
+    assert!(lock_released < guarded);
+}
+
+/// The three Tauri commands take the mode and hand it on, so the app's
+/// frontend only has to send it.
+#[test]
+fn the_tauri_commands_accept_and_pass_the_commit_mode() {
+    let source = include_str!("../../session_commands.rs");
+    for command in [
+        "pub async fn start_branch_session(",
+        "pub async fn start_or_queue_branch_session(",
+        "pub async fn queue_branch_session(",
+    ] {
+        let body = function_body(source, command);
+        assert!(
+            body.contains("    commit_mode: Option<CommitMode>,\n"),
+            "{command} should take `commit_mode`"
+        );
+        assert!(
+            body.contains("        commit_mode,\n"),
+            "{command} should pass `commit_mode` on"
+        );
+        // The argument the frontend sends is `commitMode`.
+        let attributes = &source[..source.find(command).unwrap()];
+        let attributes = &attributes[attributes.rfind("\n}\n").unwrap()..];
+        assert!(
+            attributes.contains("#[tauri::command(rename_all = \"camelCase\")]"),
+            "{command} should take camelCase arguments"
+        );
+    }
+}
+
+/// The reason is on the wire only when there is one, so a start that did
+/// not fall back answers with exactly the fields it always had.
+#[test]
+fn the_start_response_leaves_an_absent_fallback_reason_off_the_wire() {
+    let response = |serial_fallback_reason: Option<&str>| BranchSessionResponse {
+        session_id: "s1".to_string(),
+        artifact_id: "c1".to_string(),
+        session_status: BranchSessionLaunchStatus::Running,
+        serial_fallback_reason: serial_fallback_reason.map(str::to_string),
+    };
+    assert_eq!(
+        serde_json::to_value(response(None)).unwrap(),
+        serde_json::json!({"sessionId": "s1", "artifactId": "c1", "sessionStatus": "running"})
+    );
+    assert_eq!(
+        serde_json::to_value(response(Some("why"))).unwrap()["serialFallbackReason"],
+        "why"
+    );
+}
+
+/// The mode is spelled the way the tool arguments spell it, both ways.
 #[test]
 fn the_mode_deserializes_from_snake_case() {
     assert_eq!(
@@ -199,6 +694,12 @@ fn the_mode_deserializes_from_snake_case() {
         CommitMode::Serial
     );
     assert_eq!(CommitMode::default(), CommitMode::Serial);
+    for mode in [CommitMode::Serial, CommitMode::Independent] {
+        assert_eq!(
+            serde_json::from_value::<CommitMode>(serde_json::json!(mode.as_str())).unwrap(),
+            mode
+        );
+    }
 }
 
 /// An independent start asks for a parallel slot, so a branch busy in its

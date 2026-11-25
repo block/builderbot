@@ -222,6 +222,7 @@ pub fn run(cli: Cli) -> Result<CmdOutput, CtlError> {
             repo,
             branch,
             r#type,
+            independent,
             prompt,
         }) => session_start(
             &client,
@@ -229,6 +230,7 @@ pub fn run(cli: Cli) -> Result<CmdOutput, CtlError> {
             repo.as_deref(),
             branch.as_deref(),
             r#type,
+            independent,
             &prompt,
         ),
         Noun::Session(SessionVerb::Status { session_id }) => session_status(&client, &session_id),
@@ -280,6 +282,7 @@ fn validate(command: &Noun) -> Result<(), CtlError> {
             repo,
             branch,
             r#type,
+            independent,
             prompt,
             ..
         }) => {
@@ -288,6 +291,12 @@ fn validate(command: &Noun) -> Result<(), CtlError> {
             }
             if branch.is_some() && repo.is_none() {
                 return invalid("--branch only applies together with --repo");
+            }
+            // Only a commit session has commits to land on the branch.
+            if *independent && *r#type != Some(SessionType::Commit) {
+                return invalid(
+                    "--independent only applies to a commit session (--repo with --type commit)",
+                );
             }
             match (repo, r#type) {
                 (Some(_), None) => {
@@ -628,6 +637,11 @@ struct SessionRow {
     completion_reason: Option<String>,
     #[serde(default)]
     acp_title: Option<String>,
+    /// Where an independent commit session is (`implementing`,
+    /// `awaiting_integration`, `integrating`, `integrated`); absent for
+    /// every other session.
+    #[serde(default)]
+    independent_phase: Option<String>,
     #[serde(default)]
     created_at: i64,
     #[serde(default)]
@@ -657,6 +671,10 @@ struct BranchStartResponse {
     session_id: String,
     artifact_id: String,
     session_status: String,
+    /// Why a session started with `--independent` runs serially instead;
+    /// absent when it runs as asked.
+    #[serde(default)]
+    serial_fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1341,12 +1359,101 @@ fn format_timestamp(unix_seconds: i64) -> String {
 // session
 // =============================================================================
 
+/// The `start_branch_session` arguments for a repo session. `commitMode`
+/// is sent only for `--independent`, so every other start is the request
+/// it always was.
+fn branch_session_start_args(
+    branch_id: &str,
+    prompt: &str,
+    session_type: SessionType,
+    independent: bool,
+) -> Value {
+    let mut args = json!({
+        "branchId": branch_id,
+        "prompt": prompt,
+        "sessionType": session_type.as_str(),
+    });
+    if independent {
+        args["commitMode"] = json!("independent");
+    }
+    args
+}
+
+/// What `session start --repo` prints for the app's answer.
+///
+/// A start that asked for `--independent` also says which mode the
+/// session runs in: the app runs it serially where the branch or the agent
+/// cannot take the mode, and gives the reason.
+fn branch_session_start_output(
+    response: &BranchStartResponse,
+    session_type: SessionType,
+    independent: bool,
+    project_id: &str,
+    branch_id: &str,
+    address: &str,
+    branch_name: &str,
+) -> CmdOutput {
+    let artifact = match session_type {
+        SessionType::Note => format!("#note:{}", response.artifact_id),
+        SessionType::Review => format!("#review:{}", response.artifact_id),
+        SessionType::Commit => format!(
+            "pending commit {} (becomes #commit:<sha> when it lands)",
+            response.artifact_id
+        ),
+    };
+    let mut human = vec![
+        format!(
+            "session {} {}",
+            response.session_id, response.session_status
+        ),
+        format!(
+            "type: {} on {address} (branch {branch_name})",
+            session_type.as_str()
+        ),
+    ];
+    let mut json = json!({
+        "sessionId": response.session_id,
+        "artifactId": response.artifact_id,
+        "sessionStatus": response.session_status,
+        "sessionType": session_type.as_str(),
+        "projectId": project_id,
+        "branchId": branch_id,
+    });
+    if independent {
+        match response.serial_fallback_reason.as_deref() {
+            Some(reason) => {
+                human.push(format!("mode: serial, not independent: {reason}"));
+                json["commitMode"] = json!("serial");
+                json["serialFallbackReason"] = json!(reason);
+            }
+            None => {
+                human.push(
+                    "mode: independent (implements in its own worktree, then lands on the \
+                     branch in start order)"
+                        .to_string(),
+                );
+                json["commitMode"] = json!("independent");
+            }
+        }
+    }
+    human.push(format!("artifact: {artifact}"));
+    human.push(format!(
+        "next: stagedctl session wait {}",
+        response.session_id
+    ));
+    CmdOutput {
+        json,
+        human: human.join("\n"),
+    }
+}
+
 fn session_start(
     client: &Client,
     project_needle: &str,
     repo_flag: Option<&str>,
     branch_flag: Option<&str>,
     session_type: Option<SessionType>,
+    independent: bool,
     prompt: &str,
 ) -> Result<CmdOutput, CtlError> {
     let project = resolve_project(client, project_needle)?;
@@ -1360,49 +1467,19 @@ fn session_start(
             let resolved = resolve_branch(client, &project, repo_flag, branch_flag)?;
             let raw = client.invoke(
                 "start_branch_session",
-                json!({
-                    "branchId": resolved.branch.id,
-                    "prompt": prompt,
-                    "sessionType": session_type.as_str(),
-                }),
+                branch_session_start_args(&resolved.branch.id, prompt, session_type, independent),
             )?;
             let response: BranchStartResponse = parse(&raw, "session start response")?;
 
-            let artifact = match session_type {
-                SessionType::Note => format!("#note:{}", response.artifact_id),
-                SessionType::Review => format!("#review:{}", response.artifact_id),
-                SessionType::Commit => format!(
-                    "pending commit {} (becomes #commit:<sha> when it lands)",
-                    response.artifact_id
-                ),
-            };
-            let human = [
-                format!(
-                    "session {} {}",
-                    response.session_id, response.session_status
-                ),
-                format!(
-                    "type: {} on {} (branch {})",
-                    session_type.as_str(),
-                    resolved.address,
-                    resolved.branch.branch_name
-                ),
-                format!("artifact: {artifact}"),
-                format!("next: stagedctl session wait {}", response.session_id),
-            ]
-            .join("\n");
-
-            Ok(CmdOutput {
-                json: json!({
-                    "sessionId": response.session_id,
-                    "artifactId": response.artifact_id,
-                    "sessionStatus": response.session_status,
-                    "sessionType": session_type.as_str(),
-                    "projectId": project.id,
-                    "branchId": resolved.branch.id,
-                }),
-                human,
-            })
+            Ok(branch_session_start_output(
+                &response,
+                session_type,
+                independent,
+                &project.id,
+                &resolved.branch.id,
+                &resolved.address,
+                &resolved.branch.branch_name,
+            ))
         }
         None => {
             let raw = client.invoke(
@@ -1452,6 +1529,9 @@ fn render_session(session: &SessionRow) -> String {
             .map(|r| format!(" ({r})"))
             .unwrap_or_default()
     )];
+    if let Some(phase) = session.independent_phase.as_deref() {
+        lines.push(format!("phase: {}", describe_independent_phase(phase)));
+    }
     if let Some(provider) = &session.provider {
         lines.push(format!("provider: {provider}"));
     }
@@ -1474,6 +1554,20 @@ fn render_session(session: &SessionRow) -> String {
         format_timestamp(session.updated_at)
     ));
     lines.join("\n")
+}
+
+/// An independent commit session's phase with what it means, because the
+/// status beside it does not say: such a session is `queued` twice and
+/// `running` twice. A phase this build does not know prints as it came.
+fn describe_independent_phase(phase: &str) -> String {
+    let meaning = match phase {
+        "implementing" => "working in its own worktree; queued means waiting to start there",
+        "awaiting_integration" => "implemented; waiting its turn to land on the branch",
+        "integrating" => "landing its commits on the branch",
+        "integrated" => "its commits have landed on the branch",
+        _ => return phase.to_string(),
+    };
+    format!("{phase} ({meaning})")
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {
@@ -2481,6 +2575,186 @@ mod tests {
                 "{args:?} should mention {expected:?}, got: {message}"
             );
         }
+    }
+
+    // -------------------------------------------------------------------
+    // session start --independent
+    // -------------------------------------------------------------------
+
+    fn session_start_args(extra: &[&'static str]) -> Vec<&'static str> {
+        let mut args = vec!["stagedctl", "session", "start", "p", "--prompt", "x"];
+        args.extend_from_slice(extra);
+        args
+    }
+
+    /// Only a commit session has commits to land, so `--independent` is
+    /// refused client-side for a note, a review and a project session.
+    #[test]
+    fn independent_is_only_accepted_for_a_commit_session() {
+        for extra in [
+            &["--independent"][..],
+            &["--repo", "o/r", "--type", "note", "--independent"],
+            &["--repo", "o/r", "--type", "review", "--independent"],
+        ] {
+            let err = validate(&parse_cli(&session_start_args(extra))).unwrap_err();
+            assert_eq!(command_code(&err), "invalid_arguments", "{extra:?}");
+            assert!(
+                err.to_string().contains("--independent only applies"),
+                "{extra:?}: {err}"
+            );
+        }
+        for extra in [
+            &["--repo", "o/r", "--type", "commit", "--independent"][..],
+            &["--repo", "o/r", "--type", "commit"],
+            &["--repo", "o/r", "--type", "note"],
+        ] {
+            assert!(
+                validate(&parse_cli(&session_start_args(extra))).is_ok(),
+                "{extra:?}"
+            );
+        }
+    }
+
+    /// The switch reaches the app as the dispatcher's `commitMode`, and a
+    /// start without it sends exactly what it sent before the switch existed.
+    #[test]
+    fn independent_is_dispatched_as_the_commit_mode() {
+        assert_eq!(
+            branch_session_start_args("b1", "do it", SessionType::Commit, true),
+            json!({
+                "branchId": "b1",
+                "prompt": "do it",
+                "sessionType": "commit",
+                "commitMode": "independent",
+            })
+        );
+        assert_eq!(
+            branch_session_start_args("b1", "do it", SessionType::Commit, false),
+            json!({"branchId": "b1", "prompt": "do it", "sessionType": "commit"})
+        );
+    }
+
+    fn branch_start_response(serial_fallback_reason: Option<&str>) -> BranchStartResponse {
+        let mut raw = json!({
+            "sessionId": "s1",
+            "artifactId": "c1",
+            "sessionStatus": "running",
+        });
+        if let Some(reason) = serial_fallback_reason {
+            raw["serialFallbackReason"] = json!(reason);
+        }
+        parse(&raw, "session start response").unwrap()
+    }
+
+    fn start_output(response: &BranchStartResponse, independent: bool) -> CmdOutput {
+        branch_session_start_output(
+            response,
+            SessionType::Commit,
+            independent,
+            "p1",
+            "b1",
+            "o/r",
+            "feature",
+        )
+    }
+
+    #[test]
+    fn an_independent_start_reports_the_mode_it_runs_in() {
+        let output = start_output(&branch_start_response(None), true);
+        assert_eq!(output.json["commitMode"], "independent");
+        assert!(output.json.get("serialFallbackReason").is_none());
+        assert!(
+            output.human.contains("\nmode: independent ("),
+            "{}",
+            output.human
+        );
+    }
+
+    /// Where the app could not run the session independent it runs it
+    /// serially and says why; the output carries both, in words and in JSON.
+    #[test]
+    fn a_serial_fallback_is_reported_with_its_reason() {
+        let reason = "Running a commit session in parallel is not available on a remote branch";
+        let output = start_output(&branch_start_response(Some(reason)), true);
+        assert_eq!(output.json["commitMode"], "serial");
+        assert_eq!(output.json["serialFallbackReason"], reason);
+        assert!(
+            output
+                .human
+                .contains(&format!("\nmode: serial, not independent: {reason}\n")),
+            "{}",
+            output.human
+        );
+        // The session still started, and the rest of the output is as usual.
+        assert!(output.human.starts_with("session s1 running\n"));
+        assert!(output.human.ends_with("next: stagedctl session wait s1"));
+    }
+
+    /// A start that did not ask for the mode prints what it always printed.
+    #[test]
+    fn a_plain_start_says_nothing_about_the_mode() {
+        let output = start_output(&branch_start_response(None), false);
+        assert_eq!(
+            output.json,
+            json!({
+                "sessionId": "s1",
+                "artifactId": "c1",
+                "sessionStatus": "running",
+                "sessionType": "commit",
+                "projectId": "p1",
+                "branchId": "b1",
+            })
+        );
+        assert_eq!(
+            output.human,
+            "session s1 running\n\
+             type: commit on o/r (branch feature)\n\
+             artifact: pending commit c1 (becomes #commit:<sha> when it lands)\n\
+             next: stagedctl session wait s1"
+        );
+    }
+
+    /// `session status` shows an independent session's phase with what it
+    /// means, and nothing for a session that has none.
+    #[test]
+    fn session_status_shows_an_independent_sessions_phase() {
+        let row = |phase: Option<&str>| -> SessionRow {
+            let mut raw = json!({"id": "s1", "status": "queued", "prompt": "do it"});
+            if let Some(phase) = phase {
+                raw["independentPhase"] = json!(phase);
+            }
+            parse(&raw, "session").unwrap()
+        };
+        let rendered = render_session(&row(Some("awaiting_integration")));
+        assert!(
+            rendered.contains(
+                "\nphase: awaiting_integration (implemented; waiting its turn to land on the \
+                 branch)\n"
+            ),
+            "{rendered}"
+        );
+        for phase in ["implementing", "integrating", "integrated"] {
+            let rendered = render_session(&row(Some(phase)));
+            assert!(
+                rendered.contains(&format!("\nphase: {phase} (")),
+                "{rendered}"
+            );
+        }
+        // A phase from a newer app prints as it came.
+        assert!(render_session(&row(Some("later"))).contains("\nphase: later\n"));
+        assert!(!render_session(&row(None)).contains("phase:"));
+    }
+
+    /// An independent session is queued again after it has run. The wait
+    /// goes on through that, and ends when the session has landed.
+    #[test]
+    fn wait_continues_while_an_independent_session_waits_to_land() {
+        let (result, polls) = wait_over(
+            &["queued", "running", "queued", "running", "completed"],
+            Duration::from_secs(60),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(polls, 5);
     }
 
     #[test]

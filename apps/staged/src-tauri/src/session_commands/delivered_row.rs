@@ -144,7 +144,7 @@ mod tests {
                     ContinueRoute::Delivered(outcome) => (outcome, rows),
                     ContinueRoute::Resume(_) => panic!("a running session is not resumed"),
                     ContinueRoute::QueueForIntegration(_) => {
-                        panic!("a running session is not queued for integration")
+                        panic!("a running session is not queued to land")
                     }
                 }
             })

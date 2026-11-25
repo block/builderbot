@@ -67,6 +67,7 @@ pub(crate) use integration::{announce_integration_requeued, integrates_through_q
 pub(crate) use schedule::independent_implement_slot_free;
 #[cfg(test)]
 pub(crate) use schedule::should_queue_branch_session_start;
+pub(crate) use schedule::INDEPENDENT_IMPLEMENT_CAP;
 use schedule::*;
 
 const PIKCHR_GRAMMAR_RESOURCE: &str = "resources/pikchr/grammar.md";

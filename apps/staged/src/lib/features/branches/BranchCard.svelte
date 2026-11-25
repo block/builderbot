@@ -2535,7 +2535,7 @@
     {notePrefill}
     remote={isRemote}
     willQueue={sessionMgr.willQueue}
-    willQueueForMode={(mode) => sessionMgr.willQueueForMode(mode)}
+    willQueueForMode={(mode, commitMode) => sessionMgr.willQueueForMode(mode, commitMode)}
     loadDraftForMode={(mode) => sessionMgr.loadNewSessionDraftForMode(mode)}
     onDraftChange={(draft, opts) => {
       // Don't persist prefilled text as a draft — it should be re-evaluated

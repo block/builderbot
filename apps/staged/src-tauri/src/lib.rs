@@ -208,6 +208,13 @@ pub struct CommitTimelineItem {
     /// apart from a plain commit session, since the subject is a display label
     /// an agent-pushed ACP title can replace mid-pipeline.
     pub pipeline_kind: Option<store::PipelineKind>,
+    /// Where the row's session is in the life of an independent commit
+    /// session; left off the wire for every other row. The same `queued` or
+    /// `running` status means different things in different phases (see
+    /// [`store::IndependentPhase`]), so the timeline's labels and the
+    /// client's mirrors of the queue rules read this beside the status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub independent_phase: Option<store::IndependentPhase>,
     pub rate_limit_resets_at: Option<String>,
     pub rate_limit_kind: Option<String>,
     /// The session's `Session::will_auto_resume`: the row's Resume button
@@ -312,6 +319,12 @@ pub struct BranchTimeline {
     pub reviews: Vec<ReviewTimelineItem>,
     pub images: Vec<ImageTimelineItem>,
     pub git_state: Option<git::BranchGitState>,
+    /// How many independent commit sessions may be implementing on the
+    /// branch at once (`session_commands::INDEPENDENT_IMPLEMENT_CAP`).
+    /// Carried with the rows it is counted against so the client's mirrors
+    /// of the queue rules ("Start" or "Queue", "Start now") read the
+    /// backend's number instead of keeping one of their own.
+    pub independent_implement_cap: usize,
 }
 
 /// A repo badge enriched with clone-state for the home screen.
@@ -1181,6 +1194,7 @@ async fn get_repo_default_branch_timeline(
                     completion_reason: None,
                     session_error_message: None,
                     pipeline_kind: None,
+                    independent_phase: None,
                     rate_limit_resets_at: None,
                     rate_limit_kind: None,
                     will_auto_resume: false,

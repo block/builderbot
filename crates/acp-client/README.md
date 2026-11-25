@@ -86,7 +86,7 @@ if let Some(agent) = find_acp_agent_by_id("goose") {
 ### Types
 
 - `AcpAgent` - Enum representing an agent (Goose, Claude, Codex)
-- `AcpProviderInfo` - Information about an available provider (id, label)
+- `AcpProviderInfo` - Information about an available provider (id, label, whether it can run an independent commit session)
 
 ## Supported Agents
 

@@ -365,6 +365,9 @@ pub struct ResolvedSession {
     pub provider: Option<String>,
     /// Latest ACP-provided session title, if the agent pushed one.
     pub acp_title: Option<String>,
+    /// Where an independent commit session is in its life; `None` for every
+    /// other session.
+    pub independent_phase: Option<IndependentPhase>,
 }
 
 // =============================================================================
@@ -616,6 +619,7 @@ impl Store {
                     will_auto_resume: session.as_ref().is_some_and(|s| s.will_auto_resume),
                     provider: session.as_ref().and_then(|s| s.provider.clone()),
                     acp_title: session.as_ref().and_then(|s| s.acp_title.clone()),
+                    independent_phase: session.as_ref().and_then(|s| s.independent_phase),
                 }
             }
             None => ResolvedSession::default(),

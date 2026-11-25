@@ -20,8 +20,13 @@ vi.mock('../../shared/draftCache', () => ({
 }));
 vi.mock('./branchSessionLaunch.svelte', () => ({
   getPendingSessionItems: () => [],
-  hasPendingQueuedSession: () => false,
   hasPendingSessionStart: () => false,
+  pendingQueueState: () => ({
+    hasPendingSessionStart: false,
+    hasPendingQueuedSession: false,
+    pendingImplementations: 0,
+    hasPendingQueuedImplementation: false,
+  }),
   startOrQueueBranchSessionWithPending: startWithPending,
 }));
 

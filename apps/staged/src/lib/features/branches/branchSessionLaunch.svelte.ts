@@ -6,10 +6,12 @@ import type {
   BranchSessionResponse,
   BranchSessionType,
   BranchTimeline,
+  CommitMode,
 } from '../../types';
 import * as commands from '../../api/commands';
 import { agentState, REMOTE_AGENTS } from '../agents/agent.svelte';
 import { getPreferredAgent } from '../settings/preferences.svelte';
+import { PREPARING_WORKTREE, WAITING_FOR_PARALLEL_SLOT } from '../timeline/independentSessionCopy';
 import { shouldQueueBranchSession } from './branchSessionQueue';
 
 export type PendingSessionItemType =
@@ -26,6 +28,12 @@ export type PendingSessionItem = {
   title: string;
   secondaryMeta?: string;
   sessionId?: string;
+  /**
+   * The start is an independent commit session: it implements in a side
+   * worktree of its own, so it neither waits for the branch's worktree nor
+   * holds it. It is counted against the branch's parallel slots instead.
+   */
+  independent?: boolean;
 };
 
 const pendingSessionItemsByBranch = $state<Map<string, PendingSessionItem[]>>(new Map());
@@ -100,7 +108,8 @@ export function updatePendingSession(
   key: string,
   sessionId: string,
   sessionStatus: BranchSessionLaunchStatus,
-  queueMeta?: string
+  queueMeta?: string,
+  runningMeta?: string
 ): void {
   writePendingSessionItems(
     branchId,
@@ -112,7 +121,7 @@ export function updatePendingSession(
         ...item,
         type: pendingSessionTypeForStatus(mode, sessionStatus),
         sessionId,
-        secondaryMeta: sessionStatus === 'queued' ? (queueMeta ?? item.secondaryMeta) : undefined,
+        secondaryMeta: sessionStatus === 'queued' ? (queueMeta ?? item.secondaryMeta) : runningMeta,
       };
     })
   );
@@ -153,11 +162,37 @@ export function hasPendingSessionStart(branchId: string): boolean {
   return getPendingSessionItems(branchId).some((item) => !item.sessionId);
 }
 
-export function hasPendingQueuedSession(branchId: string): boolean {
-  return getPendingSessionItems(branchId).some(
-    (item) =>
-      item.type === 'queued-commit' || item.type === 'queued-note' || item.type === 'queued-review'
-  );
+function isQueuedPendingType(type: PendingSessionItemType): boolean {
+  return type === 'queued-commit' || type === 'queued-note' || type === 'queued-review';
+}
+
+/**
+ * What the branch's pending starts mean to the next one: the part of
+ * `BranchSessionQueueOptions` that the timeline cannot give, because these
+ * rows are not on it yet.
+ *
+ * Serial and independent starts are kept apart. A serial start that is
+ * unanswered or queued is something the next serial start lines up behind.
+ * An independent one is not: it asks for a parallel slot, not for the
+ * branch's worktree, so it is counted against the cap instead.
+ */
+export interface PendingQueueState {
+  hasPendingSessionStart: boolean;
+  hasPendingQueuedSession: boolean;
+  pendingImplementations: number;
+  hasPendingQueuedImplementation: boolean;
+}
+
+export function pendingQueueState(branchId: string): PendingQueueState {
+  const items = getPendingSessionItems(branchId);
+  const serial = items.filter((item) => !item.independent);
+  const independent = items.filter((item) => item.independent);
+  return {
+    hasPendingSessionStart: serial.some((item) => !item.sessionId),
+    hasPendingQueuedSession: serial.some((item) => isQueuedPendingType(item.type)),
+    pendingImplementations: independent.filter((item) => !isQueuedPendingType(item.type)).length,
+    hasPendingQueuedImplementation: independent.some((item) => isQueuedPendingType(item.type)),
+  };
 }
 
 function pendingSessionTitleForMode(mode: BranchSessionType, prompt: string): string {
@@ -178,10 +213,19 @@ function pendingSessionMetaForMode(mode: BranchSessionType): string {
   }
 }
 
-export function queuedSessionMeta(timeline: BranchTimeline | null | undefined): string {
-  return timeline
-    ? 'Queued \u2014 waiting for current session\u2026'
-    : 'Queued \u2014 waiting for workspace\u2026';
+/**
+ * What a queued start's placeholder row says it is waiting for. An
+ * independent commit session waits for a parallel slot, not for the session
+ * in the branch's worktree.
+ */
+export function queuedSessionMeta(
+  timeline: BranchTimeline | null | undefined,
+  commitMode: CommitMode = 'serial'
+): string {
+  if (!timeline) return 'Queued \u2014 waiting for workspace\u2026';
+  return commitMode === 'independent'
+    ? WAITING_FOR_PARALLEL_SLOT
+    : 'Queued \u2014 waiting for current session\u2026';
 }
 
 interface StartOrQueueBranchSessionOptions {
@@ -193,6 +237,13 @@ interface StartOrQueueBranchSessionOptions {
   imageIds?: string[];
   launchContext?: BranchSessionLaunchContext;
   acpConfigSelection?: AcpConfigSelection | null;
+  /**
+   * `independent` asks for a commit session that implements in a side
+   * worktree of its own, in parallel with the branch's other work. Only
+   * read for a commit session; the backend refuses it where it is not
+   * available and the refusal is shown as the start's error.
+   */
+  commitMode?: CommitMode;
   getTimeline?: () => BranchTimeline | null;
   onTimelineRefresh?: () => void | Promise<void>;
   willQueueHint?: boolean;
@@ -209,6 +260,7 @@ export async function startOrQueueBranchSessionWithPending({
   imageIds = [],
   launchContext,
   acpConfigSelection = null,
+  commitMode,
   getTimeline,
   onTimelineRefresh,
   willQueueHint,
@@ -217,14 +269,16 @@ export async function startOrQueueBranchSessionWithPending({
 }: StartOrQueueBranchSessionOptions): Promise<BranchSessionResponse | null> {
   const timeline = getTimeline?.() ?? null;
   const pendingKey = `session-start-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const pendingQueueMeta = queueMeta ?? queuedSessionMeta(timeline);
+  const independent = mode === 'commit' && commitMode === 'independent';
+  const pendingQueueMeta =
+    queueMeta ?? queuedSessionMeta(timeline, independent ? 'independent' : 'serial');
   const willQueue =
     willQueueHint ??
     shouldQueueBranchSession({
       mode,
+      commitMode: independent ? 'independent' : 'serial',
       timeline,
-      hasPendingSessionStart: hasPendingSessionStart(branchId),
-      hasPendingQueuedSession: hasPendingQueuedSession(branchId),
+      ...pendingQueueState(branchId),
     });
 
   addPendingSession(branchId, {
@@ -232,6 +286,7 @@ export async function startOrQueueBranchSessionWithPending({
     type: willQueue ? queuedSessionTypeForMode(mode) : pendingSessionTypeForMode(mode),
     title: pendingSessionTitleForMode(mode, prompt),
     secondaryMeta: willQueue ? pendingQueueMeta : pendingSessionMetaForMode(mode),
+    independent: independent || undefined,
   });
 
   try {
@@ -243,7 +298,8 @@ export async function startOrQueueBranchSessionWithPending({
       provider ?? getPreferredAgent(agents) ?? undefined,
       imageIds.length > 0 ? imageIds : undefined,
       launchContext,
-      acpConfigSelection ?? undefined
+      acpConfigSelection ?? undefined,
+      independent ? 'independent' : undefined
     );
 
     if (!result || !result.sessionId) {
@@ -255,7 +311,10 @@ export async function startOrQueueBranchSessionWithPending({
       pendingKey,
       result.sessionId,
       result.sessionStatus,
-      pendingQueueMeta
+      pendingQueueMeta,
+      // A running independent session has no worktree yet: the backend makes
+      // it after answering the start.
+      independent ? PREPARING_WORKTREE : undefined
     );
 
     try {

@@ -73,6 +73,11 @@ fn find_known_agent_binary(agent: &KnownAgent) -> Option<PathBuf> {
 pub struct AcpProviderInfo {
     pub id: String,
     pub label: String,
+    /// Whether a commit session run by this provider may be an independent
+    /// one (see [`supports_independent_sessions`]). Carried here so a client
+    /// that offers the mode reads the list this crate keeps, not a copy.
+    #[serde(rename = "supportsIndependentSessions")]
+    pub supports_independent_sessions: bool,
 }
 
 /// Scan the system for all known ACP agents that are installed.
@@ -93,6 +98,7 @@ pub fn discover_providers() -> Vec<AcpProviderInfo> {
             .map(|(agent, _)| AcpProviderInfo {
                 id: agent.id.to_string(),
                 label: agent.label.to_string(),
+                supports_independent_sessions: supports_independent_sessions(agent.id),
             })
             .collect()
     })
@@ -349,6 +355,32 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    /// A client offers the independent mode from this flag, so it has to
+    /// go out under the name the client reads and agree with the list.
+    #[test]
+    fn provider_info_reports_independent_session_support() {
+        use super::{supports_independent_sessions, AcpProviderInfo, KNOWN_AGENTS};
+
+        for agent in KNOWN_AGENTS {
+            let info = AcpProviderInfo {
+                id: agent.id.to_string(),
+                label: agent.label.to_string(),
+                supports_independent_sessions: supports_independent_sessions(agent.id),
+            };
+            let json = serde_json::to_value(&info).unwrap();
+            assert_eq!(
+                json["supportsIndependentSessions"],
+                supports_independent_sessions(agent.id),
+                "{}",
+                agent.id
+            );
+        }
+        assert!(supports_independent_sessions("claude"));
+        assert!(!KNOWN_AGENTS
+            .iter()
+            .all(|agent| supports_independent_sessions(agent.id)));
     }
 
     #[test]

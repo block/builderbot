@@ -9,8 +9,9 @@
  * sessions run side by side and have no such gate.
  */
 
+import { awaitsLanding, isImplementingPhase } from '../../shared/independentPhase';
 import { isSessionInFlight } from '../../shared/sessionStatus';
-import { isResumableReason, type SessionWakeup } from '../../types';
+import { isResumableReason, type IndependentPhase, type SessionWakeup } from '../../types';
 import { isWaitingOnWakeup } from '../sessions/sessionWakeup';
 
 /**
@@ -73,4 +74,49 @@ export function canResumeRow(row: {
   if (!row.sessionId || row.deleting) return false;
   if (row.phase === 'queued' || row.phase === 'running' || row.phase === 'waiting') return false;
   return isResumableReason(row.completionReason);
+}
+
+/** What a branch row's resume button does, when it has one. */
+export type BranchRowResumeOffer = 'resume' | 'retry-integration';
+
+/**
+ * What a branch timeline row offers to pick its session back up, or null
+ * when it offers nothing.
+ *
+ * - A serial session, or one that is neither implementing nor landing, is
+ *   resumed where it stopped, in the branch's worktree. That is withheld
+ *   while another session is at work there.
+ * - An independent commit session that stopped while implementing is resumed
+ *   in its own worktree, beside whatever the branch is doing. It takes a
+ *   parallel slot, so it is withheld while those are full.
+ * - One that stopped or failed while landing, or while waiting to, is not
+ *   resumed where it stopped. Retrying puts it back on the branch's queue,
+ *   which is safe whatever the branch is doing, so it is never withheld. It
+ *   is offered for any ending, not only a resumable one: a landing that did
+ *   not pass its checks ends as an error with its turn complete.
+ */
+export function branchRowResumeOffer(
+  row: {
+    sessionId?: string | null;
+    completionReason?: string | null;
+    deleting?: boolean;
+    phase: SessionRowPhase;
+    independentPhase?: IndependentPhase | null;
+  },
+  branch: {
+    /** A session is running in the branch's own worktree. */
+    worktreeSessionRunning: boolean;
+    /** The branch has room for one more session implementing in parallel. */
+    parallelSlotFree: boolean;
+  }
+): BranchRowResumeOffer | null {
+  if (!row.sessionId || row.deleting) return null;
+  if (awaitsLanding(row.independentPhase)) {
+    return row.phase === 'failed' ? 'retry-integration' : null;
+  }
+  if (!canResumeRow(row)) return null;
+  if (isImplementingPhase(row.independentPhase)) {
+    return branch.parallelSlotFree ? 'resume' : null;
+  }
+  return branch.worktreeSessionRunning ? null : 'resume';
 }

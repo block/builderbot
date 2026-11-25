@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { RESUMABLE_REASONS, type CompletionReason, type SessionWakeup } from '../../types';
-import { canResumeRow, noteRowPhase, type SessionRowPhase } from './sessionRowState';
+import {
+  branchRowResumeOffer,
+  canResumeRow,
+  noteRowPhase,
+  type SessionRowPhase,
+} from './sessionRowState';
 
 const ALL_REASONS: CompletionReason[] = [
   'turn_complete',
@@ -119,5 +124,83 @@ describe('canResumeRow', () => {
   it('withholds Resume from a row with no session', () => {
     expect(canResumeRow(row({ sessionId: null }))).toBe(false);
     expect(canResumeRow(row({ sessionId: undefined }))).toBe(false);
+  });
+});
+
+describe('branchRowResumeOffer', () => {
+  type Row = Parameters<typeof branchRowResumeOffer>[0];
+  const row = (overrides: Partial<Row> = {}): Row => ({
+    sessionId: 's',
+    completionReason: 'crashed',
+    phase: 'failed',
+    ...overrides,
+  });
+  const idle = { worktreeSessionRunning: false, parallelSlotFree: true };
+  const busy = { worktreeSessionRunning: true, parallelSlotFree: true };
+  const full = { worktreeSessionRunning: false, parallelSlotFree: false };
+
+  it('resumes a serial session unless another session has the branch worktree', () => {
+    expect(branchRowResumeOffer(row(), idle)).toBe('resume');
+    expect(branchRowResumeOffer(row(), busy)).toBeNull();
+    // The parallel slots are nothing to a serial session.
+    expect(branchRowResumeOffer(row(), full)).toBe('resume');
+    expect(branchRowResumeOffer(row({ completionReason: 'turn_complete' }), idle)).toBeNull();
+  });
+
+  it('resumes a stopped implementation beside a busy branch, while a parallel slot is free', () => {
+    const implementing = row({ independentPhase: 'implementing' });
+    expect(branchRowResumeOffer(implementing, idle)).toBe('resume');
+    expect(branchRowResumeOffer(implementing, busy)).toBe('resume');
+    expect(branchRowResumeOffer(implementing, full)).toBeNull();
+    expect(
+      branchRowResumeOffer({ ...implementing, completionReason: 'turn_complete' }, idle)
+    ).toBeNull();
+  });
+
+  it('offers to retry a landing that stopped or failed, whatever the branch is doing', () => {
+    for (const independentPhase of ['awaiting_integration', 'integrating'] as const) {
+      for (const branch of [idle, busy, full]) {
+        expect(branchRowResumeOffer(row({ independentPhase }), branch)).toBe('retry-integration');
+      }
+    }
+  });
+
+  it('offers the retry for an ending Resume would not take', () => {
+    // A landing that did not pass its checks ends with its turn complete.
+    for (const completionReason of ALL_REASONS) {
+      expect(
+        branchRowResumeOffer(row({ independentPhase: 'integrating', completionReason }), busy),
+        completionReason
+      ).toBe('retry-integration');
+    }
+    expect(
+      branchRowResumeOffer(row({ independentPhase: 'integrating', completionReason: null }), busy)
+    ).toBe('retry-integration');
+  });
+
+  it('offers no retry while the landing is queued, running, or done', () => {
+    for (const phase of ['queued', 'running', 'done'] satisfies SessionRowPhase[]) {
+      expect(
+        branchRowResumeOffer(row({ independentPhase: 'awaiting_integration', phase }), idle),
+        phase
+      ).toBeNull();
+    }
+  });
+
+  it('treats a session that has landed like any other finished session', () => {
+    const landed = row({ independentPhase: 'integrated', phase: 'done' });
+    expect(branchRowResumeOffer({ ...landed, completionReason: 'turn_complete' }, idle)).toBeNull();
+    expect(branchRowResumeOffer({ ...landed, completionReason: 'hold_stopped' }, idle)).toBe(
+      'resume'
+    );
+    expect(branchRowResumeOffer({ ...landed, completionReason: 'hold_stopped' }, busy)).toBeNull();
+  });
+
+  it('offers nothing for a row with no session or one being deleted', () => {
+    expect(branchRowResumeOffer(row({ sessionId: null }), idle)).toBeNull();
+    expect(branchRowResumeOffer(row({ deleting: true }), idle)).toBeNull();
+    expect(
+      branchRowResumeOffer(row({ independentPhase: 'integrating', deleting: true }), idle)
+    ).toBeNull();
   });
 });

@@ -232,6 +232,8 @@
   import { isImeKeydown } from '../../shared/imeKeydown';
   import { RESUME_PROMPT } from '../../shared/resumePrompt';
   import { resumeButtonLabel } from '../../shared/resumeLabel';
+  import { awaitsLanding } from '../../shared/independentPhase';
+  import { RETRY_INTEGRATION_LABEL } from '../timeline/independentSessionCopy';
   import {
     displayRootKey,
     normalizeDisplayRoots,
@@ -4244,7 +4246,12 @@
               onclick={() => sendMessage(RESUME_PROMPT)}
               disabled={sending}
             >
-              {resumeButtonLabel(session.willAutoResume)}
+              <!-- A session that has yet to land its commits is not resumed
+                   where it stopped: this puts it back on its branch's queue
+                   to land (see `queuedForIntegration` in sendMessage). -->
+              {awaitsLanding(session.independentPhase)
+                ? RETRY_INTEGRATION_LABEL
+                : resumeButtonLabel(session.willAutoResume)}
             </Button>
           </Alert.Action>
         </Alert.Root>

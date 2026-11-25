@@ -202,3 +202,93 @@ describe('failedArtifactSubtitle', () => {
     );
   });
 });
+
+// An independent commit session keeps its phase when it stops or fails, so
+// the row can say which part did not finish.
+describe('failedArtifactSubtitle for an independent commit session', () => {
+  const implementing = { independentPhase: 'implementing' } as const;
+  const landingPhases = ['awaiting_integration', 'integrating'] as const;
+
+  it('names the implementation when it ended before anything was committed', () => {
+    expect(failedArtifactSubtitle('crashed', 'commit', implementing)).toBe(
+      'Implementation crashed — no commit created'
+    );
+    expect(failedArtifactSubtitle('interrupted', 'commit', implementing)).toBe(
+      'Implementation stopped — no commit created'
+    );
+    expect(failedArtifactSubtitle('app_quit', 'commit', implementing)).toBe(
+      'Implementation interrupted — no commit created'
+    );
+    expect(failedArtifactSubtitle('project_session_interrupted', 'commit', implementing)).toBe(
+      'Implementation stopped by project session — no commit created'
+    );
+    expect(failedArtifactSubtitle('turn_complete', 'commit', implementing)).toBe(
+      'Implementation finished — no commit created'
+    );
+    for (const reason of ['held_until_cap', 'hold_stopped']) {
+      expect(failedArtifactSubtitle(reason, 'commit', implementing)).toBe(
+        'Implementation stopped waiting on background work — no commit created'
+      );
+    }
+  });
+
+  it('says a failed landing left the commit off the branch, not that none was created', () => {
+    for (const independentPhase of landingPhases) {
+      // A landing refused before its turn, or one that did not pass its
+      // checks, ends as an error with its turn complete.
+      for (const reason of ['turn_complete', 'unknown', null, undefined]) {
+        expect(failedArtifactSubtitle(reason, 'commit', { independentPhase })).toBe(
+          'Integration failed — commit not on the branch'
+        );
+      }
+      expect(failedArtifactSubtitle('crashed', 'commit', { independentPhase })).toBe(
+        'Integration crashed — commit not on the branch'
+      );
+      expect(failedArtifactSubtitle('interrupted', 'commit', { independentPhase })).toBe(
+        'Integration stopped — commit not on the branch'
+      );
+      expect(failedArtifactSubtitle('app_quit', 'commit', { independentPhase })).toBe(
+        'Integration interrupted — commit not on the branch'
+      );
+      expect(
+        failedArtifactSubtitle('project_session_interrupted', 'commit', { independentPhase })
+      ).toBe('Integration stopped by project session — commit not on the branch');
+    }
+  });
+
+  it('keeps the pause copy, saying what a landing has yet to do when no reset time is known', () => {
+    const resetsAt = '2026-11-23T03:30:00Z';
+    expect(
+      failedArtifactSubtitle('rate_limited', 'commit', {
+        independentPhase: 'integrating',
+        rateLimitResetsAt: resetsAt,
+      })
+    ).toBe(rateLimitPausedSubtitle(resetsAt));
+    expect(
+      failedArtifactSubtitle('rate_limited', 'commit', { independentPhase: 'integrating' })
+    ).toBe('Paused by API limit — commit not on the branch yet');
+    expect(failedArtifactSubtitle('rate_limited', 'commit', implementing)).toBe(
+      'Paused by API limit — no commit yet'
+    );
+    expect(
+      failedArtifactSubtitle('rate_limited', 'commit', {
+        independentPhase: 'integrating',
+        rateLimitKind: 'network',
+      })
+    ).toBe('Paused: network unavailable.');
+  });
+
+  it('leaves a serial session, and a landed one, with the serial copy', () => {
+    for (const independentPhase of [null, undefined, 'integrated'] as const) {
+      expect(failedArtifactSubtitle('crashed', 'commit', { independentPhase })).toBe(
+        'Session crashed — no commit created'
+      );
+      expect(failedArtifactSubtitle('turn_complete', 'commit', { independentPhase })).toBe(
+        'Session finished — no commit created'
+      );
+      expect(failedArtifactSubtitle('rate_limited', 'commit', { independentPhase })).toBe(
+        'Paused by API limit — no commit yet'
+      );
+    }
+  });
+});

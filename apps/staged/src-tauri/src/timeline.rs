@@ -249,6 +249,7 @@ fn parse_commit_lines(
                 completion_reason: resolved.completion_reason,
                 session_error_message: resolved.error_message,
                 pipeline_kind: None,
+                independent_phase: resolved.independent_phase,
                 rate_limit_resets_at: resolved.rate_limit_resets_at,
                 rate_limit_kind: resolved.rate_limit_kind,
                 will_auto_resume: resolved.will_auto_resume,
@@ -290,6 +291,7 @@ fn map_local_commits(
                 completion_reason: resolved.completion_reason,
                 session_error_message: resolved.error_message,
                 pipeline_kind: None,
+                independent_phase: resolved.independent_phase,
                 rate_limit_resets_at: resolved.rate_limit_resets_at,
                 rate_limit_kind: resolved.rate_limit_kind,
                 will_auto_resume: resolved.will_auto_resume,
@@ -593,6 +595,7 @@ fn build_branch_timeline(store: &Arc<Store>, branch_id: &str) -> Result<BranchTi
                 completion_reason: resolved.completion_reason,
                 session_error_message: resolved.error_message,
                 pipeline_kind: session.and_then(|s| s.pipeline).and_then(|p| p.kind),
+                independent_phase: resolved.independent_phase,
                 rate_limit_resets_at: resolved.rate_limit_resets_at,
                 rate_limit_kind: resolved.rate_limit_kind,
                 will_auto_resume: resolved.will_auto_resume,
@@ -723,6 +726,7 @@ fn build_branch_timeline(store: &Arc<Store>, branch_id: &str) -> Result<BranchTi
         reviews,
         images,
         git_state,
+        independent_implement_cap: crate::session_commands::INDEPENDENT_IMPLEMENT_CAP,
     })
 }
 
@@ -2161,6 +2165,85 @@ mod tests {
         assert_eq!(kind_of(&plain_commit.id), None);
     }
 
+    /// The row of an independent commit session carries the session's phase:
+    /// the same `queued` or `running` status reads differently in each one,
+    /// and the client's queue rules leave an implementing session out of the
+    /// branch worktree's count. The timeline carries the cap on those
+    /// sessions too, so the client mirrors it without a number of its own.
+    #[test]
+    fn build_branch_timeline_commit_carries_independent_phase_and_cap() {
+        use crate::store::IndependentPhase;
+
+        let (repo, _visible_sha, _stale_sha) = repo_with_visible_and_stale_commit();
+        let (store, branch) = store_with_branch(&repo);
+
+        let implementing = Session::new_running("add a cache", Path::new("/tmp")).as_independent();
+        let mut waiting = Session::new_queued("add an index").as_independent();
+        waiting.independent_phase = Some(IndependentPhase::AwaitingIntegration);
+        let serial = running_session(&store, "add more tests", None);
+        store.create_session(&implementing).unwrap();
+        store.create_session(&waiting).unwrap();
+        let implementing_commit = Commit::new_pending(&branch.id).with_session(&implementing.id);
+        let waiting_commit = Commit::new_pending(&branch.id).with_session(&waiting.id);
+        let serial_commit = Commit::new_pending(&branch.id).with_session(&serial.id);
+        for commit in [&implementing_commit, &waiting_commit, &serial_commit] {
+            store.create_commit(commit).unwrap();
+        }
+
+        let timeline = build_branch_timeline(&store, &branch.id).unwrap();
+
+        let row = |commit_id: &str| {
+            timeline
+                .commits
+                .iter()
+                .find(|c| c.id.as_deref() == Some(commit_id))
+                .unwrap()
+        };
+        assert_eq!(
+            row(&implementing_commit.id).independent_phase,
+            Some(IndependentPhase::Implementing)
+        );
+        assert_eq!(
+            row(&waiting_commit.id).independent_phase,
+            Some(IndependentPhase::AwaitingIntegration)
+        );
+        assert_eq!(row(&serial_commit.id).independent_phase, None);
+        // Git-backed rows on the branch have no session here, so no phase.
+        assert!(timeline
+            .commits
+            .iter()
+            .filter(|c| c.session_id.is_none())
+            .all(|c| c.independent_phase.is_none()));
+
+        // On the wire: the phase in the store's spelling, and absent for a
+        // serial session, so existing rows serialise as they did.
+        let json = serde_json::to_value(&timeline).unwrap();
+        let wire_row = |commit_id: &str| {
+            json["commits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == commit_id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            wire_row(&implementing_commit.id)["independentPhase"],
+            "implementing"
+        );
+        assert_eq!(
+            wire_row(&waiting_commit.id)["independentPhase"],
+            "awaiting_integration"
+        );
+        assert!(wire_row(&serial_commit.id)
+            .get("independentPhase")
+            .is_none());
+        assert_eq!(
+            json["independentImplementCap"],
+            crate::session_commands::INDEPENDENT_IMPLEMENT_CAP
+        );
+    }
+
     #[test]
     fn build_branch_timeline_running_note_preserves_stored_title() {
         let (repo, _visible_sha, _stale_sha) = repo_with_visible_and_stale_commit();
@@ -2693,6 +2776,7 @@ mod tests {
             completion_reason: None,
             session_error_message: None,
             pipeline_kind: None,
+            independent_phase: None,
             rate_limit_resets_at: None,
             rate_limit_kind: None,
             will_auto_resume: false,

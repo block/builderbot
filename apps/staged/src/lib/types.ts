@@ -261,6 +261,13 @@ export interface CommitTimelineItem {
    * ACP title can replace mid-pipeline.
    */
   pipelineKind?: PipelineKind | null;
+  /**
+   * Where the row's session is in the life of an independent commit session;
+   * absent for every other row. A `queued` or `running` status means
+   * different things in different phases (see {@link IndependentPhase}), so
+   * the row's label and the queue mirrors read this beside the status.
+   */
+  independentPhase?: IndependentPhase | null;
   rateLimitResetsAt?: string | null;
   rateLimitKind?: string | null;
   /**
@@ -391,6 +398,14 @@ export interface BranchTimeline {
   reviews: ReviewTimelineItem[];
   images: ImageTimelineItem[];
   gitState?: BranchGitState | null;
+  /**
+   * How many independent commit sessions may be implementing on the branch
+   * at once (Rust `INDEPENDENT_IMPLEMENT_CAP`). The backend sends its own
+   * number with the rows it is counted against, so the queue mirrors keep
+   * none of their own. A timeline without it is treated as having no cap,
+   * and the backend still decides.
+   */
+  independentImplementCap?: number;
 }
 
 export type UpstreamRelation = 'missing' | 'inSync' | 'localAhead' | 'originAhead' | 'diverged';
@@ -775,6 +790,25 @@ export interface ProjectActivity {
 export type SessionStatus =
   'queued' | 'running' | 'disconnected' | 'paused' | 'completed' | 'error' | 'cancelled';
 
+/**
+ * Where an independent commit session is in its life (Rust
+ * `IndependentPhase`). Such a session implements its change in a private
+ * side worktree, beside the branch's other work, then lands its commits
+ * through the branch's queue. A session without a phase is a serial one.
+ *
+ * | Phase | `queued` | `running` |
+ * |---|---|---|
+ * | `implementing` | waiting for a parallel slot | working in its side worktree |
+ * | `awaiting_integration` | waiting for the branch's worktree | (not a resting state) |
+ * | `integrating` | (not a resting state) | landing its commits on the branch |
+ *
+ * A session that stops or fails keeps the phase it was in, so the phase also
+ * says which part did not finish. `integrated` means its commits are on the
+ * branch.
+ */
+export type IndependentPhase =
+  'implementing' | 'awaiting_integration' | 'integrating' | 'integrated';
+
 export type CompletionReason =
   | 'turn_complete'
   /**
@@ -909,6 +943,13 @@ export interface Session {
    * sessions started from the app's own UI.
    */
   startedBy?: string | null;
+  /** Set on an independent commit session only (see {@link IndependentPhase}). */
+  independentPhase?: IndependentPhase | null;
+  /**
+   * The commit an independent session's side worktree was created at. Unset
+   * while that worktree is still being prepared, which no event announces.
+   */
+  independentBaseSha?: string | null;
 }
 
 export type QueuedSessionMessageStatus = 'queued' | 'sending' | 'sent';
@@ -1224,6 +1265,12 @@ export interface SessionMessageDelivery {
 
 export type BranchSessionType = 'note' | 'commit' | 'review';
 export type BranchSessionLaunchStatus = 'running' | 'queued';
+/**
+ * How a commit session runs (Rust `CommitMode`): `serial`, in the branch's
+ * own worktree and one at a time, or `independent`, implemented in a side
+ * worktree of its own and landed through the branch's queue.
+ */
+export type CommitMode = 'serial' | 'independent';
 
 export interface BranchSessionLaunchContext {
   source: 'diff_viewer';
@@ -1236,6 +1283,12 @@ export interface BranchSessionResponse {
   sessionId: string;
   artifactId: string;
   sessionStatus: BranchSessionLaunchStatus;
+  /**
+   * Why a start that asked for an independent commit session runs serially
+   * instead. Only a control caller (`stagedctl`) is given that fallback; the
+   * app's own start is refused with the reason, so it never sees this.
+   */
+  serialFallbackReason?: string;
 }
 
 /**

@@ -15,6 +15,7 @@ import type {
   BranchSessionResponse,
   BranchTimeline as BranchTimelineData,
   BranchSessionType,
+  CommitMode,
 } from '../../types';
 import { buildReferringPrompt } from '../../shared/buildReferringPrompt';
 import { createDraftWriteScheduler, loadDraft } from '../../shared/draftCache';
@@ -22,14 +23,16 @@ import { isSessionActive } from '../../shared/sessionStatus';
 import { shouldQueueBranchSession } from './branchSessionQueue';
 import {
   getPendingSessionItems,
-  hasPendingQueuedSession,
   hasPendingSessionStart,
+  pendingQueueState,
   startOrQueueBranchSessionWithPending,
 } from './branchSessionLaunch.svelte';
 
 interface BranchSessionLaunchOptions {
   provider?: string | null;
   acpConfigSelection?: AcpConfigSelection | null;
+  /** See `StartOrQueueBranchSessionOptions.commitMode`. */
+  commitMode?: CommitMode;
 }
 
 export default class BranchCardSessionManager {
@@ -51,9 +54,10 @@ export default class BranchCardSessionManager {
     const branch = this.getBranch?.();
     return branch ? hasPendingSessionStart(branch.id) : false;
   });
-  private hasPendingQueuedSession = $derived.by(() => {
+  /** The branch's pending starts, as the queue rules read them. */
+  private pendingQueueState = $derived.by(() => {
     const branch = this.getBranch?.();
-    return branch ? hasPendingQueuedSession(branch.id) : false;
+    return branch ? pendingQueueState(branch.id) : undefined;
   });
 
   // Session modal (opened after starting a branch session, or from timeline)
@@ -92,12 +96,17 @@ export default class BranchCardSessionManager {
     this.getTimeline = opts.getTimeline;
   }
 
-  willQueueForMode(mode: BranchSessionType): boolean {
+  /**
+   * Whether a new session of `mode` would queue. A commit session in the
+   * `independent` mode asks for a parallel slot instead of the branch's
+   * worktree, so it can start while the branch is busy.
+   */
+  willQueueForMode(mode: BranchSessionType, commitMode: CommitMode = 'serial'): boolean {
     return shouldQueueBranchSession({
       mode,
+      commitMode,
       timeline: this.getTimeline(),
-      hasPendingSessionStart: this.isSessionStartPending,
-      hasPendingQueuedSession: this.hasPendingQueuedSession,
+      ...this.pendingQueueState,
     });
   }
 
@@ -127,6 +136,7 @@ export default class BranchCardSessionManager {
       imageIds,
       provider: launchOptions.provider,
       acpConfigSelection: launchOptions.acpConfigSelection,
+      commitMode: launchOptions.commitMode,
       getTimeline: () => this.getTimeline(),
       onTimelineRefresh: () => this.loadTimeline(),
     });
@@ -259,6 +269,7 @@ export default class BranchCardSessionManager {
     imageIds: string[];
     provider?: string;
     acpConfigSelection?: AcpConfigSelection | null;
+    commitMode?: CommitMode;
   }) {
     this.newSessionMode = data.mode;
     this.showNewSession = false;
@@ -273,6 +284,7 @@ export default class BranchCardSessionManager {
     void this.startOrQueueSession(data.mode, prompt, data.imageIds, {
       provider: data.provider,
       acpConfigSelection: data.acpConfigSelection,
+      commitMode: data.commitMode,
     });
   }
 

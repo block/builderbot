@@ -32,6 +32,7 @@ import type {
   BranchTimeline,
   ChildSessionInfo,
   Comment,
+  CommitMode,
   ControlAuthorizationRequest,
   ControlGrantSummary,
   DeferredPushResponse,
@@ -1506,6 +1507,12 @@ export function handleExternalLinkClick(e: MouseEvent): void {
 export interface AcpProviderInfo {
   id: string;
   label: string;
+  /**
+   * Whether a commit session run by this provider may be an independent one
+   * (Rust `acp_client::supports_independent_sessions`). The backend keeps the
+   * list; this is how the composer knows whether to offer "Run in parallel".
+   */
+  supportsIndependentSessions?: boolean;
 }
 
 export interface AcpConfigValueOption {
@@ -1874,7 +1881,14 @@ export function deleteSession(sessionId: string): Promise<void> {
   return invokeCommand('delete_session', { sessionId });
 }
 
-/** Start a branch-scoped session (note or commit). */
+/**
+ * Start a branch-scoped session (note or commit).
+ *
+ * `commitMode: 'independent'` asks for a commit session that implements in a
+ * side worktree of its own. Here and in the two commands below it is refused,
+ * with the reason, for a note or review, on a remote branch, and for an agent
+ * that cannot work in a second directory.
+ */
 export function startBranchSession(
   branchId: string,
   prompt: string,
@@ -1882,7 +1896,8 @@ export function startBranchSession(
   provider?: string,
   imageIds?: string[],
   launchContext?: BranchSessionLaunchContext,
-  acpConfigSelection?: AcpConfigSelection
+  acpConfigSelection?: AcpConfigSelection,
+  commitMode?: CommitMode
 ): Promise<BranchSessionResponse> {
   return invokeCommand('start_branch_session', {
     branchId,
@@ -1892,6 +1907,7 @@ export function startBranchSession(
     imageIds: imageIds ?? null,
     launchContext: launchContext ?? null,
     acpConfigSelection: acpConfigSelection ?? null,
+    commitMode: commitMode ?? null,
   });
 }
 
@@ -1903,7 +1919,8 @@ export function startOrQueueBranchSession(
   provider?: string,
   imageIds?: string[],
   launchContext?: BranchSessionLaunchContext,
-  acpConfigSelection?: AcpConfigSelection
+  acpConfigSelection?: AcpConfigSelection,
+  commitMode?: CommitMode
 ): Promise<BranchSessionResponse> {
   return invokeCommand('start_or_queue_branch_session', {
     branchId,
@@ -1913,6 +1930,7 @@ export function startOrQueueBranchSession(
     imageIds: imageIds ?? null,
     launchContext: launchContext ?? null,
     acpConfigSelection: acpConfigSelection ?? null,
+    commitMode: commitMode ?? null,
   });
 }
 
@@ -1924,7 +1942,8 @@ export function queueBranchSession(
   provider?: string,
   imageIds?: string[],
   launchContext?: BranchSessionLaunchContext,
-  acpConfigSelection?: AcpConfigSelection
+  acpConfigSelection?: AcpConfigSelection,
+  commitMode?: CommitMode
 ): Promise<BranchSessionResponse> {
   return invokeCommand('queue_branch_session', {
     branchId,
@@ -1934,6 +1953,7 @@ export function queueBranchSession(
     imageIds: imageIds ?? null,
     launchContext: launchContext ?? null,
     acpConfigSelection: acpConfigSelection ?? null,
+    commitMode: commitMode ?? null,
   });
 }
 

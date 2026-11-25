@@ -1844,6 +1844,7 @@ pub(crate) async fn dispatch(
                             completion_reason: None,
                             session_error_message: None,
                             pipeline_kind: None,
+                            independent_phase: None,
                             rate_limit_resets_at: None,
                             rate_limit_kind: None,
                             will_auto_resume: false,

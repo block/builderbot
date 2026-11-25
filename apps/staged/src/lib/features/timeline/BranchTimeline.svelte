@@ -22,6 +22,7 @@
     BranchTimeline as BranchTimelineData,
     DeferredPushName,
     HashtagItem,
+    IndependentPhase,
     NoteSubtype,
     UpstreamRelation,
   } from '../../types';
@@ -62,10 +63,26 @@
   } from '../notes/noteTimestamps';
   import { reviewBadges } from './reviewBadges';
   import { standaloneQueuedPullRowCopy } from './queuedPullRow';
-  import { canStartQueuedSessionNow, type QueuedSessionKind } from './queuedSessionStart';
+  import {
+    canStartQueuedSessionNow,
+    queuedCommitKind,
+    type QueuedSessionKind,
+  } from './queuedSessionStart';
   import { queuedLabel } from '../projects/projectTransfer';
   import { failedArtifactSubtitle } from './sessionFailureCopy';
-  import { canResumeRow, noteRowPhase, type SessionRowPhase } from './sessionRowState';
+  import {
+    branchRowResumeOffer,
+    noteRowPhase,
+    type BranchRowResumeOffer,
+    type SessionRowPhase,
+  } from './sessionRowState';
+  import {
+    queuedCommitMeta,
+    RETRY_INTEGRATION_LABEL,
+    runningCommitMeta,
+  } from './independentSessionCopy';
+  import { isImplementingPhase } from '../../shared/independentPhase';
+  import { parallelSlotFree } from '../branches/branchSessionQueue';
   import { disconnectedSessionsStore } from '../../stores/disconnectedSessions.svelte';
   import { disconnectedLabel } from '../../shared/disconnectedSession';
   import { resumeButtonLabel } from '../../shared/resumeLabel';
@@ -81,6 +98,8 @@
     title: string;
     secondaryMeta?: string;
     sessionId?: string;
+    /** See `PendingSessionItem.independent`. */
+    independent?: boolean;
   };
 
   interface Props {
@@ -362,6 +381,8 @@
     /** When set, delete button is shown but disabled with this tooltip. */
     deleteDisabledReason?: string;
     completionReason?: string | null;
+    /** Set on the row of an independent commit session (see `IndependentPhase`). */
+    independentPhase?: IndependentPhase | null;
     /**
      * The row's session is `disconnected`: a Blox session whose agent may
      * still be working on the workstation, with nothing in Staged attached.
@@ -406,10 +427,16 @@
       : undefined;
   }
 
-  /** True when there is at least one non-queued active session (running in timeline or pending-but-not-queued). */
+  /**
+   * True when there is at least one non-queued active session in the branch's
+   * own worktree (running in timeline or pending-but-not-queued). An
+   * independent commit session that is implementing is not one: it works in
+   * a side worktree of its own, so it is no reason to hold back a discard or
+   * a Resume here.
+   */
   let hasActiveSession = $derived.by(() => {
     for (const commit of timeline.commits) {
-      if (isSessionInFlight(commit.sessionStatus)) return true;
+      if (commitSessionInBranchWorktree(commit)) return true;
     }
     for (const note of timeline.notes) {
       if (isSessionInFlight(note.sessionStatus)) return true;
@@ -418,10 +445,22 @@
       if (isSessionInFlight(review.sessionStatus)) return true;
     }
     for (const item of pendingItems) {
-      if (item.sessionId && !item.type.startsWith('queued-')) return true;
+      if (item.sessionId && !item.type.startsWith('queued-') && !item.independent) return true;
     }
     return false;
   });
+
+  /**
+   * Whether the branch has room for one more session implementing in
+   * parallel: what "Start now" and Resume ask of an independent commit
+   * session that has yet to implement its change.
+   */
+  let hasParallelSlot = $derived(
+    parallelSlotFree(
+      timeline,
+      pendingItems.filter((item) => item.independent && item.type === 'pending-commit').length
+    )
+  );
 
   /** A git action of the branch's own is running, holding the worktree or the queue. */
   /** The meta on a queued row: what it is waiting for. */
@@ -438,6 +477,8 @@
   /**
    * A commit session owns the worktree for writing. Covers running rebase and
    * squash pipelines too: each owns the pending-commit row it is rewriting.
+   * An independent commit session that is implementing does not: its writes
+   * are in a side worktree.
    *
    * Kept apart from `gitActionRunning` because the worktree status rows key
    * off commit sessions alone; "Start now" reads both — see
@@ -445,13 +486,21 @@
    */
   let hasActiveCommitSession = $derived.by(() => {
     for (const commit of timeline.commits) {
-      if (isSessionInFlight(commit.sessionStatus)) return true;
+      if (commitSessionInBranchWorktree(commit)) return true;
     }
     for (const item of pendingItems) {
-      if (item.type === 'pending-commit' && item.sessionId) return true;
+      if (item.type === 'pending-commit' && item.sessionId && !item.independent) return true;
     }
     return false;
   });
+
+  /** Whether a commit row's session is at work in the branch's own worktree. */
+  function commitSessionInBranchWorktree(commit: {
+    sessionStatus: string | null;
+    independentPhase?: IndependentPhase | null;
+  }): boolean {
+    return isSessionInFlight(commit.sessionStatus) && !isImplementingPhase(commit.independentPhase);
+  }
 
   $effect(() => {
     liveSessionRows.sync(runningSessionIds);
@@ -779,17 +828,22 @@
           errorMessage: commit.sessionErrorMessage,
           rateLimitResetsAt: commit.rateLimitResetsAt,
           rateLimitKind: commit.rateLimitKind,
+          independentPhase: commit.independentPhase,
         });
       } else if (isQueued) {
         phase = 'queued';
         type = 'queued-commit';
-        secondaryMeta = queuedMeta;
+        // A transfer holds every queued row, whatever it would otherwise be
+        // waiting for.
+        secondaryMeta = transferring
+          ? queuedMeta
+          : queuedCommitMeta(commit.independentPhase, queuedMeta);
       } else if (isPending || isRunning) {
         phase = 'running';
         type = 'pending-commit';
         secondaryMeta = isDisconnected
           ? disconnectedLabel(disconnectedSessionsStore.getReconcileState(commit.sessionId))
-          : (liveHint ?? 'Generating commit');
+          : (liveHint ?? runningCommitMeta(commit.independentPhase, 'Generating commit'));
       } else {
         phase = 'done';
         type = 'commit';
@@ -819,6 +873,7 @@
             ? (gitActionDisabledReason ?? undefined)
             : undefined,
         completionReason: commit.completionReason,
+        independentPhase: commit.independentPhase,
         disconnected: type === 'pending-commit' && isDisconnected,
         rateLimitResetsAt: commit.rateLimitResetsAt,
         rateLimitKind: commit.rateLimitKind,
@@ -1156,21 +1211,35 @@
     }
   }
 
-  function isResumable(item: DisplayItem): boolean {
+  /**
+   * What the row's resume button does, or null when it has none: Resume, or
+   * for an independent commit session that has yet to land, "Retry
+   * integration" (see `branchRowResumeOffer`).
+   */
+  function resumeOffer(item: DisplayItem): BranchRowResumeOffer | null {
     // Only artifact rows carry a phase; git, image and provisioning rows
     // have no session to resume.
-    if (!item.phase) return false;
-    return canResumeRow({
-      sessionId: item.sessionId,
-      completionReason: item.completionReason,
-      deleting: item.deleting,
-      phase: item.phase,
-    });
+    if (!item.phase || !onResumeClick) return null;
+    return branchRowResumeOffer(
+      {
+        sessionId: item.sessionId,
+        completionReason: item.completionReason,
+        deleting: item.deleting,
+        phase: item.phase,
+        independentPhase: item.independentPhase,
+      },
+      { worktreeSessionRunning: hasActiveSession, parallelSlotFree: hasParallelSlot }
+    );
+  }
+
+  function resumeLabel(item: DisplayItem): string {
+    if (resumeOffer(item) === 'retry-integration') return RETRY_INTEGRATION_LABEL;
+    return resumeButtonLabel(item.willAutoResume);
   }
 
   /** The kind a queued row would start as, or null when the row isn't queued. */
   function queuedKind(item: DisplayItem): QueuedSessionKind | null {
-    if (item.type === 'queued-commit') return 'commit';
+    if (item.type === 'queued-commit') return queuedCommitKind(item.independentPhase);
     if (item.type === 'queued-note') return 'note';
     if (item.type === 'queued-review') return 'review';
     return null;
@@ -1191,6 +1260,7 @@
       gitActionRunning,
       worktreeOperationRunning: resettingToOrigin || discardingWorktreeChanges,
       provisioning: !!provisioningLabel,
+      parallelSlotFree: hasParallelSlot,
     });
   }
 
@@ -1354,10 +1424,8 @@
             onDeleteClick={!isDeletable(item) || item.deleteDisabledReason
               ? undefined
               : (opts) => handleDeleteClick(item, opts)}
-            onResumeClick={isResumable(item) && onResumeClick && item.sessionId && !hasActiveSession
-              ? () => onResumeClick!(item.sessionId!)
-              : undefined}
-            resumeLabel={resumeButtonLabel(item.willAutoResume)}
+            onResumeClick={resumeOffer(item) ? () => onResumeClick!(item.sessionId!) : undefined}
+            resumeLabel={resumeLabel(item)}
           />
         </div>
       {/each}
@@ -1443,10 +1511,8 @@
             onDeleteClick={!isDeletable(item) || item.deleteDisabledReason
               ? undefined
               : (opts) => handleDeleteClick(item, opts)}
-            onResumeClick={isResumable(item) && onResumeClick && item.sessionId && !hasActiveSession
-              ? () => onResumeClick!(item.sessionId!)
-              : undefined}
-            resumeLabel={resumeButtonLabel(item.willAutoResume)}
+            onResumeClick={resumeOffer(item) ? () => onResumeClick!(item.sessionId!) : undefined}
+            resumeLabel={resumeLabel(item)}
           />
         </div>
       {/each}

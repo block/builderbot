@@ -5,7 +5,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use super::deferred_log::store_log;
 use super::messages::VISIBLE_ASSISTANT_FILTER;
 use super::models::{
-    AcpConfigSelection, CompletionReason, PipelineExecution, Session, SessionStatus,
+    AcpConfigSelection, CompletionReason, IndependentPhase, PipelineExecution, Session,
+    SessionStatus,
 };
 use super::session_status_sql;
 use super::{now_timestamp, Store, StoreChange, StoreError};
@@ -16,7 +17,8 @@ use super::{now_timestamp, Store, StoreChange, StoreError};
 pub(super) const SESSION_COLUMNS: &str = "id, prompt, status, working_dir, provider, agent_id,
     error_message, completion_reason, provider_metadata, rate_limit_resets_at, rate_limit_kind,
     created_at, updated_at, owner_pid, pipeline, acp_config_selection, acp_title, branch_id,
-    completion_effects_at, parent_session_id, pre_head_sha, blox_command_id, started_by";
+    completion_effects_at, parent_session_id, pre_head_sha, blox_command_id, started_by,
+    independent_phase, independent_base_sha";
 
 /// [`SESSION_COLUMNS`], each qualified with a table alias, for queries that
 /// join `sessions` with another table carrying an `id`.
@@ -154,8 +156,8 @@ impl Store {
         let acp_config_selection_json =
             serialize_acp_config_selection(session.acp_config_selection.as_ref())?;
         conn.execute(
-            "INSERT INTO sessions (id, prompt, status, working_dir, provider, agent_id, error_message, completion_reason, provider_metadata, rate_limit_resets_at, rate_limit_kind, created_at, updated_at, owner_pid, pipeline, acp_config_selection, acp_title, branch_id, completion_effects_at, parent_session_id, pre_head_sha, blox_command_id, started_by)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+            "INSERT INTO sessions (id, prompt, status, working_dir, provider, agent_id, error_message, completion_reason, provider_metadata, rate_limit_resets_at, rate_limit_kind, created_at, updated_at, owner_pid, pipeline, acp_config_selection, acp_title, branch_id, completion_effects_at, parent_session_id, pre_head_sha, blox_command_id, started_by, independent_phase, independent_base_sha)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
             params![
                 session.id,
                 session.prompt,
@@ -180,6 +182,8 @@ impl Store {
                 session.pre_head_sha,
                 session.blox_command_id,
                 session.started_by,
+                session.independent_phase.map(|phase| phase.as_str()),
+                session.independent_base_sha,
             ],
         )?;
         self.mark_session_written(&session.id, 1);
@@ -1657,6 +1661,14 @@ impl Store {
             completion_reason.as_ref(),
             provider_metadata.as_ref(),
         );
+        let independent_phase_str: Option<String> = row.get(23)?;
+        let independent_phase = independent_phase_str.as_deref().and_then(|s| {
+            let phase = IndependentPhase::parse(s);
+            if phase.is_none() {
+                log::warn!("Unknown independent session phase: {s}");
+            }
+            phase
+        });
         Ok(Session {
             id: row.get(0)?,
             prompt: row.get(1)?,
@@ -1682,6 +1694,8 @@ impl Store {
             pre_head_sha: row.get(20)?,
             blox_command_id: row.get(21)?,
             started_by: row.get(22)?,
+            independent_phase,
+            independent_base_sha: row.get(24)?,
         })
     }
 }

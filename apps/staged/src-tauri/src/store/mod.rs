@@ -25,6 +25,7 @@ mod control_grants;
 mod deferred_log;
 mod diagnostics;
 pub mod images;
+mod independent_sessions;
 mod messages;
 mod migrations;
 mod note_transfer;
@@ -66,6 +67,8 @@ mod write_queue;
 
 #[cfg(test)]
 mod images_tests;
+#[cfg(test)]
+mod independent_sessions_tests;
 #[cfg(test)]
 mod migration_tests;
 #[cfg(test)]

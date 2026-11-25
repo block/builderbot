@@ -646,6 +646,62 @@ impl CompletionReason {
     }
 }
 
+/// Where an independent commit session is in its life.
+///
+/// An independent commit session implements its change in a private side
+/// worktree, in parallel with the branch's other work, then joins the
+/// branch's serial queue and applies its commits to the branch's own worktree
+/// when its turn comes. A session with no phase is an ordinary serial one.
+///
+/// The phase is stored beside [`SessionStatus`], not folded into it, because
+/// each status means something different in each phase:
+///
+/// | Phase | `queued` | `running` |
+/// |---|---|---|
+/// | `Implementing` | waiting for a parallel slot | working in the side worktree |
+/// | `AwaitingIntegration` | waiting for the branch's exclusive slot | (not a resting state) |
+/// | `Integrating` | (not a resting state) | applying its commits to the branch's worktree |
+///
+/// A session that stops or fails keeps the phase it was in, so the phase
+/// also says which part did not finish. The transitions are the
+/// compare-and-set writes in `store/independent_sessions.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndependentPhase {
+    /// Waiting to start, or working in the side worktree. Does not hold the
+    /// branch's exclusive slot.
+    Implementing,
+    /// Implementation ended with commits; the session is waiting for its turn
+    /// on the branch's queue.
+    AwaitingIntegration,
+    /// The session holds the branch's exclusive slot and is applying its
+    /// commits to the branch's worktree.
+    Integrating,
+    /// The session's commits are on the branch.
+    Integrated,
+}
+
+impl IndependentPhase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Implementing => "implementing",
+            Self::AwaitingIntegration => "awaiting_integration",
+            Self::Integrating => "integrating",
+            Self::Integrated => "integrated",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        match s {
+            "implementing" => Some(Self::Implementing),
+            "awaiting_integration" => Some(Self::AwaitingIntegration),
+            "integrating" => Some(Self::Integrating),
+            "integrated" => Some(Self::Integrated),
+            _ => None,
+        }
+    }
+}
+
 /// A unit of AI work. Sessions are standalone records; artifacts (commits,
 /// notes, reviews) point at them via `session_id`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -747,6 +803,18 @@ pub struct Session {
     /// approved. `None` for starts made from the app's own UI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<String>,
+    /// Where an independent commit session is in its life. `None` for an
+    /// ordinary serial session, which is every session of any other kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent_phase: Option<IndependentPhase>,
+    /// The commit an independent session's side worktree was created at: the
+    /// start of the range of commits it applies to the branch. `None` until
+    /// that worktree exists, and for serial sessions.
+    ///
+    /// Kept apart from [`Self::pre_head_sha`], which is rewritten each time
+    /// the session is resumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent_base_sha: Option<String>,
 }
 
 /// Persistent follow-up message waiting to be sent to an existing session.
@@ -847,6 +915,8 @@ impl Session {
             pre_head_sha: None,
             blox_command_id: None,
             started_by: None,
+            independent_phase: None,
+            independent_base_sha: None,
         }
     }
 
@@ -880,6 +950,8 @@ impl Session {
             pre_head_sha: None,
             blox_command_id: None,
             started_by: None,
+            independent_phase: None,
+            independent_base_sha: None,
         }
     }
 
@@ -911,6 +983,14 @@ impl Session {
     /// [`Session::started_by`]). UI starts never call this.
     pub fn with_started_by(mut self, started_by: &str) -> Self {
         self.started_by = Some(started_by.to_string());
+        self
+    }
+
+    /// Make this an independent commit session, starting in
+    /// [`IndependentPhase::Implementing`] (see [`Session::independent_phase`]).
+    /// The base commit is recorded once the side worktree exists.
+    pub fn as_independent(mut self) -> Self {
+        self.independent_phase = Some(IndependentPhase::Implementing);
         self
     }
 

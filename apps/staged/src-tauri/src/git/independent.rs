@@ -1,0 +1,108 @@
+//! Git for independent commit sessions: a commit session that implements
+//! its change in a private side worktree, detached at the branch's tip, and
+//! later lands its commits in the branch's own worktree (the main worktree)
+//! when its turn in the branch's queue comes.
+//!
+//! The helpers here are the git half of that and know nothing of sessions
+//! beyond an id to name things by:
+//!
+//! - **Side worktrees.** [`independent_worktree_path_for`] says where one
+//!   lives, [`create_detached_worktree`] makes it,
+//!   [`remove_worktree_keeping_branch`] removes it and
+//!   [`list_independent_worktrees`] finds the ones on disk.
+//! - **Before an integration turn.** [`operation_in_progress`] tells whether
+//!   the main worktree is in the middle of something,
+//!   [`list_range_changed_paths`] and [`UncommittedPaths::overlapping`]
+//!   whether its uncommitted changes are to files the session's commits
+//!   touch, and [`snapshot_uncommitted_changes`] records what is there.
+//!   [`list_range_commits`] lists the commits to name in the prompt.
+//! - **After it.** [`is_ancestor`] is the check that the branch still
+//!   descends from where it was, and [`restore_worktree_to_snapshot`] puts
+//!   the main worktree back when the turn did not end well.
+//!
+//! Everything runs with the worktree's captured shell environment, reads
+//! included: each sits next to a command in the same worktree that needs
+//! it, for the checkout's filters or the user's hooks.
+//!
+//! [`independent_worktree_path_for`]: super::independent_worktree_path_for
+//! [`create_detached_worktree`]: super::create_detached_worktree
+//! [`remove_worktree_keeping_branch`]: super::remove_worktree_keeping_branch
+//! [`is_ancestor`]: super::is_ancestor
+
+mod operation;
+mod range;
+mod restore;
+#[cfg(test)]
+mod restore_tests;
+mod snapshot;
+#[cfg(test)]
+mod tests;
+
+use std::path::{Path, PathBuf};
+
+use super::cli::GitError;
+use super::worktree::{independent_worktree_root_for, is_plain_id_segment};
+
+pub use operation::{abort_operation, operation_in_progress, GitOperation};
+pub use range::{list_range_changed_paths, list_range_commits, RangeCommit};
+pub use restore::{restore_worktree_to_snapshot, HeadLeftAlone, RestoreOutcome};
+pub use snapshot::{
+    discard_integration_snapshot, integration_snapshot_namespace, list_uncommitted_paths,
+    pinned_integration_snapshot, snapshot_uncommitted_changes, PinnedSnapshot, UncommittedPaths,
+    WorktreeSnapshot,
+};
+
+/// A directory under a project's `independent/` folder, named by the
+/// session whose side worktree it is, or was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndependentWorktreeDir {
+    pub session_id: String,
+    pub path: PathBuf,
+}
+
+/// The side worktree directories a project has on disk, by session id.
+///
+/// This reads the directory, not git: a directory is listed whether or not
+/// its clone still knows it as a worktree, which is what a sweep for
+/// leftovers needs. Whether one should still be there is for the caller to
+/// decide from its session row.
+pub fn list_independent_worktrees(
+    project_id: &str,
+) -> Result<Vec<IndependentWorktreeDir>, GitError> {
+    list_independent_worktrees_in(&independent_worktree_root_for(project_id)?)
+}
+
+/// [`list_independent_worktrees`] for an `independent/` folder given by
+/// path. A folder that is not there holds none. An entry that is not a
+/// directory, or whose name could not be a session id, is not a side
+/// worktree and is left out.
+pub fn list_independent_worktrees_in(root: &Path) -> Result<Vec<IndependentWorktreeDir>, GitError> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(GitError::CommandFailed(format!(
+                "cannot list {}: {e}",
+                root.display()
+            )))
+        }
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        // Not followed: a symlink is nothing Staged put here.
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(session_id) = entry.file_name().into_string() else {
+            continue;
+        };
+        if is_plain_id_segment(&session_id) {
+            found.push(IndependentWorktreeDir {
+                session_id,
+                path: entry.path(),
+            });
+        }
+    }
+    found.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+    Ok(found)
+}

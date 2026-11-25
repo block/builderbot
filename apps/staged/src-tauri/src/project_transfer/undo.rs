@@ -429,40 +429,11 @@ fn restore_branch_config(
     Ok(())
 }
 
-/// Remove a worktree the transfer added, without `remove_worktree`'s branch
-/// deletion: the branch is the rollback's to decide about. A directory git
-/// does not know as a worktree, such as an add that failed part way, goes
-/// too, and so does what a `git worktree add` killed part way leaves: an
-/// entry git keeps locked, with the reason `initializing`, which a plain
-/// removal refuses, a prune skips, and a later add at the path trips over.
-///
-/// A worktree added early has had a capture of its shell environment
-/// started in it (see `orchestrator::early_worktree`). That capture's shell
-/// may still be starting there, and whatever it writes would stop the
-/// removal or bring the directory back after it, so the capture is waited
-/// out first and its result dropped. Nothing can stop it sooner.
-pub(super) fn remove_worktree_keeping_branch(clone: &Path, worktree: &Path) -> Result<(), String> {
-    let Some(path) = worktree.to_str() else {
-        return Err(format!("not a UTF-8 path: {}", worktree.display()));
-    };
-    crate::git::wait_out_and_invalidate_shell_env(worktree);
-    // Forced twice: once past what the worktree holds, once past a lock.
-    // The only lock a worktree the transfer has just added can carry is
-    // the one git holds for the length of the add.
-    let forced = ["worktree", "remove", "--force", "--force", path];
-    if crate::git::cli_run(clone, &forced).is_ok() {
-        return Ok(());
-    }
-    let removed = if worktree.exists() {
-        std::fs::remove_dir_all(worktree).map_err(|e| format!("cannot remove {path}: {e}"))
-    } else {
-        Ok(())
-    };
-    // A prune leaves a locked entry be, whatever became of its directory.
-    let _ = crate::git::cli_run(clone, &["worktree", "unlock", path]);
-    let _ = crate::git::cli_run(clone, &["worktree", "prune"]);
-    removed
-}
+/// Removes a worktree the transfer added, leaving the branch for the
+/// rollback to decide about. A worktree added early has had a capture of its
+/// shell environment started in it (see `orchestrator::early_worktree`),
+/// which the removal waits out.
+pub(super) use crate::git::remove_worktree_keeping_branch;
 
 #[cfg(test)]
 mod tests {

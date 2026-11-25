@@ -150,6 +150,20 @@ pub fn merge_base(repo: &Path, ref1: &str, ref2: &str) -> Result<String, GitErro
     Ok(output.trim().to_string())
 }
 
+/// Whether `ancestor` is `descendant` or one of its ancestors.
+///
+/// `git merge-base --is-ancestor` answers with its exit status: 0 for yes,
+/// 1 for no. Anything else, a revision the repository does not have for
+/// one, is an error and not a "no".
+pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool, GitError> {
+    let output = cli::run_output(repo, &["merge-base", "--is-ancestor", ancestor, descendant])?;
+    match output.code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(GitError::CommandFailed(output.stderr)),
+    }
+}
+
 /// Get the URL of a named remote (e.g. "origin").
 pub fn get_remote_url(repo: &Path, remote: &str) -> Result<String, GitError> {
     let output = cli::run(repo, &["remote", "get-url", remote])?;
@@ -253,7 +267,34 @@ pub fn detect_default_branch_from_remote(repo: &Path) -> Result<String, GitError
 
 #[cfg(test)]
 mod tests {
-    use super::{branch_name_without_origin, origin_ref_for_branch};
+    use super::{branch_name_without_origin, is_ancestor, origin_ref_for_branch};
+    use crate::git::GitError;
+    use crate::test_utils::TempGitRepo;
+
+    #[test]
+    fn is_ancestor_tells_yes_from_no_from_a_revision_that_is_not_there() {
+        let repo = TempGitRepo::new();
+        repo.write_file("a.txt", "one\n");
+        let first = repo.commit("first");
+        repo.write_file("a.txt", "two\n");
+        let second = repo.commit("second");
+        repo.run_git(&["checkout", "-q", "-b", "side", &first]);
+        repo.write_file("b.txt", "side\n");
+        let side = repo.commit("side");
+
+        assert!(is_ancestor(repo.path(), &first, &second).unwrap());
+        assert!(is_ancestor(repo.path(), &first, &side).unwrap());
+        // A commit is its own ancestor here, as for git.
+        assert!(is_ancestor(repo.path(), &second, &second).unwrap());
+        assert!(!is_ancestor(repo.path(), &second, &first).unwrap());
+        assert!(!is_ancestor(repo.path(), &second, &side).unwrap());
+
+        let missing = "0123456789012345678901234567890123456789";
+        assert!(matches!(
+            is_ancestor(repo.path(), missing, &second),
+            Err(GitError::CommandFailed(_))
+        ));
+    }
 
     #[test]
     fn branch_name_without_origin_strips_origin_prefix() {

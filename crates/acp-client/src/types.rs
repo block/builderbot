@@ -112,6 +112,24 @@ pub fn find_acp_agent_by_id(provider_id: &str) -> Option<AcpAgent> {
         })
 }
 
+/// Whether a commit session run by `provider_id` may be an independent one:
+/// implemented in a side worktree of its own, then landed by a turn that runs
+/// there and writes in the branch's worktree and the clone's git directory.
+///
+/// A harness is listed once the two-directory test has passed against it
+/// (`driver/tests/real_bridge/two_directories.rs`, which records each run),
+/// with the access [`crate::AcpDriver::with_additional_directories`] and
+/// [`crate::integration_session_mode`] give it. One that has not been run,
+/// or did not pass, is left off and its commit sessions stay serial.
+pub fn supports_independent_sessions(provider_id: &str) -> bool {
+    INDEPENDENT_SESSION_PROVIDERS.contains(&provider_id)
+}
+
+/// See [`supports_independent_sessions`]. Pi is not installed where the
+/// test was run, and Amp's CLI did not answer a prompt there, so neither
+/// has been run.
+pub(crate) const INDEPENDENT_SESSION_PROVIDERS: &[&str] = &["claude", "codex", "goose"];
+
 /// Return the CLI command names of all known agents (for error messages).
 pub fn known_agent_commands() -> Vec<&'static str> {
     KNOWN_AGENTS.iter().map(|a| a.command).collect()

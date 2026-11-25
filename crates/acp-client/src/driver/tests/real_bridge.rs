@@ -28,6 +28,11 @@
 //! `write_note` tool saves a note, the agent is asked to close the turn with
 //! a bare "Done" (scenario 8). It attaches the Staged app's own MCP script
 //! and so also needs `node` and the `apps/staged` tree beside this crate.
+//!
+//! Scenario 9, in `real_bridge/two_directories.rs`, is the two-directory
+//! test independent commit sessions are offered on: it has the agent commit
+//! in throwaway git worktrees outside the temp dir, and has knobs and a
+//! record of results of its own.
 
 use super::*;
 use crate::driver::{SessionConnection, SessionSettled, SteerOutcome, TurnControlHandle};
@@ -362,6 +367,21 @@ impl MessageWriter for Trace {
         ));
     }
 
+    async fn on_model_state_update(
+        &self,
+        state: &agent_client_protocol::schema::v1::SessionModeState,
+    ) {
+        let available: Vec<&str> = state
+            .available_modes
+            .iter()
+            .map(|mode| mode.id.0.as_ref())
+            .collect();
+        self.push(Ev::Event(format!(
+            "session-mode={} available={available:?}",
+            state.current_mode_id
+        )));
+    }
+
     async fn request_permission(
         &self,
         request: AcpPermissionRequest,
@@ -503,6 +523,13 @@ struct ConnectOptions {
     mcp_servers: Vec<McpServer>,
     /// See [`Trace::finish_after_response`].
     finish_after_response: Option<FinishAfterResponse>,
+    /// Where a new session runs, in place of a fresh temp dir. A resume
+    /// runs in its own [`Resume::dir`].
+    dir: Option<PathBuf>,
+    /// See [`AcpDriver::with_additional_directories`].
+    additional_directories: Vec<PathBuf>,
+    /// See [`AcpDriver::with_unattended_session_mode`].
+    session_mode: Option<String>,
 }
 
 struct Session {
@@ -544,10 +571,13 @@ impl Session {
             .with_env_snapshot(env)
             .with_background_hold(Some(BackgroundHoldConfig::default()))
             .with_mcp_servers(std::mem::take(&mut options.mcp_servers))
-            .with_steering_disabled(options.steering_disabled);
-        let dir = match &options.resume {
-            Some(resume) => resume.dir.clone(),
-            None => std::env::temp_dir().join(format!(
+            .with_steering_disabled(options.steering_disabled)
+            .with_additional_directories(std::mem::take(&mut options.additional_directories))
+            .with_unattended_session_mode(options.session_mode.take());
+        let dir = match (&options.resume, options.dir.take()) {
+            (Some(resume), _) => resume.dir.clone(),
+            (None, Some(dir)) => dir,
+            (None, None) => std::env::temp_dir().join(format!(
                 "acp-real-bridge-{label}-{}-{}",
                 std::process::id(),
                 Instant::now().elapsed().as_nanos()
@@ -1625,3 +1655,9 @@ async fn real_bridge_saved_note_turn_ends_with_a_bare_done() {
         })
         .await;
 }
+
+// -----------------------------------------------------------------------------
+// Scenario 9: a loaded session writes in a second worktree
+// -----------------------------------------------------------------------------
+
+mod two_directories;

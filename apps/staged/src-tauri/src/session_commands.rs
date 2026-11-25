@@ -1661,6 +1661,7 @@ pub async fn start_session(
             expose_pikchr_tools: false,
             parent_project_note_id: None,
             background_hold: default_background_hold(),
+            additional_directories: Vec::new(),
         },
         Arc::clone(&store),
         app_handle.clone(),
@@ -2113,6 +2114,7 @@ impl ResumePlan {
             // scope so `child_note` repo sessions still attach to it.
             parent_project_note_id: self.parent_project_note_id,
             background_hold: default_background_hold(),
+            additional_directories: Vec::new(),
         }
     }
 }
@@ -2306,6 +2308,7 @@ pub(crate) async fn reattach_session_config(
         expose_pikchr_tools: false,
         parent_project_note_id: plan.parent_project_note_id,
         background_hold: None,
+        additional_directories: Vec::new(),
     })
 }
 
@@ -5009,6 +5012,7 @@ pub(crate) fn project_session_config(
         // repo sessions it spawns.
         parent_project_note_id: Some(project_note_id.to_string()),
         background_hold: default_background_hold(),
+        additional_directories: Vec::new(),
     }
 }
 
@@ -5708,6 +5712,7 @@ fn launch_running_branch_session(
             expose_pikchr_tools,
             parent_project_note_id: None,
             background_hold: default_background_hold(),
+            additional_directories: Vec::new(),
         },
         store,
         app_handle,
@@ -7322,6 +7327,7 @@ async fn start_queued_session_for_branch(
             ),
             parent_project_note_id: None,
             background_hold: default_background_hold(),
+            additional_directories: Vec::new(),
         },
         store,
         app_handle,

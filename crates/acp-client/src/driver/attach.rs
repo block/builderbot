@@ -238,6 +238,7 @@ impl AcpDriver {
             agent_label: self.agent_label.clone(),
             auth_selection: auth_selection.cloned(),
             unattended_session_mode: self.unattended_session_mode.clone(),
+            additional_directories: self.additional_directories.clone(),
             blox: self.blox_process.clone(),
             timing,
             setup_step_timeout: self.setup_step_timeout,
@@ -503,6 +504,7 @@ impl AcpDriver {
                             auth_selection: None,
                             unattended_session_mode: self.unattended_session_mode.as_deref(),
                             timeline: None,
+                            additional_directories: &self.additional_directories,
                         };
                         latest_prompt = catch_up_after_cancel(
                             &context,
@@ -707,6 +709,7 @@ struct AttachContext {
     agent_label: String,
     auth_selection: Option<AcpAuthenticationSelection>,
     unattended_session_mode: Option<String>,
+    additional_directories: Vec<PathBuf>,
     blox: Option<BloxProcess>,
     timing: AttachTiming,
     /// Each setup step's deadline: the driver's, as a session start uses
@@ -746,6 +749,7 @@ async fn run_attach(
         agent_label: &context.agent_label,
         auth_selection: context.auth_selection.as_ref(),
         unattended_session_mode: context.unattended_session_mode.as_deref(),
+        additional_directories: &context.additional_directories,
         timeline: Some(&timeline),
     });
     tokio::pin!(setup);

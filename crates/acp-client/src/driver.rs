@@ -1290,6 +1290,10 @@ pub struct AcpDriver {
     /// Each session setup step's deadline (see [`ACP_SETUP_STEP_TIMEOUT`]
     /// and [`AcpDriver::with_setup_step_timeout`]).
     setup_step_timeout: Duration,
+    /// Directories beyond the working directory the session may work in,
+    /// sent with `session/new` and `session/load`; see
+    /// [`AcpDriver::with_additional_directories`].
+    additional_directories: Vec<PathBuf>,
     /// The workstation process a Blox driver's session runs on; `None` for
     /// local drivers. See [`AcpDriver::for_workspace`].
     blox_process: Option<BloxProcess>,
@@ -1328,6 +1332,7 @@ impl AcpDriver {
                 steering_disabled: false,
                 unattended_session_mode: None,
                 setup_step_timeout: ACP_SETUP_STEP_TIMEOUT,
+                additional_directories: Vec::new(),
                 blox_process: None,
             })
             .ok_or_else(|| format!("Unknown or unavailable agent provider: {provider_id}"))
@@ -1352,6 +1357,7 @@ impl AcpDriver {
                 steering_disabled: false,
                 unattended_session_mode: None,
                 setup_step_timeout: ACP_SETUP_STEP_TIMEOUT,
+                additional_directories: Vec::new(),
                 blox_process: None,
             })
             .ok_or_else(|| {
@@ -1379,6 +1385,7 @@ impl AcpDriver {
             steering_disabled: false,
             unattended_session_mode: None,
             setup_step_timeout: ACP_SETUP_STEP_TIMEOUT,
+            additional_directories: Vec::new(),
             blox_process: None,
         }
     }
@@ -1442,6 +1449,7 @@ impl AcpDriver {
                 .and_then(blox_unattended_session_mode)
                 .map(str::to_string),
             setup_step_timeout: ACP_SETUP_STEP_TIMEOUT,
+            additional_directories: Vec::new(),
             blox_process: Some(BloxProcess::new(workspace_name, command)),
         }
     }
@@ -1575,6 +1583,30 @@ impl AcpDriver {
         self.unattended_session_mode.as_deref()
     }
 
+    /// Let the session work in `directories` as well as its working
+    /// directory. They are sent as ACP `additionalDirectories` on
+    /// `session/new` and `session/load`, to an agent that advertised the
+    /// `additionalDirectories` session capability at initialize. An agent
+    /// that did not is sent none, and the session runs with its working
+    /// directory alone; what the agent does about paths outside it is then
+    /// the agent's own business (see [`integration_session_mode`]).
+    ///
+    /// Each path must be absolute, as the agent sees it; any other is left
+    /// out. The list is the complete grant for the connections this driver
+    /// opens: ACP reads the list on a load as the session's whole list, so
+    /// loading the same session later through a driver without one withdraws
+    /// it. An empty list (the default) sends nothing.
+    pub fn with_additional_directories(mut self, directories: Vec<PathBuf>) -> Self {
+        self.additional_directories = directories;
+        self
+    }
+
+    /// The directories this driver asks the agent to work in besides the
+    /// working directory.
+    pub fn additional_directories(&self) -> &[PathBuf] {
+        &self.additional_directories
+    }
+
     /// Whether this driver's remote process may serve other sessions too, so
     /// its teardown must never SIGINT it (see [`TransportMonitor::spares_proxy`]).
     fn shares_remote_process(&self) -> bool {
@@ -1630,6 +1662,34 @@ pub fn blox_unattended_session_mode(agent_id: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// The ACP session mode a local harness has to be in for the turn that lands
+/// an independent commit session: the turn runs in the session's side
+/// worktree and writes, by absolute path, in the branch's own worktree and in
+/// the clone's git directory. Staged names both to the harness as additional
+/// directories ([`AcpDriver::with_additional_directories`]), and a harness
+/// gets an entry here only where that was seen not to be enough. The mode
+/// goes to [`AcpDriver::with_unattended_session_mode`] for that turn alone.
+///
+/// The entries come from runs of the two-directory test against each
+/// installed harness (`driver/tests/real_bridge/two_directories.rs`, which
+/// records the results). A mode here widens what the harness's own sandbox
+/// or rules allow, beyond the two directories, so none is added on a guess.
+pub fn integration_session_mode(agent_id: &str) -> Option<&'static str> {
+    INTEGRATION_SESSION_MODES
+        .iter()
+        .find(|(id, _)| *id == agent_id)
+        .map(|(_, mode)| *mode)
+}
+
+/// See [`integration_session_mode`]: `(agent id, session mode id)`.
+///
+/// Empty, because no harness that was run needed one. Claude, Codex and
+/// Goose each passed in the mode a session starts in. Codex's
+/// `agent-full-access` passed too, and is what to add if its own review of
+/// a git write outside the sandbox ever turns one down. Amp's `bypass` is
+/// the candidate the design names for it; Amp has not been run.
+const INTEGRATION_SESSION_MODES: &[(&str, &str)] = &[];
 
 /// Whether `agent_id` runs on Blox without asking permission: Goose through
 /// [`blox_acp_env_vars`]' `GOOSE_MODE=auto`, Claude through
@@ -3147,6 +3207,7 @@ impl AcpDriver {
         let agent_label = self.agent_label.clone();
         let steering_disabled = self.steering_disabled;
         let unattended_session_mode = self.unattended_session_mode.clone();
+        let additional_directories = self.additional_directories.clone();
         let background_hold = self.background_hold.clone();
         let background_hold_observer = self.background_hold_observer.clone();
         let setup_step_timeout = self.setup_step_timeout;
@@ -3185,6 +3246,7 @@ impl AcpDriver {
                         background_hold_observer.as_ref(),
                         steering_disabled,
                         unattended_session_mode.as_deref(),
+                        &additional_directories,
                         &child_exited,
                         &mut prompt_rx,
                         &mut hold_control_rx,
@@ -7077,6 +7139,7 @@ async fn run_acp_session(
     background_hold_observer: Option<&BackgroundHoldObserver>,
     steering_disabled: bool,
     unattended_session_mode: Option<&str>,
+    additional_directories: &[PathBuf],
     child_exited: &CancellationToken,
     prompt_rx: &mut mpsc::UnboundedReceiver<QueuedSessionTurn>,
     hold_control_rx: &mut mpsc::UnboundedReceiver<StopAsyncTaskRequest>,
@@ -7106,6 +7169,7 @@ async fn run_acp_session(
         agent_label,
         auth_selection,
         unattended_session_mode,
+        additional_directories,
         timeline: Some(&timeline),
     });
     let transport = &handler.transport;
@@ -8623,6 +8687,8 @@ struct AcpSessionSetupContext<'a> {
     /// where setup is not under the setup budget (an attach-cancel's
     /// catch-up, tests).
     timeline: Option<&'a SetupTimeline>,
+    /// See [`AcpDriver::with_additional_directories`].
+    additional_directories: &'a [PathBuf],
 }
 
 /// `_meta` for `session/new` and `session/load` asking the Claude bridge to
@@ -8773,6 +8839,7 @@ async fn load_acp_session(
         auth_selection,
         unattended_session_mode,
         timeline,
+        additional_directories,
         ..
     } = *context;
     let writer = &handler.writer;
@@ -8781,8 +8848,16 @@ async fn load_acp_session(
     }
 
     log::info!("Resuming ACP session {existing_id} via load_session for session {our_session_id}");
+    let additional_directories = additional_directories_to_send(
+        additional_directories,
+        &init_response.agent_capabilities,
+        agent_label,
+    );
     let load_request = || {
         LoadSessionRequest::new(existing_id.to_string(), working_dir.to_path_buf())
+            // The complete list for the loaded session: a load without one
+            // leaves the session with its working directory alone.
+            .additional_directories(additional_directories.clone())
             .mcp_servers(mcp_servers.to_vec())
             // The Claude bridge recreates the session on load and reads
             // `_meta.claudeCode.emitRawSDKMessages` there too, so resumed
@@ -8873,6 +8948,7 @@ async fn setup_acp_session(context: AcpSessionSetupContext<'_>) -> Result<AcpSes
         auth_selection,
         unattended_session_mode,
         timeline,
+        additional_directories,
     } = context;
     let writer = &handler.writer;
     let (init_response, task_tracking_mode) = initialize_connection(
@@ -8908,8 +8984,14 @@ async fn setup_acp_session(context: AcpSessionSetupContext<'_>) -> Result<AcpSes
             })
         }
         None => {
+            let additional_directories = additional_directories_to_send(
+                additional_directories,
+                &agent_capabilities,
+                agent_label,
+            );
             let new_session_request = || {
                 NewSessionRequest::new(working_dir.to_path_buf())
+                    .additional_directories(additional_directories.clone())
                     .mcp_servers(mcp_servers.to_vec())
                     .meta(background_task_tracking_meta(task_tracking_mode))
             };
@@ -8984,6 +9066,44 @@ async fn setup_acp_session(context: AcpSessionSetupContext<'_>) -> Result<AcpSes
             })
         }
     }
+}
+
+/// What goes in `additionalDirectories` on a `session/new` or `session/load`
+/// (see [`AcpDriver::with_additional_directories`]): the `wanted` paths that
+/// are absolute, for an agent that advertised the session capability, and
+/// nothing for one that did not. An empty list leaves the field off the
+/// request.
+fn additional_directories_to_send(
+    wanted: &[PathBuf],
+    capabilities: &AgentCapabilities,
+    agent_label: &str,
+) -> Vec<PathBuf> {
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    if capabilities
+        .session_capabilities
+        .additional_directories
+        .is_none()
+    {
+        // Goose, for one: it keeps a session to no directory at all.
+        log::info!(
+            "{agent_label}: agent does not advertise additional directories; not sent: \
+             {wanted:?}"
+        );
+        return Vec::new();
+    }
+    let (absolute, relative): (Vec<PathBuf>, Vec<PathBuf>) =
+        wanted.iter().cloned().partition(|path| path.is_absolute());
+    if !relative.is_empty() {
+        log::warn!(
+            "{agent_label}: additional directories must be absolute; left out: {relative:?}"
+        );
+    }
+    if !absolute.is_empty() {
+        log::info!("{agent_label}: session additional directories: {absolute:?}");
+    }
+    absolute
 }
 
 /// The `initialize` request every connection opens with.
@@ -9447,6 +9567,7 @@ impl MessageWriter for BasicMessageWriter {
 
 #[cfg(test)]
 mod tests {
+    mod additional_directories;
     mod attach;
     mod real_bridge;
     mod recorded_tool_calls;
@@ -9465,13 +9586,13 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        acp_spawn_command, agent_auth_required_detail, air_client_capabilities_meta,
-        apply_or_record_session_config_options, async_task_stop_message, async_task_stop_outcome,
-        autoapprove_permission_decision, background_continuation_origin,
-        background_task_tracking_meta, blox_acp_env_vars, blox_unattended_session_mode,
-        build_initialize_request, build_prompt_content_blocks, carry_config_value_hint,
-        consume_remote_acp_line, decode_remote_acp_line, defensive_permission_decision,
-        describe_prompt_error, hold_for_background_quiescence,
+        acp_spawn_command, additional_directories_to_send, agent_auth_required_detail,
+        air_client_capabilities_meta, apply_or_record_session_config_options,
+        async_task_stop_message, async_task_stop_outcome, autoapprove_permission_decision,
+        background_continuation_origin, background_task_tracking_meta, blox_acp_env_vars,
+        blox_unattended_session_mode, build_initialize_request, build_prompt_content_blocks,
+        carry_config_value_hint, consume_remote_acp_line, decode_remote_acp_line,
+        defensive_permission_decision, describe_prompt_error, hold_for_background_quiescence,
         is_config_selection_unavailable_error, is_missing_mcp_transport_error,
         is_transport_loss_error, labeled_background_continuation_origin,
         mcp_server_transport_supported, origin_task_name_label, permission_response_for_decision,
@@ -10125,6 +10246,7 @@ mod tests {
                     auth_selection: None,
                     unattended_session_mode: None,
                     timeline: None,
+                    additional_directories: &[],
                 })
                 .await
                 .map(|_| ())
@@ -10195,6 +10317,7 @@ mod tests {
                     auth_selection: None,
                     unattended_session_mode: None,
                     timeline: None,
+                    additional_directories: &[],
                 })
                 .await
                 .map(|_| ())
@@ -10262,6 +10385,7 @@ mod tests {
                     auth_selection: None,
                     unattended_session_mode: None,
                     timeline: None,
+                    additional_directories: &[],
                 })
                 .await
                 .map(|_| ()))
@@ -10397,6 +10521,7 @@ mod tests {
                         auth_selection: None,
                         unattended_session_mode: None,
                         timeline: None,
+                        additional_directories: &[],
                     })
                     .await
                     .map(|_| ()))
@@ -10475,6 +10600,7 @@ mod tests {
             auth_selection: None,
             unattended_session_mode: None,
             timeline: Some(&timeline),
+            additional_directories: &[],
         })
         .await
         .inspect_err(|error| timeline.failed(error))?;
@@ -11902,6 +12028,7 @@ agent: http=false, sse=false). Select a provider that supports MCP over HTTP/SSE
             steering_disabled: false,
             unattended_session_mode: None,
             setup_step_timeout: crate::driver::ACP_SETUP_STEP_TIMEOUT,
+            additional_directories: Vec::new(),
             blox_process: None,
         }
         .with_env_snapshot(snapshot.clone());
@@ -11921,6 +12048,7 @@ agent: http=false, sse=false). Select a provider that supports MCP over HTTP/SSE
             steering_disabled: false,
             unattended_session_mode: None,
             setup_step_timeout: crate::driver::ACP_SETUP_STEP_TIMEOUT,
+            additional_directories: Vec::new(),
             blox_process: None,
         }
         .with_env_snapshot(snapshot);
@@ -11951,6 +12079,7 @@ agent: http=false, sse=false). Select a provider that supports MCP over HTTP/SSE
             steering_disabled: false,
             unattended_session_mode: None,
             setup_step_timeout: crate::driver::ACP_SETUP_STEP_TIMEOUT,
+            additional_directories: Vec::new(),
             blox_process: None,
         }
         .with_interpreter_env_snapshot(snapshot.clone());
@@ -11970,6 +12099,7 @@ agent: http=false, sse=false). Select a provider that supports MCP over HTTP/SSE
             steering_disabled: false,
             unattended_session_mode: None,
             setup_step_timeout: crate::driver::ACP_SETUP_STEP_TIMEOUT,
+            additional_directories: Vec::new(),
             blox_process: None,
         }
         .with_interpreter_env_snapshot(snapshot);

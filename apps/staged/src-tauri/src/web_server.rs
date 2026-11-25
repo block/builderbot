@@ -3432,6 +3432,7 @@ pub(crate) async fn dispatch(
                     expose_pikchr_tools: false,
                     parent_project_note_id: None,
                     background_hold: session_commands::default_background_hold(),
+                    additional_directories: Vec::new(),
                 },
                 store,
                 app_handle.clone(),

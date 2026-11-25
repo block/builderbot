@@ -45,6 +45,7 @@ mod late_stop;
 mod network_failure;
 pub(crate) mod reconcile;
 mod startup_restart;
+mod second_directory;
 
 pub(crate) use disconnect::may_still_run_on_workstation;
 pub(crate) mod remote_note_watchdog;
@@ -1286,6 +1287,14 @@ pub struct SessionConfig {
     /// which every construction site derives this from and which is now `Some`
     /// unless overridden.
     pub background_hold: Option<acp_client::BackgroundHoldConfig>,
+    /// Directories outside `working_dir` this run's agent writes in, by
+    /// absolute path. Empty for every run but the one that lands an
+    /// independent commit session, which runs in the session's side
+    /// worktree and names the branch's own worktree and the clone's git
+    /// directory here. The harness is told about them, and switched to the
+    /// session mode it needs for them, for this run only (see
+    /// [`second_directory`]). Local sessions only.
+    pub additional_directories: Vec<PathBuf>,
 }
 
 /// What a start request did with the session it was handed.
@@ -1944,7 +1953,15 @@ pub fn start_session(
                         .as_ref()
                         .map(|lease| lease.agent_process_observer()),
                 )
-                .with_background_hold(config.background_hold.clone())
+                .with_background_hold(config.background_hold.clone());
+            // A run that writes in a second directory is the only one whose
+            // harness hears of it, and only for this run.
+            let driver = match second_directory::access_for(&config, resolved_provider_id.as_deref())
+            {
+                Some(access) => access.grant(driver),
+                None => driver,
+            };
+            let driver = driver
                 // Publish the hold so the UI can show "waiting on background
                 // task (N)" — the session stays `running` throughout, so this
                 // is a sub-state of running, not a terminal status.
@@ -5384,6 +5401,7 @@ pub fn start_pipeline_session(
                     // project note for a `child_note` outcome to attach to.
                     parent_project_note_id: None,
                     background_hold: crate::session_commands::default_background_hold(),
+                    additional_directories: Vec::new(),
                 };
                 let handoff = start_session(
                     ai_config,

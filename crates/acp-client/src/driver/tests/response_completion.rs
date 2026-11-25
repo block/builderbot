@@ -442,6 +442,7 @@ async fn session_loop_finishes_successfully_for_initial_and_background_artifacts
                     Some(&observer),
                     false,
                     None,
+                    &[],
                     &child_exited,
                     &mut prompt_rx,
                     &mut control_rx,

@@ -40,6 +40,7 @@ pub(crate) mod attachments;
 mod connection_turn;
 mod disconnect;
 mod failed_run;
+mod independent;
 mod late_stop;
 mod network_failure;
 pub(crate) mod reconcile;
@@ -3526,14 +3527,25 @@ fn finish_session_run(
                 .next()
                 .is_none()
     });
+    // An independent commit session that is still implementing ran this
+    // turn in its side worktree. Its commits are not on the branch, so the
+    // hooks leave the commit row alone, and what the turn left there
+    // decides below whether the session parks for integration.
+    let implementing_session =
+        independent::implementing_session(&store_for_status, &session_id_for_status);
     let hooks = detect_turn_artifacts(
         config,
         completed_successfully,
         &completion_reason,
+        implementing_session.is_some(),
         &store_for_status,
         turn_start_message_id,
         note_submission,
     );
+    let implementation_turn_end = implementing_session
+        .as_ref()
+        .filter(|_| completed_successfully)
+        .map(|session| independent::implementation_turn_end(session, &config.working_dir));
     let collected_note_unstored =
         note_collected_from_outbox && hooks.is_some_and(|hooks| !hooks.note_stored);
     let collected_note_hooks_skipped = collected_note_is_valid && hooks.is_none();
@@ -3573,7 +3585,17 @@ fn finish_session_run(
     // inherit a Stop that was aimed at this turn (see `mark_finished`).
     registry.mark_finished(&session_id_for_status, registration);
     let status_enum = SessionStatus::parse(new_status).unwrap();
-    let transitioned = if let Some(recovery) = rate_limit_recovery.as_ref() {
+    // An implementation turn that left commits does not end its session:
+    // the row goes back on the branch's queue to wait for its turn to
+    // integrate. Decided after the late-Stop check, so a Stop wins over it.
+    let parks_for_integration = independent::parks_for_integration(
+        implementation_turn_end,
+        new_status,
+        cancel_token.is_cancelled(),
+    );
+    let transitioned = if parks_for_integration {
+        independent::park_for_integration(&store_for_status, &session_id_for_status)
+    } else if let Some(recovery) = rate_limit_recovery.as_ref() {
         // Status flip and retry bookkeeping land in one write, so a
         // scheduler tick can never see a paused row without bookkeeping
         // and double-count the attempt.
@@ -3658,6 +3680,21 @@ fn finish_session_run(
             &session_id_for_status,
             registration,
         );
+    }
+
+    // A parked session is `queued`, not ended, so none of what follows a
+    // terminal state applies: its announcement is `queued`, and a follow-up
+    // message the user queued stays queued, because a resume would take the
+    // row out of the queue it has just joined. The branch is kicked for the
+    // parallel slot the session gave up and for the row it put on the queue.
+    if parks_for_integration && transitioned {
+        independent::announce_parked(
+            &app_handle,
+            &session_id_for_status,
+            config.branch_id.clone(),
+            config.project_id.clone(),
+        );
+        return;
     }
 
     // Parse and persist pr/push outcomes and emit the pr-created /
@@ -9497,15 +9534,32 @@ enum TurnArtifactHooks {
     /// re-captures `pre_head_sha`, so no later turn would link it. Its notes
     /// and pr/push output are a cut-off turn's, so they are not extracted.
     CommitOnly,
+    /// The turn completed in an independent commit session's side worktree:
+    /// run the hooks without commit detection. The commits it made are not
+    /// on the branch, so the session's `commits` row is left pending, and
+    /// what the turn left decides whether the session parks for integration
+    /// (see [`independent`]).
+    Implementation,
     /// Nothing the turn left is trusted as its result.
     Skip,
 }
 
+/// `implementing` says the session is an independent commit session still
+/// in its implementing phase, read off its row as the turn ends.
 fn turn_artifact_hooks(
     completed_successfully: bool,
     completion_reason: &CompletionReason,
+    implementing: bool,
 ) -> TurnArtifactHooks {
-    if completed_successfully {
+    if implementing {
+        // Whatever the turn's end, `HEAD` of a side worktree is never
+        // linked to the branch's commit row.
+        if completed_successfully {
+            TurnArtifactHooks::Implementation
+        } else {
+            TurnArtifactHooks::Skip
+        }
+    } else if completed_successfully {
         TurnArtifactHooks::All
     } else if *completion_reason == CompletionReason::RemoteAgentLost {
         TurnArtifactHooks::CommitOnly
@@ -9521,6 +9575,7 @@ fn detect_turn_artifacts(
     config: &SessionConfig,
     completed_successfully: bool,
     completion_reason: &CompletionReason,
+    implementing: bool,
     store: &Arc<Store>,
     turn_start_message_id: i64,
     note_submission: Option<NoteSubmission>,
@@ -9529,11 +9584,22 @@ fn detect_turn_artifacts(
         .remote_working_dir
         .as_deref()
         .and_then(|dir| dir.to_str());
-    match turn_artifact_hooks(completed_successfully, completion_reason) {
+    match turn_artifact_hooks(completed_successfully, completion_reason, implementing) {
         TurnArtifactHooks::All => Some(run_post_completion_hooks(
             &config.session_id,
             &config.working_dir,
             config.pre_head_sha.as_deref(),
+            config.workspace_name.as_deref(),
+            remote_working_dir,
+            store,
+            turn_start_message_id,
+            note_submission,
+        )),
+        // No pre-run HEAD is what turns commit detection off.
+        TurnArtifactHooks::Implementation => Some(run_post_completion_hooks(
+            &config.session_id,
+            &config.working_dir,
+            None,
             config.workspace_name.as_deref(),
             remote_working_dir,
             store,
@@ -10799,11 +10865,11 @@ mod tests {
     #[test]
     fn only_a_remote_agent_lost_turn_links_its_commit_without_completing() {
         assert_eq!(
-            turn_artifact_hooks(true, &CompletionReason::TurnComplete),
+            turn_artifact_hooks(true, &CompletionReason::TurnComplete, false),
             TurnArtifactHooks::All
         );
         assert_eq!(
-            turn_artifact_hooks(false, &CompletionReason::RemoteAgentLost),
+            turn_artifact_hooks(false, &CompletionReason::RemoteAgentLost, false),
             TurnArtifactHooks::CommitOnly
         );
         for reason in [
@@ -10813,7 +10879,7 @@ mod tests {
             CompletionReason::Unknown,
         ] {
             assert_eq!(
-                turn_artifact_hooks(false, &reason),
+                turn_artifact_hooks(false, &reason, false),
                 TurnArtifactHooks::Skip,
                 "{reason:?}"
             );

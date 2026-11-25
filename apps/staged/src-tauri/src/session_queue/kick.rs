@@ -61,6 +61,10 @@ pub(crate) enum KickSource {
     /// A rate-limited session paused on the branch and is waiting to
     /// auto-resume; its queued work must not wait with it.
     RateLimitRecovery,
+    /// An independent commit session finished implementing and went back on
+    /// the queue to integrate: a parallel slot is free, and the branch has a
+    /// row to land.
+    IndependentParked,
 }
 
 impl KickSource {
@@ -86,6 +90,7 @@ impl KickSource {
             Self::TransferFailed => "transfer failed",
             Self::ProjectSessionEnded => "project session ended",
             Self::RateLimitRecovery => "rate limit recovery",
+            Self::IndependentParked => "independent session parked",
         }
     }
 }

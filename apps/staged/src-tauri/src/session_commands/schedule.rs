@@ -422,6 +422,10 @@ fn has_queued_session_where(
     Ok(false)
 }
 
+/// [`should_queue_branch_session_start_as`] for a serial start of
+/// `session_type`. Every start names its kind itself now (an independent
+/// commit session's is not its type's), so this is the tests' shorthand.
+#[cfg(test)]
 pub(crate) fn should_queue_branch_session_start(
     store: &Store,
     branch_id: &str,

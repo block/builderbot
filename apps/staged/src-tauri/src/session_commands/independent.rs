@@ -1,0 +1,373 @@
+//! Starting the implementation of an independent commit session.
+//!
+//! An independent commit session implements its change in a side worktree
+//! of its own, beside whatever else its branch is doing, and lands the
+//! result through the branch's queue afterwards (see
+//! [`store::IndependentPhase`]). This module is the first half: the mode a
+//! start asks for ([`CommitMode`]), the side worktree and what is done in it
+//! before the agent starts ([`prepare_side_worktree`]), the paragraph the
+//! prompt gains ([`implementation_guidance`]), and the start of a row that
+//! waited on the queue for a parallel slot ([`start_queued_implementation`]).
+//!
+//! Both ways in end in the same place. A start that finds a parallel slot
+//! free inserts its row `running` and finishes behind its response, like
+//! any immediate branch start (`complete_running_branch_session_start`). A
+//! queued row is claimed by the drain and then handed to that same second
+//! phase. The worktree is made there, after the row is `running`, because
+//! making it is slow: a checkout, then the branch's prerun actions, which
+//! can be a dependency install. A drain that waited for that before its
+//! claim would hold the whole branch's queue for as long.
+//!
+//! The end of the implementation turn is the runner's
+//! (`session_runner::independent`).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde::Deserialize;
+
+use super::{
+    branch_session_start_still_owned, complete_running_branch_session_start,
+    extract_launch_context, fail_claimed_queued_start, new_pending_branch_start_agent_id,
+    resolve_branch_session_target, BranchSessionScheduleKind, BranchSessionTarget,
+    BranchSessionType, CreatedBranchSession, QueuedSessionClaim, QueuedSessionStart,
+};
+use crate::git;
+use crate::session_runner;
+use crate::store::{self, Store};
+
+/// How a commit session runs on its branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitMode {
+    /// In the branch's own worktree, one at a time, in the order started.
+    #[default]
+    Serial,
+    /// Implemented in a side worktree, in parallel with the branch's other
+    /// work, then landed through the branch's queue.
+    Independent,
+}
+
+impl CommitMode {
+    /// The schedule kind a start in this mode asks the branch for.
+    pub(super) fn schedule_kind(
+        self,
+        session_type: &BranchSessionType,
+    ) -> BranchSessionScheduleKind {
+        match self {
+            CommitMode::Serial => session_type.schedule_kind(),
+            CommitMode::Independent => BranchSessionScheduleKind::IndependentImplement,
+        }
+    }
+}
+
+/// Why `branch` cannot take an independent commit session, if it cannot.
+///
+/// A remote branch has one clone on its workstation and no worktrees, so
+/// there is nowhere to implement beside it. A caller with a serial
+/// fallback (the project MCP tool) asks this first and says which mode it
+/// used; a caller without one gets the reason as its error.
+pub(crate) fn independent_mode_refusal(branch: &store::Branch) -> Option<&'static str> {
+    branch
+        .workspace_name
+        .is_some()
+        .then_some("Running a commit session in parallel is not available on a remote branch")
+}
+
+/// The mode a start runs in, from what it asked for.
+///
+/// Asking for nothing is serial. Asking for independent is refused for a
+/// note or a review, which make no commit to land, and on a branch that
+/// cannot take it ([`independent_mode_refusal`]).
+pub(super) fn resolve_commit_mode(
+    store: &Store,
+    branch_id: &str,
+    session_type: &BranchSessionType,
+    requested: Option<CommitMode>,
+) -> Result<CommitMode, String> {
+    match requested.unwrap_or_default() {
+        CommitMode::Serial => Ok(CommitMode::Serial),
+        CommitMode::Independent => {
+            if !matches!(session_type, BranchSessionType::Commit) {
+                return Err("Only a commit session can run in parallel".to_string());
+            }
+            let branch = store
+                .get_branch(branch_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
+            match independent_mode_refusal(&branch) {
+                Some(refusal) => Err(refusal.to_string()),
+                None => Ok(CommitMode::Independent),
+            }
+        }
+    }
+}
+
+/// The directory an independent session's agent runs in: its side worktree
+/// (named by the session id, see [`git::independent_worktree_path_for`])
+/// plus the repository subpath, as a serial session's is the branch's
+/// worktree plus the subpath.
+///
+/// A function of the ids alone, so the row can carry it before the
+/// worktree exists.
+pub(super) fn independent_session_working_dir(
+    store: &Store,
+    project: &store::Project,
+    branch: &store::Branch,
+    session_id: &str,
+) -> Result<PathBuf, String> {
+    let side_worktree = git::independent_worktree_path_for(&branch.project_id, session_id)
+        .map_err(|e| e.to_string())?;
+    Ok(crate::branches::local_branch_session_working_dir(
+        store,
+        project,
+        branch,
+        side_worktree,
+    ))
+}
+
+/// Whether a queued row is an independent session waiting for its turn to
+/// integrate.
+///
+/// Nothing starts an integration yet, so a start path leaves such a row
+/// where it is. It has a conversation to load, and the path for re-queued
+/// rows would otherwise resume it with the prompt for a session a quit cut
+/// off.
+pub(super) fn waits_for_integration(session: &store::Session) -> bool {
+    session.independent_phase == Some(store::IndependentPhase::AwaitingIntegration)
+}
+
+/// The paragraph an independent session's implementation prompt gains over
+/// the ordinary commit prompt: where the agent is, and what it has to leave
+/// behind for its commits to be landed later.
+pub(super) fn implementation_guidance(base_sha: &str) -> String {
+    format!(
+        "You are working in a private git worktree created for this session, on a detached \
+         HEAD at commit {base_sha}. The branch itself is checked out in a different worktree, \
+         and other sessions may change it while you work; you will not see their changes here.\n\
+         - Commit everything that is meant to land and leave this worktree clean when you \
+         finish. More than one commit is fine.\n\
+         - Do not create, switch or delete branches, do not push, and do not write to any \
+         other worktree.\n\
+         \n\
+         When you are done, Staged will ask you later, in this conversation, to apply your \
+         commits to the branch."
+    )
+}
+
+/// Make the side worktree of an independent session that is starting, and
+/// get it ready for the agent: created at the branch's tip, the base
+/// recorded on the row, and the branch's prerun actions run in it.
+///
+/// Returns the target the rest of the start uses in place of `target`: the
+/// same branch, with the working directory in the side worktree. `None`
+/// means the row stopped being this start's while the worktree was made
+/// (it was stopped, resumed or deleted), so there is nothing to start.
+///
+/// Runs on the task that finishes the start, after the row is `running`
+/// under a liveness hold, never before a claim: see the module doc.
+///
+/// The worktree is left in place when the start does not go on. It belongs
+/// to the session row, and a stopped or failed session keeps it. Only a
+/// row deleted while git worked has its worktree removed here, because the
+/// delete had nothing to remove yet.
+pub(super) async fn prepare_side_worktree(
+    store: &Arc<Store>,
+    app_handle: &tauri::AppHandle,
+    target: &BranchSessionTarget,
+    session_id: &str,
+    start_agent_id: &str,
+    provider: Option<&str>,
+) -> Result<Option<BranchSessionTarget>, String> {
+    let branch = &target.branch;
+    let main_worktree = store
+        .get_workdir_for_branch(&branch.id)
+        .map_err(|e| e.to_string())?
+        .map(|workdir| PathBuf::from(workdir.path))
+        .ok_or_else(|| format!("No worktree for branch: {}", branch.id))?;
+    let side_worktree = git::independent_worktree_path_for(&branch.project_id, session_id)
+        .map_err(|e| e.to_string())?;
+
+    let created = {
+        let main_worktree = main_worktree.clone();
+        let side_worktree = side_worktree.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::branches::create_independent_worktree(&main_worktree, &side_worktree)
+        })
+        .await
+        .map_err(|e| format!("Worktree creation task failed: {e}"))??
+    };
+
+    if !branch_session_start_still_owned(store, session_id, start_agent_id)? {
+        log::info!(
+            "Session {session_id} was stopped, resumed, or deleted while its worktree was \
+             created; not starting an agent"
+        );
+        if store
+            .get_session(session_id)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            let removed = tauri::async_runtime::spawn_blocking(move || {
+                crate::branches::remove_independent_worktree(&main_worktree, &side_worktree)
+            })
+            .await;
+            if !matches!(removed, Ok(Ok(()))) {
+                log::warn!(
+                    "Could not remove the worktree of deleted session {session_id}: {removed:?}"
+                );
+            }
+        }
+        return Ok(None);
+    }
+
+    // The start of the range the session lands later. Recorded before the
+    // agent can commit, and only while the row is still implementing.
+    if !store
+        .set_session_independent_base_sha(session_id, &created.base_sha)
+        .map_err(|e| e.to_string())?
+    {
+        return Err(format!(
+            "Session {session_id} is no longer an independent session that is implementing"
+        ));
+    }
+
+    // A fresh checkout has no installed dependencies. A failure here is the
+    // agent's to work around, as it is for the branch's own setup.
+    let still_wanted =
+        || branch_session_start_still_owned(store, session_id, start_agent_id).unwrap_or(false);
+    match crate::branches::run_prerun_actions_in_independent_worktree(
+        store,
+        app_handle,
+        &branch.id,
+        &created.path,
+        provider,
+        &still_wanted,
+    )
+    .await
+    {
+        Ok(count) => {
+            log::info!("Session {session_id}: ran {count} prerun actions in its worktree")
+        }
+        Err(e) => log::warn!("Session {session_id}: prerun actions in its worktree failed: {e}"),
+    }
+
+    Ok(Some(BranchSessionTarget {
+        branch: branch.clone(),
+        project: target.project.clone(),
+        working_dir: crate::branches::local_branch_session_working_dir(
+            store,
+            &target.project,
+            branch,
+            created.path,
+        ),
+        independent_base_sha: Some(created.base_sha),
+    }))
+}
+
+/// Start a queued independent session's implementation: claim the row, and
+/// hand it to the second phase an immediate start runs behind its insert.
+///
+/// Everything slow happens in that second phase, on a task of its own that
+/// holds the row's liveness (see the module doc). Before the claim there
+/// are only store reads, and between the claim and the spawn nothing
+/// awaits, which is the claim's invariant (see `QueuedSessionClaim::claim`):
+/// this may be running on a request future, for "Start now", and a caller
+/// dropped there would leave a `running` row nobody finishes.
+///
+/// The claimed row is given the temporary startup marker an immediate
+/// start inserts its row with, so the second phase can tell its row from a
+/// turn a Stop and Resume put in its place.
+pub(super) async fn start_queued_implementation(
+    store: Arc<Store>,
+    registry: Arc<session_runner::SessionRegistry>,
+    app_handle: tauri::AppHandle,
+    branch_id: String,
+    session: store::Session,
+    provider: Option<String>,
+    claim: QueuedSessionClaim,
+) -> Result<QueuedSessionStart, String> {
+    let session_id = session.id.clone();
+    let (prompt, launch_context) = extract_launch_context(&session.prompt)?;
+    let target = resolve_branch_session_target(&store, &branch_id)?;
+    if let Some(refusal) = independent_mode_refusal(&target.branch) {
+        return Err(refusal.to_string());
+    }
+    let artifact_id = store
+        .get_commit_by_session(&session_id)
+        .map_err(|e| e.to_string())?
+        .map(|commit| commit.id)
+        .ok_or_else(|| format!("Queued session {session_id} has no pending commit"))?;
+    let image_ids = store
+        .get_image_ids_for_session(&session_id)
+        .unwrap_or_default();
+    let provider = session.provider.clone().or(provider);
+    let start_agent_id = new_pending_branch_start_agent_id();
+
+    // Live from before the claim flips the row to `running` until the
+    // second phase has handed it to the runner or ended it: the hold moves
+    // into that task with the row.
+    let liveness = registry.hold(&session_id);
+
+    let claimed = claim.claim(&store)?;
+    if claimed != QueuedSessionStart::Started {
+        return Ok(claimed);
+    }
+
+    // The row is ours and `running` from here.
+    let marked = (|| -> Result<(), String> {
+        if !store
+            .mark_claimed_session_start(&session_id, session.agent_id.as_deref(), &start_agent_id)
+            .map_err(|e| e.to_string())?
+        {
+            return Err(format!(
+                "Queued session {session_id} changed as its start was claimed"
+            ));
+        }
+        store
+            .mark_session_artifact_started(&session_id)
+            .map_err(|e| e.to_string())
+    })();
+    if let Err(error) = marked {
+        return Err(fail_claimed_queued_start(
+            &store,
+            &app_handle,
+            &branch_id,
+            &target.branch.project_id,
+            &session_id,
+            error,
+        ));
+    }
+
+    session_runner::emit_session_running(
+        &app_handle,
+        &session_id,
+        &branch_id,
+        &target.branch.project_id,
+        BranchSessionType::Commit.as_str(),
+    );
+
+    tauri::async_runtime::spawn(complete_running_branch_session_start(
+        store,
+        registry,
+        app_handle,
+        target,
+        CreatedBranchSession {
+            session,
+            artifact_id,
+            start_agent_id,
+            _liveness: liveness,
+        },
+        prompt,
+        BranchSessionType::Commit,
+        provider,
+        image_ids,
+        launch_context,
+        CommitMode::Independent,
+    ));
+
+    Ok(QueuedSessionStart::Started)
+}
+
+#[cfg(test)]
+mod tests;

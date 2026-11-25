@@ -11,6 +11,10 @@ use crate::git;
 use crate::store::{self, Store};
 use crate::{BranchWithWorkdir, PollWorkspaceResult};
 
+mod independent_worktree;
+
+pub(crate) use independent_worktree::{create_independent_worktree, remove_independent_worktree};
+
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorktreeSetupProgress {
@@ -3399,6 +3403,72 @@ async fn run_prerun_actions_for_branch(
     act_registry: &Arc<ActionRegistry>,
     provider_id: Option<&str>,
 ) -> Result<usize, String> {
+    run_prerun_actions_in(
+        store,
+        app_handle,
+        branch_id,
+        None,
+        executor,
+        act_registry,
+        provider_id,
+        &|| true,
+    )
+    .await
+}
+
+/// Run the branch's prerun actions in an independent commit session's side
+/// worktree, so the agent starts in a checkout with its dependencies
+/// installed, as it would in the branch's own.
+///
+/// This is outside the once-per-branch claim
+/// ([`claim_and_run_prerun_actions`]): that is about the branch's worktree,
+/// and every side worktree is a new checkout that needs the same setup. The
+/// actions are the ones detected for the branch's repository, and they are
+/// reported against the branch, so they show among its running actions.
+///
+/// `still_wanted` is asked before each action; once it says no, the rest
+/// are left out. An action that has started runs to its end either way.
+///
+/// Like the branch's own prerun this can take minutes, so it never runs on
+/// a caller's critical path: the one caller is the task that finishes an
+/// independent session's start.
+pub(crate) async fn run_prerun_actions_in_independent_worktree(
+    store: &Arc<Store>,
+    app_handle: &AppHandle,
+    branch_id: &str,
+    side_worktree: &Path,
+    provider_id: Option<&str>,
+    still_wanted: &(dyn Fn() -> bool + Sync),
+) -> Result<usize, String> {
+    let executor = app_handle.state::<Arc<ActionExecutor>>().inner().clone();
+    let act_registry = app_handle.state::<Arc<ActionRegistry>>().inner().clone();
+    run_prerun_actions_in(
+        store,
+        app_handle,
+        branch_id,
+        Some(side_worktree),
+        &executor,
+        &act_registry,
+        provider_id,
+        still_wanted,
+    )
+    .await
+}
+
+/// The prerun actions of `branch_id`'s repository, run in `worktree` (a
+/// checkout root; the repository subpath is added here) or, with none
+/// given, in the branch's own worktree.
+#[allow(clippy::too_many_arguments)]
+async fn run_prerun_actions_in(
+    store: &Arc<Store>,
+    app_handle: &AppHandle,
+    branch_id: &str,
+    worktree: Option<&Path>,
+    executor: &Arc<ActionExecutor>,
+    act_registry: &Arc<ActionRegistry>,
+    provider_id: Option<&str>,
+    still_wanted: &(dyn Fn() -> bool + Sync),
+) -> Result<usize, String> {
     let branch = store
         .get_branch(branch_id)
         .map_err(|e| e.to_string())?
@@ -3442,24 +3512,35 @@ async fn run_prerun_actions_for_branch(
         return Ok(0);
     }
 
-    // Get the worktree path for this branch
-    let workdir = store
-        .get_workdir_for_branch(branch_id)
-        .map_err(|e| format!("Failed to get workdir: {e}"))?
-        .ok_or_else(|| "No worktree found for branch".to_string())?;
-
-    let working_dir = if let Some(ref sp) = subpath {
-        std::path::PathBuf::from(&workdir.path)
-            .join(sp)
-            .to_string_lossy()
-            .to_string()
-    } else {
-        workdir.path
+    // The checkout to run in: the one given, or the branch's own worktree.
+    let worktree_root = match worktree {
+        Some(worktree) => worktree.to_path_buf(),
+        None => {
+            let workdir = store
+                .get_workdir_for_branch(branch_id)
+                .map_err(|e| format!("Failed to get workdir: {e}"))?
+                .ok_or_else(|| "No worktree found for branch".to_string())?;
+            std::path::PathBuf::from(workdir.path)
+        }
     };
+
+    let working_dir = match subpath {
+        Some(ref sp) => worktree_root.join(sp),
+        None => worktree_root,
+    }
+    .to_string_lossy()
+    .to_string();
 
     // Execute each prerun action, waiting for each to complete
     let mut count = 0;
     for action in prerun_actions {
+        if !still_wanted() {
+            log::info!(
+                "[prerun] the start waiting on branch {branch_id}'s prerun actions in \
+                 {working_dir} was given up; leaving the rest out"
+            );
+            break;
+        }
         let listener = Arc::new(TauriExecutionListener::new(
             app_handle.clone(),
             branch_id.to_string(),

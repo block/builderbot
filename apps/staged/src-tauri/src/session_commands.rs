@@ -54,11 +54,15 @@ use crate::session_runner::{self, SessionConfig};
 use crate::store::{self, Store};
 
 mod delivered_row;
+mod independent;
 pub(crate) mod project_stagedctl;
 mod schedule;
 
+pub use independent::CommitMode;
+pub(crate) use schedule::independent_implement_slot_free;
+#[cfg(test)]
+pub(crate) use schedule::should_queue_branch_session_start;
 use schedule::*;
-pub(crate) use schedule::{independent_implement_slot_free, should_queue_branch_session_start};
 
 const PIKCHR_GRAMMAR_RESOURCE: &str = "resources/pikchr/grammar.md";
 const PIKCHR_GRAMMAR_REMOTE_PATH_PREFIX: &str = "/tmp/staged-pikchr-grammar-";
@@ -5166,8 +5170,13 @@ struct BranchSessionTarget {
     /// Local: the worktree joined with the project (or project-repo) subpath,
     /// which is also the agent's cwd. Remote: the derived clone path, a
     /// fallback — the actual work happens via ws_exec, not the local
-    /// filesystem.
+    /// filesystem. An independent commit session's is in its side worktree
+    /// instead, once that exists (see `independent::prepare_side_worktree`).
     working_dir: PathBuf,
+    /// The commit an independent commit session's side worktree was created
+    /// at. `None` for every other start, and for an independent one until
+    /// its worktree exists.
+    independent_base_sha: Option<String>,
 }
 
 fn resolve_branch_session_target(
@@ -5206,6 +5215,7 @@ fn resolve_branch_session_target(
         branch,
         project,
         working_dir,
+        independent_base_sha: None,
     })
 }
 
@@ -5395,7 +5405,11 @@ async fn prepare_branch_session_start(
         (ctx, pikchr_grammar_reference, note_draft_path)
     };
 
-    let pre_head_sha = if matches!(session_type, BranchSessionType::Commit) {
+    // An independent session's side worktree was created at its base a
+    // moment ago, and nothing else writes there: the base is its `HEAD`.
+    let pre_head_sha = if let Some(base_sha) = target.independent_base_sha.clone() {
+        Some(base_sha)
+    } else if matches!(session_type, BranchSessionType::Commit) {
         commit_pre_head_sha(store, branch, &working_dir).await?
     } else {
         None
@@ -5423,6 +5437,7 @@ async fn prepare_branch_session_start(
         ),
         stagedctl_session_guidance(app_handle, branch.workspace_name.as_deref()).as_deref(),
         &note_draft_path,
+        target.independent_base_sha.as_deref(),
     );
 
     // Resolve the actual workspace path for remote branches so the remote agent
@@ -5488,6 +5503,7 @@ fn insert_running_branch_session(
     target: &BranchSessionTarget,
     prompt: &str,
     session_type: &BranchSessionType,
+    commit_mode: CommitMode,
     provider: Option<&str>,
     image_ids: &[String],
     launch_context: Option<&BranchSessionLaunchContext>,
@@ -5502,6 +5518,19 @@ fn insert_running_branch_session(
         acp_config_selection,
     );
     session.agent_id = Some(start_agent_id.clone());
+    if commit_mode == CommitMode::Independent {
+        // The row says where the session works from the start, before the
+        // side worktree exists: the second phase creates it there.
+        session = session.as_independent();
+        session.working_dir = independent::independent_session_working_dir(
+            store,
+            &target.project,
+            &target.branch,
+            &session.id,
+        )?
+        .to_string_lossy()
+        .to_string();
+    }
     if let Some(p) = provider {
         session = session.with_provider(p);
     }
@@ -5555,6 +5584,7 @@ fn insert_queued_branch_session(
     branch_id: &str,
     prompt: &str,
     session_type: &BranchSessionType,
+    commit_mode: CommitMode,
     provider: Option<String>,
     image_ids: &[String],
     launch_context: Option<&BranchSessionLaunchContext>,
@@ -5566,6 +5596,9 @@ fn insert_queued_branch_session(
         store::Session::new_queued(&queued_prompt).with_branch(branch_id),
         acp_config_selection,
     );
+    if commit_mode == CommitMode::Independent {
+        session = session.as_independent();
+    }
     if let Some(ref p) = provider {
         session = session.with_provider(p);
     }
@@ -5874,6 +5907,7 @@ async fn complete_running_branch_session_start(
     provider: Option<String>,
     image_ids: Vec<String>,
     launch_context: Option<BranchSessionLaunchContext>,
+    commit_mode: CommitMode,
 ) {
     let session_id = created.session.id.clone();
     let start_agent_id = created.start_agent_id.clone();
@@ -5881,10 +5915,33 @@ async fn complete_running_branch_session_start(
     let project_id = target.branch.project_id.clone();
 
     let outcome: Result<SecondPhaseOutcome, String> = async {
+        // An independent commit session works in a side worktree of its
+        // own, made here: the row is `running` and held live, so the
+        // checkout and the prerun actions cost the branch's queue nothing.
+        let side_target = match commit_mode {
+            CommitMode::Serial => None,
+            CommitMode::Independent => {
+                match independent::prepare_side_worktree(
+                    &store,
+                    &app_handle,
+                    &target,
+                    &session_id,
+                    &start_agent_id,
+                    provider.as_deref(),
+                )
+                .await?
+                {
+                    Some(side_target) => Some(side_target),
+                    None => return Ok(SecondPhaseOutcome::AlreadyEnded),
+                }
+            }
+        };
+        let target = side_target.as_ref().unwrap_or(&target);
+
         let prepared = prepare_branch_session_start(
             &store,
             &app_handle,
-            &target,
+            target,
             &session_id,
             &prompt,
             session_type,
@@ -6003,6 +6060,7 @@ pub async fn start_or_queue_branch_session_for_store(
     branch_id: String,
     prompt: String,
     session_type: BranchSessionType,
+    commit_mode: Option<CommitMode>,
     provider: Option<String>,
     image_ids: Option<Vec<String>>,
     launch_context: Option<BranchSessionLaunchContext>,
@@ -6010,6 +6068,8 @@ pub async fn start_or_queue_branch_session_for_store(
     started_by: Option<String>,
 ) -> Result<BranchSessionResponse, String> {
     let image_ids = image_ids.unwrap_or_default();
+    let commit_mode =
+        independent::resolve_commit_mode(&store, &branch_id, &session_type, commit_mode)?;
 
     // A review without a provider discovers the installed agents through
     // login shells, so this runs on the blocking pool.
@@ -6029,8 +6089,14 @@ pub async fn start_or_queue_branch_session_for_store(
         let _guard = launch_lock.lock().unwrap();
         // A branch whose project is being transferred takes no start: the
         // row queues, and the transfer kicks the branch once it is over.
+        // An independent commit session asks for a parallel slot, not for
+        // the branch's worktree (see `CommitMode::schedule_kind`).
         if crate::project_transfer::is_branch_transferring(&branch_id)
-            || should_queue_branch_session_start(&store, &branch_id, &session_type)?
+            || should_queue_branch_session_start_as(
+                &store,
+                &branch_id,
+                commit_mode.schedule_kind(&session_type),
+            )?
         {
             return insert_queued_branch_session(
                 &store,
@@ -6038,6 +6104,7 @@ pub async fn start_or_queue_branch_session_for_store(
                 &branch_id,
                 &prompt,
                 &session_type,
+                commit_mode,
                 provider,
                 &image_ids,
                 launch_context.as_ref(),
@@ -6052,6 +6119,7 @@ pub async fn start_or_queue_branch_session_for_store(
             &target,
             &prompt,
             &session_type,
+            commit_mode,
             provider.as_deref(),
             &image_ids,
             launch_context.as_ref(),
@@ -6086,6 +6154,7 @@ pub async fn start_or_queue_branch_session_for_store(
         provider,
         image_ids,
         launch_context,
+        commit_mode,
     ));
 
     Ok(response)
@@ -6100,12 +6169,15 @@ pub fn queue_branch_session_for_store(
     branch_id: String,
     prompt: String,
     session_type: BranchSessionType,
+    commit_mode: Option<CommitMode>,
     provider: Option<String>,
     image_ids: Option<Vec<String>>,
     launch_context: Option<BranchSessionLaunchContext>,
     acp_config_selection: Option<store::AcpConfigSelection>,
 ) -> Result<BranchSessionResponse, String> {
     let image_ids = image_ids.unwrap_or_default();
+    let commit_mode =
+        independent::resolve_commit_mode(&store, &branch_id, &session_type, commit_mode)?;
 
     let provider = resolve_branch_session_provider(&store, &branch_id, &session_type, provider)?;
     let launch_lock = branch_session_launch_lock_for(&branch_id);
@@ -6117,6 +6189,7 @@ pub fn queue_branch_session_for_store(
         &branch_id,
         &prompt,
         &session_type,
+        commit_mode,
         provider,
         &image_ids,
         launch_context.as_ref(),
@@ -6151,6 +6224,7 @@ pub async fn start_branch_session(
         branch_id,
         prompt,
         session_type,
+        None,
         provider,
         image_ids,
         launch_context,
@@ -6182,6 +6256,7 @@ pub async fn start_or_queue_branch_session(
         branch_id,
         prompt,
         session_type,
+        None,
         provider,
         image_ids,
         launch_context,
@@ -6223,6 +6298,7 @@ pub async fn queue_branch_session(
             branch_id,
             prompt,
             session_type,
+            None,
             provider,
             image_ids,
             launch_context,
@@ -6895,6 +6971,13 @@ async fn start_queued_session_for_branch(
     provider: Option<String>,
     mode: QueuedSessionStartMode,
 ) -> Result<QueuedSessionStart, String> {
+    // An independent session that has implemented waits on the queue to
+    // integrate, and nothing integrates one yet: it stays where it is, and
+    // the rows behind it are looked at as if it had left the queue.
+    if independent::waits_for_integration(&session) {
+        return Ok(QueuedSessionStart::Skipped);
+    }
+
     let claim = QueuedSessionClaim::new(&branch_id, &session.id, schedule.kind, mode);
 
     // A row launch resume put back on the queue with its conversation intact
@@ -6922,16 +7005,14 @@ async fn start_queued_session_for_branch(
         .await;
     }
 
-    // A fresh independent implementation needs its side worktree before it
-    // can start, and nothing creates one yet. The path below would run it in
-    // the branch's own worktree, beside whatever the serial rule has let
-    // start there, so it is refused instead.
+    // A fresh independent implementation starts in a side worktree of its
+    // own, never in the branch's, where the path below would put it beside
+    // whatever the serial rule has let start there.
     if !schedule.kind.occupies_branch_worktree() {
-        return Err(format!(
-            "Queued session {} is an independent commit session, which has no side worktree to \
-             start in",
-            session.id
-        ));
+        return independent::start_queued_implementation(
+            store, registry, app_handle, branch_id, session, provider, claim,
+        )
+        .await;
     }
 
     let session_type = schedule.kind.branch_session_type().ok_or_else(|| {
@@ -7087,6 +7168,7 @@ async fn start_queued_session_for_branch(
         ),
         stagedctl_session_guidance(&app_handle, branch.workspace_name.as_deref()).as_deref(),
         &note_draft_path,
+        None,
     );
 
     // The SHAs the artifact anchors to and the remote working directory are
@@ -8779,6 +8861,9 @@ pub(crate) fn build_full_prompt_with_pikchr_reference(
     // The session's note draft file (see `note_draft`); only a note
     // session's prompt names it.
     note_draft_path: &str,
+    // The commit an independent commit session's side worktree is at; only
+    // such a session's prompt says where it is working.
+    independent_base_sha: Option<&str>,
 ) -> String {
     let mut action_instructions = match session_type {
         BranchSessionType::Note => [
@@ -8902,6 +8987,11 @@ Rules:\n\
         ));
         action_instructions.push_str("\n\n");
         action_instructions.push_str(note_media_guidance());
+    }
+
+    if let Some(base_sha) = independent_base_sha {
+        action_instructions.push_str("\n\n");
+        action_instructions.push_str(&independent::implementation_guidance(base_sha));
     }
 
     // stagedctl applies to every session type (a review session may still
@@ -9030,6 +9120,7 @@ mod tests {
             false,
             None,
             TEST_NOTE_DRAFT_PATH,
+            None,
         )
     }
 
@@ -9446,6 +9537,14 @@ mod tests {
                 "async fn start_queued_git_pipeline_for_branch(",
                 "session_runner::start_pipeline_session(",
             ),
+            // The implementation of an independent commit session is handed
+            // to the task that finishes an immediate start, which holds the
+            // row's liveness while it makes the side worktree.
+            (
+                include_str!("session_commands/independent.rs"),
+                "async fn start_queued_implementation(",
+                "tauri::async_runtime::spawn(complete_running_branch_session_start(",
+            ),
         ];
         for (source, start, launch) in starts {
             let body = &source[source.find(start).expect(start)..];
@@ -9488,6 +9587,11 @@ mod tests {
                 include_str!("prs/git_pipeline.rs"),
                 "async fn start_queued_git_pipeline_for_branch(",
                 "registry.hold(&session.id)",
+            ),
+            (
+                include_str!("session_commands/independent.rs"),
+                "async fn start_queued_implementation(",
+                "registry.hold(&session_id)",
             ),
         ];
         for (source, start, hold) in starts {
@@ -9812,6 +9916,7 @@ mod tests {
                 &branch.id,
                 "look at these",
                 &BranchSessionType::Note,
+                CommitMode::Serial,
                 None,
                 &image_ids,
                 None,
@@ -9886,6 +9991,7 @@ mod tests {
             &branch.id,
             "queued by an agent",
             &BranchSessionType::Note,
+            CommitMode::Serial,
             Some("claude".to_string()),
             &[],
             None,
@@ -9905,6 +10011,7 @@ mod tests {
             &target,
             "started by an app",
             &BranchSessionType::Commit,
+            CommitMode::Serial,
             Some("claude"),
             &[],
             None,
@@ -9922,6 +10029,7 @@ mod tests {
             &target,
             "started in the UI",
             &BranchSessionType::Note,
+            CommitMode::Serial,
             Some("claude"),
             &[],
             None,
@@ -12290,6 +12398,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Some(selection.clone()),
         )
         .unwrap();
@@ -12346,6 +12455,7 @@ mod tests {
             &target,
             "capture a note",
             &BranchSessionType::Note,
+            CommitMode::Serial,
             Some("claude"),
             &[],
             Some(&launch_context),
@@ -12392,6 +12502,7 @@ mod tests {
             &target,
             "capture a note",
             &BranchSessionType::Note,
+            CommitMode::Serial,
             None,
             &[],
             None,
@@ -13035,6 +13146,7 @@ mod tests {
             &target,
             "",
             &BranchSessionType::Review,
+            CommitMode::Serial,
             None,
             &[],
             None,
@@ -13091,6 +13203,7 @@ mod tests {
             &target,
             "capture a note",
             &BranchSessionType::Note,
+            CommitMode::Serial,
             None,
             &[],
             None,
@@ -13143,6 +13256,7 @@ mod tests {
             &target,
             "capture a note",
             &BranchSessionType::Note,
+            CommitMode::Serial,
             None,
             &[],
             None,
@@ -13210,6 +13324,7 @@ mod tests {
             &target,
             "capture a note",
             &BranchSessionType::Note,
+            CommitMode::Serial,
             None,
             &[],
             None,
@@ -13248,6 +13363,7 @@ mod tests {
             &target,
             "capture another note",
             &BranchSessionType::Note,
+            CommitMode::Serial,
             None,
             &[],
             None,
@@ -14963,6 +15079,7 @@ mod tests {
             true,
             None,
             TEST_NOTE_DRAFT_PATH,
+            None,
         );
 
         assert_pikchr_note_guidance(&prompt, "/tmp/staged/pikchr/grammar.md");
@@ -14989,6 +15106,7 @@ mod tests {
                 false,
                 Some(&guidance),
                 TEST_NOTE_DRAFT_PATH,
+                None,
             );
 
             let action_end = prompt.find("</action>").expect("action tag present");

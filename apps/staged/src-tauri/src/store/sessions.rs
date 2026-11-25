@@ -679,6 +679,37 @@ impl Store {
         Ok(self.mark_session_status_written(id, rows))
     }
 
+    /// Stamp a temporary startup marker on a row a queued claim has just made
+    /// `running`, so the start can go on behind the claim the way an
+    /// immediate start does behind its insert.
+    ///
+    /// The marker is what [`Self::prepare_immediate_branch_session`] compares
+    /// before it stores the full prompt, and what a Stop followed by a Resume
+    /// clears (see [`Self::transition_to_running_clearing_agent_id`]), so a
+    /// start that was abandoned cannot write over the turn that replaced it.
+    ///
+    /// `expected_agent_id` is the `agent_id` the caller read off the queued
+    /// row: nothing for a fresh one, or the marker a start the last quit
+    /// interrupted left behind. Returns `false` when the row is no longer
+    /// `running` with that value, which means it is no longer this start's.
+    ///
+    /// Leaves `updated_at` alone: the claim has just stamped it, and the
+    /// stranded-session sweep compares it.
+    pub fn mark_claimed_session_start(
+        &self,
+        id: &str,
+        expected_agent_id: Option<&str>,
+        start_marker: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE sessions SET agent_id = ?1
+             WHERE id = ?2 AND status = 'running' AND agent_id IS ?3",
+            params![start_marker, id, expected_agent_id],
+        )?;
+        Ok(rows > 0)
+    }
+
     /// Put a branch session the last app quit ended back on its branch queue.
     ///
     /// The compare-and-swap takes only a row the quit left terminal —

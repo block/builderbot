@@ -9449,6 +9449,7 @@ impl MessageWriter for BasicMessageWriter {
 mod tests {
     mod attach;
     mod real_bridge;
+    mod recorded_tool_calls;
     mod remote_liveness;
     #[cfg(unix)]
     mod remote_process;

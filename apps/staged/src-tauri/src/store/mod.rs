@@ -97,7 +97,8 @@ pub use tag_import::{
 };
 pub use tags::{DeleteTagGroupMode, NewTag, ProjectTag, Tag, TagColor, TagGroup, TagState};
 pub use tool_bodies::{
-    in_flight_tool_row_len, ToolBodyField, ToolCallBody, DEFERRED_TOOL_BODY_MIN_BYTES,
+    in_flight_tool_row_len, is_settled_tool_status, ToolBodyField, ToolCallBody,
+    DEFERRED_TOOL_BODY_MIN_BYTES,
 };
 pub use tool_images::{is_image_mime_type, ToolImage, ToolImageField};
 pub use write_queue::{Requester, RowSlot, RowWrite};

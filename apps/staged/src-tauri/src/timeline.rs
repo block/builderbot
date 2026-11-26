@@ -251,6 +251,7 @@ fn parse_commit_lines(
                 pipeline_kind: None,
                 rate_limit_resets_at: resolved.rate_limit_resets_at,
                 rate_limit_kind: resolved.rate_limit_kind,
+                will_auto_resume: resolved.will_auto_resume,
                 is_own_commit: false, // set later by build_branch_timeline
             });
         }
@@ -291,6 +292,7 @@ fn map_local_commits(
                 pipeline_kind: None,
                 rate_limit_resets_at: resolved.rate_limit_resets_at,
                 rate_limit_kind: resolved.rate_limit_kind,
+                will_auto_resume: resolved.will_auto_resume,
                 is_own_commit: false, // set later by build_branch_timeline
             }
         })
@@ -593,6 +595,7 @@ fn build_branch_timeline(store: &Arc<Store>, branch_id: &str) -> Result<BranchTi
                 pipeline_kind: session.and_then(|s| s.pipeline).and_then(|p| p.kind),
                 rate_limit_resets_at: resolved.rate_limit_resets_at,
                 rate_limit_kind: resolved.rate_limit_kind,
+                will_auto_resume: resolved.will_auto_resume,
                 is_own_commit: true, // pending commits are always the current user's
             });
         }
@@ -635,6 +638,7 @@ fn build_branch_timeline(store: &Arc<Store>, branch_id: &str) -> Result<BranchTi
                 session_error_message: resolved.error_message,
                 rate_limit_resets_at: resolved.rate_limit_resets_at,
                 rate_limit_kind: resolved.rate_limit_kind,
+                will_auto_resume: resolved.will_auto_resume,
                 is_polling_for_note,
                 created_at: n.created_at,
                 updated_at: n.updated_at,
@@ -678,6 +682,7 @@ fn build_branch_timeline(store: &Arc<Store>, branch_id: &str) -> Result<BranchTi
                 session_error_message: resolved.error_message,
                 rate_limit_resets_at: resolved.rate_limit_resets_at,
                 rate_limit_kind: resolved.rate_limit_kind,
+                will_auto_resume: resolved.will_auto_resume,
                 title,
                 comment_count: counts.comments,
                 annotation_count: counts.annotations,
@@ -2338,6 +2343,108 @@ mod tests {
         assert_eq!(timeline.reviews[0].session_error_message.as_deref(), gone);
     }
 
+    /// A paused row's Resume button reads "Resume now" only when the session
+    /// will resume by itself, so each artifact carries its session's answer.
+    /// The two sessions pause on the same network failure; one was in the
+    /// middle of a tool call and is left for a manual resume.
+    #[test]
+    fn build_branch_timeline_paused_artifacts_say_whether_they_will_resume() {
+        use crate::rate_limit_scheduler::{pause_for_rate_limit, NETWORK_PAUSE_KIND};
+        use crate::store::MessageRole;
+
+        let (repo, visible_sha, _stale_sha) = repo_with_visible_and_stale_commit();
+        let (store, branch) = store_with_branch(&repo);
+        let paused_session = |mid_tool_call: bool| {
+            let session = Session::new_running("the prompt", Path::new("/tmp")).with_agent("agent");
+            store.create_session(&session).unwrap();
+            if mid_tool_call {
+                store
+                    .add_session_message(&session.id, MessageRole::ToolCall, "{}")
+                    .unwrap();
+            }
+            assert!(pause_for_rate_limit(
+                &store,
+                None,
+                &session.id,
+                Some("Internal error: API Error: Unable to connect to API (ECONNREFUSED)"),
+                None,
+                Some(NETWORK_PAUSE_KIND),
+                10_000,
+            )
+            .unwrap());
+            session
+        };
+        let waiting = paused_session(false);
+        let manual = paused_session(true);
+
+        let waiting_commit = Commit::new_pending(&branch.id).with_session(&waiting.id);
+        let manual_commit = Commit::new_pending(&branch.id).with_session(&manual.id);
+        store.create_commit(&waiting_commit).unwrap();
+        store.create_commit(&manual_commit).unwrap();
+        let waiting_note = Note::new(&branch.id, "Plan", "").with_session(&waiting.id);
+        let manual_note = Note::new(&branch.id, "Audit", "").with_session(&manual.id);
+        let written_note = Note::new(&branch.id, "Written", "by hand");
+        for note in [&waiting_note, &manual_note, &written_note] {
+            store.create_note(note).unwrap();
+        }
+        let waiting_review =
+            Review::new(&branch.id, &visible_sha, ReviewScope::Commit).with_session(&waiting.id);
+        let manual_review =
+            Review::new(&branch.id, &visible_sha, ReviewScope::Commit).with_session(&manual.id);
+        store.create_review(&waiting_review).unwrap();
+        store.create_review(&manual_review).unwrap();
+
+        let timeline = build_branch_timeline(&store, &branch.id).unwrap();
+
+        let commit = |id: &str| {
+            let commit = timeline
+                .commits
+                .iter()
+                .find(|c| c.id.as_deref() == Some(id));
+            commit.unwrap()
+        };
+        let note = |id: &str| timeline.notes.iter().find(|n| n.id == id).unwrap();
+        let review = |id: &str| timeline.reviews.iter().find(|r| r.id == id).unwrap();
+        for paused in [
+            commit(&waiting_commit.id).completion_reason.as_deref(),
+            commit(&manual_commit.id).completion_reason.as_deref(),
+            note(&waiting_note.id).completion_reason.as_deref(),
+            note(&manual_note.id).completion_reason.as_deref(),
+            review(&waiting_review.id).completion_reason.as_deref(),
+            review(&manual_review.id).completion_reason.as_deref(),
+        ] {
+            assert_eq!(paused, Some("rate_limited"));
+        }
+        assert!(commit(&waiting_commit.id).will_auto_resume);
+        assert!(!commit(&manual_commit.id).will_auto_resume);
+        assert!(note(&waiting_note.id).will_auto_resume);
+        assert!(!note(&manual_note.id).will_auto_resume);
+        assert!(!note(&written_note.id).will_auto_resume);
+        assert!(review(&waiting_review.id).will_auto_resume);
+        assert!(!review(&manual_review.id).will_auto_resume);
+        // Commits with no session of ours never promise a resume.
+        assert!(timeline
+            .commits
+            .iter()
+            .filter(|c| c.session_id.is_none())
+            .all(|c| !c.will_auto_resume));
+
+        // The app reads the field in camel case, on each kind of row.
+        let sent = serde_json::to_value(&timeline).unwrap();
+        for kind in ["commits", "notes", "reviews"] {
+            let rows = sent[kind].as_array().unwrap();
+            assert!(
+                rows.iter().any(|row| row["willAutoResume"] == true)
+                    && rows.iter().any(|row| row["willAutoResume"] == false),
+                "{kind}: {rows:?}"
+            );
+        }
+
+        // The single-note lookup the note dialog uses builds the same row.
+        let stored_note = store.get_note(&waiting_note.id).unwrap().unwrap();
+        assert!(crate::note_commands::note_to_timeline_item(&store, stored_note).will_auto_resume);
+    }
+
     // ── local arm: one config read, one state build, one log ───────────
 
     /// The local arm reads the user identity with the branch's upstream in
@@ -2575,6 +2682,7 @@ mod tests {
             pipeline_kind: None,
             rate_limit_resets_at: None,
             rate_limit_kind: None,
+            will_auto_resume: false,
             is_own_commit: false,
         }
     }

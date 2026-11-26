@@ -373,6 +373,7 @@ describe('newestUserMessageId', () => {
     expect(
       sessionEndMessage({
         completionReason: 'rate_limited',
+        willAutoResume: true,
         providerMetadata: {
           staged: {
             rateLimitAutoRecovery: {
@@ -391,6 +392,7 @@ describe('newestUserMessageId', () => {
       sessionEndMessage({
         completionReason: 'rate_limited',
         rateLimitKind: 'seven_day',
+        willAutoResume: true,
         providerMetadata: {
           staged: {
             rateLimitAutoRecovery: { attempt: 1, maxAttempts: 8, nextRetryAt, reason: 'reset_at' },
@@ -427,6 +429,7 @@ describe('newestUserMessageId', () => {
     expect(
       sessionEndMessage({
         completionReason: 'rate_limited',
+        willAutoResume: false,
         providerMetadata: {
           staged: {
             rateLimitAutoRecovery: {
@@ -446,6 +449,7 @@ describe('newestUserMessageId', () => {
     expect(
       sessionEndMessage({
         completionReason: 'rate_limited',
+        willAutoResume: false,
         providerMetadata: {
           staged: {
             rateLimitAutoRecovery: {
@@ -460,15 +464,70 @@ describe('newestUserMessageId', () => {
     );
   });
 
+  it('takes the backend’s word on whether an API limit pause will resume, not the bookkeeping’s', () => {
+    // Bookkeeping that reads as a scheduled retry, on a session the backend
+    // says will not resume: the notice does not promise the retry.
+    const scheduled = {
+      staged: {
+        rateLimitAutoRecovery: {
+          attempt: 3,
+          maxAttempts: 8,
+          nextRetryAt: Date.UTC(2026, 5, 24, 15, 45),
+          reason: 'backoff',
+        },
+      },
+    };
+    expect(
+      sessionEndMessage({
+        completionReason: 'rate_limited',
+        willAutoResume: false,
+        providerMetadata: scheduled,
+      })
+    ).toBe(
+      'This session paused because the provider reported an API limit. Resume manually when ready.'
+    );
+    expect(
+      sessionEndMessage({ completionReason: 'rate_limited', providerMetadata: scheduled })
+    ).toBe(
+      'This session paused because the provider reported an API limit. Resume manually when ready.'
+    );
+
+    // And the other way round: bookkeeping that reads as manual-only, on a
+    // session the backend says will resume, is not told to resume manually.
+    expect(
+      sessionEndMessage({
+        completionReason: 'rate_limited',
+        willAutoResume: true,
+        providerMetadata: {
+          staged: {
+            rateLimitAutoRecovery: { unsafeToAutoResume: true, reason: 'pending_tool_call' },
+          },
+        },
+      })
+    ).toBe('This session paused because the provider reported an API limit.');
+  });
+
   it('keeps the API limit copy for an API-limit kind', () => {
     expect(
       sessionEndMessage({ completionReason: 'rate_limited', rateLimitKind: 'five_hour' })
     ).toBe('This session paused because the provider reported an API limit.');
   });
 
-  it('explains a network pause', () => {
+  it('explains a network pause that will resume by itself', () => {
+    expect(
+      sessionEndMessage({
+        completionReason: 'rate_limited',
+        rateLimitKind: 'network',
+        willAutoResume: true,
+      })
+    ).toBe('Paused: network unavailable. Resumes when the connection returns.');
+  });
+
+  it('promises nothing for a network pause it knows nothing more about', () => {
+    // The pane patches a pause in from the status event before the row and
+    // its bookkeeping arrive.
     expect(sessionEndMessage({ completionReason: 'rate_limited', rateLimitKind: 'network' })).toBe(
-      'Paused: network unavailable. Resumes when the connection returns.'
+      'Paused: network unavailable.'
     );
   });
 
@@ -480,6 +539,7 @@ describe('newestUserMessageId', () => {
       sessionEndMessage({
         completionReason: 'rate_limited',
         rateLimitKind: 'network',
+        willAutoResume: true,
         providerMetadata: {
           staged: {
             rateLimitAutoRecovery: {
@@ -501,6 +561,7 @@ describe('newestUserMessageId', () => {
       sessionEndMessage({
         completionReason: 'rate_limited',
         rateLimitKind: 'network',
+        willAutoResume: true,
         providerMetadata: {
           staged: {
             rateLimitAutoRecovery: { attempt: 2, maxAttempts: 8, nextRetryAt, reason: 'backoff' },
@@ -522,10 +583,44 @@ describe('newestUserMessageId', () => {
         sessionEndMessage({
           completionReason: 'rate_limited',
           rateLimitKind: 'network',
+          willAutoResume: false,
           providerMetadata: { staged: { rateLimitAutoRecovery } },
         })
       ).toBe('Paused: network unavailable. Resume manually when ready.');
     }
+  });
+
+  it('takes the backend’s word on whether a network pause will resume, not the bookkeeping’s', () => {
+    const waiting = {
+      staged: {
+        rateLimitAutoRecovery: {
+          attempt: 0,
+          maxAttempts: 8,
+          nextRetryAt: Date.UTC(2026, 5, 24, 15, 45),
+          reason: 'network_wait',
+        },
+      },
+    };
+    expect(
+      sessionEndMessage({
+        completionReason: 'rate_limited',
+        rateLimitKind: 'network',
+        willAutoResume: false,
+        providerMetadata: waiting,
+      })
+    ).toBe('Paused: network unavailable. Resume manually when ready.');
+    expect(
+      sessionEndMessage({
+        completionReason: 'rate_limited',
+        rateLimitKind: 'network',
+        willAutoResume: true,
+        providerMetadata: {
+          staged: {
+            rateLimitAutoRecovery: { unsafeToAutoResume: true, reason: 'pending_tool_call' },
+          },
+        },
+      })
+    ).toBe('Paused: network unavailable. Resumes when the connection returns.');
   });
 });
 

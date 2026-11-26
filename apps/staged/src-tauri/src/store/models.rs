@@ -671,6 +671,18 @@ pub struct Session {
     pub rate_limit_resets_at: Option<String>,
     /// Provider-specific limit kind, when available.
     pub rate_limit_kind: Option<String>,
+    /// Whether Staged will resume this session by itself: it is paused on a
+    /// provider limit or a network failure, and its retry bookkeeping says a
+    /// resume is coming (`rate_limit_scheduler::will_auto_resume`). False for
+    /// a paused session left for a manual resume, and for every session that
+    /// is not paused.
+    ///
+    /// Not a column. Populated at query time from the row's own `status`,
+    /// `completion_reason` and `provider_metadata`, so that the app and the
+    /// project tool read the scheduler's answer and do not each work it out
+    /// from the bookkeeping.
+    #[serde(skip_deserializing)]
+    pub will_auto_resume: bool,
     pub created_at: i64,
     pub updated_at: i64,
     /// PID of the Staged process that owns this session while it is running.
@@ -822,6 +834,7 @@ impl Session {
             provider_metadata: None,
             rate_limit_resets_at: None,
             rate_limit_kind: None,
+            will_auto_resume: false,
             created_at: now,
             updated_at: now,
             owner_pid: Some(std::process::id()),
@@ -854,6 +867,7 @@ impl Session {
             provider_metadata: None,
             rate_limit_resets_at: None,
             rate_limit_kind: None,
+            will_auto_resume: false,
             created_at: now,
             updated_at: now,
             owner_pid: None,
@@ -1260,6 +1274,10 @@ pub struct ProjectNote {
     /// Provider-specific limit kind, when available.
     #[serde(skip_deserializing)]
     pub rate_limit_kind: Option<String>,
+    /// The session's [`Session::will_auto_resume`]: the row's Resume button
+    /// reads "Resume now" only when a resume is coming anyway.
+    #[serde(skip_deserializing)]
+    pub will_auto_resume: bool,
 }
 
 impl ProjectNote {
@@ -1284,6 +1302,7 @@ impl ProjectNote {
             chat_read_at: None,
             rate_limit_resets_at: None,
             rate_limit_kind: None,
+            will_auto_resume: false,
         }
     }
 

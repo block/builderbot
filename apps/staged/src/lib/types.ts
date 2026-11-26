@@ -263,6 +263,11 @@ export interface CommitTimelineItem {
   pipelineKind?: PipelineKind | null;
   rateLimitResetsAt?: string | null;
   rateLimitKind?: string | null;
+  /**
+   * Whether Staged will resume the session by itself (`Session.willAutoResume`):
+   * it decides between "Resume now" and "Resume" on the row's button.
+   */
+  willAutoResume?: boolean;
   /** Whether this commit was authored by the current git user. */
   isOwnCommit: boolean;
 }
@@ -281,6 +286,11 @@ export interface NoteTimelineItem {
   sessionErrorMessage?: string | null;
   rateLimitResetsAt?: string | null;
   rateLimitKind?: string | null;
+  /**
+   * Whether Staged will resume the session by itself (`Session.willAutoResume`):
+   * it decides between "Resume now" and "Resume" on the row's button.
+   */
+  willAutoResume?: boolean;
   /**
    * The session is a detached remote note session Staged is still working
    * on (the sweep is polling the workstation for its note, or an instance is
@@ -345,6 +355,11 @@ export interface ReviewTimelineItem {
   sessionErrorMessage?: string | null;
   rateLimitResetsAt?: string | null;
   rateLimitKind?: string | null;
+  /**
+   * Whether Staged will resume the session by itself (`Session.willAutoResume`):
+   * it decides between "Resume now" and "Resume" on the row's button.
+   */
+  willAutoResume?: boolean;
   title: string | null;
   /** Active non-`information` comments (what the detail view lists as comments). */
   commentCount: number;
@@ -693,6 +708,11 @@ export interface ProjectNote {
   chatReadAt: number | null;
   rateLimitResetsAt?: string | null;
   rateLimitKind?: string | null;
+  /**
+   * Whether Staged will resume the session by itself (`Session.willAutoResume`):
+   * it decides between "Resume now" and "Resume" on the row's button.
+   */
+  willAutoResume?: boolean;
 }
 
 export interface ProjectSessionResponse {
@@ -856,6 +876,18 @@ export interface Session {
   providerMetadata?: Record<string, unknown> | null;
   rateLimitResetsAt?: string | null;
   rateLimitKind?: string | null;
+  /**
+   * Whether Staged will resume this session by itself: it is paused on a
+   * provider limit or a network failure and its retry bookkeeping says a
+   * resume is coming. False for a paused session left for a manual resume,
+   * and for one that is not paused.
+   *
+   * The backend works this out (`will_auto_resume` in
+   * `src-tauri/src/rate_limit_scheduler/will_resume.rs`) and it is the only
+   * answer the app uses: nothing here reads the bookkeeping in
+   * `providerMetadata` to decide it again.
+   */
+  willAutoResume?: boolean;
   createdAt: number;
   updatedAt: number;
   /** Pipeline execution state. Present when the session was started via a command pipeline. */

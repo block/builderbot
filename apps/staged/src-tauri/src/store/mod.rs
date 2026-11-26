@@ -319,6 +319,8 @@ pub struct ResolvedSession {
     pub error_message: Option<String>,
     pub rate_limit_resets_at: Option<String>,
     pub rate_limit_kind: Option<String>,
+    /// The session's [`Session::will_auto_resume`]. False with no session.
+    pub will_auto_resume: bool,
     pub provider: Option<String>,
     /// Latest ACP-provided session title, if the agent pushed one.
     pub acp_title: Option<String>,
@@ -532,6 +534,7 @@ impl Store {
                         .as_ref()
                         .and_then(|s| s.rate_limit_resets_at.clone()),
                     rate_limit_kind: session.as_ref().and_then(|s| s.rate_limit_kind.clone()),
+                    will_auto_resume: session.as_ref().is_some_and(|s| s.will_auto_resume),
                     provider: session.as_ref().and_then(|s| s.provider.clone()),
                     acp_title: session.as_ref().and_then(|s| s.acp_title.clone()),
                 }

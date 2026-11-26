@@ -27,6 +27,7 @@ use crate::store::{Session, Store};
 mod network_gate;
 mod resume_blocker;
 mod retry_schedule;
+mod will_resume;
 
 use network_gate::{InterfaceAddresses, NetworkFingerprint, NetworkGate, NetworkTurn};
 use resume_blocker::auto_resume_blocker;
@@ -37,6 +38,7 @@ use retry_schedule::{
     retry_schedule, RetrySchedule, USAGE_LIMIT_BACKOFF_REASON, USAGE_LIMIT_RETRY_INTERVAL_MS,
     USAGE_LIMIT_RETRY_JITTER_MS,
 };
+pub(crate) use will_resume::will_auto_resume;
 
 /// The resume prompt for a session paused by a provider limit.
 ///
@@ -463,13 +465,10 @@ fn is_network_pause(rate_limit_kind: Option<&str>) -> bool {
 }
 
 fn is_due(state: &RateLimitAutoRecovery, now: i64) -> bool {
-    if state.unsafe_to_auto_resume || state.gave_up_at.is_some() {
-        return false;
-    }
-    state
-        .next_retry_at
-        .map(|next_retry_at| next_retry_at <= now)
-        .unwrap_or(false)
+    state.resume_is_coming()
+        && state
+            .next_retry_at
+            .is_some_and(|next_retry_at| next_retry_at <= now)
 }
 
 fn ensure_auto_recovery_state(
@@ -733,9 +732,13 @@ fn reschedule_after_start_failure(
 /// Sessions that gave up or need a manual resume stay paused indefinitely;
 /// counting them in the backlog metric would report (and log) a permanent
 /// nonzero backlog long after the scheduler has nothing left to do.
+///
+/// A listed row with no bookkeeping yet counts: this tick writes it. That is
+/// the one way this differs from [`will_auto_resume`], which promises
+/// nothing for such a row.
 fn is_actionable_for_auto_resume(session: &Session) -> bool {
     auto_recovery_from_metadata(session.provider_metadata.as_ref())
-        .map(|state| state.gave_up_at.is_none() && !state.unsafe_to_auto_resume)
+        .map(|state| state.resume_is_coming())
         .unwrap_or(true)
 }
 

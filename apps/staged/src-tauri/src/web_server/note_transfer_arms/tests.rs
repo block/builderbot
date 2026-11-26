@@ -213,7 +213,7 @@ fn keys(value: &Value) -> BTreeSet<&str> {
 
 /// The fields of a branch note as every caller is answered one: the
 /// timeline's note item.
-const NOTE_ITEM_KEYS: [&str; 19] = [
+const NOTE_ITEM_KEYS: [&str; 20] = [
     "chatReadAt",
     "completedAt",
     "completionReason",
@@ -233,6 +233,7 @@ const NOTE_ITEM_KEYS: [&str; 19] = [
     "suggestedNextNoteStep",
     "title",
     "updatedAt",
+    "willAutoResume",
 ];
 
 fn widgets_key() -> Value {

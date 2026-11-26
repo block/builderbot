@@ -286,6 +286,7 @@ impl Store {
             chat_read_at: None,
             rate_limit_resets_at: None,
             rate_limit_kind: None,
+            will_auto_resume: false,
         })
     }
 
@@ -300,6 +301,7 @@ impl Store {
         note.completion_reason = resolved.completion_reason;
         note.rate_limit_resets_at = resolved.rate_limit_resets_at;
         note.rate_limit_kind = resolved.rate_limit_kind;
+        note.will_auto_resume = resolved.will_auto_resume;
         (note.last_chat_message_at, note.chat_read_at) = note
             .session_id
             .as_deref()

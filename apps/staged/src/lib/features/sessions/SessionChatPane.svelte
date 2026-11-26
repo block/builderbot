@@ -226,6 +226,7 @@
   import { LatestWins } from '../../shared/latestWins';
   import { isImeKeydown } from '../../shared/imeKeydown';
   import { RESUME_PROMPT } from '../../shared/resumePrompt';
+  import { resumeButtonLabel } from '../../shared/resumeLabel';
   import {
     displayRootKey,
     normalizeDisplayRoots,
@@ -1397,6 +1398,12 @@
           status: payload.status,
           errorMessage: payload.errorMessage ?? session.errorMessage,
           completionReason: payload.completionReason ?? session.completionReason,
+          // The event does not say whether a pause will resume by itself;
+          // the row does. A row already at this status keeps its answer. One
+          // at another status was read before the change, so its answer is
+          // about an earlier pause: nothing is promised until the row for
+          // this status arrives.
+          willAutoResume: payload.status === session.status ? session.willAutoResume : false,
           updatedAt: Date.now(),
         };
         // A frame read before this status was written may still be on its
@@ -4190,7 +4197,7 @@
               onclick={() => sendMessage(RESUME_PROMPT)}
               disabled={sending}
             >
-              {isRateLimited ? 'Resume now' : 'Resume'}
+              {resumeButtonLabel(session.willAutoResume)}
             </Button>
           </Alert.Action>
         </Alert.Root>

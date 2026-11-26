@@ -42,8 +42,8 @@ export const NETWORK_WAIT_REASON = 'network_wait';
 /** What a network pause says wherever it is named: the row subtitle and the chat alert. */
 export const NETWORK_PAUSED = 'Paused: network unavailable.';
 /**
- * The same, with the promise of an automatic resume. Only for a caller that
- * has the scheduler's bookkeeping and so knows the promise holds.
+ * The same, with the promise of an automatic resume. Only for a session the
+ * backend says will resume by itself (`Session.willAutoResume`).
  */
 export const NETWORK_PAUSED_RESUMES = `${NETWORK_PAUSED} Resumes when the connection returns.`;
 
@@ -91,10 +91,10 @@ export function failedArtifactSubtitle(
     case 'remote_agent_lost':
       return `Workspace agent lost — no ${noun} created`;
     case 'rate_limited':
-      // A timeline row does not carry the scheduler's bookkeeping, so it
-      // cannot tell a pause that will resume by itself from one the
-      // scheduler gave up on or will not resume (a pending tool call). It
-      // makes no promise either way; the chat alert, which can tell, does.
+      // The subtitle says why the session paused and makes no promise
+      // either way. Whether it will resume by itself shows on the row's
+      // button ("Resume now" or "Resume", `resumeButtonLabel`) and, in
+      // words, in the chat alert.
       if (isNetworkPause(rateLimitKind)) return NETWORK_PAUSED;
       return rateLimitPausedSubtitle(rateLimitResetsAt) ?? `Paused by API limit — no ${noun} yet`;
     case 'app_quit':

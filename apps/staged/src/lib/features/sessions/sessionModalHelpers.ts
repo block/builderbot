@@ -173,7 +173,14 @@ export function sessionEndNoticeKind(
 export function sessionEndMessage(
   current: Pick<Session, 'completionReason'> &
     Partial<
-      Pick<Session, 'errorMessage' | 'providerMetadata' | 'rateLimitResetsAt' | 'rateLimitKind'>
+      Pick<
+        Session,
+        | 'errorMessage'
+        | 'providerMetadata'
+        | 'rateLimitResetsAt'
+        | 'rateLimitKind'
+        | 'willAutoResume'
+      >
     >
 ): string {
   switch (current.errorMessage) {
@@ -233,8 +240,7 @@ function detachedEndMessage(errorMessage: string | null | undefined): string {
 }
 
 function endReasonMessage(
-  current: Pick<Session, 'completionReason'> &
-    Partial<Pick<Session, 'providerMetadata' | 'rateLimitResetsAt' | 'rateLimitKind'>>
+  current: Pick<Session, 'completionReason'> & Partial<RateLimitPauseFields>
 ): string {
   switch (current.completionReason) {
     case 'crashed':
@@ -260,45 +266,63 @@ function endReasonMessage(
   }
 }
 
+/** The session fields the notice for a `rate_limited` pause reads. */
+type RateLimitPauseFields = Pick<
+  Session,
+  'providerMetadata' | 'rateLimitResetsAt' | 'rateLimitKind' | 'willAutoResume'
+>;
+
+const API_LIMIT_PAUSED = 'This session paused because the provider reported an API limit.';
+
 /**
- * Why a rate-limited session paused and what happens next: the scheduler's
- * bookkeeping in `providerMetadata.staged.rateLimitAutoRecovery` when it has
- * any, else the provider's reset time. A network pause is the same pause
- * under another kind, and has its own copy.
+ * Why a rate-limited session paused and what happens next. A network pause
+ * is the same pause under another kind, and has its own copy.
+ *
+ * Whether the session will resume by itself is `willAutoResume`, the
+ * backend's answer, and nothing here decides it again. The scheduler's
+ * bookkeeping in `providerMetadata.staged.rateLimitAutoRecovery` only fills
+ * in the detail: when the retry is, or that the retries ran out. A pause
+ * with no bookkeeping yet has nothing to add, and falls back to the
+ * provider's reset time.
  */
-function rateLimitEndMessage(
-  current: Partial<Pick<Session, 'providerMetadata' | 'rateLimitResetsAt' | 'rateLimitKind'>>
-): string {
+function rateLimitEndMessage(current: Partial<RateLimitPauseFields>): string {
   const recovery = rateLimitAutoRecovery(current.providerMetadata);
-  if (isNetworkPause(current.rateLimitKind)) return networkPauseEndMessage(recovery);
-  if (recovery?.gaveUpAt) {
-    return `This session paused because the provider reported an API limit. Auto-retry gave up after ${recovery.attempt ?? 'several'} attempts.`;
+  const willAutoResume = current.willAutoResume === true;
+  if (isNetworkPause(current.rateLimitKind)) {
+    return networkPauseEndMessage(willAutoResume, recovery);
   }
-  if (recovery?.unsafeToAutoResume) {
-    return 'This session paused because the provider reported an API limit. Resume manually when ready.';
-  }
-  if (recovery?.nextRetryAt && recovery.attempt && recovery.maxAttempts) {
-    return `This session paused because the provider reported an API limit. It will retry around ${formatPauseTime(recovery.nextRetryAt)} (attempt ${recovery.attempt}/${recovery.maxAttempts}).`;
+  if (willAutoResume) {
+    if (recovery?.nextRetryAt && recovery.attempt && recovery.maxAttempts) {
+      return `${API_LIMIT_PAUSED} It will retry around ${formatPauseTime(recovery.nextRetryAt)} (attempt ${recovery.attempt}/${recovery.maxAttempts}).`;
+    }
+  } else if (recovery?.gaveUpAt) {
+    return `${API_LIMIT_PAUSED} Auto-retry gave up after ${recovery.attempt ?? 'several'} attempts.`;
+  } else if (recovery) {
+    return `${API_LIMIT_PAUSED} Resume manually when ready.`;
   }
   const resetTime = formatRateLimitResetTime(current.rateLimitResetsAt);
   if (resetTime) {
-    return `This session paused because the provider reported an API limit. It resets around ${resetTime}.`;
+    return `${API_LIMIT_PAUSED} It resets around ${resetTime}.`;
   }
-  return 'This session paused because the provider reported an API limit.';
+  return API_LIMIT_PAUSED;
 }
 
 /**
  * The notice for a network pause. A row the scheduler gave up on, or will not
  * resume by itself, no longer resumes when the connection returns, so it says
- * what to do instead of repeating that promise.
+ * what to do instead of repeating that promise. A pause with no bookkeeping
+ * yet is neither: it says only that the session is paused.
  *
  * A row waiting behind the scheduler's network gate gets no retry time: its
  * `nextRetryAt` is the time it paused, and the gate's next probe time is not
  * exposed. Only a pause on the session's own backoff has a time to show.
  */
-function networkPauseEndMessage(recovery: RateLimitAutoRecovery | null): string {
-  if (recovery?.gaveUpAt || recovery?.unsafeToAutoResume) {
-    return `${NETWORK_PAUSED} Resume manually when ready.`;
+function networkPauseEndMessage(
+  willAutoResume: boolean,
+  recovery: RateLimitAutoRecovery | null
+): string {
+  if (!willAutoResume) {
+    return recovery ? `${NETWORK_PAUSED} Resume manually when ready.` : NETWORK_PAUSED;
   }
   if (recovery?.nextRetryAt && recovery.reason !== NETWORK_WAIT_REASON) {
     return `${NETWORK_PAUSED_RESUMES} Trying again around ${formatPauseTime(recovery.nextRetryAt)}.`;
@@ -345,12 +369,15 @@ export function newestUserMessageId(
   return null;
 }
 
+/**
+ * The scheduler's retry bookkeeping, as far as the pause notice words it.
+ * Whether the session will resume is not read from here (`willAutoResume`).
+ */
 interface RateLimitAutoRecovery {
   attempt?: number;
   maxAttempts?: number;
   nextRetryAt?: number | null;
   gaveUpAt?: number | null;
-  unsafeToAutoResume?: boolean;
   reason?: string | null;
 }
 

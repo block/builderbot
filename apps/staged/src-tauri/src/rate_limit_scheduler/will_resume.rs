@@ -24,8 +24,10 @@ pub(crate) enum ManualResumeReason {
     /// The session has no agent session to reload.
     NoAgentSession,
     /// The scheduler retried and stopped: the attempt cap, the 24 hour
-    /// window, or the network gate's probe limit. Nothing blocked the
-    /// resume itself.
+    /// window, or the network gate's probe limit. The blocker is checked
+    /// before any of these (`build_recovery_state_on`), so it found no tool
+    /// call of the stopped turn that may have been running. That is what
+    /// was checked, and not that nothing was running.
     GaveUpRetrying,
 }
 

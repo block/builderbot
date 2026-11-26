@@ -869,8 +869,10 @@ fn a_kept_commit_stays_for_as_long_as_its_session_has_yet_to_land() {
 
 /// Deleting the session does not take its kept commits: the delete is
 /// itself something that keeps one, and the row's text, which said where
-/// the others are, goes with the row. They stay for the lifetime, counted
-/// from when each was kept, and go after it.
+/// the others are, goes with the row. They stay for the lifetime and go
+/// after it. (These were kept at a time that has not come yet, so the
+/// delete has no earlier time to start their count again from: see
+/// `a_deleted_sessions_kept_commits_have_their_time_from_the_delete`.)
 #[test]
 fn a_deleted_sessions_kept_commit_goes_after_its_lifetime_and_not_before() {
     let f = fixture();
@@ -943,6 +945,140 @@ fn a_landed_sessions_kept_commit_goes_after_its_lifetime_unless_its_row_names_it
     // The row goes, and the commit after it.
     f.store.delete_session(&named.id).unwrap();
     assert_eq!(f.sweep_kept(400), [pointed_at.reference]);
+}
+
+/// When a commit of these tests was kept "long ago": years before now.
+const LONG_AGO: u64 = 1_500_000_000;
+
+fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+impl Fixture {
+    /// [`Self::keep_a_commit`], kept at [`LONG_AGO`].
+    fn keep_a_commit_long_ago(&self, session_id: &str) -> git::KeptChanges {
+        let kept = self.keep_a_commit(session_id);
+        run_git_in(
+            &self.main_worktree,
+            &["update-ref", "-d", &kept.reference, &kept.commit],
+        );
+        git::keep_changes_at(&self.main_worktree, session_id, &kept.commit, LONG_AGO).unwrap()
+    }
+
+    /// The kept refs of the clone, as the sweep reads them.
+    fn kept(&self) -> Vec<git::KeptRef> {
+        git::list_kept_refs(self.clone.path()).unwrap()
+    }
+
+    /// The sweep, `days` after now.
+    fn sweep_kept_from_now(&self, days: u64) -> Vec<String> {
+        let at = std::time::SystemTime::now() + Duration::from_secs(days * DAY);
+        sweep_kept_refs_in(&self.store, self.clone.path(), at)
+    }
+}
+
+/// A session that sat failed for years kept its commit all that time: the
+/// row pointed at it. Deleted, nothing points at it, and the commit has
+/// its lifetime from the delete. Counted from when it was kept, the first
+/// launch after the delete would take it, with the row that said where it
+/// was already gone.
+#[test]
+fn a_deleted_sessions_kept_commits_have_their_time_from_the_delete() {
+    let f = fixture();
+    let session = f.session(Stage::Stopped);
+    let kept = f.keep_a_commit_long_ago(&session.id);
+    assert_eq!(f.sweep_kept_from_now(0), [""; 0], "the row keeps it");
+    let before = now_seconds();
+    f.store.delete_session(&session.id).unwrap();
+    let cleanup = release_deleted_session(&f.store, &f.registry, session.clone());
+    cleanup.expect("a cleanup thread").join().unwrap();
+
+    let refs = f.kept();
+    assert_eq!(refs.len(), 1, "{refs:?}");
+    assert_eq!(refs[0].commit, kept.commit);
+    assert!(
+        refs[0].kept_at.is_some_and(|at| at >= before),
+        "its time still runs from {LONG_AGO}: {refs:?}"
+    );
+    assert_eq!(f.sweep_kept_from_now(0), [""; 0]);
+    assert_eq!(f.sweep_kept_from_now(29), [""; 0]);
+    f.clone.run_git(&["gc", "-q", "--prune=now"]);
+    f.clone.run_git(&["cat-file", "-e", &kept.commit]);
+
+    assert_eq!(f.sweep_kept_from_now(31), [refs[0].reference.clone()]);
+    assert_eq!(f.kept_refs(), [""; 0]);
+}
+
+/// The same for a row that was deleted while its agent ran: the delete
+/// left the worktree, and what the session had kept, to the end of the
+/// run.
+#[test]
+fn a_session_deleted_under_its_run_has_its_kept_commits_time_from_the_runs_end() {
+    let f = fixture();
+    let session = f.session(Stage::Implementing);
+    let kept = f.keep_a_commit_long_ago(&session.id);
+    let before = now_seconds();
+    f.store.delete_session(&session.id).unwrap();
+
+    let outcome = remove_side_worktree_after_run(&f.store, &working_dir(&session), &session.id);
+
+    assert_eq!(outcome, SideWorktree::Removed);
+    let refs = f.kept();
+    assert_eq!(refs.len(), 1, "{refs:?}");
+    assert_eq!(refs[0].commit, kept.commit);
+    assert!(refs[0].kept_at.is_some_and(|at| at >= before), "{refs:?}");
+    assert_eq!(f.sweep_kept_from_now(0), [""; 0]);
+}
+
+/// A run that ends with its row still there starts no count: the row
+/// keeps the refs, and their names stay as they were.
+#[test]
+fn a_run_that_ends_with_its_row_leaves_its_kept_commits_time_alone() {
+    let f = fixture();
+    let session = f.session(Stage::Stopped);
+    let kept = f.keep_a_commit_long_ago(&session.id);
+
+    let outcome = remove_side_worktree_after_run(&f.store, &working_dir(&session), &session.id);
+
+    assert_eq!(outcome, SideWorktree::Kept);
+    assert_eq!(f.kept_refs(), [kept.reference]);
+}
+
+/// Counting again renames the ref and nothing else: the commit is the
+/// same, there is one ref for it, a ref that says no time is left alone,
+/// and a time is never moved back.
+#[test]
+fn counting_a_kept_commits_time_again_renames_its_ref_and_nothing_else() {
+    let f = fixture();
+    let session = f.session(Stage::Stopped);
+    let other = f.session(Stage::Stopped);
+    let kept = f.keep_a_commit_long_ago(&session.id);
+    let others = f.keep_a_commit_long_ago(&other.id);
+    let namespace = git::kept_changes_namespace(&session.id).unwrap();
+    let undated = format!("{namespace}{}", kept.commit);
+    f.clone.run_git(&["update-ref", &undated, &kept.commit]);
+
+    let renamed =
+        git::restamp_kept_refs_at(&f.main_worktree, &session.id, LONG_AGO + 5 * DAY).unwrap();
+
+    assert_eq!(renamed, 1);
+    let restamped = format!("{namespace}{}-{}", LONG_AGO + 5 * DAY, kept.commit);
+    let mut expected = vec![others.reference.clone(), undated.clone(), restamped.clone()];
+    expected.sort();
+    assert_eq!(f.kept_refs(), expected, "another session's are not touched");
+    f.clone.run_git(&["cat-file", "-e", &kept.commit]);
+
+    // Not moved back, and not renamed to the name it has.
+    for at in [LONG_AGO, LONG_AGO + 5 * DAY] {
+        assert_eq!(
+            git::restamp_kept_refs_at(&f.main_worktree, &session.id, at).unwrap(),
+            0
+        );
+    }
+    assert_eq!(f.kept_refs(), expected);
 }
 
 /// A ref whose name says nothing of when it was kept is never taken for

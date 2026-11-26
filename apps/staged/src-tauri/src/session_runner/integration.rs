@@ -174,6 +174,7 @@ impl IntegrationRun {
             snapshot: prepared.snapshot.clone(),
             git_dir: prepared.git_dir.clone(),
             side_head: prepared.side_head.clone(),
+            side_worktree: self.config.working_dir.clone(),
         }
     }
 
@@ -369,7 +370,7 @@ fn fast_forward_ending(
             }
         }
         LandingRecord::RowEnded => {
-            let restored = settle::restore_main_worktree(turn, session_id);
+            let restored = settle::restore_main_worktree(turn, session_id, store);
             Ending {
                 status: SessionStatus::Cancelled,
                 error: restored.to_report(),
@@ -377,7 +378,7 @@ fn fast_forward_ending(
             }
         }
         LandingRecord::SnapshotKept(why) => {
-            let restored = settle::restore_main_worktree(turn, session_id);
+            let restored = settle::restore_main_worktree(turn, session_id, store);
             Ending {
                 status: SessionStatus::Error,
                 error: Some(format!(

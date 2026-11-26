@@ -378,6 +378,38 @@ impl Store {
         Ok(message_id)
     }
 
+    /// [`Self::add_authored_session_message`], unless the session already has
+    /// a row of that kind with that very content. Returns the new row's id,
+    /// or `None` when it was there already.
+    ///
+    /// For a note Staged may have reason to write more than once: the check
+    /// and the insert are one statement, so two writers leave one row.
+    pub fn add_authored_session_message_once(
+        &self,
+        session_id: &str,
+        role: MessageRole,
+        content: &str,
+        event_kind: &str,
+    ) -> Result<Option<i64>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let inserted = conn.execute(
+            "INSERT INTO session_messages (session_id, role, content, created_at, acp_event_kind)
+             SELECT ?1, ?2, ?3, ?4, ?5
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM session_messages
+                 WHERE session_id = ?1 AND acp_event_kind = ?5 AND content = ?3
+             )",
+            params![
+                session_id,
+                role.as_str(),
+                content,
+                now_timestamp(),
+                event_kind
+            ],
+        )?;
+        Ok((inserted > 0).then(|| conn.last_insert_rowid()))
+    }
+
     /// Insert a user message and atomically mark a claimed queued follow-up as sent.
     pub fn add_session_message_with_images_from_queue(
         &self,

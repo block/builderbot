@@ -49,8 +49,6 @@ pub use github::{
     CreatePrResult, FailedCheck, GitHubAuthStatus, GitHubCommentResult, GitHubRepo, HeadBranchPr,
     Issue, PrListState, PrStatus, PullRequest,
 };
-#[cfg(test)]
-pub(crate) use independent::keep_changes_at;
 /// The two-worktree fixture of the independent session helpers, for tests
 /// elsewhere that need a branch worktree and a side worktree.
 #[cfg(test)]
@@ -59,16 +57,18 @@ pub use independent::{
     abort_operation, clone_of_side_worktree, delete_kept_ref, discard_integration_snapshot,
     discard_integration_snapshot_keeping_changes, discard_landing_marks,
     integration_snapshot_namespace, keep_changes, keep_uncommitted_state, kept_changes_namespace,
-    list_independent_worktrees, list_independent_worktrees_in, list_kept_changes, list_kept_refs,
-    list_landing_marks, list_pinned_integration_snapshots, list_range_changed_paths,
-    list_range_commits, list_uncommitted_paths, mark_landing, marked_landing,
-    operation_in_progress, pinned_integration_snapshot, range_landed_at,
-    restore_worktree_to_snapshot, shared_git_dir, snapshot_uncommitted_changes,
+    list_independent_worktrees, list_independent_worktrees_in, list_kept_changes,
+    list_kept_commit_files, list_kept_refs, list_landing_marks, list_pinned_integration_snapshots,
+    list_range_changed_paths, list_range_commits, list_uncommitted_paths, mark_landing,
+    marked_landing, operation_in_progress, pinned_integration_snapshot, range_landed_at,
+    restamp_kept_refs, restore_worktree_to_snapshot, shared_git_dir, snapshot_uncommitted_changes,
     validate_integrated_worktree, GitOperation, HeadLeftAlone, IndependentWorktreeDir,
-    IntegratedWorktree, IntegrationInvalid, KeptChanges, KeptRef, KeptState, PinnedSnapshot,
-    RangeCommit, RestoreFailed, RestoreOutcome, SetAside, SinceSnapshot, UncommittedPaths,
-    WorktreeSnapshot,
+    IntegratedWorktree, IntegrationInvalid, KeptChanges, KeptFiles, KeptRef, KeptState,
+    PinnedSnapshot, RangeCommit, RestoreFailed, RestoreOutcome, SetAside, SinceSnapshot,
+    UncommittedPaths, WorktreeSnapshot,
 };
+#[cfg(test)]
+pub(crate) use independent::{keep_changes_at, restamp_kept_refs_at};
 #[cfg(test)]
 pub(crate) use post_checkout_hook::STOCK_GIT_LFS_POST_CHECKOUT;
 pub use post_checkout_hook::{

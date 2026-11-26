@@ -14,7 +14,7 @@ use crate::git::{
 use crate::store::Store;
 
 use super::prompt::IntegrationPrompt;
-use super::settle::{named, set_aside_text, short};
+use super::settle::{bring_back, named, note_kept_work, set_aside_text, short};
 use super::IntegrationConfig;
 
 /// What the preparation came to.
@@ -156,12 +156,12 @@ fn prepare_inner(
         .all();
 
     // 2. A restore an earlier attempt still owes.
-    restore_earlier_attempt(config)?;
+    restore_earlier_attempt(config, store)?;
 
     // 3. Commits that are there already.
     if let Some(landed) = already_on_branch(config, base, &side_head)? {
         if !landed.by_a_turn {
-            keep_leftovers(config, &leftovers)?;
+            keep_leftovers(config, store, &leftovers)?;
         }
         log::info!(
             "Session {session_id}: its commits are on {} already (the last of them is {}); \
@@ -187,7 +187,7 @@ fn prepare_inner(
     }
 
     // 4. The branch's worktree.
-    let uncommitted = check_main_worktree(config, base, &side_head)?;
+    let uncommitted = check_main_worktree(config, store, base, &side_head)?;
     let tip = read_tip(main)?;
     if tip != base {
         fast_path = false;
@@ -240,8 +240,10 @@ fn prepare_inner(
                             snapshot,
                             git_dir,
                             side_head,
+                            side_worktree: config.working_dir.clone(),
                         },
                         session_id,
+                        store,
                     );
                     return Err(format!(
                         "The fast-forward of the branch failed part way: {e}. {}",
@@ -341,8 +343,19 @@ fn discard(config: &IntegrationConfig) {
 /// earlier attempt's own commits back off the branch has nothing of
 /// anyone's to report: the ref that keeps them is logged, and the attempt
 /// goes on.
-fn restore_earlier_attempt(config: &IntegrationConfig) -> Result<(), String> {
+///
+/// Whatever a refusal here says of a kept commit goes in the session's
+/// transcript as well ([`note_kept_work`]): the Retry that follows clears
+/// the row's text, read or not.
+fn restore_earlier_attempt(config: &IntegrationConfig, store: &Store) -> Result<(), String> {
     let session_id = config.session_id.as_str();
+    // Where what a restore took out is, said on the row and in the
+    // transcript.
+    let taken_out_of = |set_aside: &git::SetAside| -> String {
+        let pointer = set_aside_text(set_aside);
+        note_kept_work(store, session_id, &pointer);
+        pointer
+    };
     let main = config.main_worktree.as_path();
     let pinned = git::pinned_integration_snapshot(main, session_id)
         .map_err(|e| format!("Could not read the branch worktree's integration snapshot: {e}"))?;
@@ -375,7 +388,7 @@ fn restore_earlier_attempt(config: &IntegrationConfig) -> Result<(), String> {
              and Staged has now put it back to {}, where it was before that integration. {} \
              Retry to integrate.",
             short(&tip),
-            set_aside_text(&set_aside),
+            taken_out_of(&set_aside),
         )),
         Ok(RestoreOutcome::Restored {
             set_aside: Some(set_aside),
@@ -417,7 +430,7 @@ fn restore_earlier_attempt(config: &IntegrationConfig) -> Result<(), String> {
             // restore got that far before it found the branch moved.
             let taken_out = set_aside
                 .as_ref()
-                .map(|set_aside| format!(" {}", set_aside_text(set_aside)))
+                .map(|set_aside| format!(" {}", taken_out_of(set_aside)))
                 .unwrap_or_default();
             match kept {
                 None if taken_out.is_empty() => Ok(()),
@@ -429,19 +442,27 @@ fn restore_earlier_attempt(config: &IntegrationConfig) -> Result<(), String> {
                     config.branch_name,
                     short(&head),
                 )),
-                Some(kept) => Err(format!(
-                    "An earlier integration of this session left the branch worktree owed a \
-                     restore to {}, and {} has moved since (it is at {}), so Staged did not \
-                     reset it. The uncommitted changes the worktree had before that integration \
-                     are kept in the commit {changes}, at {}: if they are no longer in the \
-                     worktree, `git stash apply {changes}` there brings them back.{taken_out} \
-                     Retry to integrate from the branch as it is.",
-                    short(&pinned.tip),
-                    config.branch_name,
-                    short(&head),
-                    kept.reference,
-                    changes = kept.commit,
-                )),
+                Some(kept) => {
+                    let pointer = format!(
+                        "The uncommitted changes to tracked files that the branch worktree had \
+                         before an integration of this session that did not land are kept in \
+                         the commit {changes}, under {}, for any that are no longer in the \
+                         worktree.{}",
+                        kept.namespace(),
+                        bring_back_all(main, &kept.commit, "the branch worktree"),
+                        changes = kept.commit,
+                    );
+                    note_kept_work(store, session_id, &pointer);
+                    Err(format!(
+                        "An earlier integration of this session left the branch worktree owed \
+                         a restore to {}, and {} has moved since (it is at {}), so Staged did \
+                         not reset it. {pointer}{taken_out} Retry to integrate from the branch \
+                         as it is.",
+                        short(&pinned.tip),
+                        config.branch_name,
+                        short(&head),
+                    ))
+                }
             }
         }
         // Only from a restore that was told not to set anything aside,
@@ -469,7 +490,7 @@ fn restore_earlier_attempt(config: &IntegrationConfig) -> Result<(), String> {
             config.branch_name,
             set_aside
                 .as_ref()
-                .map(|set_aside| format!(" {}", set_aside_text(set_aside)))
+                .map(|set_aside| format!(" {}", taken_out_of(set_aside)))
                 .unwrap_or_default(),
         )),
         // The failure may have come after the worktree was changed, so
@@ -479,9 +500,29 @@ fn restore_earlier_attempt(config: &IntegrationConfig) -> Result<(), String> {
              failed again: {error}.{}",
             set_aside
                 .as_ref()
-                .map(|set_aside| format!(" {}", set_aside_text(set_aside)))
+                .map(|set_aside| format!(" {}", taken_out_of(set_aside)))
                 .unwrap_or_default(),
         )),
+    }
+}
+
+/// How to take back everything `commit` holds, for a kept commit that
+/// holds a worktree's whole uncommitted state and nothing else: the same
+/// commands a restore's set-aside work is given ([`bring_back`]), which
+/// work whatever is in the worktree they are run in. `git stash apply`
+/// does not: it stops at the first of the files that is still there,
+/// changed or untracked, and for a snapshot's changes and a side
+/// worktree's leftovers they are all still there when this is said.
+///
+/// A commit whose files cannot be listed is still named by the caller,
+/// with nothing on how: a command that might not work is not printed.
+fn bring_back_all(repo: &Path, commit: &str, into: &str) -> String {
+    match git::list_kept_commit_files(repo, commit) {
+        Ok(files) => bring_back(&files, commit, into),
+        Err(e) => {
+            log::warn!("Could not list the files the kept commit {commit} holds: {e}");
+            String::new()
+        }
     }
 }
 
@@ -500,7 +541,15 @@ fn restore_earlier_attempt(config: &IntegrationConfig) -> Result<(), String> {
 /// say on the row where they are. The retry finds the same files held by
 /// that commit and records the landing. A worktree whose files cannot be
 /// kept is refused each time: the landing is not worth the files.
-fn keep_leftovers(config: &IntegrationConfig, leftovers: &[String]) -> Result<(), String> {
+///
+/// That retry clears the row's text and the landing leaves it empty, so
+/// where the files are is said in the session's transcript as well
+/// ([`note_kept_work`]).
+fn keep_leftovers(
+    config: &IntegrationConfig,
+    store: &Store,
+    leftovers: &[String],
+) -> Result<(), String> {
     if leftovers.is_empty() {
         return Ok(());
     }
@@ -536,16 +585,20 @@ fn keep_leftovers(config: &IntegrationConfig, leftovers: &[String]) -> Result<()
             side.display()
         )
     };
-    Err(format!(
-        "The session's commits are on {} already, so there is nothing left to apply. Its \
-         private worktree still has uncommitted files that no integration has looked at ({}), \
-         and it is removed once the landing is recorded. They are kept in the commit {commit}, \
-         at {}: `git stash apply {commit}` in a worktree of this repository brings them back.\
-         {nested} Retry to record the landing.",
-        config.branch_name,
+    let pointer = format!(
+        "The uncommitted files this session's private worktree had that no integration has \
+         looked at ({}) are kept in the commit {commit}, under {}.{}{nested}",
         named(&kept.paths),
-        kept.kept.reference,
+        kept.kept.namespace(),
+        bring_back_all(side, &kept.kept.commit, "a worktree of this repository"),
         commit = kept.kept.commit,
+    );
+    note_kept_work(store, session_id, &pointer);
+    Err(format!(
+        "The session's commits are on {} already, so there is nothing left to apply, and its \
+         private worktree is removed once the landing is recorded. {pointer} Retry to record \
+         the landing.",
+        config.branch_name,
     ))
 }
 
@@ -629,8 +682,17 @@ fn already_on_branch(
 
 /// The checks on the branch's worktree that refuse an integration. Reads
 /// only. Returns the worktree's uncommitted paths.
+///
+/// A worktree left in the middle of a pick, or with unmerged files, is
+/// most often what another session's integration left when its restore
+/// could not be done: that session's snapshot is still pinned, and only
+/// its own next attempt puts the worktree back. Every other integration
+/// queued on the branch is refused here until then, so the refusal names
+/// that session ([`owed_a_restore_by`]): told only to finish or abort the
+/// pick, the reader has no way to know which row's Retry clears it.
 fn check_main_worktree(
     config: &IntegrationConfig,
+    store: &Store,
     base: &str,
     side_head: &str,
 ) -> Result<UncommittedPaths, String> {
@@ -656,15 +718,19 @@ fn check_main_worktree(
     if let Some(operation) = in_progress {
         return Err(format!(
             "The branch worktree has a {operation} in progress that this session did not \
-             start. Finish or abort it, then retry."
+             start. {}",
+            owed_a_restore_by(config, store)
+                .unwrap_or_else(|| "Finish or abort it, then retry.".to_string())
         ));
     }
     let uncommitted = git::list_uncommitted_paths(main)
         .map_err(|e| format!("Could not read the state of the branch worktree: {e}"))?;
     if !uncommitted.conflicted.is_empty() {
         return Err(format!(
-            "The branch worktree has unmerged files ({}). Resolve them, then retry.",
-            named(&uncommitted.conflicted)
+            "The branch worktree has unmerged files ({}). {}",
+            named(&uncommitted.conflicted),
+            owed_a_restore_by(config, store)
+                .unwrap_or_else(|| "Resolve them, then retry.".to_string())
         ));
     }
     let changed = git::list_range_changed_paths(main, base, side_head)
@@ -678,6 +744,64 @@ fn check_main_worktree(
         ));
     }
     Ok(uncommitted)
+}
+
+/// What to do about a branch worktree that another session's integration
+/// left as it is, when the clone shows whose: the other sessions of this
+/// branch that still have a snapshot pinned
+/// ([`git::list_pinned_integration_snapshots`]), which is what a restore
+/// that could not be done leaves. `None` when there is none, or the clone
+/// or the store cannot say.
+///
+/// A snapshot is the clone's, and a clone has the worktrees of several
+/// branches, so the store is asked which branch each session is on. This
+/// session's own snapshot is not one of them: its restore was run before
+/// this, and a failure there has refused already.
+fn owed_a_restore_by(config: &IntegrationConfig, store: &Store) -> Option<String> {
+    let pinned = git::list_pinned_integration_snapshots(&config.main_worktree).ok()?;
+    let owing: Vec<String> = pinned
+        .iter()
+        .filter(|session_id| **session_id != config.session_id)
+        .filter_map(|session_id| store.get_session(session_id).ok().flatten())
+        .filter(|session| session.branch_id.as_deref() == Some(config.branch_id.as_str()))
+        .map(|session| session_label(&session))
+        .collect();
+    let sessions = match owing.as_slice() {
+        [] => return None,
+        [one] => format!("another session on this branch, {one}"),
+        several => format!(
+            "other sessions on this branch, one of {}",
+            several.join(", ")
+        ),
+    };
+    Some(format!(
+        "It is most likely what an integration of {sessions}, left when it did not land: \
+         Staged could not put the branch worktree back then, and still owes it that. Retry \
+         that session's integration, which puts the worktree back, then retry this one."
+    ))
+}
+
+/// How long a prompt is quoted to name its session.
+const LABEL_PROMPT_CHARS: usize = 60;
+
+/// A session as its reader knows it: by the start of its prompt, which is
+/// what its row shows, with its id.
+fn session_label(session: &crate::store::Session) -> String {
+    let first_line = session
+        .prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let mut quoted: String = first_line.chars().take(LABEL_PROMPT_CHARS).collect();
+    if first_line.chars().count() > LABEL_PROMPT_CHARS {
+        quoted.push('…');
+    }
+    if quoted.is_empty() {
+        format!("session {}", session.id)
+    } else {
+        format!("\"{quoted}\" (session {})", session.id)
+    }
 }
 
 /// Wait until the harness can load the session's conversation again

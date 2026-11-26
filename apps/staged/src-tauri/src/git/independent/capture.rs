@@ -15,7 +15,7 @@
 //!
 //! [`restore_worktree_to_snapshot`]: super::restore_worktree_to_snapshot
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::super::cli::{self, GitError};
@@ -49,7 +49,8 @@ pub(super) struct Captured {
     /// The tracked files as they are on disk, as a tree.
     pub(super) files_tree: String,
     /// The untracked files that were captured, sorted: the ones git does
-    /// not ignore and that are not in the list the caller passed.
+    /// not ignore, that are not in the list the caller passed, and that
+    /// were still there when they were read.
     pub(super) untracked: Vec<String>,
     /// Their tree, when there are any.
     untracked_tree: Option<String>,
@@ -110,19 +111,30 @@ pub(super) fn capture(
                 .partition(|path| !path.ends_with('/'))
         }
     };
-    let untracked_tree = if untracked.is_empty() {
-        None
+    #[cfg(test)]
+    seams::after_the_listing();
+    let (untracked, untracked_tree) = if untracked.is_empty() {
+        (untracked, None)
     } else {
         // An index of their own, which starts empty.
         let index = scratch.path().join("untracked-index");
         let index_file = index.to_string_lossy().into_owned();
         let with_index = [("GIT_INDEX_FILE", index_file.as_str())];
-        for paths in untracked.chunks(PATH_BATCH) {
-            let mut args = vec!["--literal-pathspecs", "add", "--"];
-            args.extend(paths.iter().map(String::as_str));
-            cli::run_with_vars(&top, &args, &with_index)?;
+        add_untracked(&top, &untracked, &with_index)?;
+        // What the tree holds, which is what was there to add: a file can
+        // go between the listing and the add.
+        let held = cli::run_with_vars(&top, &["ls-files", "-z"], &with_index)?;
+        let held: Vec<String> = held
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+            .collect();
+        if held.is_empty() {
+            (held, None)
+        } else {
+            let tree = write_tree(&top, &with_index)?;
+            (held, Some(tree))
         }
-        Some(write_tree(&top, &with_index)?)
     };
 
     Ok(Captured {
@@ -134,6 +146,59 @@ pub(super) fn capture(
         conflicted: now.conflicted,
         nested_repositories,
     })
+}
+
+/// Add `untracked`, files `git status` has just listed as untracked, to
+/// the index `with_index` names.
+///
+/// A file that has gone since the listing is passed over: a test run that
+/// outlives the agent that started it deletes its temporary files a moment
+/// after a Stop, which is just when a restore captures, and a file that is
+/// not there has nothing to keep. A file that is there and cannot be read
+/// is an error, as is anything else that keeps one out of the tree: what
+/// cannot be captured must not be removed, so the caller stops there.
+///
+/// `git add` cannot do this. It fails on a path that matches no file
+/// (`pathspec ... did not match any files`) and has no way to be told to
+/// pass one over outside a dry run. `git update-index --add --remove`
+/// takes each argument as a path, not a pattern, adds the ones that are
+/// files, and with `--remove` takes one that is missing as a removal from
+/// the index, which in an index that never had it does nothing.
+fn add_untracked(
+    top: &Path,
+    untracked: &[String],
+    with_index: &[(&str, &str)],
+) -> Result<(), GitError> {
+    for paths in untracked.chunks(PATH_BATCH) {
+        let mut args = vec!["update-index", "--add", "--remove", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        cli::run_with_vars(top, &args, with_index)?;
+    }
+    Ok(())
+}
+
+/// What a test reaches into [`capture`] with.
+#[cfg(test)]
+pub(super) mod seams {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static AFTER_THE_LISTING: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// Run `then` in the next capture on this thread, between its listing
+    /// of the untracked files and its adding them to a tree: where a
+    /// process that outlived its agent deletes a file.
+    pub(in super::super) fn after_the_next_listing(then: impl FnOnce() + 'static) {
+        AFTER_THE_LISTING.with(|slot| *slot.borrow_mut() = Some(Box::new(then)));
+    }
+
+    pub(super) fn after_the_listing() {
+        let then = AFTER_THE_LISTING.with(|slot| slot.borrow_mut().take());
+        if let Some(then) = then {
+            then();
+        }
+    }
 }
 
 impl Captured {
@@ -238,6 +303,28 @@ impl Captured {
             .collect())
     }
 
+    /// The tracked files that were on disk, which are the files of the
+    /// tree [`Self::commit`] gives its commit, named from the top of the
+    /// worktree.
+    pub(super) fn tracked_files(&self, worktree: &Path) -> Result<HashSet<String>, GitError> {
+        let listed = cli::run(
+            worktree,
+            &[
+                "ls-tree",
+                "-r",
+                "-z",
+                "--name-only",
+                "--full-tree",
+                &self.files_tree,
+            ],
+        )?;
+        Ok(listed
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
     /// The paths with an uncommitted change, sorted: where the index or
     /// the file differs from `HEAD`, the unmerged files, and the untracked
     /// files that were captured.
@@ -327,8 +414,9 @@ fn commit_tree(
 /// What [`keep_uncommitted_state`] kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeptState {
-    /// The commit that holds the state, and its ref. `git stash apply
-    /// <commit>` brings the tracked and the untracked files back.
+    /// The commit that holds the state, shaped as a stash is, and its
+    /// ref. The tracked files are in its tree and the untracked ones in
+    /// its third parent's.
     pub kept: KeptChanges,
     /// The paths that had an uncommitted change, sorted, untracked files
     /// among them.

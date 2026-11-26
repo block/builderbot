@@ -43,7 +43,9 @@
 //! before it changes anything (see [`git::restore_worktree_to_snapshot`]):
 //! the row held the branch against Staged's other sessions, not against
 //! the user's editor. Where the dead-owner recovery set something aside,
-//! the row it ends says where.
+//! the row it ends says where, and so does the session's transcript
+//! (`settle::note_kept_work`): the resume at launch puts the row back on
+//! the queue, which clears its text before anyone need have read it.
 //!
 //! A row a Stop or a failure left in the integrating phase is not touched
 //! here. Its run settled it, and if that restore could not be done, its
@@ -53,7 +55,7 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
-use super::settle::{named, set_aside_text, short};
+use super::settle::{named, note_kept_work, set_aside_text, short};
 use crate::git::{self, HeadLeftAlone, RestoreFailed, RestoreOutcome, SinceSnapshot};
 use crate::store::{IndependentPhase, Session, SessionStatus, Store};
 
@@ -262,11 +264,16 @@ fn restore_branch_worktree(store: &Store, session: &Session, since: SinceSnapsho
         }
         _ => String::new(),
     };
-    // What the restore took out of the worktree, for whichever text ends
-    // up on the row.
+    // Where what the restore took out of the worktree is: for whichever
+    // text ends up on the row, and in the transcript, which keeps it.
+    let pointer_to = |set_aside: &git::SetAside| {
+        let pointer = set_aside_text(set_aside);
+        note_kept_work(store, session_id, &pointer);
+        pointer
+    };
     let taken_out = |set_aside: Option<&git::SetAside>| {
         set_aside
-            .map(|set_aside| format!(" {}", set_aside_text(set_aside)))
+            .map(|set_aside| format!(" {}", pointer_to(set_aside)))
             .unwrap_or_default()
     };
     match git::restore_worktree_to_snapshot(&main_worktree, &branch_name, session_id, since) {
@@ -289,7 +296,7 @@ fn restore_branch_worktree(store: &Store, session: &Session, since: SinceSnapsho
                 let text = format!(
                     "The integration was interrupted, and Staged put the branch worktree back \
                      to {was_at}, where it was before it. {}",
-                    set_aside_text(&set_aside)
+                    pointer_to(&set_aside)
                 );
                 log::warn!("Session {session_id}: {text}");
                 text

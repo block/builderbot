@@ -84,8 +84,33 @@ pub(crate) fn remove_side_worktree_after_run(
     session_id: &str,
 ) -> SideWorktree {
     match git::independent_worktree_containing(working_dir, session_id) {
-        Some(side_worktree) => apply_lifetime_rule(store, side_worktree, session_id, &[]),
+        Some(side_worktree) => {
+            // A row deleted while its agent ran was left to this run, and
+            // this is where the delete ends for what the session kept.
+            if matches!(store.get_session(session_id), Ok(None)) {
+                start_kept_refs_lifetime(side_worktree, session_id);
+            }
+            apply_lifetime_rule(store, side_worktree, session_id, &[])
+        }
         None => SideWorktree::Absent,
+    }
+}
+
+/// Count the lifetime of the commits kept for a session from now
+/// ([`git::restamp_kept_refs`]), for a session whose row is going or has
+/// gone: until now the row kept them, whatever their age, and from now
+/// nothing does but their time ([`sweep_kept_refs_in`]). `repo` is the
+/// clone or any worktree of it. The same is done when a session lands, by
+/// the write that records it.
+fn start_kept_refs_lifetime(repo: &Path, session_id: &str) {
+    if !repo.is_dir() {
+        return;
+    }
+    if let Err(e) = git::restamp_kept_refs(repo, session_id) {
+        log::warn!(
+            "Session {session_id}: could not count the time of its kept commits from its \
+             delete: {e}"
+        );
     }
 }
 
@@ -294,6 +319,11 @@ pub(crate) fn release_branch_sessions_at(
 /// Drop a session's snapshot refs, read through `repo` (the clone or any
 /// worktree of it), then remove its side worktree. In that order: the refs
 /// are the clone's, and the worktree is the last thing that names it.
+///
+/// The commits kept for the session stay, with their time counted from
+/// here ([`start_kept_refs_lifetime`]): the one the dropped snapshot's
+/// changes were just kept in, and any an earlier restore kept, however
+/// long ago.
 pub(crate) fn release_session(
     session_id: &str,
     repo: Option<&Path>,
@@ -302,6 +332,7 @@ pub(crate) fn release_session(
 ) {
     if let Some(repo) = repo.filter(|repo| repo.is_dir()) {
         discard_snapshot(repo, session_id);
+        start_kept_refs_lifetime(repo, session_id);
     }
     let Some(side_worktree) = side_worktree else {
         return;
@@ -491,8 +522,13 @@ pub(crate) const KEPT_REF_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 
 /// side worktree that was removed. Nothing ever reads one back, so each
 /// would stay for good. One goes when both of these hold:
 ///
-/// - **It was kept [`KEPT_REF_LIFETIME`] ago or more**, by the time in the
-///   ref's own name. A name that gives no time is never old.
+/// - **Its time started [`KEPT_REF_LIFETIME`] ago or more**, by the time in
+///   the ref's own name. That is when the commit was kept, until the
+///   session lands or is deleted, which starts it again
+///   ([`git::restamp_kept_refs`]): the time before that is time the row
+///   kept the ref, and counting it would drop the commits of a session
+///   that sat failed for longer than the lifetime at the first launch
+///   after it landed. A name that gives no time is never old.
 /// - **No row points at it.** While the session's row exists and the
 ///   session has not landed, its text may name the commit, and its next
 ///   Retry may say it again: the ref stays, however old. A row that has
@@ -503,7 +539,8 @@ pub(crate) const KEPT_REF_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 
 /// things that keeps a commit (the uncommitted changes its unfinished
 /// integration had pinned), and the text that named the others goes with
 /// the row, so the delete is when the clock is most needed, not when the
-/// work is safe to drop. A store that cannot say keeps the ref.
+/// work is safe to drop, and it is when the clock starts
+/// ([`start_kept_refs_lifetime`]). A store that cannot say keeps the ref.
 pub(crate) fn sweep_kept_refs_in(store: &Store, clone: &Path, now: SystemTime) -> Vec<String> {
     let kept = match git::list_kept_refs(clone) {
         Ok(kept) => kept,

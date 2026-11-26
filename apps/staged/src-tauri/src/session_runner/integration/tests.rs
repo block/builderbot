@@ -34,6 +34,8 @@ use crate::session_runner::run_end::{record_run_end, RecordedRunEnd};
 use crate::session_runner::RateLimitRecovery;
 use crate::store::{self, IndependentPhase, Session};
 
+mod kept_work;
+
 /// A session claimed for its integration, with its clone.
 struct Lab {
     repo: Repo,
@@ -122,6 +124,7 @@ impl Lab {
             snapshot: prepared.snapshot.clone(),
             git_dir: prepared.git_dir.clone(),
             side_head: prepared.side_head.clone(),
+            side_worktree: self.repo.side.clone(),
         }
     }
 
@@ -168,14 +171,43 @@ impl Lab {
         git::list_kept_changes(&self.repo.main, &self.session_id).unwrap()
     }
 
-    /// The kept commit `text`, a row's, tells its reader how to get work
-    /// back from. The row has to name it: nothing else says it is there.
+    /// The kept commit `text`, a row's, tells its reader work is in. The
+    /// row has to name it, and so does the session's transcript: the row's
+    /// text is cleared by the next thing that queues the session, read or
+    /// not, and nothing else says the commit is there.
     fn kept_commit_named_in(&self, text: Option<&str>) -> String {
         let text = text.expect("the row says nothing of what was taken out of the worktree");
-        self.kept()
+        let kept = self
+            .kept()
             .into_iter()
-            .find(|kept| text.contains(&format!("git stash apply {kept}")))
-            .unwrap_or_else(|| panic!("no kept commit is named in: {text}"))
+            .find(|kept| text.contains(&format!("kept in the commit {kept}")))
+            .unwrap_or_else(|| panic!("no kept commit is named in: {text}"));
+        let notes = self.kept_work_notes();
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains(&format!("kept in the commit {kept}"))),
+            "the transcript does not say where {kept} is: {notes:?}"
+        );
+        // Nothing a row prints may be a command that can fail on the
+        // worktree it is read over.
+        assert!(!text.contains("git stash apply"), "{text}");
+        kept
+    }
+
+    /// What Staged wrote in the session's transcript about work it kept,
+    /// oldest first.
+    fn kept_work_notes(&self) -> Vec<String> {
+        self.store
+            .get_session_messages(&self.session_id)
+            .unwrap()
+            .into_iter()
+            .filter(|message| {
+                message.acp.acp_event_kind.as_deref()
+                    == Some(crate::agent::writer::KEPT_WORK_NOTE_EVENT)
+            })
+            .map(|message| message.content)
+            .collect()
     }
 
     /// What `revision` of a kept commit has at `path`.
@@ -227,6 +259,41 @@ impl Lab {
         assert!(!self.pinned(), "a refusal pins nothing");
         refusal
     }
+}
+
+/// The git commands `text` prints: every span in backticks that starts
+/// with `git`.
+pub(super) fn printed_commands(text: &str) -> Vec<String> {
+    text.split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|span| span.starts_with("git "))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Run every command `text` prints, as it prints them, in a shell at the
+/// top of `worktree`. Each has to succeed. Returns what each wrote.
+pub(super) fn run_as_printed(worktree: &Path, text: &str) -> Vec<(String, String)> {
+    let commands = printed_commands(text);
+    assert!(!commands.is_empty(), "no command is printed in: {text}");
+    commands
+        .into_iter()
+        .map(|command| {
+            let mut shell = std::process::Command::new("sh");
+            shell.arg("-c").arg(&command).current_dir(worktree);
+            git::strip_git_env(&mut shell);
+            let output = shell.output().unwrap();
+            assert!(
+                output.status.success(),
+                "`{command}` failed in {}: {}",
+                worktree.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let written = String::from_utf8_lossy(&output.stdout).into_owned();
+            (command, written)
+        })
+        .collect()
 }
 
 fn completed() -> TerminalDecision {
@@ -1445,10 +1512,7 @@ fn a_retry_over_a_moved_branch_says_where_the_old_snapshots_changes_are() {
     };
 
     assert!(refusal.contains("has moved since"), "{refusal}");
-    assert!(
-        refusal.contains(&format!("git stash apply {changes}")),
-        "{refusal}"
-    );
+    assert_eq!(lab.kept_commit_named_in(Some(&refusal)), changes);
     assert_eq!(lab.main_head(), landed);
     assert_eq!(lab.main_state(), before, "nothing was touched");
     assert!(!lab.pinned(), "the old snapshot is let go");
@@ -1468,9 +1532,35 @@ fn a_retry_over_a_moved_branch_says_where_the_old_snapshots_changes_are() {
         kept_ref.starts_with(&git::kept_changes_namespace(&lab.session_id).unwrap()),
         "{kept_ref}"
     );
-    assert!(refusal.contains(&kept_ref), "{refusal}");
+    // The row names the commit and the namespace, which stay. The ref's
+    // own name does not: it is renamed when its time is counted again.
+    assert!(
+        refusal.contains(&git::kept_changes_namespace(&lab.session_id).unwrap()),
+        "{refusal}"
+    );
     try_git(&lab.repo.main, &["gc", "-q", "--prune=now"]).unwrap();
     try_git(&lab.repo.main, &["cat-file", "-e", &changes]).unwrap();
+    // What the row prints works over the worktree as it was left, where
+    // the changes still are and an apply of the whole commit would stop
+    // on them, and brings them back to one that has lost them. They are
+    // the changes to tracked files: a snapshot lists the untracked files
+    // and does not hold them, and the row does not say it does.
+    assert!(
+        refusal.contains("The uncommitted changes to tracked files that the branch worktree had"),
+        "{refusal}"
+    );
+    assert_eq!(
+        printed_commands(&refusal),
+        [format!(
+            "git --literal-pathspecs restore --source={changes} --worktree -- keep.txt"
+        )]
+    );
+    run_as_printed(&lab.repo.main, &refusal);
+    assert_eq!(lab.main_state(), before);
+    try_git(&lab.repo.main, &["checkout", "--", "keep.txt"]).unwrap();
+    assert_ne!(lab.main_state(), before);
+    run_as_printed(&lab.repo.main, &refusal);
+    assert_eq!(lab.main_state(), before);
 
     let prepared = lab.prepared_turn();
     assert_eq!(prepared.tip, landed);
@@ -1866,11 +1956,33 @@ fn leftovers_in_the_side_worktree_are_kept_before_a_landing_found_by_git_is_reco
     assert_eq!(lab.phase(), Some(IndependentPhase::Integrated));
     assert_eq!(lab.kept(), [kept.clone()], "and keeps nothing more");
 
-    // The files come back from the commit as the row said.
+    // The files come back from the commit as the row said: into the
+    // branch worktree, which is the one that stays,
+    run_as_printed(&lab.repo.main, &refusal);
+    assert_eq!(
+        read(&lab.repo.main, "feature.txt"),
+        "feature, edited after the commit\n"
+    );
+    assert_eq!(
+        read(&lab.repo.main, "scratch/notes.txt"),
+        "never committed\n"
+    );
+    // and into the worktree they were in, with them still there, which is
+    // where an apply of the whole commit stops, and without them.
+    run_as_printed(&lab.repo.side, &refusal);
+    assert_eq!(State::of(&lab.repo.side), side_before);
     std::fs::remove_dir_all(lab.repo.side.join("scratch")).unwrap();
     try_git(&lab.repo.side, &["checkout", "--", "feature.txt"]).unwrap();
-    try_git(&lab.repo.side, &["stash", "apply", "-q", &kept]).unwrap();
+    run_as_printed(&lab.repo.side, &refusal);
     assert_eq!(State::of(&lab.repo.side), side_before);
+    // Nobody need have read the row: the retry cleared it, the landing
+    // left it empty, and the transcript still says where the files are.
+    let notes = lab.kept_work_notes();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains(&format!("kept in the commit {kept}")),
+        "{notes:?}"
+    );
 }
 
 /// Files that change between the refusal and the retry are not the ones
@@ -1892,7 +2004,7 @@ fn leftovers_that_changed_since_they_were_kept_are_kept_again() {
         .find(|kept| *kept != first)
         .expect("a second commit");
     assert!(
-        refusal.contains(&format!("git stash apply {again}")),
+        refusal.contains(&format!("kept in the commit {again}")),
         "{refusal}"
     );
     assert_eq!(
@@ -2342,20 +2454,17 @@ fn assert_the_editors_work_is_kept(lab: &Lab, row_text: Option<&str>, before: &S
         .into_iter()
         .find(|reference| reference.commit == kept)
         .expect("a ref holds the commit");
-    assert!(text.contains(&kept_ref.reference), "{text}");
+    assert!(
+        kept_ref.reference.starts_with(&kept_ref_namespace(lab)),
+        "{kept_ref:?}"
+    );
+    assert!(text.contains(&kept_ref_namespace(lab)), "{text}");
     // A prune of what nothing names leaves it.
     try_git(&lab.repo.main, &["gc", "-q", "--prune=now"]).unwrap();
-    // As the row says.
-    assert!(
-        text.contains(&format!("git checkout {kept} -- <file>")),
-        "{text}"
-    );
-    try_git(&lab.repo.main, &["checkout", &kept, "--", "other.txt"]).unwrap();
-    try_git(
-        &lab.repo.main,
-        &["checkout", &format!("{kept}^3"), "--", "editor/new.txt"],
-    )
-    .unwrap();
+    // As the row says: every command it prints, run as it prints it, over
+    // the worktree the restore left, which has the user's own uncommitted
+    // change in it.
+    run_as_printed(&lab.repo.main, text);
     assert_eq!(
         read(&lab.repo.main, "other.txt"),
         "edited in an editor during the turn\n"
@@ -2364,6 +2473,10 @@ fn assert_the_editors_work_is_kept(lab: &Lab, row_text: Option<&str>, before: &S
         read(&lab.repo.main, "editor/new.txt"),
         "made in an editor during the turn\n"
     );
+}
+
+fn kept_ref_namespace(lab: &Lab) -> String {
+    git::kept_changes_namespace(&lab.session_id).unwrap()
 }
 
 /// The agent landed its commits, and the check fails on what the editor

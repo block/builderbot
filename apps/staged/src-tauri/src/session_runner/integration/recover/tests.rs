@@ -194,7 +194,10 @@ fn a_dead_owners_integration_is_put_back_and_waits_for_the_branch_again() {
     // row says which and how to get them back.
     let [kept] = lab.kept().try_into().expect("one kept commit");
     let text = row.error_message.expect("where the work went");
-    assert!(text.contains(&format!("git stash apply {kept}")), "{text}");
+    assert!(
+        text.contains(&format!("kept in the commit {kept}")),
+        "{text}"
+    );
     assert!(text.contains("made-by-the-turn.txt"), "{text}");
     assert_eq!(
         try_git(
@@ -218,6 +221,54 @@ fn a_dead_owners_integration_is_put_back_and_waits_for_the_branch_again() {
     assert_eq!(commit.sha, None, "never recorded as landed");
     // The side worktree still has what the next attempt lands.
     assert!(lab.repo.side.join("feature.txt").is_file());
+}
+
+/// The resume at launch puts the recovered row back on the queue, which
+/// clears the text the recovery just wrote, before anyone need have read
+/// it. Where the work went is in the session's transcript by then, and
+/// what it says to run works over the worktree the recovery left.
+#[test]
+fn where_a_dead_owners_work_went_stays_in_the_transcript_after_the_launch_requeues_it() {
+    let lab = lab();
+    let app = tauri::test::mock_app();
+    crate::session_runner::recover_dead_sessions_with(
+        Arc::clone(&lab.store),
+        app.handle().clone(),
+        |_, _, _| false,
+    );
+    let [kept] = lab.kept().try_into().expect("one kept commit");
+    assert!(lab.row().error_message.is_some());
+
+    // The launch's resume.
+    assert!(lab
+        .store
+        .requeue_independent_session_for_integration(&lab.session_id)
+        .unwrap());
+
+    assert_eq!(lab.row().error_message, None, "the row says nothing now");
+    let notes: Vec<String> = lab
+        .store
+        .get_session_messages(&lab.session_id)
+        .unwrap()
+        .into_iter()
+        .filter(|message| {
+            message.acp.acp_event_kind.as_deref()
+                == Some(crate::agent::writer::KEPT_WORK_NOTE_EVENT)
+        })
+        .map(|message| message.content)
+        .collect();
+    let [note] = notes.try_into().expect("one note");
+    assert!(
+        note.contains(&format!("kept in the commit {kept}")),
+        "{note}"
+    );
+    assert!(note.contains("made-by-the-turn.txt"), "{note}");
+    // The snapshot had a change of the user's to a tracked file, which is
+    // what an apply of the whole commit stops on.
+    super::super::tests::run_as_printed(&lab.repo.main, &note);
+    assert_eq!(read(&lab.repo.main, "made-by-the-turn.txt"), "untracked\n");
+    assert!(read(&lab.repo.main, "shared.txt").contains("<<<<<<<"));
+    assert_eq!(read(&lab.repo.main, "keep.txt"), "the user's own change\n");
 }
 
 /// An agent's `git add -A` stages the files that were untracked in the
@@ -261,7 +312,7 @@ fn the_restore_of_a_dead_owners_integration_holds_the_row_running() {
     assert!(
         matches!(
             &held.recovered,
-            Recovered::Restored { set_aside: Some(text) } if text.contains("git stash apply")
+            Recovered::Restored { set_aside: Some(text) } if text.contains("kept in the commit")
         ),
         "{:?}",
         held.recovered

@@ -1849,3 +1849,219 @@ fn a_dropped_snapshot_without_changes_keeps_nothing() {
         ""
     );
 }
+
+// ---------------------------------------------------------------------------
+// Untracked files that change under the capture
+// ---------------------------------------------------------------------------
+
+/// A Stop kills the agent as one process, and a test run it had started
+/// goes on for a moment: it deletes a temporary file, and the directory
+/// another was in, after the capture has listed them and before it reads
+/// them. A file that is gone has nothing to keep, so the restore goes on:
+/// the worktree is put back, and the file that is still there is held.
+#[test]
+fn an_untracked_file_that_goes_while_it_is_captured_does_not_fail_the_restore() {
+    let f = Fixture::new();
+    let (_, second) = f.implement();
+    f.land_a_conflicting_commit();
+    let started = State::of(&f.main);
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+    try_git(&f.main, &["cherry-pick", &second]).expect_err("the pick did not stop");
+    write(&f.main, "tmp/vanishes.tmp", "a test run's scratch file\n");
+    write(
+        &f.main,
+        "tmp-dir/vanishes.tmp",
+        "another, with its directory\n",
+    );
+    write(&f.main, "tmp/stays.txt", "made during the turn\n");
+    let main = f.main.clone();
+    super::capture::seams::after_the_next_listing(move || {
+        std::fs::remove_file(main.join("tmp/vanishes.tmp")).unwrap();
+        std::fs::remove_dir_all(main.join("tmp-dir")).unwrap();
+    });
+
+    let outcome = restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Held, LOCK_WAIT)
+        .expect("a file that went under the capture failed the restore");
+
+    let RestoreOutcome::Restored {
+        aborted,
+        removed_untracked,
+        set_aside: Some(set_aside),
+        ..
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(aborted, Some(GitOperation::CherryPick));
+    assert_eq!(removed_untracked, ["tmp/stays.txt"]);
+    assert_eq!(set_aside.untracked, ["tmp/stays.txt"]);
+    assert!(
+        !set_aside.paths.iter().any(|path| path.contains("vanishes")),
+        "{:?}",
+        set_aside.paths
+    );
+    let kept = set_aside.changes.expect("what was there was not kept");
+    assert_eq!(
+        try_git(
+            &f.main,
+            &["show", &format!("{}^3:tmp/stays.txt", kept.commit)]
+        )
+        .unwrap(),
+        "made during the turn\n"
+    );
+    assert_eq!(
+        try_git(
+            &f.main,
+            &[
+                "ls-tree",
+                "-r",
+                "--name-only",
+                &format!("{}^3", kept.commit)
+            ]
+        )
+        .unwrap(),
+        "tmp/stays.txt\n"
+    );
+    assert_eq!(State::of(&f.main), started);
+    assert_eq!(pinned_integration_snapshot(&f.main, SESSION).unwrap(), None);
+}
+
+/// The same when every new untracked file has gone by then: there is no
+/// tree of them to write, and the stopped pick is still kept and cleared.
+#[test]
+fn every_untracked_file_going_while_it_is_captured_leaves_none_to_keep() {
+    let f = Fixture::new();
+    let (_, second) = f.implement();
+    f.land_a_conflicting_commit();
+    let started = State::of(&f.main);
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+    try_git(&f.main, &["cherry-pick", &second]).expect_err("the pick did not stop");
+    write(&f.main, "scratch.tmp", "a test run's scratch file\n");
+    let main = f.main.clone();
+    super::capture::seams::after_the_next_listing(move || {
+        std::fs::remove_file(main.join("scratch.tmp")).unwrap();
+    });
+
+    let outcome = restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Held, LOCK_WAIT)
+        .expect("a file that went under the capture failed the restore");
+
+    let RestoreOutcome::Restored {
+        removed_untracked,
+        set_aside: Some(set_aside),
+        ..
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(removed_untracked, [""; 0]);
+    assert_eq!(set_aside.untracked, [""; 0]);
+    let kept = set_aside.changes.expect("the stopped pick was not kept");
+    try_git(
+        &f.main,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{}^3", kept.commit),
+        ],
+    )
+    .expect_err("a commit of untracked files was written with none to hold");
+    assert_eq!(State::of(&f.main), started);
+}
+
+/// A file that is there and cannot be read is the other case, and it must
+/// not be passed over: the restore removes the untracked files it
+/// captured, so one it could not capture would be at risk. The restore
+/// stops before it changes anything, and goes through once the file can be
+/// read.
+#[cfg(unix)]
+#[test]
+fn an_untracked_file_that_cannot_be_read_stops_the_restore_before_it_changes_anything() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    let (_, second) = f.implement();
+    f.land_a_conflicting_commit();
+    let started = State::of(&f.main);
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+    try_git(&f.main, &["cherry-pick", &second]).expect_err("the pick did not stop");
+    write(&f.main, "readable.txt", "made during the turn\n");
+    write(&f.main, "locked/secret.txt", "cannot be read\n");
+    let before = State::of(&f.main);
+    let secret = f.main.join("locked/secret.txt");
+    let set_mode = |mode: u32| {
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o000);
+    if std::fs::read(&secret).is_ok() {
+        // Whoever runs this can read anything, so there is nothing to show.
+        set_mode(0o644);
+        return;
+    }
+
+    let failed = restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Held, LOCK_WAIT)
+        .expect_err("a file that could not be captured was passed over");
+
+    set_mode(0o644);
+    assert!(failed.to_string().contains("locked/secret.txt"), "{failed}");
+    assert_eq!(failed.set_aside, None, "nothing had been changed");
+    assert_eq!(State::of(&f.main), before, "nothing was touched");
+    assert_eq!(kept_refs(&f), [""; 0]);
+    assert!(pinned_integration_snapshot(&f.main, SESSION)
+        .unwrap()
+        .is_some());
+
+    // Readable, it is captured with the rest.
+    let outcome = restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Held, LOCK_WAIT).unwrap();
+    let RestoreOutcome::Restored {
+        set_aside: Some(set_aside),
+        ..
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(set_aside.untracked, ["locked/secret.txt", "readable.txt"]);
+    let kept = set_aside.changes.unwrap();
+    assert_eq!(
+        try_git(
+            &f.main,
+            &["show", &format!("{}^3:locked/secret.txt", kept.commit)]
+        )
+        .unwrap(),
+        "cannot be read\n"
+    );
+    assert_eq!(State::of(&f.main), started);
+}
+
+/// What a restore set aside says where in the kept commit each path is:
+/// in its tree, in its third parent, or nowhere, for a tracked file that
+/// had been deleted. Whoever tells the user how to get the work back
+/// names only paths a command can take.
+#[test]
+fn what_was_set_aside_says_where_in_the_commit_each_path_is() {
+    let f = Fixture::new();
+    f.implement();
+    f.land_a_conflicting_commit();
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+    write(&f.main, "other.txt", "other, edited since\n");
+    write(&f.main, "new.txt", "new since\n");
+    std::fs::remove_file(f.main.join("gone.txt")).unwrap();
+
+    let outcome = restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Held, LOCK_WAIT).unwrap();
+
+    let RestoreOutcome::Restored {
+        set_aside: Some(set_aside),
+        ..
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(set_aside.paths, ["gone.txt", "new.txt", "other.txt"]);
+    assert_eq!(set_aside.untracked, ["new.txt"]);
+    assert_eq!(set_aside.deleted, ["gone.txt"]);
+    let kept = set_aside.changes.unwrap().commit;
+    try_git(&f.main, &["cat-file", "-e", &format!("{kept}:other.txt")]).unwrap();
+    try_git(&f.main, &["cat-file", "-e", &format!("{kept}^3:new.txt")]).unwrap();
+    try_git(&f.main, &["cat-file", "-e", &format!("{kept}:gone.txt")])
+        .expect_err("a deleted file is in the commit's tree");
+}

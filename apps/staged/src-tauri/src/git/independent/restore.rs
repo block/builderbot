@@ -111,8 +111,8 @@ pub struct SetAside {
     /// that keeps it. `None` when what was uncommitted was the snapshot's
     /// own, which the restore puts back.
     ///
-    /// It is shaped as a stash is, so `git stash apply <commit>` brings
-    /// the work back, untracked files included. It was made on the commit
+    /// It is shaped as a stash is, untracked files included (`untracked`,
+    /// `deleted`). It was made on the commit
     /// `HEAD` was at, which is its first parent, so it also keeps the
     /// commits that were on the branch then. It holds the worktree's whole
     /// uncommitted state: the snapshot's own changes too, where they were
@@ -122,6 +122,14 @@ pub struct SetAside {
     /// tracked files, unmerged files and new untracked files. Empty when
     /// `changes` is `None`.
     pub paths: Vec<String>,
+    /// The ones of `paths` that git did not track, sorted. `changes` has
+    /// them in its third parent, not in its own tree.
+    pub untracked: Vec<String>,
+    /// The ones of `paths` that were not on disk, sorted: tracked files
+    /// that had been deleted. `changes` has no file for them, in its tree
+    /// or its third parent, so nothing can be taken from it at these
+    /// paths, and a git command that names one of them there fails.
+    pub deleted: Vec<String>,
     /// Commits that are no longer on the branch and that `changes` does
     /// not reach, each the last of its line: where `HEAD` was, for a
     /// worktree with nothing uncommitted to keep, and where the branch
@@ -432,8 +440,23 @@ fn restore_pinned(
         let message = format!(
             "Staged: what was in the worktree when it was restored for session {session_id}"
         );
+        // Where in the commit each path is, for whoever says how to get
+        // the work back: read before the commit is kept, so that a failure
+        // here still comes before anything is changed.
+        let untracked: HashSet<&str> = captured.untracked.iter().map(String::as_str).collect();
+        let on_disk = captured.tracked_files(worktree)?;
         let (kept, _) = captured.keep(worktree, session_id, &message)?;
         set_aside.changes = Some(kept);
+        set_aside.untracked = paths
+            .iter()
+            .filter(|path| untracked.contains(path.as_str()))
+            .cloned()
+            .collect();
+        set_aside.deleted = paths
+            .iter()
+            .filter(|path| !untracked.contains(path.as_str()) && !on_disk.contains(*path))
+            .cloned()
+            .collect();
         set_aside.paths = paths;
     } else if captured.head != tip {
         // Nothing uncommitted to keep, and the commits `HEAD` is on are

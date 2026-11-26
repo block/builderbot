@@ -50,12 +50,12 @@ use super::cli::GitError;
 use super::worktree::{independent_worktree_root_for, is_plain_id_segment};
 
 pub use capture::{keep_uncommitted_state, KeptState};
-#[cfg(test)]
-pub(crate) use kept::keep_changes_at;
 pub use kept::{
-    delete_kept_ref, keep_changes, kept_changes_namespace, list_kept_changes, list_kept_refs,
-    KeptChanges, KeptRef,
+    delete_kept_ref, keep_changes, kept_changes_namespace, list_kept_changes,
+    list_kept_commit_files, list_kept_refs, restamp_kept_refs, KeptChanges, KeptFiles, KeptRef,
 };
+#[cfg(test)]
+pub(crate) use kept::{keep_changes_at, restamp_kept_refs_at};
 pub use landed::{discard_landing_marks, list_landing_marks, mark_landing, marked_landing};
 pub use operation::{abort_operation, operation_in_progress, GitOperation};
 pub use range::{list_range_changed_paths, list_range_commits, range_landed_at, RangeCommit};

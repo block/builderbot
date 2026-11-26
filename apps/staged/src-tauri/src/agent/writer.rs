@@ -44,6 +44,13 @@ use agent_client_protocol::schema::MaybeUndefined;
 /// same constant, not a second literal.
 pub(crate) use crate::store::CONFIG_OPTION_FALLBACK_EVENT;
 
+/// ACP event kind tagging the other visible row Staged authors: the note
+/// that says where work is that Staged took out of a worktree and kept
+/// under a ref while it landed an independent commit session
+/// (`session_runner::integration`). Excluded from replay boundaries for the
+/// same reason.
+pub(crate) const KEPT_WORK_NOTE_EVENT: &str = "independent_kept_work";
+
 /// Minimum interval between DB flushes for streaming text. Chunks accumulate
 /// in memory and are queued at most this often, reducing mutex contention
 /// when many sessions stream concurrently; flushes the writer thread has not

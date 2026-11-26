@@ -33,11 +33,25 @@ pub fn kept_changes_namespace(session_id: &str) -> Result<String, GitError> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeptChanges {
     /// The commit. One that holds uncommitted changes is shaped as `git
-    /// stash create` shapes one: `git stash apply <commit>` in the worktree
-    /// brings the changes back.
+    /// stash create` shapes one. `git stash apply <commit>` reads it, but
+    /// only into a worktree that has none of its files changed or
+    /// untracked, so what a reader is told to run is `git restore` from it
+    /// ([`list_kept_commit_files`]).
     pub commit: String,
     /// The ref that keeps it from being pruned.
     pub reference: String,
+}
+
+impl KeptChanges {
+    /// The namespace the ref is in, `refs/staged/kept/<session-id>/`. It
+    /// is what a text that someone reads later names, with the commit: the
+    /// ref's own name changes when its time is counted again
+    /// ([`restamp_kept_refs`]), and the commit and the namespace do not.
+    pub fn namespace(&self) -> &str {
+        self.reference
+            .rfind('/')
+            .map_or(self.reference.as_str(), |slash| &self.reference[..=slash])
+    }
 }
 
 /// Keep `commit` under a ref of its own in [`kept_changes_namespace`], so
@@ -45,9 +59,11 @@ pub struct KeptChanges {
 /// the clone or any worktree of it.
 ///
 /// The ref is `<namespace><seconds>-<commit>`: named by the commit, so
-/// keeping one never replaces another, and by when it was kept, which is
-/// what its lifetime is counted from. A commit the session has kept
-/// already keeps the ref, and the time, it has.
+/// keeping one never replaces another, and by a time, which is what its
+/// lifetime is counted from: when it was kept, until the session lands or
+/// is deleted, which starts the count again ([`restamp_kept_refs`]). A
+/// commit the session has kept already keeps the ref, and the time, it
+/// has.
 pub fn keep_changes(repo: &Path, session_id: &str, commit: &str) -> Result<KeptChanges, GitError> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -78,6 +94,115 @@ pub(crate) fn keep_changes_at(
     let reference = format!("{namespace}{kept_at}-{commit}");
     cli::run(repo, &["update-ref", &reference, &commit])?;
     Ok(KeptChanges { commit, reference })
+}
+
+/// Count the lifetime of every commit kept for the session from now: give
+/// each of its kept refs the current time in its name. Returns how many
+/// were renamed. `repo` is the clone or any worktree of it.
+///
+/// For the moment nothing points anyone at the commits any more: the
+/// session has landed, or it has been deleted. Until then the refs stay
+/// whatever their age, and the row says where they are; from then on they
+/// have their time, and that time has to start then. Counted from when a
+/// commit was first kept, a session that sat failed for longer than the
+/// lifetime and then landed would lose its kept commits at the next
+/// launch, the moment its row stopped naming them.
+pub fn restamp_kept_refs(repo: &Path, session_id: &str) -> Result<usize, GitError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0);
+    restamp_kept_refs_at(repo, session_id, now)
+}
+
+/// [`restamp_kept_refs`] with the time passed in, in seconds since the
+/// epoch.
+///
+/// A ref whose name already gives that time or a later one is left as it
+/// is, and so is one whose name gives no time, which is never old. The new
+/// ref is written before the old one is deleted, so the commit is named
+/// throughout.
+pub(crate) fn restamp_kept_refs_at(
+    repo: &Path,
+    session_id: &str,
+    at: u64,
+) -> Result<usize, GitError> {
+    let namespace = kept_changes_namespace(session_id)?;
+    let mut renamed = 0;
+    for (reference, commit) in list_refs_under(repo, &namespace)? {
+        let kept_at = reference
+            .strip_prefix(&namespace)
+            .and_then(|name| name.split_once('-'))
+            .and_then(|(seconds, _)| seconds.parse::<u64>().ok());
+        if !kept_at.is_some_and(|kept_at| kept_at < at) {
+            continue;
+        }
+        let restamped = format!("{namespace}{at}-{commit}");
+        cli::run(repo, &["update-ref", &restamped, &commit])?;
+        cli::run(repo, &["update-ref", "-d", &reference, &commit])?;
+        renamed += 1;
+    }
+    Ok(renamed)
+}
+
+/// The files a kept commit holds, by where in it each one is. The commit
+/// has the shape of a stash: its own tree is the tracked files as they
+/// were on disk, and its third parent, when it has one, the files git did
+/// not track.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeptFiles {
+    /// Files git tracked, as they were on disk: in the commit's own tree.
+    pub tracked: Vec<String>,
+    /// Files git did not track: in the tree of the commit's third parent.
+    pub untracked: Vec<String>,
+    /// Tracked files that were not on disk. The commit has no file for
+    /// them, and a git command that names one of them there fails.
+    pub deleted: Vec<String>,
+}
+
+/// Everything `commit` holds that its first parent does not, read from the
+/// commit itself: for one that holds a worktree's whole uncommitted state
+/// and nothing else, which is what a snapshot's changes and a side
+/// worktree's leftovers are. `repo` is the clone or any worktree of it.
+pub fn list_kept_commit_files(repo: &Path, commit: &str) -> Result<KeptFiles, GitError> {
+    let list = |args: &[&str]| -> Result<Vec<String>, GitError> {
+        Ok(cli::run(repo, args)?
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+            .collect())
+    };
+    let (parent, third_parent) = (format!("{commit}^1"), format!("{commit}^3"));
+    let changed = |filter: &str| {
+        list(&[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            filter,
+            &parent,
+            commit,
+        ])
+    };
+    // The commit and its parents, on one line.
+    let parents = cli::run(repo, &["rev-list", "--parents", "-n", "1", commit])?;
+    let untracked = if parents.split_whitespace().count() > 3 {
+        list(&[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            "--full-tree",
+            &third_parent,
+        ])?
+    } else {
+        Vec::new()
+    };
+    Ok(KeptFiles {
+        tracked: changed("--diff-filter=d")?,
+        untracked,
+        deleted: changed("--diff-filter=D")?,
+    })
 }
 
 /// The commits kept for a session under [`kept_changes_namespace`], sorted.

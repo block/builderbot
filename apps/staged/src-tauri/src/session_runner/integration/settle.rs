@@ -4,10 +4,10 @@
 use std::path::{Path, PathBuf};
 
 use crate::git::{
-    self, HeadLeftAlone, IntegratedWorktree, RestoreFailed, RestoreOutcome, SetAside,
+    self, HeadLeftAlone, IntegratedWorktree, KeptFiles, RestoreFailed, RestoreOutcome, SetAside,
     SinceSnapshot, WorktreeSnapshot,
 };
-use crate::store::{CompletionReason, IndependentPhase, SessionStatus, Store};
+use crate::store::{CompletionReason, IndependentPhase, MessageRole, SessionStatus, Store};
 
 use super::super::late_stop::{self, TerminalDecision};
 
@@ -34,9 +34,14 @@ pub struct IntegrationTurn {
     /// The git directory the clone's worktrees share. A commit in the
     /// branch's worktree is written here, not under the worktree's root.
     pub(super) git_dir: PathBuf,
-    /// `HEAD` of the session's side worktree: the last of the commits the
-    /// turn is to land. A landing is marked under it ([`record_landing`]).
+    /// `HEAD` of the session's side worktree before the turn: the last of
+    /// the commits the turn was asked to land.
     pub(super) side_head: String,
+    /// The session's side worktree. Its `HEAD` is read again when a
+    /// landing is recorded: the prompt has the agent commit what the
+    /// implementation left uncommitted there and land that too, so the
+    /// last of the session's commits may no longer be `side_head`.
+    pub(super) side_worktree: PathBuf,
 }
 
 impl IntegrationTurn {
@@ -64,6 +69,7 @@ impl IntegrationTurn {
             },
             git_dir,
             side_head: "2222222222222222222222222222222222222222".to_string(),
+            side_worktree: PathBuf::from("/nonexistent/side-worktree"),
         }
     }
 }
@@ -101,6 +107,12 @@ pub(in super::super) struct Settled {
 ///   worktree needs attention, or the restore took something out of it and
 ///   kept it under a ref ([`Restored::to_report`]).
 ///
+/// The row's text is not where that last part stays. A paused row is put
+/// back on the queue when its limit clears, with nobody asked, and that
+/// clears the text; so does every Retry. Where a restore kept work, the
+/// session's transcript says it too ([`note_kept_work`]), and keeps saying
+/// it once the session has landed.
+///
 /// The phase of a turn that did not land is left `integrating`, which is
 /// what Retry looks for, except for a pause: see [`wait_again`].
 pub(in super::super) fn settle_turn(
@@ -117,7 +129,7 @@ pub(in super::super) fn settle_turn(
                 attention: None,
             },
             Landing::Invalid(why) => {
-                let restored = restore_main_worktree(turn, session_id);
+                let restored = restore_main_worktree(turn, session_id, store);
                 log::warn!("Session {session_id}: the integration did not land: {why}");
                 Settled {
                     decision: (
@@ -133,7 +145,7 @@ pub(in super::super) fn settle_turn(
                 }
             }
             Landing::RowEnded => {
-                let restored = restore_main_worktree(turn, session_id);
+                let restored = restore_main_worktree(turn, session_id, store);
                 Settled {
                     decision: (
                         SessionStatus::Cancelled.as_str(),
@@ -159,7 +171,7 @@ pub(in super::super) fn settle_turn(
         };
     }
 
-    let restored = restore_main_worktree(turn, session_id);
+    let restored = restore_main_worktree(turn, session_id, store);
     let error = if status == SessionStatus::Error.as_str() {
         Some(match error {
             Some(error) => format!("{error} {}", restored.text),
@@ -251,8 +263,9 @@ fn land(turn: &IntegrationTurn, session_id: &str, store: &Store) -> Landing {
     );
     match checked {
         Ok(IntegratedWorktree::Landed { head }) => {
+            let side_head = side_head_now(turn, session_id);
             let landed = Landed {
-                side_head: &turn.side_head,
+                side_head: &side_head,
                 at: &head,
             };
             match record_landing(store, &turn.main_worktree, session_id, Some(landed)) {
@@ -281,6 +294,31 @@ fn land(turn: &IntegrationTurn, session_id: &str, store: &Store) -> Landing {
         }
         Ok(IntegratedWorktree::Invalid(why)) => Landing::Invalid(why.to_string()),
         Err(e) => Landing::Invalid(format!("the branch worktree could not be checked ({e})")),
+    }
+}
+
+/// `HEAD` of the session's side worktree as it is now, at the end of the
+/// turn, which is the commit a landing is marked under.
+///
+/// Not the one the preflight read. The mark is looked up by the session's
+/// next attempt under the `HEAD` it finds in the side worktree then
+/// (`preflight::already_on_branch`), and the turn may have moved it: the
+/// prompt's first step for files the implementation left uncommitted is
+/// to commit them there and land the new `HEAD`. A mark under the old one
+/// would say nothing to that attempt, and a landing whose pick was
+/// resolved by hand is one git cannot find without it. A side worktree
+/// that cannot be read falls back to what the preflight read.
+fn side_head_now(turn: &IntegrationTurn, session_id: &str) -> String {
+    match git::get_head_sha(&turn.side_worktree) {
+        Ok(head) => head,
+        Err(e) => {
+            log::warn!(
+                "Session {session_id}: could not read HEAD of its side worktree to mark the \
+                 landing under ({e}); marking it under {}, which it was at before the turn",
+                short(&turn.side_head)
+            );
+            turn.side_head.clone()
+        }
     }
 }
 
@@ -332,6 +370,10 @@ pub(super) struct Landed<'a> {
 /// be deleted. `landed` is `None` for a landing that was itself found by
 /// its mark or by git, which needs no new one.
 ///
+/// A landing is also when the commits kept for the session start to count
+/// their time ([`git::restamp_kept_refs`]): until now the row has kept
+/// them, whatever their age.
+///
 /// The row is read first, so one that a Stop's own write or a delete ended
 /// still has its snapshot to be put back from. The phase write is a
 /// compare-and-set on the same condition; a row that ends between the two
@@ -375,6 +417,14 @@ pub(super) fn record_landing(
     match store.mark_independent_session_integrated(session_id) {
         Ok(true) => {
             discard_landing_marks(main_worktree, session_id);
+            // The row no longer keeps the session's kept commits, so their
+            // time runs from here and not from when each was kept.
+            if let Err(e) = git::restamp_kept_refs(main_worktree, session_id) {
+                log::warn!(
+                    "Session {session_id}: could not count the time of its kept commits from \
+                     its landing: {e}"
+                );
+            }
             LandingRecord::Recorded
         }
         Ok(false) => LandingRecord::Unrecorded("its row had already ended".to_string()),
@@ -429,6 +479,9 @@ pub(super) struct Restored {
     /// Whether the restore took something out of the worktree that is now
     /// only in a kept commit, which the text names.
     pub(super) set_aside: bool,
+    /// The part of the text that says where that is and how to get it
+    /// back, when `set_aside`.
+    pub(super) pointer: Option<String>,
 }
 
 impl Restored {
@@ -440,8 +493,14 @@ impl Restored {
 }
 
 /// Put the branch's worktree back to how the turn found it (see
-/// [`git::restore_worktree_to_snapshot`]) and say what that did.
-pub(super) fn restore_main_worktree(turn: &IntegrationTurn, session_id: &str) -> Restored {
+/// [`git::restore_worktree_to_snapshot`]) and say what that did. Where it
+/// took something out of the worktree, the session's transcript is told
+/// where that is ([`note_kept_work`]).
+pub(super) fn restore_main_worktree(
+    turn: &IntegrationTurn,
+    session_id: &str,
+    store: &Store,
+) -> Restored {
     // The run has held the branch's worktree since the snapshot was taken.
     let outcome = git::restore_worktree_to_snapshot(
         &turn.main_worktree,
@@ -450,6 +509,9 @@ pub(super) fn restore_main_worktree(turn: &IntegrationTurn, session_id: &str) ->
         SinceSnapshot::Held,
     );
     let restored = describe_restore(turn, session_id, outcome);
+    if let Some(pointer) = &restored.pointer {
+        note_kept_work(store, session_id, pointer);
+    }
     if restored.needs_attention {
         log::error!("Session {session_id}: {}", restored.text);
     } else if restored.set_aside {
@@ -479,9 +541,17 @@ fn describe_restore(
         }
     };
     // What the restore took out, said after whatever else there is to say.
-    let with_set_aside = |text: String, set_aside: Option<&SetAside>| match set_aside {
-        Some(set_aside) => format!("{text} {}", set_aside_text(set_aside)),
-        None => text,
+    let said = |text: String, set_aside: Option<&SetAside>, needs_attention: bool| {
+        let pointer = set_aside.map(set_aside_text);
+        Restored {
+            text: match &pointer {
+                Some(pointer) => format!("{text} {pointer}"),
+                None => text,
+            },
+            needs_attention,
+            set_aside: pointer.is_some(),
+            pointer,
+        }
     };
     let outcome = outcome
         .map(|outcome| match outcome {
@@ -518,11 +588,11 @@ fn describe_restore(
             set_aside: worth_saying(turn, set_aside.map(|set_aside| *set_aside)).map(Box::new),
         });
     match outcome {
-        Ok(RestoreOutcome::NothingPinned) => Restored {
-            text: "The branch worktree was not changed.".to_string(),
-            needs_attention: false,
-            set_aside: false,
-        },
+        Ok(RestoreOutcome::NothingPinned) => said(
+            "The branch worktree was not changed.".to_string(),
+            None,
+            false,
+        ),
         Ok(RestoreOutcome::Restored {
             tip,
             head_before,
@@ -538,11 +608,7 @@ fn describe_restore(
             } else {
                 "The branch worktree was put back as it was before the integration.".to_string()
             };
-            Restored {
-                text: with_set_aside(put_back, set_aside.as_ref()),
-                needs_attention: false,
-                set_aside: set_aside.is_some(),
-            }
+            said(put_back, set_aside.as_ref(), false)
         }
         Ok(RestoreOutcome::HeadLeftAlone {
             head,
@@ -575,32 +641,26 @@ fn describe_restore(
             let ended = aborted
                 .map(|operation| format!(" The {operation} that was in progress there was ended."))
                 .unwrap_or_default();
-            Restored {
-                text: with_set_aside(
-                    format!(
-                        "{what}, so Staged did not reset it and it needs attention.{ended} It \
-                         was at {was_at} before the integration.{}",
-                        kept_changes()
-                    ),
-                    set_aside.as_ref(),
-                ),
-                needs_attention: true,
-                set_aside: set_aside.is_some(),
-            }
-        }
-        Err(RestoreFailed { error, set_aside }) => Restored {
-            text: with_set_aside(
+            said(
                 format!(
-                    "The branch worktree could not be put back and needs attention: {error}. \
-                     It was at {was_at} before the integration.{} Retrying the integration \
-                     tries the restore again.",
+                    "{what}, so Staged did not reset it and it needs attention.{ended} It was \
+                     at {was_at} before the integration.{}",
                     kept_changes()
                 ),
-                set_aside.as_deref(),
+                set_aside.as_ref(),
+                true,
+            )
+        }
+        Err(RestoreFailed { error, set_aside }) => said(
+            format!(
+                "The branch worktree could not be put back and needs attention: {error}. It \
+                 was at {was_at} before the integration.{} Retrying the integration tries the \
+                 restore again.",
+                kept_changes()
             ),
-            needs_attention: true,
-            set_aside: set_aside.is_some(),
-        },
+            set_aside.as_deref(),
+            true,
+        ),
     }
 }
 
@@ -617,34 +677,183 @@ fn worth_saying(turn: &IntegrationTurn, set_aside: Option<SetAside>) -> Option<S
 }
 
 /// Where what a restore took out of the branch's worktree is, and how to
-/// get it back, for a session's row. Every caller that reports a restore
-/// says this, whatever else became of the restore: the kept commits may be
-/// the only place that work is.
+/// get it back, for a session's row and its transcript. Every caller that
+/// reports a restore says this, whatever else became of the restore: the
+/// kept commits may be the only place that work is.
 ///
-/// The commits are named in full. A kept ref is only let go of once no
-/// row names its commit (`independent_cleanup::sweep_kept_refs_in`).
+/// The commits are named in full, with the namespace their refs are in.
+/// Not the refs themselves: a ref is renamed when its time is counted
+/// again (`git::restamp_kept_refs`), and this text is read long after.
+///
+/// **Every command in it works as printed**, run where it says, against
+/// whatever the restore left. So there is no `git stash apply`: the kept
+/// commit holds the worktree's whole uncommitted state, the snapshot's own
+/// changes with it, and the restore has just put those back, so the apply
+/// stops at the first file both have (`Your local changes to the following
+/// files would be overwritten by merge`), after it has written the
+/// untracked files, which then stop the next try. `git restore` takes the
+/// named files from the commit as they were on disk, over whatever is at
+/// those paths, and stages nothing. It is given only paths the commit has
+/// ([`SetAside::untracked`], [`SetAside::deleted`]): one path it does not
+/// know fails the whole command.
 pub(super) fn set_aside_text(set_aside: &SetAside) -> String {
     let mut said = Vec::new();
     if let Some(kept) = &set_aside.changes {
         said.push(format!(
             "What was uncommitted in the branch worktree and was not there before the \
-             integration ({}) was taken out of it and is kept in the commit {commit}, at \
-             {}: in the branch worktree, `git checkout {commit} -- <file>` takes one file \
-             from it (`{commit}^3` for a file git did not track), and `git stash apply \
-             {commit}` brings all of it back. That commit's first parent is where the branch \
-             was.",
+             integration ({}) was taken out of it and is kept in the commit {commit}, under \
+             {}.{} That commit's first parent is where the branch was.",
             named(&set_aside.paths),
-            kept.reference,
+            kept.namespace(),
+            bring_back(
+                &set_aside_files(set_aside),
+                &kept.commit,
+                "the branch worktree"
+            ),
             commit = kept.commit,
         ));
     }
     for kept in &set_aside.commits {
         said.push(format!(
-            "The commits that were on the branch up to {} are off it and are kept at {}.",
-            kept.commit, kept.reference
+            "The commits that were on the branch up to {} are off it and are kept under {}.",
+            kept.commit,
+            kept.namespace()
         ));
     }
     said.join(" ")
+}
+
+/// The files a restore set aside, by where in the kept commit each one is:
+/// the restore knows which they are, and they are not all that commit
+/// holds.
+fn set_aside_files(set_aside: &SetAside) -> KeptFiles {
+    let among = |paths: &[String], path: &String| paths.contains(path);
+    KeptFiles {
+        tracked: set_aside
+            .paths
+            .iter()
+            .filter(|path| !among(&set_aside.untracked, path) && !among(&set_aside.deleted, path))
+            .cloned()
+            .collect(),
+        untracked: set_aside.untracked.clone(),
+        deleted: set_aside.deleted.clone(),
+    }
+}
+
+/// How to take `files` back out of `commit`, the one that holds them, with
+/// commands to run at the top of `into`: a sentence that starts with a
+/// space, or nothing when the commit has no file to take.
+pub(super) fn bring_back(files: &KeptFiles, commit: &str, into: &str) -> String {
+    let tracked: Vec<&str> = files.tracked.iter().map(String::as_str).collect();
+    let untracked: Vec<&str> = files.untracked.iter().map(String::as_str).collect();
+    // The tracked files are the commit's own tree, and the ones git did
+    // not track are its third parent's.
+    let restore = |source: &str, paths: &[&str], all: String| {
+        let words: Vec<String> = paths
+            .iter()
+            .take(NAMED_PATHS)
+            .map(|path| shell_word(path))
+            .collect();
+        let rest = match paths.len() {
+            count if count > NAMED_PATHS => format!(
+                " (the first {NAMED_PATHS} of {count} files; `{all}` lists them all, and the \
+                 same command takes any of them)"
+            ),
+            _ => String::new(),
+        };
+        format!(
+            "`git --literal-pathspecs restore --source={source} --worktree -- {}`{rest}",
+            words.join(" ")
+        )
+    };
+    let tracked_command = (!tracked.is_empty()).then(|| {
+        restore(
+            commit,
+            &tracked,
+            format!("git diff --name-only --diff-filter=d {commit}^1 {commit}"),
+        )
+    });
+    let untracked_command = (!untracked.is_empty()).then(|| {
+        restore(
+            &format!("{commit}^3"),
+            &untracked,
+            format!("git ls-tree -r --name-only {commit}^3"),
+        )
+    });
+    let commands = match (tracked_command, untracked_command) {
+        (Some(tracked), Some(untracked)) => {
+            format!("{tracked} and, for the files git did not track, {untracked}")
+        }
+        (Some(command), None) | (None, Some(command)) => command,
+        (None, None) => String::new(),
+    };
+    let mut said = String::new();
+    if !commands.is_empty() {
+        said.push_str(&format!(
+            " To put the files back as they were, over what is at those paths now, run at the \
+             top of {into}: {commands}."
+        ));
+    }
+    if !files.deleted.is_empty() {
+        said.push_str(&format!(
+            " Not on disk then, so the commit has no file for them: {}.",
+            named(&files.deleted)
+        ));
+    }
+    said
+}
+
+/// `path` as one word of a POSIX shell command line: as it is when it has
+/// nothing a shell reads, and in single quotes otherwise.
+fn shell_word(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_./-+@%,:=".contains(c));
+    if plain {
+        path.to_string()
+    } else {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    }
+}
+
+/// Say in the session's transcript where work is that Staged kept under
+/// one of the session's kept refs: `pointer` names the commit and how to
+/// get the work back.
+///
+/// The row's error text says it first, and does not last. A paused
+/// integration is put back on the queue when its limit clears, a row a
+/// dead owner left is put back by the resume at launch, and every Retry
+/// starts by clearing the text, whether or not anyone read it; a row that
+/// lands has no text at all. The transcript is the part of a session the
+/// app shows for as long as the session exists, in any state, and a row in
+/// it is never rewritten. So the pointer goes there as a message of
+/// Staged's own (`agent::writer::KEPT_WORK_NOTE_EVENT`, which keeps it out
+/// of what a later load of the conversation is matched against), and is
+/// still there once the session is queued again and after it lands.
+///
+/// The same pointer is written once: a restore that is tried again over a
+/// worktree nothing has touched keeps the same commit and says the same
+/// thing.
+pub(super) fn note_kept_work(store: &Store, session_id: &str, pointer: &str) {
+    let days = crate::branches::independent_cleanup::KEPT_REF_LIFETIME.as_secs() / (24 * 60 * 60);
+    let note = format!(
+        "A note from Staged, not from the agent, about work it kept while landing this \
+         session's commits. {pointer} Staged keeps a commit under refs/staged/kept/ until \
+         {days} days after its session has landed or been deleted."
+    );
+    match store.add_authored_session_message_once(
+        session_id,
+        MessageRole::Assistant,
+        &note,
+        crate::agent::writer::KEPT_WORK_NOTE_EVENT,
+    ) {
+        Ok(_) => {}
+        Err(e) => log::error!(
+            "Session {session_id}: could not say in its transcript where kept work is: {e}. \
+             {pointer}"
+        ),
+    }
 }
 
 /// How many paths a text names before it counts the rest.

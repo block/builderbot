@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use super::super::cli::{self, GitError};
+use super::super::refs::is_ancestor;
 
 /// A commit of a range, as `git log --oneline` shows one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,4 +71,55 @@ pub fn list_range_changed_paths(
     paths.sort();
     paths.dedup();
     Ok(paths)
+}
+
+/// Where the commits of `base..head` are in `tip`'s history, when every one
+/// of them is there already: the commit of that history which is the last
+/// of them. `None` when at least one is not there.
+///
+/// They are there in one of two ways:
+///
+/// - **As themselves**: `head` is `tip` or an ancestor of it, which is what
+///   a fast-forward leaves. The commit is `head`.
+/// - **As copies**: every commit of the range has a commit in `tip`'s
+///   history, since `base`, that makes the same change (`git cherry`,
+///   which compares patch ids). That is what a cherry-pick of the range
+///   leaves. The commit is the newest of those copies.
+///
+/// A copy whose conflicts were resolved by hand makes a different change
+/// from its original and is not recognised, and neither is a merge or an
+/// empty commit, which have no patch id: with one of those in the range
+/// the answer is `None`, which errs towards applying the range again.
+pub fn range_landed_at(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    tip: &str,
+) -> Result<Option<String>, GitError> {
+    let range = format!("{base}..{head}");
+    let count = cli::run(repo, &["rev-list", "--count", &range, "--"])?;
+    let count: usize = count.trim().parse().unwrap_or(0);
+    if count == 0 {
+        return Ok(None);
+    }
+    if is_ancestor(repo, head, tip)? {
+        return Ok(Some(head.to_string()));
+    }
+    // `git cherry <upstream> <head> <limit>` lists the commits of `head`
+    // that are in neither `upstream` nor `limit`, oldest first, each
+    // marked `-` when `upstream` has a commit making the same change and
+    // `+` when it does not.
+    let ours = cli::run(repo, &["cherry", tip, head, base])?;
+    let ours: Vec<&str> = ours.lines().filter(|line| !line.is_empty()).collect();
+    if ours.len() != count || ours.iter().any(|line| !line.starts_with("- ")) {
+        return Ok(None);
+    }
+    // The other way round, the marked ones are the copies.
+    let theirs = cli::run(repo, &["cherry", head, tip, base])?;
+    let newest_copy = theirs
+        .lines()
+        .filter_map(|line| line.strip_prefix("- "))
+        .next_back()
+        .map(|sha| sha.trim().to_string());
+    Ok(Some(newest_copy.unwrap_or_else(|| tip.to_string())))
 }

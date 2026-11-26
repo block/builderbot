@@ -14,7 +14,8 @@
 //!   middle of someone else's operation, uncommitted changes there to files
 //!   the session touches), the snapshot of the branch's worktree, and the
 //!   fast path, which lands the commits with a fast-forward when the branch
-//!   has not moved.
+//!   has not moved. A session whose commits are on the branch already, from
+//!   a landing that was never recorded, is recorded there and then.
 //! - **The turn**: the session's conversation is loaded again, still in
 //!   its side worktree, and asked to cherry-pick its commits into the
 //!   branch's worktree ([`prompt`]). It is an ordinary [`super::start_session`]
@@ -147,6 +148,7 @@ pub fn start_integration_session(
                 let reason = run.cancellation_reason();
                 run.end(SessionStatus::Cancelled, None, reason);
             }
+            Preflight::AlreadyLanded { commit } => run.finish_already_landed(&commit),
             Preflight::FastForwarded(prepared) => run.finish_fast_forward(prepared),
             Preflight::Turn(prepared) => run.start_turn(prepared),
         }
@@ -182,6 +184,27 @@ impl IntegrationRun {
 
     fn release_queued_message(&self, why: &str) {
         release_queued_message(&self.store, &self.config, why);
+    }
+
+    /// The session's commits were on the branch before anything was done:
+    /// record the landing and end the session, with no agent turn.
+    fn finish_already_landed(self, commit: &str) {
+        // No turn carries the follow-up. It goes back on the session's
+        // queue as it was, and the end of this run drains it as a message
+        // to a landed session, which starts the session over.
+        if let Some(message) = self.config.queued_message.as_ref() {
+            if let Err(e) = self.store.release_queued_session_message(&message.id, None) {
+                log::warn!(
+                    "Session {}: could not put its queued follow-up {} back: {e}",
+                    self.config.session_id,
+                    message.id
+                );
+            }
+        }
+        let ending = already_landed_ending(&self.config, &self.store, commit, || {
+            self.cancellation_reason()
+        });
+        self.end(ending.status, ending.error, ending.reason);
     }
 
     /// The fast-forward moved the branch: record it and end the session,
@@ -366,6 +389,88 @@ fn fast_forward_ending(
             )),
             reason: CompletionReason::Crashed,
         },
+    }
+}
+
+/// Settle a session whose commits were found on its branch already (see
+/// `preflight::already_on_branch`), with `commit` the one on the branch
+/// that is the last of them.
+///
+/// It is the landing the session never got to record: the phase moves on
+/// ([`settle::record_landing`], which has no snapshot to let go of here)
+/// and `commit` goes on the session's commit row. Nothing is done to the
+/// branch's worktree, so a row that left `running` in the meantime has
+/// nothing to be put back.
+fn already_landed_ending(
+    config: &IntegrationConfig,
+    store: &Arc<Store>,
+    commit: &str,
+    stop_reason: impl FnOnce() -> CompletionReason,
+) -> Ending {
+    let session_id = config.session_id.as_str();
+    match settle::record_landing(store, &config.main_worktree, session_id) {
+        LandingRecord::Recorded => {
+            record_session_commit_at(store, session_id, commit);
+            Ending {
+                status: SessionStatus::Completed,
+                error: None,
+                reason: CompletionReason::TurnComplete,
+            }
+        }
+        LandingRecord::RowEnded => Ending {
+            status: SessionStatus::Cancelled,
+            error: None,
+            reason: stop_reason(),
+        },
+        LandingRecord::SnapshotKept(why) | LandingRecord::Unrecorded(why) => Ending {
+            status: SessionStatus::Error,
+            error: Some(format!(
+                "The session's commits are on {} already, but the session could not be marked \
+                 as landed: {why}. Retry to record it.",
+                config.branch_name
+            )),
+            reason: CompletionReason::Crashed,
+        },
+    }
+}
+
+/// Put `sha`, a commit on the session's branch, on the session's commit
+/// row: what [`super::detect_session_commit`] does with the branch's
+/// `HEAD` after a turn, for a commit that is not `HEAD` or that no turn
+/// of this run made.
+fn record_session_commit_at(store: &Store, session_id: &str, sha: &str) {
+    let commit = match store.get_commit_by_session(session_id) {
+        Ok(Some(commit)) => commit,
+        // Its pending commit was deleted and the session kept.
+        Ok(None) => return,
+        Err(e) => {
+            log::error!("Session {session_id}: could not read its commit row: {e}");
+            return;
+        }
+    };
+    if commit.sha.as_deref() == Some(sha) {
+        return;
+    }
+    let recorded = if commit.sha.is_none() {
+        store
+            .complete_pending_commit_sha(&commit.id, &commit.branch_id, sha)
+            .map(|_| ())
+    } else {
+        match store.get_commit_by_sha(&commit.branch_id, sha) {
+            Ok(Some(existing)) if existing.id != commit.id => {
+                log::warn!(
+                    "Session {session_id}: the commit {sha} already has the row {}; leaving \
+                     the session's own row as it is",
+                    existing.id
+                );
+                Ok(())
+            }
+            Ok(_) => store.update_commit_sha(&commit.id, sha),
+            Err(e) => Err(e),
+        }
+    };
+    if let Err(e) = recorded {
+        log::error!("Session {session_id}: could not record its commit {sha}: {e}");
     }
 }
 

@@ -133,6 +133,19 @@ impl Lab {
         assert_eq!(State::of(&self.repo.main), self.before);
     }
 
+    /// The same after a restore that did not hold the worktree. It cannot
+    /// tell the file the turn left untracked from one somebody made since,
+    /// so that file is still there. Nothing else differs.
+    fn assert_main_restored_but_for_untracked_files(&self) {
+        assert_eq!(
+            read(&self.repo.main, "made-by-the-turn.txt"),
+            "untracked\n",
+            "a restore that did not hold the worktree removes no untracked file"
+        );
+        std::fs::remove_file(self.repo.main.join("made-by-the-turn.txt")).unwrap();
+        self.assert_main_restored();
+    }
+
     fn assert_main_mid_cherry_pick(&self) {
         assert_eq!(
             git::operation_in_progress(&self.repo.main).unwrap(),
@@ -312,7 +325,7 @@ fn the_launch_pass_restores_an_integration_a_quit_left_unsettled() {
     let moved = recover_interrupted_integrations(&lab.store);
 
     assert_eq!(moved, std::slice::from_ref(&lab.session_id));
-    lab.assert_main_restored();
+    lab.assert_main_restored_but_for_untracked_files();
     assert!(!lab.pinned());
     let row = lab.row();
     assert_eq!(row.status, SessionStatus::Cancelled);
@@ -373,7 +386,7 @@ fn the_launch_pass_unsticks_a_row_queued_in_the_integrating_phase() {
     let moved = recover_interrupted_integrations(&lab.store);
 
     assert_eq!(moved, std::slice::from_ref(&lab.session_id));
-    lab.assert_main_restored();
+    lab.assert_main_restored_but_for_untracked_files();
     let row = lab.row();
     assert_eq!(row.status, SessionStatus::Queued);
     assert_eq!(
@@ -507,7 +520,44 @@ fn the_launch_pass_restores_beside_a_running_implementation() {
 
     recover_interrupted_integrations(&lab.store);
 
-    lab.assert_main_restored();
+    lab.assert_main_restored_but_for_untracked_files();
+}
+
+/// Between the quit and this launch the user went on working in the
+/// branch's worktree: the stopped pick given up by hand, with the commit
+/// it had made left on the branch, and an edit of their own. The branch
+/// has not moved, so nothing says the worktree is not the attempt's, and
+/// the reset the pass would make discards that edit. The pass has no row
+/// to say on where a reset put it, so it resets nothing and leaves the
+/// restore to the session's next attempt.
+#[test]
+fn the_launch_pass_leaves_work_done_in_the_worktree_since_the_quit() {
+    let lab = lab();
+    lab.the_runs_restore_gave_up();
+    lab.end_by_quit();
+    let left_at = lab.main_head();
+    try_git(&lab.repo.main, &["cherry-pick", "--quit"]).unwrap();
+    try_git(&lab.repo.main, &["reset", "-q", "--hard", "HEAD"]).unwrap();
+    assert_eq!(lab.main_head(), left_at, "the branch has not moved");
+    write(
+        &lab.repo.main,
+        "other.txt",
+        "edited while Staged was closed\n",
+    );
+    let before = State::of(&lab.repo.main);
+
+    let moved = recover_interrupted_integrations(&lab.store);
+
+    assert_eq!(moved, std::slice::from_ref(&lab.session_id));
+    assert_eq!(State::of(&lab.repo.main), before, "nothing was touched");
+    assert!(lab.pinned(), "the restore is still owed");
+    assert_eq!(
+        lab.row().independent_phase,
+        Some(IndependentPhase::AwaitingIntegration)
+    );
+    assert!(git::list_kept_changes(&lab.repo.main, &lab.session_id)
+        .unwrap()
+        .is_empty());
 }
 
 // ---------------------------------------------------------------------------

@@ -328,6 +328,23 @@ fn deleting_a_session_removes_its_side_worktree_and_its_snapshot() {
         std::fs::read_to_string(f.main_worktree.join("tracked.txt")).unwrap(),
         "uncommitted\n"
     );
+    // Here it was. Where a restore reset the worktree and stopped short of
+    // putting the changes back, the snapshot's commit is the only place
+    // they are, so it stays reachable under a ref the sweep leaves alone.
+    let kept = git::list_kept_changes(&f.main_worktree, &session.id).unwrap();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(
+        run_git_in(
+            &f.main_worktree,
+            &["show", &format!("{}:tracked.txt", kept[0])]
+        ),
+        "uncommitted"
+    );
+    sweep_snapshots_in(&f.store, &f.main_worktree);
+    assert_eq!(
+        git::list_kept_changes(&f.main_worktree, &session.id).unwrap(),
+        kept
+    );
 }
 
 /// The command a client deletes a session with does the same, after it

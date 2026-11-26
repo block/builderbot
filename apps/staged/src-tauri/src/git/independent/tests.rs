@@ -894,3 +894,80 @@ fn prune_forgets_only_the_worktrees_whose_directories_are_gone() {
     assert!(!listed().contains(SESSION));
     assert!(listed().contains("/main\n"), "{}", listed());
 }
+
+/// A fast-forward puts the session's own commits on the branch.
+#[test]
+fn a_range_the_branch_was_fast_forwarded_to_has_landed_at_its_head() {
+    let f = Fixture::new();
+    let (_, second) = f.implement();
+    assert_eq!(
+        range_landed_at(&f.main, &f.base, &second, &f.base).unwrap(),
+        None,
+        "nothing has landed yet"
+    );
+    fast_forward_to_ref(&f.main, &second).unwrap();
+    let later = f.commit_file(&f.main, "later.txt", "later\n", "feat: landed on top");
+
+    assert_eq!(
+        range_landed_at(&f.main, &f.base, &second, &second).unwrap(),
+        Some(second.clone())
+    );
+    assert_eq!(
+        range_landed_at(&f.main, &f.base, &second, &later).unwrap(),
+        Some(second)
+    );
+}
+
+/// A cherry-pick puts copies of them there, and the newest copy is the
+/// session's commit on the branch, whatever landed after it.
+#[test]
+fn a_range_that_was_cherry_picked_has_landed_at_the_newest_copy() {
+    let f = Fixture::new();
+    let (first, second) = f.implement();
+    f.commit_file(&f.main, "landed.txt", "landed\n", "feat: landed meanwhile");
+    try_git(&f.main, &["cherry-pick", &first]).unwrap();
+    let half = get_head_sha(&f.main).unwrap();
+    assert_eq!(
+        range_landed_at(&f.main, &f.base, &second, &half).unwrap(),
+        None,
+        "one of the two is still to come"
+    );
+    try_git(&f.main, &["cherry-pick", &second]).unwrap();
+    let copy = get_head_sha(&f.main).unwrap();
+    assert_ne!(copy, second);
+
+    assert_eq!(
+        range_landed_at(&f.main, &f.base, &second, &copy).unwrap(),
+        Some(copy.clone())
+    );
+    let later = f.commit_file(&f.main, "later.txt", "later\n", "feat: landed on top");
+    assert_eq!(
+        range_landed_at(&f.main, &f.base, &second, &later).unwrap(),
+        Some(copy)
+    );
+}
+
+/// A pick whose conflict was resolved by hand does not make the change its
+/// original makes, so it is not recognised: the answer errs towards
+/// applying the range again.
+#[test]
+fn a_copy_that_was_resolved_by_hand_is_not_taken_for_its_original() {
+    let f = Fixture::new();
+    let (first, second) = f.implement();
+    f.land_a_conflicting_commit();
+    try_git(&f.main, &["cherry-pick", &first]).unwrap();
+    try_git(&f.main, &["cherry-pick", &second]).expect_err("the pick did not stop");
+    write(&f.main, "shared.txt", "one\ntwo from both\nthree\n");
+    try_git(&f.main, &["add", "shared.txt"]).unwrap();
+    try_git(
+        &f.main,
+        &["-c", "core.editor=true", "cherry-pick", "--continue"],
+    )
+    .unwrap();
+    let tip = get_head_sha(&f.main).unwrap();
+
+    assert_eq!(
+        range_landed_at(&f.main, &f.base, &second, &tip).unwrap(),
+        None
+    );
+}

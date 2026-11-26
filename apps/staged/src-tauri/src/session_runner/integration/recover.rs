@@ -34,6 +34,9 @@
 //! only a branch that is still where the attempt left it, and otherwise
 //! leaves everything as it is. Where another session is at work in the
 //! worktree right now, the restore is left to the session's next attempt.
+//! So it is where the worktree has uncommitted changes that are not the
+//! snapshot's: a reset would have to set them aside, and this pass has no
+//! row to say on where they went. The next attempt has.
 //!
 //! A row a Stop or a failure left in the integrating phase is not touched
 //! here. Its run settled it, and if that restore could not be done, its
@@ -65,9 +68,11 @@ pub(crate) enum Recovered {
     /// The worktree is back at the tip the turn started from, with the
     /// uncommitted changes it had then.
     Restored,
-    /// Another session is at work in the branch's worktree, so the restore
+    /// Another session is at work in the branch's worktree, or uncommitted
+    /// work is there that a reset would have to set aside, so the restore
     /// is left to this session's next attempt, which runs it while it
-    /// holds the worktree (`preflight::restore_earlier_attempt`).
+    /// holds the worktree and has a row to report on
+    /// (`preflight::restore_earlier_attempt`).
     LeftToNextAttempt,
     /// The restore could not be done, or stopped at a `HEAD` that is not
     /// the turn's doing. The snapshot stays pinned, and the text says what
@@ -173,7 +178,10 @@ pub(crate) fn recover_interrupted_integrations(store: &Store) -> Vec<String> {
             Recovered::LeftToNextAttempt
         } else {
             // The row ended some time ago and gave the worktree up then.
-            restore_branch_worktree(store, &session, SinceSnapshot::Released)
+            // Nobody asked for this pass, and it has no row text to say
+            // what a reset set aside, so where there is uncommitted work
+            // to set aside the restore is left to the next attempt too.
+            restore_branch_worktree(store, &session, SinceSnapshot::ReleasedUnattended)
         };
         match store.return_independent_session_to_awaiting_integration(&session.id) {
             Ok(true) => {
@@ -248,8 +256,20 @@ fn restore_branch_worktree(store: &Store, session: &Session, since: SinceSnapsho
         Ok(RestoreOutcome::Restored {
             head_before,
             aborted,
+            set_aside,
             ..
         }) => {
+            if let Some(set_aside) = set_aside {
+                // Only from a caller that asked for it, and it has the
+                // row to say so on. Logged here as well.
+                log::warn!(
+                    "Session {session_id}: the uncommitted changes that were in the branch \
+                     worktree ({}) were set aside in the commit {}, kept at {}",
+                    set_aside.paths.join(", "),
+                    set_aside.kept.commit,
+                    set_aside.kept.reference
+                );
+            }
             log::info!(
                 "Session {session_id}: the integration was interrupted; put the branch worktree \
                  back to {was_at} (it was at {}{})",
@@ -259,6 +279,18 @@ fn restore_branch_worktree(store: &Store, session: &Session, since: SinceSnapsho
                     .unwrap_or_default()
             );
             Recovered::Restored
+        }
+        Ok(RestoreOutcome::HeadLeftAlone {
+            why: HeadLeftAlone::UncommittedWorkSince { paths },
+            ..
+        }) => {
+            log::warn!(
+                "Session {session_id}: the integration was interrupted, and the branch \
+                 worktree has uncommitted changes that are not from before it ({}); leaving \
+                 the restore to the session's next attempt, which sets them aside and says so",
+                paths.join(", ")
+            );
+            Recovered::LeftToNextAttempt
         }
         Ok(RestoreOutcome::HeadLeftAlone { head, why, .. }) => {
             let what = match why {
@@ -276,6 +308,11 @@ fn restore_branch_worktree(store: &Store, session: &Session, since: SinceSnapsho
                     "{branch_name} has moved to {} since the integration left it at {}",
                     short(&head),
                     short(&last_seen_at)
+                ),
+                // Taken by the arm above.
+                HeadLeftAlone::UncommittedWorkSince { paths } => format!(
+                    "the branch worktree has uncommitted changes made since ({})",
+                    paths.join(", ")
                 ),
             };
             needs_attention(

@@ -25,6 +25,10 @@ pub(super) enum Preflight {
     Refused(String),
     /// A Stop landed first. Nothing was touched and nothing is pinned.
     Cancelled,
+    /// Every commit of the session is on the branch already, so there is
+    /// nothing to apply. Nothing was touched and nothing is pinned.
+    /// `commit` is the one on the branch that is the last of them.
+    AlreadyLanded { commit: String },
     /// The branch had not moved since the session's base, so it was
     /// fast-forwarded to the session's commits: they are on the branch, and
     /// the snapshot taken before is still pinned.
@@ -63,16 +67,19 @@ const NAMED_PATHS: usize = 10;
 /// 2. A snapshot left pinned by an earlier attempt, which means the
 ///    branch's worktree is owed a restore, is restored first, if the
 ///    branch is still where that attempt left it, and dropped if not.
-/// 3. The branch's worktree: the branch checked out, no operation in
+/// 3. A session whose commits are all on the branch already
+///    ([`already_on_branch`]) is done: there is no turn, no snapshot and
+///    no change to the worktree.
+/// 4. The branch's worktree: the branch checked out, no operation in
 ///    progress, no unmerged files, and no uncommitted change to a file the
 ///    session's commits touch. Each refuses, naming what is in the way.
-/// 4. The tip is stored as the session's `pre_head_sha` and the worktree's
+/// 5. The tip is stored as the session's `pre_head_sha` and the worktree's
 ///    uncommitted state is snapshotted.
-/// 5. **Fast path.** When the tip is the session's base, the side worktree
+/// 6. **Fast path.** When the tip is the session's base, the side worktree
 ///    is clean and the user queued nothing for the turn, the branch is
 ///    fast-forwarded to the session's commits. A fast-forward git refuses
 ///    falls through to the turn.
-/// 6. Otherwise the turn: after the wait the harness needs before it can
+/// 7. Otherwise the turn: after the wait the harness needs before it can
 ///    load the conversation again, and a refusal for staged changes, which
 ///    `git cherry-pick` will not start on top of.
 ///
@@ -148,6 +155,17 @@ fn prepare_inner(
     // 2. A restore an earlier attempt still owes.
     restore_earlier_attempt(config)?;
 
+    // 3. Commits that are there already.
+    if let Some(commit) = already_on_branch(config, base, &side_head)? {
+        log::info!(
+            "Session {session_id}: its commits are on {} already (the last of them is {}); \
+             recording the landing without a turn",
+            config.branch_name,
+            short(&commit)
+        );
+        return Ok(Preflight::AlreadyLanded { commit });
+    }
+
     // Read early, to tell a turn from a fast-forward: only a turn waits for
     // the harness, and the checks below should be as late as they can be.
     let tip_before_wait = read_tip(main)?;
@@ -160,14 +178,14 @@ fn prepare_inner(
         return Ok(Preflight::Cancelled);
     }
 
-    // 3. The branch's worktree.
+    // 4. The branch's worktree.
     let uncommitted = check_main_worktree(config, base, &side_head)?;
     let tip = read_tip(main)?;
     if tip != base {
         fast_path = false;
     }
 
-    // 4. Where it is now, on the row and in the snapshot's refs.
+    // 5. Where it is now, on the row and in the snapshot's refs.
     let snapshot_now = || -> Result<WorktreeSnapshot, String> {
         if let Err(e) = store.set_session_pre_head_sha(session_id, Some(&tip)) {
             log::warn!("Session {session_id}: could not record the branch tip: {e}");
@@ -176,7 +194,7 @@ fn prepare_inner(
             .map_err(|e| format!("Could not record the state of the branch worktree: {e}"))
     };
 
-    // 5. The fast path.
+    // 6. The fast path.
     let mut pinned = None;
     if fast_path {
         let snapshot = snapshot_now()?;
@@ -229,7 +247,7 @@ fn prepare_inner(
         }
     }
 
-    // 6. The turn.
+    // 7. The turn.
     if !uncommitted.staged.is_empty() {
         if pinned.is_some() {
             discard(config);
@@ -299,9 +317,16 @@ fn discard(config: &IntegrationConfig) {
 /// A branch that is anywhere else was moved by someone since, and stays as
 /// it is. The snapshot can never be restored onto it, so it is let go. If
 /// it held nothing but the tip, this attempt starts from the branch as it
-/// is. If it held uncommitted changes of the user's, the attempt is
-/// refused once, to say on the row where those changes are; the retry
-/// finds no snapshot and starts from the branch as it is.
+/// is. If it held uncommitted changes of the user's, their commit is kept
+/// under a ref outside the snapshot's ([`git::keep_changes`]) and the
+/// attempt is refused once, to say on the row where those changes are; the
+/// retry finds no snapshot and starts from the branch as it is.
+///
+/// A branch that has not moved is reset, and what is uncommitted in the
+/// worktree now goes with that. It need not be this session's: the
+/// branch's next session may have been stopped there with its work half
+/// done. The restore sets it aside in a commit and leaves untracked files
+/// where they are, and the attempt is refused once to say so.
 fn restore_earlier_attempt(config: &IntegrationConfig) -> Result<(), String> {
     let session_id = config.session_id.as_str();
     let main = config.main_worktree.as_path();
@@ -322,6 +347,28 @@ fn restore_earlier_attempt(config: &IntegrationConfig) -> Result<(), String> {
         SinceSnapshot::Released,
     );
     match restored {
+        // The worktree is back as that attempt found it, and what was in it
+        // just now is not there any more. Whose it was is not known here:
+        // another session's unfinished work, or the user's. It is refused
+        // once, to say on the row where it went; the retry finds no
+        // snapshot and integrates.
+        Ok(RestoreOutcome::Restored {
+            set_aside: Some(set_aside),
+            tip,
+            ..
+        }) => Err(format!(
+            "An earlier integration of this session left the branch worktree owed a restore, \
+             and Staged has now put it back to {}, where it was before that integration. The \
+             worktree had uncommitted changes that were not all there before that integration \
+             ({}). They were set aside in the commit {commit}, kept at {}: `git stash apply \
+             {commit}` in the branch worktree brings them back, and `git checkout {commit} -- \
+             <file>` takes one file from it. Files git does not track were left where they \
+             are. Retry to integrate.",
+            short(&tip),
+            named(&set_aside.paths),
+            set_aside.kept.reference,
+            commit = set_aside.kept.commit,
+        )),
         Ok(RestoreOutcome::Restored { .. } | RestoreOutcome::NothingPinned) => Ok(()),
         Ok(RestoreOutcome::HeadLeftAlone {
             why: HeadLeftAlone::DoesNotDescendFromTip | HeadLeftAlone::MovedSinceAttempt { .. },
@@ -341,23 +388,38 @@ fn restore_earlier_attempt(config: &IntegrationConfig) -> Result<(), String> {
                     .map(|changes| format!(" (its uncommitted changes are the commit {changes})"))
                     .unwrap_or_default()
             );
-            git::discard_integration_snapshot(main, session_id)
+            // The commit that holds those changes is named by nothing once
+            // the snapshot is gone, and the row's text, which names it, is
+            // replaced by the next attempt. It gets a ref of its own first.
+            let kept = git::discard_integration_snapshot_keeping_changes(main, session_id)
                 .map_err(|e| format!("Could not delete an earlier integration's snapshot: {e}"))?;
-            match pinned.changes {
+            match kept {
                 None => Ok(()),
-                Some(changes) => Err(format!(
+                Some(kept) => Err(format!(
                     "An earlier integration of this session left the branch worktree owed a \
                      restore to {}, and {} has moved since (it is at {}), so Staged did not \
                      reset it. The uncommitted changes the worktree had before that integration \
-                     are kept in the commit {changes}: if they are no longer in the worktree, \
-                     `git stash apply {changes}` there brings them back. Retry to integrate \
-                     from the branch as it is.",
+                     are kept in the commit {changes}, at {}: if they are no longer in the \
+                     worktree, `git stash apply {changes}` there brings them back. Retry to \
+                     integrate from the branch as it is.",
                     short(&pinned.tip),
                     config.branch_name,
                     short(&head),
+                    kept.reference,
+                    changes = kept.commit,
                 )),
             }
         }
+        // Only from a restore that was told not to set anything aside,
+        // which this one was not.
+        Ok(RestoreOutcome::HeadLeftAlone {
+            why: HeadLeftAlone::UncommittedWorkSince { paths },
+            ..
+        }) => Err(format!(
+            "The branch worktree is still owed a restore from an earlier integration, and it \
+             has uncommitted changes made since ({}).",
+            named(&paths)
+        )),
         Ok(RestoreOutcome::HeadLeftAlone {
             why: HeadLeftAlone::NotOnBranch { checked_out },
             ..
@@ -376,6 +438,49 @@ fn restore_earlier_attempt(config: &IntegrationConfig) -> Result<(), String> {
              failed again: {e}"
         )),
     }
+}
+
+/// Whether the session's commits (`base..side_head`) are all on the branch
+/// already, and if so the commit of the branch that is the last of them
+/// ([`git::range_landed_at`]). Reads only.
+///
+/// Nothing in the ordinary course leaves a session like that: a landing
+/// is recorded by the run that made it. What does is a landing whose
+/// record was cut short. The snapshot is let go before the phase is
+/// written, so that it never outlives the landing, and a crash or a failed
+/// write between the two leaves the commits on the branch, the row in the
+/// integrating phase and nothing pinned to take them back with. So does a
+/// restore that could not be done, once other sessions have landed on top
+/// of what its turn left, and so does someone applying the commits by
+/// hand.
+///
+/// Without this the session could never land. Its next turn is asked to
+/// cherry-pick commits that are all there, every pick comes out empty, the
+/// branch does not move, and the check after the turn fails it for having
+/// made no commit. Every Retry repeats that.
+///
+/// The answer is only given for a worktree that has the branch checked
+/// out and nothing in progress. For any other the checks that follow
+/// refuse, and say what to put right first.
+fn already_on_branch(
+    config: &IntegrationConfig,
+    base: &str,
+    side_head: &str,
+) -> Result<Option<String>, String> {
+    let main = config.main_worktree.as_path();
+    if !matches!(git::get_current_branch(main), Ok(checked_out) if checked_out == config.branch_name)
+    {
+        return Ok(None);
+    }
+    let in_progress = git::operation_in_progress(main)
+        .map_err(|e| format!("Could not read the state of the branch worktree: {e}"))?;
+    if in_progress.is_some() {
+        return Ok(None);
+    }
+    let tip = read_tip(main)?;
+    git::range_landed_at(main, base, side_head, &tip).map_err(|e| {
+        format!("Could not tell whether the session's commits are on the branch already: {e}")
+    })
 }
 
 /// The checks on the branch's worktree that refuse an integration. Reads

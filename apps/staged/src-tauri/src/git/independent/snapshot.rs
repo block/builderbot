@@ -59,6 +59,62 @@ pub fn integration_snapshot_namespace(session_id: &str) -> Result<String, GitErr
     Ok(format!("refs/staged/integration/{session_id}/"))
 }
 
+/// `refs/staged/kept/<session-id>/`, which holds the commits of uncommitted
+/// changes Staged took out of the branch's worktree, or let go of, without
+/// knowing they are anywhere else ([`keep_changes`]).
+///
+/// It is outside [`integration_snapshot_namespace`] on purpose: nothing
+/// that drops a snapshot, for a session that landed or one that is gone,
+/// reaches it. Staged never deletes these refs. Each is somebody's work
+/// until they have looked, and `git update-ref -d` lets go of one.
+pub fn kept_changes_namespace(session_id: &str) -> Result<String, GitError> {
+    if !is_plain_id_segment(session_id) {
+        return Err(GitError::CommandFailed(format!(
+            "session id cannot name a ref: {session_id:?}"
+        )));
+    }
+    Ok(format!("refs/staged/kept/{session_id}/"))
+}
+
+/// A commit of uncommitted changes that [`keep_changes`] put under a ref.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptChanges {
+    /// The commit, as `git stash create` writes one: `git stash apply
+    /// <commit>` in the worktree brings the changes back.
+    pub commit: String,
+    /// The ref that keeps it from being pruned.
+    pub reference: String,
+}
+
+/// Keep `commit`, a commit of uncommitted changes, under a ref of its own
+/// in [`kept_changes_namespace`], so that `git gc` does not prune it once
+/// nothing else names it. The ref is named by the commit, so keeping one
+/// never replaces another. `repo` is the clone or any worktree of it.
+pub fn keep_changes(repo: &Path, session_id: &str, commit: &str) -> Result<KeptChanges, GitError> {
+    let namespace = kept_changes_namespace(session_id)?;
+    let Some(commit) = resolve_commit(repo, commit)? else {
+        return Err(GitError::CommandFailed(format!(
+            "cannot keep {commit}: it is not a commit"
+        )));
+    };
+    let reference = format!("{namespace}{commit}");
+    cli::run(repo, &["update-ref", &reference, &commit])?;
+    Ok(KeptChanges { commit, reference })
+}
+
+/// The commits kept for a session under [`kept_changes_namespace`], sorted.
+pub fn list_kept_changes(repo: &Path, session_id: &str) -> Result<Vec<String>, GitError> {
+    let namespace = kept_changes_namespace(session_id)?;
+    let output = cli::run_lite(
+        repo,
+        &["for-each-ref", "--format=%(objectname)", &namespace],
+    )?;
+    let mut commits: Vec<String> = output.lines().map(str::to_string).collect();
+    commits.sort();
+    commits.dedup();
+    Ok(commits)
+}
+
 /// The paths of a worktree's uncommitted changes, each list sorted.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UncommittedPaths {
@@ -113,7 +169,7 @@ impl UncommittedPaths {
 }
 
 /// The directories `path` is inside, nearest first.
-fn parents(path: &str) -> impl Iterator<Item = &str> {
+pub(super) fn parents(path: &str) -> impl Iterator<Item = &str> {
     path.rmatch_indices('/').map(|(at, _)| &path[..at])
 }
 
@@ -375,6 +431,31 @@ pub fn discard_integration_snapshot(repo: &Path, session_id: &str) -> Result<(),
     cli::run(repo, &["update-ref", "-d", &refs.untracked])?;
     cli::run(repo, &["update-ref", "-d", &refs.left_at])?;
     Ok(())
+}
+
+/// [`discard_integration_snapshot`] for a snapshot that no restore put
+/// back and no landing made redundant: the commit holding the uncommitted
+/// changes the branch's worktree had is kept first ([`keep_changes`]), and
+/// returned. `None` when the snapshot held no such changes.
+///
+/// Once the snapshot's refs are gone nothing else names that commit, and
+/// the changes may be nowhere else: a restore that reset the worktree and
+/// then could not re-apply them leaves exactly that. A commit that cannot
+/// be kept leaves the snapshot as it is.
+///
+/// The `changes` ref is read on its own, not as part of a snapshot, so
+/// that one whose other refs are damaged or half deleted is kept as well.
+pub fn discard_integration_snapshot_keeping_changes(
+    repo: &Path,
+    session_id: &str,
+) -> Result<Option<KeptChanges>, GitError> {
+    let refs = SnapshotRefs::of(session_id)?;
+    let kept = match resolve_commit(repo, &refs.changes)? {
+        Some(changes) => Some(keep_changes(repo, session_id, &changes)?),
+        None => None,
+    };
+    discard_integration_snapshot(repo, session_id)?;
+    Ok(kept)
 }
 
 /// The sessions that have a snapshot pinned in `repo`, the clone or any

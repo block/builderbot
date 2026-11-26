@@ -1306,11 +1306,301 @@ fn a_retry_over_a_moved_branch_says_where_the_old_snapshots_changes_are() {
     assert_eq!(lab.main_head(), landed);
     assert_eq!(lab.main_state(), before, "nothing was touched");
     assert!(!lab.pinned(), "the old snapshot is let go");
-    // The commit is still in the clone for whoever needs it.
+    // The commit is still in the clone for whoever needs it, and under a
+    // ref of its own: the snapshot's refs were the only thing naming it,
+    // the row's text is replaced by the next attempt, and `git gc` prunes
+    // what nothing names.
+    let kept = git::list_kept_changes(&lab.repo.main, &lab.session_id).unwrap();
+    assert_eq!(kept, [changes.clone()]);
+    let kept_ref = format!(
+        "{}{changes}",
+        git::kept_changes_namespace(&lab.session_id).unwrap()
+    );
+    assert!(refusal.contains(&kept_ref), "{refusal}");
+    try_git(&lab.repo.main, &["gc", "-q", "--prune=now"]).unwrap();
     try_git(&lab.repo.main, &["cat-file", "-e", &changes]).unwrap();
 
     let prepared = lab.prepared_turn();
     assert_eq!(prepared.tip, landed);
+    // The retry, and whatever drops a snapshot after it, leaves it there.
+    lab.settle(&prepared, stopped());
+    assert_eq!(
+        git::list_kept_changes(&lab.repo.main, &lab.session_id).unwrap(),
+        [changes]
+    );
+}
+
+/// The Retry that must not throw another session's work away. A's turn
+/// had picked one commit when it was stopped, and its restore could not
+/// be done, so A's row ended with the snapshot pinned and the branch one
+/// commit past the tip. The queue went on: B, a serial session, was
+/// started in the branch's worktree and stopped before it committed, with
+/// an edit to a tracked file and a new file there. Then A is retried.
+///
+/// The branch is where A left it, so A's restore resets it. B's edit is
+/// set aside in a commit, B's new file stays, and the Retry is refused
+/// once to say so. The next Retry integrates.
+#[test]
+fn a_retrys_restore_sets_aside_the_work_another_session_left_in_the_worktree() {
+    let lab = lab();
+    let (first, _) = lab.repo.implement();
+    let tip = lab.repo.land_a_conflicting_commit();
+    leave_unrelated_changes(&lab.repo.main, false);
+    let before = lab.main_state();
+    let abandoned = lab.prepared_turn();
+    try_git(&lab.repo.main, &["cherry-pick", &first]).unwrap();
+    assert_ne!(lab.main_head(), tip, "A's pick is on the branch");
+    lab.an_earlier_restore_gave_up();
+    drop(abandoned);
+    // B, in the worktree A gave up.
+    write(
+        &lab.repo.main,
+        "other.txt",
+        "half done by the next session\n",
+    );
+    write(&lab.repo.main, "b/new.txt", "new, not committed yet\n");
+
+    let refusal = match lab.prepare() {
+        Preflight::Refused(refusal) => refusal,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+
+    // The row says where B's edit went.
+    let kept = git::list_kept_changes(&lab.repo.main, &lab.session_id).unwrap();
+    let [kept] = kept.as_slice() else {
+        panic!("one commit set aside, got {kept:?}");
+    };
+    assert!(
+        refusal.contains(&format!("git stash apply {kept}")),
+        "{refusal}"
+    );
+    assert!(refusal.contains("other.txt"), "{refusal}");
+    assert_eq!(
+        try_git(&lab.repo.main, &["show", &format!("{kept}:other.txt")]).unwrap(),
+        "half done by the next session\n"
+    );
+    // B's new file was not deleted.
+    assert_eq!(
+        read(&lab.repo.main, "b/new.txt"),
+        "new, not committed yet\n"
+    );
+    // A's pick is off the branch and the worktree is as A's turn found it.
+    assert_eq!(lab.main_head(), tip);
+    assert!(!lab.pinned());
+    std::fs::remove_dir_all(lab.repo.main.join("b")).unwrap();
+    assert_eq!(lab.main_state(), before);
+
+    // The next Retry has nothing owed and integrates.
+    let prepared = lab.prepared_turn();
+    assert_eq!(prepared.tip, tip);
+}
+
+// ---------------------------------------------------------------------------
+// Commits that are on the branch already
+// ---------------------------------------------------------------------------
+
+impl Lab {
+    /// The preparation of a session whose commits are found on the branch.
+    /// Returns the commit it is to be recorded at, having checked that
+    /// nothing was touched.
+    fn found_already_landed(&self) -> String {
+        let before = self.main_state();
+        let commit = match self.prepare() {
+            Preflight::AlreadyLanded { commit } => commit,
+            other => panic!("expected the commits to be found on the branch, got {other:?}"),
+        };
+        assert_eq!(self.main_state(), before, "nothing was touched");
+        assert!(!self.pinned(), "nothing is pinned");
+        commit
+    }
+
+    fn record_already_landed(&self, commit: &str) -> Ending {
+        already_landed_ending(&self.config(), &self.store, commit, || {
+            panic!("nothing stopped it")
+        })
+    }
+
+    /// What is left when the record of a landing is cut short after the
+    /// snapshot was let go and before the phase was written: the commits
+    /// on the branch, nothing pinned, and the row never marked. The run's
+    /// process is gone, its row was ended by the dead-owner recovery, and
+    /// the queue has claimed the session again.
+    fn the_landing_was_never_recorded(&self) {
+        git::discard_integration_snapshot(&self.repo.main, &self.session_id).unwrap();
+        assert!(self
+            .store
+            .transition_from_running(
+                &self.session_id,
+                SessionStatus::Error,
+                None,
+                Some(&CompletionReason::AppQuit),
+            )
+            .unwrap());
+        assert!(self
+            .store
+            .requeue_independent_session_for_integration(&self.session_id)
+            .unwrap());
+        assert!(self
+            .store
+            .claim_independent_session_for_integration(&self.session_id)
+            .unwrap());
+        assert_eq!(self.phase(), Some(IndependentPhase::Integrating));
+        assert_eq!(self.recorded_commit(), None);
+    }
+}
+
+/// A fast-forward whose record was cut short: the session's own commits
+/// are on the branch, the row is still integrating, and no snapshot is
+/// left to take them back with. The next attempt finds them there and
+/// records the landing, with no turn and nothing done to the worktree.
+#[test]
+fn a_fast_forward_that_was_never_recorded_is_recorded_by_the_next_attempt() {
+    let lab = lab();
+    let (_, second) = lab.repo.implement();
+    match lab.prepare() {
+        Preflight::FastForwarded(_) => {}
+        other => panic!("expected a fast-forward, got {other:?}"),
+    }
+    assert_eq!(lab.main_head(), second);
+    lab.the_landing_was_never_recorded();
+
+    let commit = lab.found_already_landed();
+
+    assert_eq!(commit, second);
+    assert_eq!(
+        lab.record_already_landed(&commit),
+        Ending {
+            status: SessionStatus::Completed,
+            error: None,
+            reason: CompletionReason::TurnComplete,
+        }
+    );
+    assert_eq!(lab.phase(), Some(IndependentPhase::Integrated));
+    assert_eq!(lab.recorded_commit(), Some(second.clone()));
+    assert_eq!(lab.main_head(), second);
+}
+
+/// The same for a turn's cherry-pick. Asked to pick again, an agent finds
+/// every pick empty and leaves the branch where it is, and the check after
+/// the turn fails a branch that did not move: without this the session
+/// could never land. The landing is recorded at the copy of the session's
+/// last commit, which is the branch's head here.
+#[test]
+fn a_cherry_pick_that_was_never_recorded_is_recorded_by_the_next_attempt() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.commit_file(
+        &lab.repo.main,
+        "landed.txt",
+        "landed\n",
+        "feat: landed meanwhile",
+    );
+    let prepared = lab.prepared_turn();
+    lab.agent_picks().unwrap();
+    let picked = lab.main_head();
+    assert_ne!(picked, lab.side_head(), "copies, not the session's own");
+    assert_ne!(picked, prepared.tip);
+    lab.the_landing_was_never_recorded();
+
+    let commit = lab.found_already_landed();
+
+    assert_eq!(commit, picked);
+    assert_eq!(
+        lab.record_already_landed(&commit).status,
+        SessionStatus::Completed
+    );
+    assert_eq!(lab.phase(), Some(IndependentPhase::Integrated));
+    assert_eq!(lab.recorded_commit(), Some(picked.clone()));
+    assert_eq!(lab.main_head(), picked);
+}
+
+/// Other commits may have landed on top before the session is looked at
+/// again. The session's commit is still the copy of its own last commit,
+/// not the branch's head, which is someone else's.
+#[test]
+fn a_landing_found_under_later_commits_is_recorded_at_the_sessions_own_commit() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.commit_file(
+        &lab.repo.main,
+        "landed.txt",
+        "landed\n",
+        "feat: landed meanwhile",
+    );
+    lab.prepared_turn();
+    lab.agent_picks().unwrap();
+    let picked = lab.main_head();
+    lab.the_landing_was_never_recorded();
+    let later = lab.repo.commit_file(
+        &lab.repo.main,
+        "later.txt",
+        "later\n",
+        "feat: landed on top",
+    );
+
+    let commit = lab.found_already_landed();
+
+    assert_eq!(commit, picked);
+    lab.record_already_landed(&commit);
+    assert_eq!(lab.recorded_commit(), Some(picked));
+    assert_eq!(lab.main_head(), later);
+}
+
+/// A session with one of its commits still to come has not landed: the
+/// attempt goes on to its turn.
+#[test]
+fn a_session_with_a_commit_still_to_land_gets_its_turn() {
+    let lab = lab();
+    let (first, _) = lab.repo.implement();
+    lab.repo.commit_file(
+        &lab.repo.main,
+        "landed.txt",
+        "landed\n",
+        "feat: landed meanwhile",
+    );
+    try_git(&lab.repo.main, &["cherry-pick", &first]).unwrap();
+    let tip = lab.main_head();
+
+    let prepared = lab.prepared_turn();
+
+    assert_eq!(prepared.tip, tip);
+    assert_eq!(lab.phase(), Some(IndependentPhase::Integrating));
+}
+
+/// A Stop that ended the row while the commits were being looked for is
+/// not overridden: the session is not marked, and has nothing to be put
+/// back, because nothing was done.
+#[test]
+fn a_stop_beats_the_record_of_a_landing_found_on_the_branch() {
+    let lab = lab();
+    let (_, second) = lab.repo.implement();
+    try_git(&lab.repo.main, &["merge", "-q", "--ff-only", &second]).unwrap();
+    let commit = lab.found_already_landed();
+    assert!(lab
+        .store
+        .transition_from_running(
+            &lab.session_id,
+            SessionStatus::Cancelled,
+            None,
+            Some(&CompletionReason::Interrupted),
+        )
+        .unwrap());
+
+    let ending = already_landed_ending(&lab.config(), &lab.store, &commit, || {
+        CompletionReason::Interrupted
+    });
+
+    assert_eq!(
+        ending,
+        Ending {
+            status: SessionStatus::Cancelled,
+            error: None,
+            reason: CompletionReason::Interrupted,
+        }
+    );
+    assert_eq!(lab.phase(), Some(IndependentPhase::Integrating));
+    assert_eq!(lab.recorded_commit(), None);
+    assert_eq!(lab.main_head(), second);
 }
 
 /// An agent's `git add -A` stages what was untracked in the branch's

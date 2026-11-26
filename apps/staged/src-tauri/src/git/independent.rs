@@ -47,12 +47,15 @@ use super::cli::GitError;
 use super::worktree::{independent_worktree_root_for, is_plain_id_segment};
 
 pub use operation::{abort_operation, operation_in_progress, GitOperation};
-pub use range::{list_range_changed_paths, list_range_commits, RangeCommit};
-pub use restore::{restore_worktree_to_snapshot, HeadLeftAlone, RestoreOutcome, SinceSnapshot};
+pub use range::{list_range_changed_paths, list_range_commits, range_landed_at, RangeCommit};
+pub use restore::{
+    restore_worktree_to_snapshot, HeadLeftAlone, RestoreOutcome, SetAside, SinceSnapshot,
+};
 pub use snapshot::{
-    discard_integration_snapshot, integration_snapshot_namespace,
+    discard_integration_snapshot, discard_integration_snapshot_keeping_changes,
+    integration_snapshot_namespace, keep_changes, kept_changes_namespace, list_kept_changes,
     list_pinned_integration_snapshots, list_uncommitted_paths, pinned_integration_snapshot,
-    snapshot_uncommitted_changes, PinnedSnapshot, UncommittedPaths, WorktreeSnapshot,
+    snapshot_uncommitted_changes, KeptChanges, PinnedSnapshot, UncommittedPaths, WorktreeSnapshot,
 };
 pub use validate::{validate_integrated_worktree, IntegratedWorktree, IntegrationInvalid};
 

@@ -323,30 +323,33 @@ pub(crate) fn release_session(
 /// Delete the snapshot refs of a session that is going away.
 ///
 /// A snapshot still pinned for a session with no run is one a restore did
-/// not get to use. With the session gone nothing will, so the refs go; the
-/// commit that holds the uncommitted changes of the branch's worktree is
-/// named in the log, where it can still be found.
+/// not get to use. With the session gone nothing will, so the refs go.
+/// The commit that holds the uncommitted changes of the branch's worktree
+/// is kept under a ref of its own first ([`git::keep_changes`]) and named
+/// in the log: a restore that reset the worktree and then could not
+/// re-apply them leaves that commit as the only place they are.
 fn discard_snapshot(repo: &Path, session_id: &str) {
     match git::pinned_integration_snapshot(repo, session_id) {
         Ok(None) => return,
         Ok(Some(pinned)) => log::warn!(
             "Session {session_id}: dropping the snapshot its unfinished integration left \
-             pinned at {}{}",
-            pinned.tip,
-            pinned
-                .changes
-                .as_deref()
-                .map(|changes| format!(
-                    " (the branch worktree's uncommitted changes from then are the commit \
-                     {changes})"
-                ))
-                .unwrap_or_default()
+             pinned at {}",
+            pinned.tip
         ),
         // The refs are there but do not read as a snapshot. They still go.
         Err(e) => log::warn!("Session {session_id}: its integration snapshot is damaged: {e}"),
     }
-    if let Err(e) = git::discard_integration_snapshot(repo, session_id) {
-        log::warn!("Session {session_id}: could not delete its integration snapshot: {e}");
+    match git::discard_integration_snapshot_keeping_changes(repo, session_id) {
+        Ok(Some(kept)) => log::warn!(
+            "Session {session_id}: the branch worktree's uncommitted changes from before that \
+             integration are the commit {}, kept at {}",
+            kept.commit,
+            kept.reference
+        ),
+        Ok(None) => {}
+        Err(e) => {
+            log::warn!("Session {session_id}: could not delete its integration snapshot: {e}")
+        }
     }
 }
 

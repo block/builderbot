@@ -8,6 +8,7 @@
 //! and emits a `git-state-updated` event that the frontend merges into the
 //! existing timeline.
 
+mod commit_delete;
 mod git_state_follow_up;
 
 use crate::blox::ExecMode;
@@ -1427,6 +1428,12 @@ pub(crate) fn discard_worktree_changes_impl(
 /// Cancel and delete any reviews (auto or manual) created at or after a commit's
 /// `created_at` timestamp.  If a review has an active session, the session is
 /// cancelled via the registry and then deleted.
+///
+/// That timestamp is when the commit's session started, which stands in for
+/// when the commit landed: a serial session holds its branch from one to the
+/// other, so no review of anything else falls in between. The commit of an
+/// independent session is the exception; see
+/// [`commit_delete::reviewed_after_landing`].
 pub(crate) fn cleanup_reviews_after_commit(
     store: &Arc<Store>,
     registry: &session_runner::SessionRegistry,
@@ -1434,15 +1441,19 @@ pub(crate) fn cleanup_reviews_after_commit(
 ) {
     // Only clean up reviews for commits that actually landed (have a SHA).
     // Pending/failed commits without a SHA never produced a reviewable diff.
-    if commit.sha.is_none() {
+    let Some(sha) = commit.sha.as_deref() else {
         return;
-    }
+    };
 
     let reviews = match store.find_reviews_created_since(&commit.branch_id, commit.created_at) {
         Ok(r) => r,
         Err(_) => return,
     };
+    let landed_in_parallel = commit_delete::commit_of_independent_session(store, commit);
     for review in reviews {
+        if landed_in_parallel && !commit_delete::reviewed_after_landing(&review, commit, sha) {
+            continue;
+        }
         if let Some(ref sid) = review.session_id {
             registry.cancel(sid);
             let _ = store.delete_session(sid);
@@ -1657,6 +1668,18 @@ pub(crate) async fn delete_commit_impl(
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
 
+        // For a local branch, held from the check for a landing in progress
+        // until the rows are gone, so that none starts under the reset or
+        // has its row deleted from under it. A remote branch has no
+        // independent sessions.
+        let launch_lock = branch
+            .workspace_name
+            .is_none()
+            .then(|| crate::session_commands::branch_session_launch_lock_for(&branch_id));
+        let _launching = launch_lock
+            .as_ref()
+            .map(|lock| lock.lock().unwrap_or_else(|p| p.into_inner()));
+
         if let Some(ref ws_name) = branch.workspace_name {
             // Remote branch: use blox::ws_exec with a single atomic shell command
             let repo_subpath = branches::resolve_branch_workspace_subpath(&store, &branch)
@@ -1718,6 +1741,8 @@ pub(crate) async fn delete_commit_impl(
                 .ok_or_else(|| format!("No worktree for branch: {branch_id}"))?;
 
             let worktree = Path::new(&workdir.path);
+
+            commit_delete::ensure_no_integration_is_landing(&store, &branch_id)?;
 
             // Verify the commit is the current HEAD
             let head_sha = git::get_head_sha(worktree).map_err(|e| e.to_string())?;

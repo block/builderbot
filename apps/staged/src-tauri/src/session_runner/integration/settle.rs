@@ -295,10 +295,11 @@ pub(super) enum LandingRecord {
 /// taken for. A snapshot still pinned on a landed session would be
 /// restored by the session's next integration, after it is continued, and
 /// that restore resets the branch to before the landing. Here a crash
-/// between the two writes leaves a row that has not landed with nothing
-/// pinned, which is a session that integrates again from the branch as it
-/// is. A snapshot that cannot be deleted stops the landing from being
-/// recorded at all.
+/// between the two writes, or a phase write that fails, leaves a row that
+/// has not landed with its commits on the branch and nothing pinned. The
+/// session's next attempt finds them there and records the landing
+/// without a turn (`preflight::already_on_branch`). A snapshot that cannot
+/// be deleted stops the landing from being recorded at all.
 ///
 /// The row is read first, so one that a Stop's own write or a delete ended
 /// still has its snapshot to be put back from. The phase write is a
@@ -426,6 +427,13 @@ fn describe_restore(
                         short(&head)
                     )
                 }
+                // Not from a restore that held the worktree, which is the
+                // one this run makes. Said all the same.
+                HeadLeftAlone::UncommittedWorkSince { paths } => format!(
+                    "The branch worktree has uncommitted changes made since the integration \
+                     ({})",
+                    paths.join(", ")
+                ),
             };
             Restored {
                 text: format!(

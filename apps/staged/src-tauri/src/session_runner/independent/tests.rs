@@ -410,29 +410,41 @@ fn announcing_a_parked_session_without_a_branch_kicks_nothing() {
 // Where the turn's end does it
 // ---------------------------------------------------------------------------
 
-/// The order `finish_session_run` works in. The phase is read before the
-/// hooks, which must not link the side worktree's `HEAD`. Parking is
-/// decided after the late-Stop check and written where the terminal write
-/// would be. The announcement and the kick wait for the registry entry to
-/// go, so a drain that claims the parked row registers under a free id.
-/// And the function returns there: a parked session has no completion side
-/// effects, no terminal event, and no follow-up message drained, since a
-/// resume would take the row out of the queue it has just joined.
+/// The body of `record_run_end`, the part of a run's end that records it
+/// (`finish_session_run` calls it once, before it deregisters).
+fn record_run_end_body() -> &'static str {
+    let source = include_str!("../run_end.rs");
+    let start = "pub(super) fn record_run_end(";
+    let body = &source[source.find(start).expect(start)..];
+    &body[..body.find("\n}\n").expect("end of record_run_end")]
+}
+
+/// The order a run's end works in. The phase is read before the hooks,
+/// which must not link the side worktree's `HEAD`. Parking is decided
+/// after the late-Stop check and written where the terminal write would
+/// be. The announcement and the kick wait for the registry entry to go, so
+/// a drain that claims the parked row registers under a free id. And
+/// `finish_session_run` returns there: a parked session has no completion
+/// side effects, no terminal event, and no follow-up message drained,
+/// since a resume would take the row out of the queue it has just joined.
 #[test]
 fn finish_session_run_parks_in_place_of_the_terminal_write_and_then_stops() {
+    let recorded = record_run_end_body();
     let source = include_str!("../../session_runner.rs");
     let start = "fn finish_session_run(";
     let body = &source[source.find(start).expect(start)..];
     let body = &body[..body.find("\n}\n").expect("end of finish_session_run")];
     let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle}"));
+    let recorded_at = |needle: &str| recorded.find(needle).unwrap_or_else(|| panic!("{needle}"));
 
-    let phase_read = at("independent::implementing_session(");
-    let hooks = at("let hooks = detect_turn_artifacts(");
-    let turn_end = at("independent::implementation_turn_end(");
-    let mark_finished = at("registry.mark_finished(");
-    let decided = at("independent::parks_for_integration(");
-    let parked = at("independent::park_for_integration(");
-    let terminal_write = at(".transition_from_running(");
+    let phase_read = recorded_at("independent::implementing_session(");
+    let hooks = recorded_at("let hooks = detect_turn_artifacts(");
+    let turn_end = recorded_at("independent::implementation_turn_end(");
+    let mark_finished = recorded_at("registry.mark_finished(");
+    let decided = recorded_at("independent::parks_for_integration(");
+    let parked = recorded_at("independent::park_for_integration(");
+    let terminal_write = recorded_at(".transition_from_running(");
+    let record = at("run_end::record_run_end(");
     let deregistered = at("registry.deregister(");
     let announced = at("independent::announce_parked(");
     let terminal_event = at("emit_status(");
@@ -440,6 +452,7 @@ fn finish_session_run_parks_in_place_of_the_terminal_write_and_then_stops() {
     assert!(phase_read < hooks && hooks < turn_end);
     assert!(turn_end < mark_finished && mark_finished < decided);
     assert!(decided < parked && parked < terminal_write);
+    assert!(record < deregistered);
     assert!(deregistered < announced && announced < terminal_event);
 
     let after_announce = &body[announced..];
@@ -605,16 +618,14 @@ fn a_first_round_that_left_nothing_stays_implementing() {
     );
 }
 
-/// `finish_session_run` asks after the late-Stop check, on the way to the
+/// The end of a run asks after the late-Stop check, on the way to the
 /// terminal write, and only where the session does not park or pause: the
 /// row has to be `running` for the phase to move, and what ends it is the
 /// ordinary write.
 #[test]
 fn finish_session_run_returns_the_session_before_its_terminal_write() {
     let source = include_str!("../../session_runner.rs");
-    let start = "fn finish_session_run(";
-    let body = &source[source.find(start).expect(start)..];
-    let body = &body[..body.find("\n}\n").expect("end of finish_session_run")];
+    let body = record_run_end_body();
     let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle}"));
 
     let decided = at("independent::parks_for_integration(");
@@ -628,7 +639,10 @@ fn finish_session_run_returns_the_session_before_its_terminal_write() {
     assert!(body[asked..returned].contains("cancel_token.is_cancelled()"));
     // The worktree is not removed there: the rule that removes side
     // worktrees is applied once the run has ended, and reads the phase.
+    let finish = &source[source.find("\nfn finish_session_run(").unwrap()..];
+    let finish = &finish[..finish.find("\n}\n").unwrap()];
     assert!(!body.contains("remove_side_worktree_after_run("));
+    assert!(!finish.contains("remove_side_worktree_after_run("));
     let run_end = source
         .find("independent_cleanup::remove_side_worktree_after_run(")
         .expect("the removal at the end of a run");

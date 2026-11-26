@@ -15,9 +15,9 @@ use std::sync::Arc;
 use rusqlite::params;
 
 use super::super::{
-    claim_startable_queued_sessions, continue_resume_gate, forced_start_precheck,
-    BranchWorktreeOperationGuard, ContinueOutcome, ForcedStartPrecheck, QueuedSessionClaim,
-    QueuedSessionStart,
+    branch_session_launch_lock_for, claim_startable_queued_sessions, continue_resume_gate,
+    forced_start_precheck, BranchWorktreeOperationGuard, ContinueOutcome, ForcedStartPrecheck,
+    QueuedSessionClaim, QueuedSessionStart,
 };
 use super::*;
 use crate::session_runner::SessionRegistry;
@@ -1199,6 +1199,200 @@ fn a_stopped_implementation_waits_for_a_parallel_slot() {
             .unwrap(),
         INDEPENDENT_IMPLEMENT_CAP
     );
+}
+
+// ── Resuming a stopped session directly ─────────────────────────────────────
+
+/// An independent session that was stopped while implementing: its row is
+/// `cancelled` in the implementing phase, as a Stop leaves it.
+fn stopped_implementation(f: &Fixture) -> store::Session {
+    let session = f.independent(SessionStatus::Running);
+    f.stop(&session.id);
+    f.session(&session.id)
+}
+
+fn implementing(f: &Fixture) -> usize {
+    f.store
+        .count_implementing_sessions_for_branch(&f.branch.id)
+        .unwrap()
+}
+
+/// The Resume button and a queued follow-up go straight to the row's claim,
+/// not through the continue gate. That claim holds a stopped implementation
+/// to the cap too, and leaves the row as it was when it refuses.
+#[test]
+fn a_direct_resume_of_a_stopped_implementation_waits_for_a_parallel_slot() {
+    let f = fixture();
+    let stopped = stopped_implementation(&f);
+    let running: Vec<_> = (0..INDEPENDENT_IMPLEMENT_CAP)
+        .map(|_| f.independent(SessionStatus::Running))
+        .collect();
+
+    let refused = claim_direct_resume(&f.store, &stopped, None).unwrap_err();
+
+    assert_eq!(refused, independent_implement_cap_message());
+    let row = f.session(&stopped.id);
+    assert_eq!(row.status, SessionStatus::Cancelled);
+    assert_eq!(row.updated_at, stopped.updated_at, "nothing was written");
+    assert_eq!(implementing(&f), INDEPENDENT_IMPLEMENT_CAP);
+
+    // A slot comes free when one of the others finishes implementing.
+    f.park(&running[0].id);
+    assert!(claim_direct_resume(&f.store, &stopped, None).unwrap());
+    let row = f.session(&stopped.id);
+    assert_eq!(row.status, SessionStatus::Running);
+    assert_eq!(row.independent_phase, Some(IndependentPhase::Implementing));
+    assert_eq!(implementing(&f), INDEPENDENT_IMPLEMENT_CAP);
+}
+
+/// The branch being busy is no reason to refuse it: only the cap is asked.
+#[test]
+fn a_direct_resume_of_a_stopped_implementation_ignores_the_serial_rule() {
+    let f = fixture();
+    let stopped = stopped_implementation(&f);
+    f.serial_commit(SessionStatus::Running);
+    f.serial_commit(SessionStatus::Queued);
+    f.independent(SessionStatus::Running);
+
+    assert!(claim_direct_resume(&f.store, &stopped, None).unwrap());
+    assert_eq!(implementing(&f), 2);
+}
+
+/// A resume and the drain's claim of a queued implementation ask for the
+/// same slot. Whichever is first has it, and the other is held.
+#[test]
+fn a_direct_resume_and_the_drain_do_not_both_take_the_last_slot() {
+    // The resume first.
+    let f = fixture();
+    let stopped = stopped_implementation(&f);
+    for _ in 1..INDEPENDENT_IMPLEMENT_CAP {
+        f.independent(SessionStatus::Running);
+    }
+    let queued = f.independent(SessionStatus::Queued);
+    assert!(claim_direct_resume(&f.store, &stopped, None).unwrap());
+    assert_eq!(f.drain(), Vec::<String>::new());
+    assert_eq!(f.status(&queued.id), SessionStatus::Queued);
+    assert_eq!(implementing(&f), INDEPENDENT_IMPLEMENT_CAP);
+
+    // The drain first.
+    let f = fixture();
+    let stopped = stopped_implementation(&f);
+    for _ in 1..INDEPENDENT_IMPLEMENT_CAP {
+        f.independent(SessionStatus::Running);
+    }
+    let queued = f.independent(SessionStatus::Queued);
+    assert_eq!(f.drain(), id_list(&[&queued]));
+    assert_eq!(
+        claim_direct_resume(&f.store, &stopped, None).unwrap_err(),
+        independent_implement_cap_message()
+    );
+    assert_eq!(f.status(&stopped.id), SessionStatus::Cancelled);
+    assert_eq!(implementing(&f), INDEPENDENT_IMPLEMENT_CAP);
+}
+
+/// Resumes that arrive together are held to the cap between them: the slot
+/// check and the write are one step under the branch's launch lock.
+#[test]
+fn direct_resumes_at_once_are_held_to_the_cap_between_them() {
+    use std::sync::Barrier;
+
+    let f = fixture();
+    let stopped: Vec<_> = (0..INDEPENDENT_IMPLEMENT_CAP * 3)
+        .map(|_| stopped_implementation(&f))
+        .collect();
+    let barrier = Barrier::new(stopped.len());
+
+    let outcomes: Vec<Result<bool, String>> = std::thread::scope(|scope| {
+        let resumes: Vec<_> = stopped
+            .iter()
+            .map(|session| {
+                let (store, barrier) = (&f.store, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    claim_direct_resume(store, session, None)
+                })
+            })
+            .collect();
+        resumes
+            .into_iter()
+            .map(|resume| resume.join().unwrap())
+            .collect()
+    });
+
+    let claimed = outcomes.iter().filter(|o| **o == Ok(true)).count();
+    let refused = outcomes
+        .iter()
+        .filter(|o| **o == Err(independent_implement_cap_message()))
+        .count();
+    assert_eq!(claimed, INDEPENDENT_IMPLEMENT_CAP, "{outcomes:?}");
+    assert_eq!(refused, stopped.len() - INDEPENDENT_IMPLEMENT_CAP);
+    assert_eq!(implementing(&f), INDEPENDENT_IMPLEMENT_CAP);
+}
+
+/// An implementation that is already running is told so, as any session
+/// is, even when the slots are all taken (one of them by itself).
+#[test]
+fn a_direct_resume_of_a_running_implementation_is_not_a_cap_refusal() {
+    let f = fixture();
+    let running: Vec<_> = (0..INDEPENDENT_IMPLEMENT_CAP)
+        .map(|_| f.independent(SessionStatus::Running))
+        .collect();
+    // The row as a caller read it before the session was started again.
+    let mut read_while_stopped = f.session(&running[0].id);
+    read_while_stopped.status = SessionStatus::Cancelled;
+
+    assert_eq!(
+        claim_direct_resume(&f.store, &read_while_stopped, None),
+        Ok(false)
+    );
+    assert_eq!(implementing(&f), INDEPENDENT_IMPLEMENT_CAP);
+}
+
+/// Every session that works in the branch's own worktree is claimed as it
+/// was before the cap reached this path: whatever the branch is doing,
+/// however many implementations are running, and without the launch lock,
+/// which this test holds while the claims are made.
+#[test]
+fn a_direct_resume_of_a_serial_session_is_unchanged() {
+    let f = fixture();
+    for _ in 0..INDEPENDENT_IMPLEMENT_CAP {
+        f.independent(SessionStatus::Running);
+    }
+    f.serial_commit(SessionStatus::Running);
+    f.serial_commit(SessionStatus::Queued);
+    let stopped = |session: store::Session| {
+        f.stop(&session.id);
+        f.session(&session.id)
+    };
+    let serial = [
+        stopped(f.serial_commit(SessionStatus::Running)),
+        stopped(f.note(SessionStatus::Running)),
+        stopped(f.review(SessionStatus::Running)),
+        stopped(f.push(SessionStatus::Running)),
+    ];
+
+    let launch_lock = branch_session_launch_lock_for(&f.branch.id);
+    let guard = launch_lock.lock().unwrap();
+    let (done, claims) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let (store, sessions) = (&f.store, &serial);
+        scope.spawn(move || {
+            for session in sessions {
+                // Twice: the second finds the row running.
+                let first = claim_direct_resume(store, session, None);
+                let second = claim_direct_resume(store, session, None);
+                done.send((first, second)).unwrap();
+            }
+        });
+        for session in &serial {
+            let claim = claims
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("a serial session's resume does not wait for the launch lock");
+            assert_eq!(claim, (Ok(true), Ok(false)), "{}", session.prompt);
+            assert_eq!(f.status(&session.id), SessionStatus::Running);
+        }
+    });
+    drop(guard);
 }
 
 // ── Other readers of "is this branch busy" ──────────────────────────────────

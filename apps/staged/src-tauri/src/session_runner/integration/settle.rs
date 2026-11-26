@@ -13,15 +13,54 @@ use super::super::late_stop::{self, TerminalDecision};
 /// What a run that lands an independent commit session carries about the
 /// branch's worktree, from before its turn to after it
 /// ([`SessionConfig::integration`](super::super::SessionConfig::integration)).
-#[derive(Debug, Clone)]
+///
+/// It is also the run's whole claim to anything outside its working
+/// directory. A run's agent is told about a second directory only from
+/// here ([`Self::additional_directories`]); there is no other place on a
+/// [`SessionConfig`](super::super::SessionConfig) to name one. The fields
+/// are this module's, and the type cannot be cloned, so a run has a turn
+/// only if [`super`] built that run: no other start, and no implementation
+/// turn of the same session, can be given the branch's worktree.
+#[derive(Debug)]
 pub struct IntegrationTurn {
     /// The root of the branch's own worktree, where the turn's commits go.
-    pub main_worktree: PathBuf,
+    pub(super) main_worktree: PathBuf,
     /// The branch that worktree has checked out.
-    pub branch_name: String,
+    pub(super) branch_name: String,
     /// The worktree's uncommitted state when the turn started. Its refs are
     /// pinned under the session's id until the turn is settled.
-    pub snapshot: WorktreeSnapshot,
+    pub(super) snapshot: WorktreeSnapshot,
+    /// The git directory the clone's worktrees share. A commit in the
+    /// branch's worktree is written here, not under the worktree's root.
+    pub(super) git_dir: PathBuf,
+}
+
+impl IntegrationTurn {
+    /// The directories outside the run's working directory (the session's
+    /// side worktree) that its agent writes in, by absolute path: the
+    /// branch's own worktree and the clone's git directory. The harness is
+    /// told about them for this run only (see
+    /// [`second_directory`](super::super::second_directory)).
+    pub(in super::super) fn additional_directories(&self) -> Vec<PathBuf> {
+        vec![self.main_worktree.clone(), self.git_dir.clone()]
+    }
+
+    /// A turn over a clean worktree, for the runner's tests of what it
+    /// grants from one. They are outside this module, so they cannot build
+    /// a turn any other way, and neither can anything that is not a test.
+    #[cfg(test)]
+    pub(in super::super) fn for_test(main_worktree: PathBuf, git_dir: PathBuf) -> Self {
+        Self {
+            main_worktree,
+            branch_name: "feature".to_string(),
+            snapshot: WorktreeSnapshot {
+                tip: "1111111111111111111111111111111111111111".to_string(),
+                tracked_paths: Vec::new(),
+                untracked_paths: Vec::new(),
+            },
+            git_dir,
+        }
+    }
 }
 
 /// How an integration turn was settled.
@@ -296,8 +335,8 @@ pub(super) fn record_landing(
 
 /// Let go of the snapshot of an integration whose worktree needs nothing
 /// put back.
-pub(super) fn discard_snapshot(turn: &IntegrationTurn, session_id: &str) {
-    if let Err(e) = git::discard_integration_snapshot(&turn.main_worktree, session_id) {
+pub(super) fn discard_snapshot(main_worktree: &Path, session_id: &str) {
+    if let Err(e) = git::discard_integration_snapshot(main_worktree, session_id) {
         log::warn!("Session {session_id}: could not delete its integration snapshot: {e}");
     }
 }

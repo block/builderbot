@@ -4,10 +4,12 @@
 //! side worktree and writes, by absolute path, in the branch's own worktree
 //! and in the clone's git directory. A harness that confines a session to
 //! its working directory has to be told about the other two, and one or two
-//! need a session mode besides. Both are set on the driver here, from
-//! [`SessionConfig::additional_directories`], so a run without the list
-//! (every other run, the same session's implementation turn included) is
-//! given neither.
+//! need a session mode besides. Both are set on the driver here, from the
+//! [`IntegrationTurn`](super::integration::IntegrationTurn) on
+//! [`SessionConfig::integration`], so a run without one (every other run,
+//! the same session's implementation turn included) is given neither. A
+//! turn can only be built by [`super::integration`], which is what keeps
+//! every other start from asking for a second directory.
 //!
 //! - The directories go to the harness as ACP `additionalDirectories` on
 //!   `session/load` ([`AcpDriver::with_additional_directories`]). ACP reads
@@ -44,9 +46,7 @@ pub(super) fn access_for(
     config: &SessionConfig,
     provider_id: Option<&str>,
 ) -> Option<SecondDirectoryAccess> {
-    if config.additional_directories.is_empty() {
-        return None;
-    }
+    let turn = config.integration.as_ref()?;
     if config.workspace_name.is_some() {
         log::warn!(
             "Session {}: additional directories are for local sessions; ignored on a remote one",
@@ -55,7 +55,7 @@ pub(super) fn access_for(
         return None;
     }
     Some(SecondDirectoryAccess {
-        directories: config.additional_directories.clone(),
+        directories: turn.additional_directories(),
         session_mode: provider_id.and_then(acp_client::integration_session_mode),
     })
 }

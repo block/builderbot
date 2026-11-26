@@ -4,8 +4,11 @@
 use std::path::PathBuf;
 
 use super::*;
+use crate::session_runner::integration::IntegrationTurn;
 
-fn config(additional_directories: Vec<PathBuf>) -> SessionConfig {
+/// A run's config: an integration turn's when it is given one, and any
+/// other run's without.
+fn config(integration: Option<IntegrationTurn>) -> SessionConfig {
     SessionConfig {
         session_id: "session-1".to_string(),
         prompt: "land it".to_string(),
@@ -27,9 +30,8 @@ fn config(additional_directories: Vec<PathBuf>) -> SessionConfig {
         expose_pikchr_tools: false,
         parent_project_note_id: None,
         background_hold: None,
-        additional_directories,
         commit_dir: None,
-        integration: None,
+        integration,
     }
 }
 
@@ -40,17 +42,24 @@ fn integration_directories() -> Vec<PathBuf> {
     ]
 }
 
+/// The run that lands a session on the branch whose worktree and git
+/// directory are [`integration_directories`].
+fn integration_run() -> SessionConfig {
+    let [main_worktree, git_dir]: [PathBuf; 2] = integration_directories().try_into().unwrap();
+    config(Some(IntegrationTurn::for_test(main_worktree, git_dir)))
+}
+
 #[test]
 fn a_run_that_stays_in_its_working_directory_is_given_nothing() {
     for provider in [Some("claude"), Some("codex"), Some("goose"), None] {
-        assert_eq!(access_for(&config(Vec::new()), provider), None);
+        assert_eq!(access_for(&config(None), provider), None);
     }
 }
 
 #[test]
-fn a_run_with_additional_directories_is_given_them_and_its_harness_mode() {
+fn an_integration_turn_is_given_its_directories_and_its_harness_mode() {
     for provider in ["claude", "codex", "goose", "amp", "pi"] {
-        let access = access_for(&config(integration_directories()), Some(provider))
+        let access = access_for(&integration_run(), Some(provider))
             .expect("the run writes in a second directory");
         assert_eq!(access.directories, integration_directories());
         assert_eq!(
@@ -65,8 +74,8 @@ fn a_run_with_additional_directories_is_given_them_and_its_harness_mode() {
 /// only the mode, which is a harness's own, is left alone.
 #[test]
 fn a_run_with_no_provider_is_given_the_directories_and_no_mode() {
-    let access = access_for(&config(integration_directories()), None)
-        .expect("the run writes in a second directory");
+    let access =
+        access_for(&integration_run(), None).expect("the run writes in a second directory");
     assert_eq!(access.directories, integration_directories());
     assert_eq!(access.session_mode, None);
 }
@@ -75,7 +84,7 @@ fn a_run_with_no_provider_is_given_the_directories_and_no_mode() {
 /// the mode its workstation agent runs in, which must not be replaced.
 #[test]
 fn a_remote_run_is_given_nothing() {
-    let mut remote = config(integration_directories());
+    let mut remote = integration_run();
     remote.workspace_name = Some("workstation".to_string());
 
     assert_eq!(access_for(&remote, Some("claude")), None);

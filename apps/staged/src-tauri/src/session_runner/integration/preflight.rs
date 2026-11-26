@@ -211,6 +211,7 @@ fn prepare_inner(
                             main_worktree: config.main_worktree.clone(),
                             branch_name: config.branch_name.clone(),
                             snapshot,
+                            git_dir,
                         },
                         session_id,
                     );

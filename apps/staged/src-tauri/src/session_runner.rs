@@ -45,6 +45,7 @@ pub(crate) mod integration;
 mod late_stop;
 mod network_failure;
 pub(crate) mod reconcile;
+mod run_end;
 mod second_directory;
 mod startup_restart;
 
@@ -1288,14 +1289,6 @@ pub struct SessionConfig {
     /// which every construction site derives this from and which is now `Some`
     /// unless overridden.
     pub background_hold: Option<acp_client::BackgroundHoldConfig>,
-    /// Directories outside `working_dir` this run's agent writes in, by
-    /// absolute path. Empty for every run but the one that lands an
-    /// independent commit session, which runs in the session's side
-    /// worktree and names the branch's own worktree and the clone's git
-    /// directory here. The harness is told about them, and switched to the
-    /// session mode it needs for them, for this run only (see
-    /// [`second_directory`]). Local sessions only.
-    pub additional_directories: Vec<PathBuf>,
     /// The checkout this run is expected to commit into, when that is not
     /// `working_dir`: post-completion hooks read the commit the run made
     /// from here. `None`, which is every run but an integration turn,
@@ -1305,6 +1298,13 @@ pub struct SessionConfig {
     /// Set for the run that lands an independent commit session: what the
     /// end of the run needs to check the branch's worktree, or to put it
     /// back (see [`integration`]).
+    ///
+    /// It is also the only way a run is given directories outside
+    /// `working_dir`: the harness is told about the branch's own worktree
+    /// and the clone's git directory, and switched to the session mode it
+    /// needs for them, for a run that has a turn and for no other (see
+    /// [`second_directory`]). Only [`integration`] can build one, so every
+    /// other start writes `None` here and stays in its working directory.
     pub integration: Option<integration::IntegrationTurn>,
 }
 
@@ -3546,197 +3546,43 @@ fn finish_session_run(
         error_msg
     };
 
-    // The turn that lands an independent commit session wrote in the
-    // branch's own worktree. Before anything is recorded, a turn that
-    // completed has that worktree checked, and one that did not land, by
-    // that check or by how it ended, has it put back, here, while the row
-    // still holds the branch's exclusive slot. A turn that fails the check
-    // is no longer a completed one for what follows.
-    //
-    // What settling could not put right is kept beside the decision, for
-    // the late-Stop check below, which replaces the decision and its text.
-    let (
-        (new_status, error_msg, completion_reason, rate_limit_recovery),
-        integration_needs_attention,
-    ) = match config.integration.as_ref() {
-        Some(turn) => {
-            let settled = integration::settle_turn(
-                turn,
-                &session_id_for_status,
-                &store_for_status,
-                (
-                    new_status,
-                    error_msg,
-                    completion_reason,
-                    rate_limit_recovery,
-                ),
-            );
-            (settled.decision, settled.attention)
-        }
-        None => (
-            (
-                new_status,
-                error_msg,
-                completion_reason,
-                rate_limit_recovery,
-            ),
-            None,
-        ),
+    // Settle an integration turn, run the post-completion hooks, fold in a
+    // Stop that landed meanwhile, and write the row out of `running`, in
+    // that order (see `run_end`). The registry entry stays in place until
+    // the deregister below.
+    let rate_limit_scheduler = {
+        use tauri::Manager;
+        app_handle.try_state::<Arc<crate::rate_limit_scheduler::RateLimitScheduler>>()
     };
-
-    let completed_successfully =
-        terminal_state_completed_successfully(new_status, &completion_reason);
-
-    // Run post-completion hooks before transitioning status.
-    // These detect artifacts produced by the session (commits, notes).
-    //
-    // `result` only materializes once the connection *settles* (the agent
-    // is torn down) — under a background hold that is quiescence or the
-    // hold cap, not the prompt resolving — so a commit made by an
-    // out-of-turn background continuation is visible to these hooks.
-    //
-    // A note collected from the workstation outbox that the hooks could not
-    // store stays there: see `RunEndForOutbox::collected_note_unstored`.
-    let note_collected_from_outbox = note_submission
-        .as_ref()
-        .is_some_and(|submission| submission.source == NoteSubmissionSource::Outbox);
-    // Whether that note is fit to store. One that is, on a row that does not
-    // complete, is never handed to the hooks: see
-    // `RunEndForOutbox::collected_note_hooks_skipped`.
-    let collected_note_is_valid = note_submission.as_ref().is_some_and(|submission| {
-        submission.source == NoteSubmissionSource::Outbox
-            && crate::pikchr_validation::validate_pikchr_blocks(&submission.body)
-                .into_iter()
-                .next()
-                .is_none()
-    });
-    // An independent commit session that is still implementing ran this
-    // turn in its side worktree. Its commits are not on the branch, so the
-    // hooks leave the commit row alone, and what the turn left there
-    // decides below whether the session parks for integration.
-    let implementing_session =
-        independent::implementing_session(&store_for_status, &session_id_for_status);
-    let hooks = detect_turn_artifacts(
-        config,
+    let run_end::RecordedRunEnd {
+        status: new_status,
+        error: error_msg,
+        completion_reason,
+        rate_limit_recovery,
         completed_successfully,
-        &completion_reason,
-        implementing_session.is_some(),
-        &store_for_status,
+        parks_for_integration,
+        transitioned,
+        collected_note_unstored,
+        collected_note_hooks_skipped,
+    } = run_end::record_run_end(
+        config,
+        (
+            new_status,
+            error_msg,
+            completion_reason,
+            rate_limit_recovery,
+        ),
         turn_start_message_id,
+        cancel_requested,
+        cancel_token,
+        registration,
+        &store_for_status,
+        &registry,
+        rate_limit_scheduler
+            .as_deref()
+            .map(|scheduler| &**scheduler),
         note_submission,
     );
-    let implementation_turn_end = implementing_session
-        .as_ref()
-        .filter(|_| completed_successfully)
-        .map(|session| independent::implementation_turn_end(session, &config.working_dir));
-    let collected_note_unstored =
-        note_collected_from_outbox && hooks.is_some_and(|hooks| !hooks.note_stored);
-    let collected_note_hooks_skipped = collected_note_is_valid && hooks.is_none();
-
-    // The registry entry is still in place during the hooks, so a Stop
-    // that lands while they run fires this token: `cancel` answers `true`
-    // and `cancel_session_impl` writes nothing, leaving this thread to
-    // record it. (It used to find the entry already gone and write
-    // `cancelled` straight to the row; same outcome, different writer.)
-    // Only a Stop *newer* than the match above counts — one it already
-    // saw may have been folded into `completed` deliberately, see
-    // `completed_turn_survives_late_cancel`.
-    //
-    // It replaces the whole decision, the rate-limit recovery included: the
-    // write below pauses the row exactly when the recovery is still set, so
-    // a Stop that kept it would be announced as `cancelled` and stored as
-    // `paused`, for the scheduler to restart.
-    let late_stop_reason = (!cancel_requested && cancel_token.is_cancelled()).then(|| {
-        log::info!("Session {session_id_for_status} cancelled during its post-completion hooks");
-        registry
-            .cancellation_completion_reason(&session_id_for_status)
-            .unwrap_or(CompletionReason::Interrupted)
-    });
-    //
-    // An integration whose worktree was left needing attention still says
-    // so on the stopped row: the call below is `late_stop`'s
-    // `terminal_decision_after_late_stop` plus that text, and nothing more
-    // for every other run.
-    let (new_status, error_msg, completion_reason, rate_limit_recovery) =
-        integration::decision_after_late_stop(
-            (
-                new_status,
-                error_msg,
-                completion_reason,
-                rate_limit_recovery,
-            ),
-            integration_needs_attention,
-            late_stop_reason,
-        );
-
-    // Decided: from here the entry is a finished turn's, and a Resume that
-    // wins the row between the write below and the deregister must not
-    // inherit a Stop that was aimed at this turn (see `mark_finished`).
-    registry.mark_finished(&session_id_for_status, registration);
-    let status_enum = SessionStatus::parse(new_status).unwrap();
-    // An implementation turn that left commits does not end its session:
-    // the row goes back on the branch's queue to wait for its turn to
-    // integrate. Decided after the late-Stop check, so a Stop wins over it.
-    let parks_for_integration = independent::parks_for_integration(
-        implementation_turn_end,
-        new_status,
-        cancel_token.is_cancelled(),
-    );
-    let transitioned = if parks_for_integration {
-        independent::park_for_integration(&store_for_status, &session_id_for_status)
-    } else if let Some(recovery) = rate_limit_recovery.as_ref() {
-        // A paused integration goes back to waiting for the branch: its
-        // row is about to stop counting as one of the branch's running
-        // sessions, and the branch's worktree has been put back for the
-        // next of them.
-        if config.integration.is_some() {
-            integration::wait_again(&store_for_status, &session_id_for_status);
-        }
-        // Status flip and retry bookkeeping land in one write, so a
-        // scheduler tick can never see a paused row without bookkeeping
-        // and double-count the attempt.
-        use tauri::Manager;
-        let rate_limit_scheduler =
-            app_handle.try_state::<Arc<crate::rate_limit_scheduler::RateLimitScheduler>>();
-        crate::rate_limit_scheduler::pause_for_rate_limit(
-            &store_for_status,
-            rate_limit_scheduler
-                .as_deref()
-                .map(|scheduler| &**scheduler),
-            &session_id_for_status,
-            error_msg.as_deref(),
-            recovery.resets_at.as_deref(),
-            recovery.kind.as_deref(),
-            crate::store::now_timestamp(),
-        )
-        .unwrap_or_else(|e| {
-            log::warn!("Failed to pause rate-limited session {session_id_for_status}: {e}");
-            false
-        })
-    } else {
-        // A session that was continued after it landed, and whose turn
-        // left nothing in its new side worktree, is a landed session again
-        // before it ends (see `independent::return_to_integrated`).
-        if let Some(session) = implementing_session.as_ref() {
-            if independent::left_nothing_behind(
-                implementation_turn_end,
-                new_status,
-                cancel_token.is_cancelled(),
-                session,
-                &config.working_dir,
-            ) {
-                independent::return_to_integrated(&store_for_status, &session_id_for_status);
-            }
-        }
-        store_for_status
-            .transition_from_running(
-                &session_id_for_status,
-                status_enum.clone(),
-                error_msg.as_deref(),
-                Some(&completion_reason),
-            )
-            .unwrap_or(false)
-    };
 
     // Deregister only now that the terminal state is written: a `running`
     // row this process owns with no registry entry is what the
@@ -5494,7 +5340,6 @@ pub fn start_pipeline_session(
                     // project note for a `child_note` outcome to attach to.
                     parent_project_note_id: None,
                     background_hold: crate::session_commands::default_background_hold(),
-                    additional_directories: Vec::new(),
                     commit_dir: None,
                     integration: None,
                 };

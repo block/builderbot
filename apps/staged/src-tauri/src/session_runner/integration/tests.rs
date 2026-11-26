@@ -11,9 +11,12 @@
 //! `acp-client`.
 //!
 //! `start_session` and `finish_session_run` need the app's own handle,
-//! which no test can build, so the ends of a turn are driven through
-//! [`settle_turn`], the one call `finish_session_run` makes for them, and
-//! where that call sits is pinned on the source.
+//! which no test can build. The ends of a turn are driven through
+//! [`settle_turn`], and the part of `finish_session_run` that calls it,
+//! from the run's decision to the write that takes the row out of
+//! `running`, is run whole (`run_end::record_run_end`, which needs no
+//! handle): those tests look at the row while the branch's worktree is
+//! being put back, and at what is recorded afterwards.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,6 +30,7 @@ use super::*;
 use crate::git;
 use crate::git::independent_fixture::{read, try_git, write, Fixture as Repo, State};
 use crate::session_runner::late_stop::TerminalDecision;
+use crate::session_runner::run_end::{record_run_end, RecordedRunEnd};
 use crate::session_runner::RateLimitRecovery;
 use crate::store::{self, IndependentPhase, Session};
 
@@ -116,6 +120,7 @@ impl Lab {
             main_worktree: self.repo.main.clone(),
             branch_name: "feature".to_string(),
             snapshot: prepared.snapshot.clone(),
+            git_dir: prepared.git_dir.clone(),
         }
     }
 
@@ -657,11 +662,13 @@ fn the_turn_is_the_sessions_own_run_with_the_two_directories_added() {
     assert_eq!(run.agent_session_id.as_deref(), Some("conversation-1"));
     assert_eq!(run.pre_head_sha.as_deref(), Some(&*tip));
     assert_eq!(
-        run.additional_directories,
+        run.integration
+            .as_ref()
+            .expect("the run carries its integration turn")
+            .additional_directories(),
         vec![lab.repo.main.clone(), git_dir.clone()]
     );
     assert_eq!(run.commit_dir.as_deref(), Some(&*lab.repo.main));
-    assert!(run.integration.is_some());
     assert_eq!(run.workspace_name, None);
     assert_eq!(run.queued_message_id.as_deref(), Some("follow-up-1"));
     assert_eq!(run.image_ids, vec!["image-1".to_string()]);
@@ -671,47 +678,6 @@ fn the_turn_is_the_sessions_own_run_with_the_two_directories_added() {
     let access = crate::session_runner::second_directory::access_for(&run, Some("claude"))
         .expect("the turn is given its second directory");
     assert_eq!(access.directories, vec![lab.repo.main.clone(), git_dir]);
-}
-
-/// No other run is built with additional directories: the branch's
-/// worktree stays out of a session's reach while it implements, and after.
-#[test]
-fn no_other_run_is_built_with_additional_directories() {
-    let sources = [
-        ("session_runner.rs", include_str!("../../session_runner.rs")),
-        (
-            "session_commands.rs",
-            include_str!("../../session_commands.rs"),
-        ),
-        ("web_server.rs", include_str!("../../web_server.rs")),
-        (
-            "session_commands/independent.rs",
-            include_str!("../../session_commands/independent.rs"),
-        ),
-        (
-            "session_commands/integration.rs",
-            include_str!("../../session_commands/integration.rs"),
-        ),
-    ];
-    for (name, source) in sources {
-        let production = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
-        for (at, _) in production.match_indices("additional_directories:") {
-            let line = production[at..].lines().next().unwrap();
-            assert!(
-                line.starts_with("additional_directories: Vec::new(),")
-                    || line.starts_with("additional_directories: Vec<PathBuf>,"),
-                "{name} builds a run with additional directories: {line}"
-            );
-        }
-    }
-    let integration = include_str!("../integration.rs");
-    assert_eq!(
-        integration.matches("additional_directories:").count(),
-        1,
-        "the integration turn's config is the one place they are set"
-    );
-    assert!(integration
-        .contains("additional_directories: vec![config.main_worktree.clone(), prepared.git_dir],"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1395,6 +1361,257 @@ fn a_stale_snapshot_on_a_branch_that_was_moved_is_dropped() {
 }
 
 // ---------------------------------------------------------------------------
+// The end of the run
+// ---------------------------------------------------------------------------
+
+/// A run at its end: the turn's config, and the registry entry the run has
+/// held since it started.
+struct RunEnd {
+    run: SessionConfig,
+    registry: SessionRegistry,
+    token: CancellationToken,
+    registration: crate::session_runner::RegistrationEpoch,
+}
+
+impl Lab {
+    /// The run of the session's integration turn, registered as a run is.
+    fn run_end(&self, prepared: PreparedTurn) -> RunEnd {
+        let turn = self.turn(&prepared);
+        let run = turn_session_config(&self.config(), prepared, turn);
+        let registry = SessionRegistry::new();
+        let (token, registration) = registry.register(&self.session_id);
+        RunEnd {
+            run,
+            registry,
+            token,
+            registration,
+        }
+    }
+
+    /// What the runner does with the run's decision: everything from there
+    /// to the write that takes the row out of `running`.
+    fn record(&self, end: &RunEnd, decided: TerminalDecision) -> RecordedRunEnd {
+        record_run_end(
+            &end.run,
+            decided,
+            0,
+            end.token.is_cancelled(),
+            &end.token,
+            end.registration,
+            &self.store,
+            &end.registry,
+            None,
+            None,
+        )
+    }
+
+    /// Whether the branch's worktree is taken, as a start on the branch
+    /// asks it.
+    fn branch_is_held(&self) -> bool {
+        crate::prs::branch_work_in_flight(&self.store, &self.branch.id).unwrap()
+            == crate::prs::BranchWorkInFlight::Running
+    }
+}
+
+fn index_lock_of(worktree: &Path) -> PathBuf {
+    let git_dir = try_git(worktree, &["rev-parse", "--absolute-git-dir"]).unwrap();
+    PathBuf::from(git_dir.trim()).join("index.lock")
+}
+
+/// A Stop in the middle of the agent's pick. The run puts the branch's
+/// worktree back, and its row stays `running` for as long as that takes:
+/// here the index is locked, as it is for a moment after an agent is
+/// killed, so the restore has to wait. The row is what keeps the branch's
+/// next session out of a worktree that is still in the middle of a
+/// cherry-pick, so it must not end first.
+#[test]
+fn a_stopped_turn_keeps_its_row_running_until_the_branch_worktree_is_back() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    leave_unrelated_changes(&lab.repo.main, false);
+    let before = lab.main_state();
+    let end = lab.run_end(lab.prepared_turn());
+    lab.agent_picks().unwrap_err();
+    let mid_pick = lab.main_state();
+    assert_ne!(mid_pick, before);
+    let lock = index_lock_of(&lab.repo.main);
+    std::fs::write(&lock, "").unwrap();
+    end.token.cancel();
+
+    let recorded = std::thread::scope(|scope| {
+        let ending = scope.spawn(|| lab.record(&end, stopped()));
+        // The restore cannot finish while the index is locked. For all of
+        // that time the row is the running integration it was.
+        let watched_until = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < watched_until {
+            let row = lab.row();
+            assert_eq!(
+                row.status,
+                SessionStatus::Running,
+                "the row ended while its restore was still waiting for the index"
+            );
+            assert_eq!(row.independent_phase, Some(IndependentPhase::Integrating));
+            assert!(lab.branch_is_held());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!ending.is_finished());
+        assert_eq!(lab.main_state(), mid_pick, "nothing is put back yet");
+        assert!(lab.pinned());
+
+        std::fs::remove_file(&lock).unwrap();
+        ending.join().unwrap()
+    });
+
+    assert_eq!(recorded.status, "cancelled");
+    assert_eq!(recorded.error, None);
+    assert!(recorded.transitioned);
+    assert!(!recorded.completed_successfully);
+    assert_eq!(lab.main_state(), before);
+    assert!(!lab.pinned());
+    let row = lab.row();
+    assert_eq!(row.status, SessionStatus::Cancelled);
+    assert_eq!(row.independent_phase, Some(IndependentPhase::Integrating));
+    assert!(!lab.branch_is_held());
+    assert_eq!(lab.recorded_commit(), None);
+}
+
+/// A turn that completed and failed its check is not a completed turn for
+/// the hooks: the worktree is put back before they read the branch's
+/// `HEAD`, so the commits the agent made there are not recorded as the
+/// session's, and the row ends as a failure.
+#[test]
+fn a_turn_that_fails_its_check_is_put_back_before_anything_is_recorded() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    leave_unrelated_changes(&lab.repo.main, false);
+    let before = lab.main_state();
+    let end = lab.run_end(lab.prepared_turn());
+    lab.agent_lands_over_the_conflict();
+    assert_ne!(lab.main_state(), before);
+    write(&lab.repo.main, "keep.txt", "keep, edited by the agent\n");
+
+    let recorded = lab.record(&end, completed());
+
+    assert_eq!(recorded.status, "error");
+    assert!(!recorded.completed_successfully);
+    assert!(recorded.transitioned);
+    let error = recorded.error.unwrap();
+    assert!(
+        error.starts_with("The integration did not land: "),
+        "{error}"
+    );
+    assert_eq!(lab.main_state(), before);
+    assert_eq!(lab.recorded_commit(), None);
+    let row = lab.row();
+    assert_eq!(row.status, SessionStatus::Error);
+    assert_eq!(row.error_message.as_deref(), Some(&*error));
+    assert_eq!(row.independent_phase, Some(IndependentPhase::Integrating));
+}
+
+/// A turn that landed: the check passes, the phase moves on, and the hooks
+/// then record the branch's new `HEAD` as the session's commit, all before
+/// the row completes.
+#[test]
+fn a_turn_that_landed_is_checked_and_recorded_before_its_row_completes() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    leave_unrelated_changes(&lab.repo.main, false);
+    let end = lab.run_end(lab.prepared_turn());
+    lab.agent_lands_over_the_conflict();
+    let landed = lab.main_head();
+
+    let recorded = lab.record(&end, completed());
+
+    assert_eq!(recorded.status, "completed");
+    assert!(recorded.completed_successfully);
+    assert!(recorded.transitioned);
+    assert!(!recorded.parks_for_integration);
+    assert_eq!(lab.main_head(), landed);
+    assert_eq!(lab.recorded_commit(), Some(landed));
+    assert!(!lab.pinned());
+    let row = lab.row();
+    assert_eq!(row.status, SessionStatus::Completed);
+    assert_eq!(row.independent_phase, Some(IndependentPhase::Integrated));
+}
+
+/// A turn paused for a provider limit: the worktree is put back, and the
+/// row is paused in the phase that waits for the branch, so the branch's
+/// next session can start and the pause's end sends this one back to the
+/// queue.
+#[test]
+fn a_paused_turn_is_put_back_and_its_row_is_paused_waiting_for_the_branch() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    leave_unrelated_changes(&lab.repo.main, false);
+    let before = lab.main_state();
+    let end = lab.run_end(lab.prepared_turn());
+    lab.agent_picks().unwrap_err();
+
+    let recorded = lab.record(
+        &end,
+        (
+            "paused",
+            Some("You have hit your usage limit.".to_string()),
+            CompletionReason::RateLimited,
+            Some(RateLimitRecovery::default()),
+        ),
+    );
+
+    assert_eq!(recorded.status, "paused");
+    assert!(recorded.rate_limit_recovery.is_some());
+    assert!(recorded.transitioned);
+    assert_eq!(lab.main_state(), before);
+    assert!(!lab.pinned());
+    let row = lab.row();
+    assert_eq!(row.status, SessionStatus::Paused);
+    assert_eq!(
+        row.independent_phase,
+        Some(IndependentPhase::AwaitingIntegration)
+    );
+    assert!(!lab.branch_is_held());
+}
+
+/// A Stop that lands while the turn is being settled wins over the turn's
+/// own ending, and the row it ends is one whose worktree is already back.
+#[test]
+fn a_stop_during_the_settling_ends_a_row_whose_worktree_is_back() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    let before = lab.main_state();
+    let end = lab.run_end(lab.prepared_turn());
+    lab.agent_picks().unwrap_err();
+    let lock = index_lock_of(&lab.repo.main);
+    std::fs::write(&lock, "").unwrap();
+    let failed: TerminalDecision = (
+        "error",
+        Some("The agent process exited.".to_string()),
+        CompletionReason::Crashed,
+        None,
+    );
+
+    let recorded = std::thread::scope(|scope| {
+        let ending = scope.spawn(|| lab.record(&end, failed));
+        std::thread::sleep(Duration::from_millis(200));
+        // The Stop: the registry entry is still the run's, so it fires the
+        // run's token and writes nothing itself.
+        end.token.cancel();
+        assert_eq!(lab.row().status, SessionStatus::Running);
+        std::fs::remove_file(&lock).unwrap();
+        ending.join().unwrap()
+    });
+
+    assert_eq!(recorded.status, "cancelled");
+    assert_eq!(recorded.error, None, "the worktree needs no attention");
+    assert_eq!(lab.main_state(), before);
+    assert_eq!(lab.row().status, SessionStatus::Cancelled);
+}
+
+// ---------------------------------------------------------------------------
 // Where the runner calls these
 // ---------------------------------------------------------------------------
 
@@ -1403,29 +1620,22 @@ fn function_body<'a>(source: &'a str, start: &str) -> &'a str {
     &body[..body.find("\n}\n").expect("end of function")]
 }
 
-/// The end of an integration turn is settled while the row is still
-/// `running`, so the branch's exclusive slot covers the restore: before the
-/// run decides whether it completed, before the hooks read the branch's
-/// `HEAD`, and before the terminal write. A pause returns the session to
-/// the waiting phase before the row is paused.
+/// A paused integration is returned to the phase that waits for the branch
+/// before its row is paused, so no paused row is ever read in the
+/// integrating phase. Both writes end in the same row, so only their order
+/// in the source tells them apart; what the end of a run does around them
+/// is tested by running it (see "The end of the run" above).
 #[test]
-fn finish_session_run_settles_the_turn_before_it_records_anything() {
+fn a_paused_integration_waits_again_before_its_row_is_paused() {
     let body = function_body(
-        include_str!("../../session_runner.rs"),
-        "\nfn finish_session_run(",
+        include_str!("../run_end.rs"),
+        "pub(super) fn record_run_end(",
     );
     let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle}"));
 
-    let settle = at("integration::settle_turn(");
-    let completed = at("let completed_successfully =");
-    let hooks = at("let hooks = detect_turn_artifacts(");
-    let finished = at("registry.mark_finished(&session_id_for_status, registration);");
-    let wait_again = at("integration::wait_again(&store_for_status, &session_id_for_status);");
+    let wait_again = at("integration::wait_again(store, session_id);");
     let pause = at("crate::rate_limit_scheduler::pause_for_rate_limit(");
-    let terminal = at(".transition_from_running(");
-    assert!(settle < completed && completed < hooks && hooks < finished);
-    assert!(finished < wait_again && wait_again < pause && pause < terminal);
-    assert_eq!(body.matches("integration::settle_turn(").count(), 1);
+    assert!(wait_again < pause);
 }
 
 /// The mechanical steps run on a thread that owns the row from the moment

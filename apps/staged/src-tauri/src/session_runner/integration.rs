@@ -18,9 +18,9 @@
 //! - **The turn**: the session's conversation is loaded again, still in
 //!   its side worktree, and asked to cherry-pick its commits into the
 //!   branch's worktree ([`prompt`]). It is an ordinary [`super::start_session`]
-//!   run whose config names the branch's worktree and the clone's git
-//!   directory as additional directories, for this run only, and carries
-//!   an [`IntegrationTurn`].
+//!   run whose config carries an [`IntegrationTurn`], which is what names
+//!   the branch's worktree and the clone's git directory to the harness
+//!   as additional directories, for this run only.
 //! - **After the turn** ([`settle`]), from `finish_session_run` while the
 //!   row is still `running`: a completed turn's worktree is validated, and
 //!   either the session is marked integrated and the hooks record the
@@ -170,6 +170,7 @@ impl IntegrationRun {
             main_worktree: self.config.main_worktree.clone(),
             branch_name: self.config.branch_name.clone(),
             snapshot: prepared.snapshot.clone(),
+            git_dir: prepared.git_dir.clone(),
         }
     }
 
@@ -201,7 +202,7 @@ impl IntegrationRun {
     fn start_turn(self, prepared: PreparedTurn) {
         let session_id = self.config.session_id.clone();
         let turn = self.turn(&prepared);
-        let session_config = turn_session_config(&self.config, prepared, turn.clone());
+        let session_config = turn_session_config(&self.config, prepared, turn);
         let started = super::start_session(
             session_config,
             Arc::clone(&self.store),
@@ -214,12 +215,12 @@ impl IntegrationRun {
             // found it and there is nothing to put back. The refusal and
             // the failed start have recorded the row's end themselves.
             Ok(SessionStartOutcome::RefusedShuttingDown) => {
-                settle::discard_snapshot(&turn, &session_id);
+                settle::discard_snapshot(&self.config.main_worktree, &session_id);
                 self.release_queued_message("Staged was closing");
             }
             Err(error) => {
                 log::error!("Session {session_id}: its integration turn did not start: {error}");
-                settle::discard_snapshot(&turn, &session_id);
+                settle::discard_snapshot(&self.config.main_worktree, &session_id);
                 self.release_queued_message(&error);
                 // Normally a no-op: `start_session` wrote the failed
                 // start's terminal state while it held the entry. This is
@@ -373,9 +374,11 @@ fn fast_forward_ending(
 /// It differs from a resume of the same session in what makes the turn an
 /// integration: the pre-run `HEAD` is the branch's tip, not the side
 /// worktree's; the commit is read from the branch's worktree
-/// (`commit_dir`); the branch's worktree and the clone's git directory are
-/// named as additional directories; and `integration` carries what the end
-/// of the run needs to check the worktree or put it back.
+/// (`commit_dir`); and `integration` carries what the end of the run needs
+/// to check the branch's worktree or put it back. Carrying it is also what
+/// has the harness told about the branch's worktree and the clone's git
+/// directory ([`IntegrationTurn::additional_directories`]): this is the
+/// one place a run is given a turn.
 fn turn_session_config(
     config: &IntegrationConfig,
     prepared: PreparedTurn,
@@ -405,7 +408,6 @@ fn turn_session_config(
         expose_pikchr_tools: false,
         parent_project_note_id: None,
         background_hold: crate::session_commands::default_background_hold(),
-        additional_directories: vec![config.main_worktree.clone(), prepared.git_dir],
         commit_dir: Some(config.commit_dir.clone()),
         integration: Some(turn),
     }

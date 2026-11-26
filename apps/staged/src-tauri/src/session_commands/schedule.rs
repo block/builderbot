@@ -22,8 +22,8 @@
 use std::collections::HashSet;
 
 use super::{
-    branch_session_start_waits_for_provisioning, branch_worktree_operation_in_flight,
-    BranchSessionType, QueuedSessionStartMode,
+    branch_session_launch_lock_for, branch_session_start_waits_for_provisioning,
+    branch_worktree_operation_in_flight, BranchSessionType, QueuedSessionStartMode,
 };
 use crate::store::{self, Store};
 
@@ -492,14 +492,13 @@ pub(super) fn independent_implement_slots_free(implementing: usize) -> usize {
 /// Whether the branch has a parallel slot for one more independent
 /// implementation, read from the store.
 ///
-/// Every scheduled way an implementation starts asks this under the branch
-/// launch lock: a new start, the drain's claim, "Start now", a stopped
-/// session continued through `continue_resume_gate`, and a rate-limit
-/// auto-resume. That is what makes the cap hold however those interleave.
-/// A resume the user asks for directly (`resume_session`) asks nothing of
-/// the schedule for any kind, this one included; except for a session whose
-/// commits have landed, which every path restarts through
-/// `continue_resume_gate`.
+/// Every way a session becomes `running` in the implementing phase asks
+/// this under the branch launch lock, with its `running` write under the
+/// same hold of the lock: a new start, the drain's claim, "Start now", a
+/// stopped session continued or restarted through `continue_resume_gate`,
+/// a rate-limit auto-resume, and a resume the user asks for directly
+/// ([`claim_direct_resume`]). That is what makes the cap hold however
+/// those interleave.
 pub(crate) fn independent_implement_slot_free(
     store: &Store,
     branch_id: &str,
@@ -516,6 +515,64 @@ pub(super) fn independent_implement_cap_message() -> String {
         "This branch already has {INDEPENDENT_IMPLEMENT_CAP} sessions working in parallel. \
          Stop one or wait for one to finish."
     )
+}
+
+/// The `running` write of a resume the user asked for directly
+/// (`resume_session_for_store`): `Ok(true)` when the row is claimed,
+/// `Ok(false)` when it is already running or gone.
+///
+/// A direct resume asks nothing of the serial rule, for any kind: the
+/// user chose to run the session now, and for every session that works in
+/// the branch's worktree this is the status compare-and-set it always was,
+/// taken without the launch lock.
+///
+/// A stopped independent session that is still implementing is the one
+/// kind it holds back, and only to the parallel cap, which is about the
+/// machine and not about queue order. For that row the slot is checked and
+/// the row is written under one hold of the branch's launch lock, like
+/// every other start of an implementation (see
+/// [`independent_implement_slot_free`]), so a resume and the drain's claim
+/// of a queued implementation cannot both take the last slot. Without a
+/// slot the resume is refused with [`independent_implement_cap_message`]
+/// and the row is left as it was.
+///
+/// The app withholds its Resume button while the slots are taken, but that
+/// is a copy of this rule: a second client, a queued follow-up being sent,
+/// or a click that raced a start all arrive here.
+pub(super) fn claim_direct_resume(
+    store: &Store,
+    session: &store::Session,
+    agent_id_to_clear: Option<&str>,
+) -> Result<bool, String> {
+    let claim = || {
+        store
+            .transition_to_running_clearing_agent_id(&session.id, agent_id_to_clear)
+            .map_err(|e| e.to_string())
+    };
+    let implementing = session.independent_phase == Some(store::IndependentPhase::Implementing);
+    let Some(branch_id) = session.branch_id.as_deref().filter(|_| implementing) else {
+        return claim();
+    };
+
+    let launch_lock = branch_session_launch_lock_for(branch_id);
+    let _guard = launch_lock.lock().unwrap();
+    // A row that is already running holds a slot of its own. It is told it
+    // is running, as before, and not that the slots are taken.
+    let already_running = match store.get_session(&session.id).map_err(|e| e.to_string())? {
+        Some(row) => matches!(
+            row.status,
+            store::SessionStatus::Running | store::SessionStatus::Disconnected
+        ),
+        // Deleted since the caller read it: nothing to claim.
+        None => true,
+    };
+    if already_running {
+        return Ok(false);
+    }
+    if !independent_implement_slot_free(store, branch_id)? {
+        return Err(independent_implement_cap_message());
+    }
+    claim()
 }
 
 /// The refusal a forced start reports for a row of `kind` its gate would not

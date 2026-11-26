@@ -1543,3 +1543,214 @@ fn lists_the_integrations_a_quit_left_without_a_run() {
         .unwrap());
     assert!(!interrupted().contains(&queued.id));
 }
+
+// ── Converting a queued serial session ──────────────────────────────────────
+
+/// A serial session that is waiting on its branch's queue and has never
+/// started.
+fn serial_queued(f: &Fixture) -> Session {
+    let session = Session::new_queued("work").with_branch(&f.branch.id);
+    f.store.create_session(&session).unwrap();
+    f.backdate(&session.id);
+    f.session(&session.id)
+}
+
+/// The conversion refuses `session`, whose `agent_id` is what it expects,
+/// and writes nothing.
+#[track_caller]
+fn assert_not_converted(f: &Fixture, session: &Session) {
+    let before = f.session(&session.id);
+    assert!(!f
+        .store
+        .claim_queued_session_as_independent(&session.id, before.agent_id.as_deref(), "claude")
+        .unwrap());
+    assert_eq!(
+        format!("{:?}", f.session(&session.id)),
+        format!("{before:?}"),
+        "the row is as it was"
+    );
+}
+
+#[test]
+fn converting_moves_a_queued_serial_row_to_running_and_implementing_together() {
+    let f = fixture();
+    let session = serial_queued(&f);
+    f.store
+        .merge_session_provider_metadata(&session.id, &serde_json::json!({ "stale": true }))
+        .unwrap();
+    f.backdate(&session.id);
+
+    assert!(f
+        .store
+        .claim_queued_session_as_independent(&session.id, None, "claude")
+        .unwrap());
+
+    let claimed = f.session(&session.id);
+    assert_eq!(claimed.status, SessionStatus::Running);
+    assert_eq!(
+        claimed.independent_phase,
+        Some(IndependentPhase::Implementing)
+    );
+    assert_eq!(claimed.provider.as_deref(), Some("claude"));
+    assert_eq!(claimed.owner_pid, Some(std::process::id()));
+    assert_eq!(
+        claimed.provider_metadata, None,
+        "a new turn starts without the last one's metadata"
+    );
+    assert_eq!(claimed.independent_base_sha, None);
+    assert_eq!(claimed.agent_id, None);
+    assert_eq!(claimed.prompt, "work");
+    assert_eq!(claimed.created_at, 1000, "it keeps its place in the order");
+    assert!(claimed.updated_at > 2000);
+    // It is one of the branch's implementations from the same write.
+    assert_eq!(
+        f.store
+            .count_implementing_sessions_for_branch(&f.branch.id)
+            .unwrap(),
+        1
+    );
+
+    // Only one claim wins.
+    assert!(!f
+        .store
+        .claim_queued_session_as_independent(&session.id, None, "claude")
+        .unwrap());
+}
+
+/// The harness that was checked for the mode replaces whatever the row
+/// named, in the same write.
+#[test]
+fn converting_pins_the_provider_it_is_given() {
+    let f = fixture();
+    let session = Session::new_queued("work")
+        .with_branch(&f.branch.id)
+        .with_provider("codex");
+    f.store.create_session(&session).unwrap();
+
+    assert!(f
+        .store
+        .claim_queued_session_as_independent(&session.id, None, "goose")
+        .unwrap());
+    assert_eq!(f.session(&session.id).provider.as_deref(), Some("goose"));
+}
+
+#[test]
+fn converting_refuses_rows_that_are_not_a_queued_serial_session() {
+    let f = fixture();
+
+    // Independent already: waiting to implement, at work, waiting to land,
+    // landing, landed.
+    let waiting = Session::new_queued("work")
+        .with_branch(&f.branch.id)
+        .as_independent();
+    f.store.create_session(&waiting).unwrap();
+    assert_not_converted(&f, &waiting);
+    assert_not_converted(&f, &f.implementing());
+    assert_not_converted(&f, &f.awaiting_integration());
+    assert_not_converted(&f, &f.integrating());
+    assert_not_converted(&f, &f.integrated());
+
+    // A serial session that is no longer waiting: running, or ended.
+    let running = f.serial_running();
+    assert_not_converted(&f, &running);
+    f.end(
+        &running.id,
+        SessionStatus::Cancelled,
+        CompletionReason::Interrupted,
+    );
+    assert_not_converted(&f, &running);
+
+    // Cancelled while it waited.
+    let cancelled = serial_queued(&f);
+    assert!(f
+        .store
+        .transition_from_queued(
+            &cancelled.id,
+            SessionStatus::Cancelled,
+            None,
+            Some(&CompletionReason::Interrupted),
+        )
+        .unwrap());
+    assert_not_converted(&f, &cancelled);
+
+    // A pipeline: it makes no commits of its own to land.
+    let mut pipeline = Session::new_queued("rebase").with_branch(&f.branch.id);
+    pipeline.pipeline = Some(PipelineExecution::from_steps(&[]).with_kind(PipelineKind::Rebase));
+    f.store.create_session(&pipeline).unwrap();
+    assert_not_converted(&f, &pipeline);
+
+    // A session of no branch has no queue to have waited on.
+    let project_session = Session::new_queued("work");
+    f.store.create_session(&project_session).unwrap();
+    assert_not_converted(&f, &project_session);
+
+    // A row that is not there.
+    assert!(!f
+        .store
+        .claim_queued_session_as_independent("no-such-session", None, "claude")
+        .unwrap());
+    assert_eq!(
+        f.store
+            .count_implementing_sessions_for_branch(&f.branch.id)
+            .unwrap(),
+        1,
+        "only the implementation the fixture made"
+    );
+}
+
+/// The row is taken only as the caller read it. One that gained a
+/// conversation since (launch resume re-queues a session a quit cut short
+/// with its `agent_id`) has work in the branch's worktree.
+#[test]
+fn converting_takes_the_row_only_with_the_agent_id_it_was_read_with() {
+    let f = fixture();
+
+    // Read with no agent, and it has one now.
+    let requeued = f.serial_running();
+    f.end(
+        &requeued.id,
+        SessionStatus::Cancelled,
+        CompletionReason::AppQuit,
+    );
+    assert!(f.store.transition_app_quit_to_queued(&requeued.id).unwrap());
+    let before = f.session(&requeued.id);
+    assert_eq!(before.status, SessionStatus::Queued);
+    assert!(!f
+        .store
+        .claim_queued_session_as_independent(&requeued.id, None, "claude")
+        .unwrap());
+    assert_eq!(
+        format!("{:?}", f.session(&requeued.id)),
+        format!("{before:?}")
+    );
+
+    // Read with one agent id, and it has none, or another.
+    let fresh = serial_queued(&f);
+    assert!(!f
+        .store
+        .claim_queued_session_as_independent(&fresh.id, Some("pending-1"), "claude")
+        .unwrap());
+    f.store
+        .set_agent_session_id(&fresh.id, "pending-2")
+        .unwrap();
+    f.backdate(&fresh.id);
+    assert!(!f
+        .store
+        .claim_queued_session_as_independent(&fresh.id, Some("pending-1"), "claude")
+        .unwrap());
+    let stored = f.session(&fresh.id);
+    assert_eq!(stored.status, SessionStatus::Queued);
+    assert_eq!(stored.independent_phase, None);
+    assert_eq!(stored.updated_at, 2000);
+
+    // Read as it is.
+    assert!(f
+        .store
+        .claim_queued_session_as_independent(&fresh.id, Some("pending-2"), "claude")
+        .unwrap());
+    assert_eq!(
+        f.session(&fresh.id).agent_id.as_deref(),
+        Some("pending-2"),
+        "the start that follows replaces it"
+    );
+}

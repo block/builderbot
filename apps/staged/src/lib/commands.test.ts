@@ -438,6 +438,24 @@ describe('browser-native command wrappers', () => {
       provider: null,
     });
   });
+
+  it('asks the backend to convert and start a queued session in parallel', async () => {
+    const invokeCommand = vi.fn().mockResolvedValue(null);
+    vi.doMock('./transport', () => ({
+      invokeCommand,
+      isTauri: true,
+    }));
+
+    const { startQueuedSessionInParallel } = await import('./commands');
+
+    await startQueuedSessionInParallel('branch-1', 'session-1');
+
+    expect(invokeCommand).toHaveBeenCalledWith('start_queued_session_in_parallel', {
+      branchId: 'branch-1',
+      sessionId: 'session-1',
+      provider: null,
+    });
+  });
 });
 
 describe('cached mutation command wrappers', () => {

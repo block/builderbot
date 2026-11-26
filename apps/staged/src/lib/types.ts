@@ -268,6 +268,19 @@ export interface CommitTimelineItem {
    * the row's label and the queue mirrors read this beside the status.
    */
   independentPhase?: IndependentPhase | null;
+  /**
+   * The agent the row's session is set to run on, when the session names
+   * one. Only set on pending rows. Whether a queued commit session could run
+   * in parallel depends on the agent ("Start in parallel").
+   */
+  sessionProvider?: string | null;
+  /**
+   * Set on a queued row whose session has a conversation to resume: one a
+   * quit cut short, which was put back on the queue at the next launch. It
+   * has already worked in the branch's worktree, so it is not offered a
+   * worktree of its own. Absent otherwise.
+   */
+  resumesConversation?: boolean;
   rateLimitResetsAt?: string | null;
   rateLimitKind?: string | null;
   /**

@@ -78,6 +78,7 @@ const { subscribeDragDrop, toast, cmd, emptyTimeline, noteModal, sessionModal, h
             _imageIds?: string[]
           ) => ({ sessionId: 'session-new', sessionStatus: 'running' })
         ),
+        startQueuedSessionInParallel: vi.fn(async (_branchId: string, _sessionId: string) => {}),
         // What the header's upstream commits hover lists once it opens.
         listParentBranchCommits: vi.fn(
           async (_branchId: string): Promise<ParentBranchCommit[]> => []
@@ -961,4 +962,61 @@ describe('BranchCard opening the session behind a queued, running or failed row'
       expect(noteModal.props).toBeNull();
     }
   );
+});
+
+describe('BranchCard "Start in parallel" on a queued commit row', () => {
+  /** Picks the action on the timeline's queued row. */
+  function startInParallel() {
+    document.querySelector<HTMLButtonElement>('[data-testid="start-in-parallel"]')!.click();
+    flushSync();
+  }
+
+  function timelineIsRemote() {
+    return document.querySelector<HTMLElement>('[data-testid="branch-timeline"]')!.dataset.remote;
+  }
+
+  it('asks the backend to convert and start the session, then reloads the timeline', async () => {
+    mountCard(localBranch('/work/tree'));
+    await timelineShown();
+    const loads = cmd.getBranchTimeline.mock.calls.length;
+
+    startInParallel();
+
+    expect(cmd.startQueuedSessionInParallel.mock.calls).toEqual([['branch-1', 'queued-session']]);
+    await vi.waitFor(() => expect(cmd.getBranchTimeline.mock.calls.length).toBeGreaterThan(loads));
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("reports the backend's reason when it refuses, and reloads the row", async () => {
+    mountCard(localBranch('/work/tree'));
+    await timelineShown();
+    const loads = cmd.getBranchTimeline.mock.calls.length;
+    cmd.startQueuedSessionInParallel.mockRejectedValueOnce(
+      "This session has already started in the branch's worktree"
+    );
+
+    startInParallel();
+
+    await vi.waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        'Start in parallel failed',
+        expect.objectContaining({
+          description: "This session has already started in the branch's worktree",
+        })
+      )
+    );
+    await vi.waitFor(() => expect(cmd.getBranchTimeline.mock.calls.length).toBeGreaterThan(loads));
+  });
+
+  it('tells the timeline whether the branch is remote, which rules the mode out', async () => {
+    mountCard(localBranch('/work/tree'));
+    await timelineShown();
+    expect(timelineIsRemote()).toBe('false');
+    for (const card of mounted.splice(0)) unmount(card);
+    document.body.innerHTML = '';
+
+    mountCard(remoteBranch('running'));
+    await timelineShown();
+    expect(timelineIsRemote()).toBe('true');
+  });
 });

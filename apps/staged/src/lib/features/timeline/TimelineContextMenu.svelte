@@ -5,8 +5,10 @@
   import MailOpen from '@lucide/svelte/icons/mail-open';
   import MessageSquarePlus from '@lucide/svelte/icons/message-square-plus';
   import Play from '@lucide/svelte/icons/play';
+  import Split from '@lucide/svelte/icons/split';
   import Trash2 from '@lucide/svelte/icons/trash-2';
   import * as ContextMenu from '$lib/components/ui/context-menu';
+  import { START_IN_PARALLEL_LABEL } from './queuedSessionStart';
 
   export type TimelineContextMenuAction = {
     key: string;
@@ -14,6 +16,12 @@
     hashtagRef?: string;
     /** Start this queued session ahead of the branch queue. */
     onStartNow?: () => void;
+    /**
+     * Start this queued commit session in a worktree of its own, beside the
+     * branch's other work. With an `unavailableReason` the item is shown
+     * disabled and says why (see `startInParallelOffer`).
+     */
+    startInParallel?: { onSelect: () => void; unavailableReason?: string | null };
     /** Mark this unread note read. */
     onMarkRead?: () => void;
     /** Mark this read note unread. */
@@ -37,6 +45,7 @@
       !!action.commitSha ||
       (!!action.hashtagRef && !!onNewSessionReferring) ||
       !!action.onStartNow ||
+      !!action.startInParallel ||
       !!action.onMarkRead ||
       !!action.onMarkUnread ||
       !!action.onDelete
@@ -143,6 +152,11 @@
     activeAction?.onStartNow?.();
   }
 
+  function handleStartInParallel() {
+    const start = activeAction?.startInParallel;
+    if (start && !start.unavailableReason) start.onSelect();
+  }
+
   function handleMarkRead() {
     activeAction?.onMarkRead?.();
   }
@@ -189,6 +203,18 @@
             <Play size={14} /> Start now
           </ContextMenu.Item>
         {/if}
+        {#if activeAction.startInParallel}
+          {@const unavailableReason = activeAction.startInParallel.unavailableReason}
+          <ContextMenu.Item disabled={!!unavailableReason} onSelect={handleStartInParallel}>
+            <Split size={14} />
+            <span class="start-in-parallel">
+              {START_IN_PARALLEL_LABEL}
+              {#if unavailableReason}
+                <span class="start-in-parallel-reason">{unavailableReason}</span>
+              {/if}
+            </span>
+          </ContextMenu.Item>
+        {/if}
         {#if activeAction.commitSha}
           <ContextMenu.Item onSelect={handleCopySha}>
             <Copy size={14} /> Copy SHA
@@ -210,3 +236,18 @@
 {:else}
   {@render children?.()}
 {/if}
+
+<style>
+  .start-in-parallel {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  /* Why the action cannot be taken, under its label: the item is disabled,
+     so the reason is all it has to say. */
+  .start-in-parallel-reason {
+    font-size: var(--size-xs);
+    line-height: 1.3;
+  }
+</style>

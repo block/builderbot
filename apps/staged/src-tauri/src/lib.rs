@@ -215,6 +215,19 @@ pub struct CommitTimelineItem {
     /// client's mirrors of the queue rules read this beside the status.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub independent_phase: Option<store::IndependentPhase>,
+    /// The agent the row's session is set to run on, when the session names
+    /// one. Only set on pending rows, and left off the wire otherwise. The
+    /// client reads it to say whether a queued commit session could run in
+    /// parallel, which depends on the agent ("Start in parallel").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_provider: Option<String>,
+    /// Set on a queued row whose session has a conversation to resume: one
+    /// a quit cut short, which launch resume put back on the queue (see
+    /// `session_commands::QueuedStartKind`). Such a session has already
+    /// worked in the branch's worktree, so it is not offered a side worktree
+    /// of its own. Left off the wire when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub resumes_conversation: bool,
     pub rate_limit_resets_at: Option<String>,
     pub rate_limit_kind: Option<String>,
     /// The session's `Session::will_auto_resume`: the row's Resume button
@@ -1195,6 +1208,8 @@ async fn get_repo_default_branch_timeline(
                     session_error_message: None,
                     pipeline_kind: None,
                     independent_phase: None,
+                    session_provider: None,
+                    resumes_conversation: false,
                     rate_limit_resets_at: None,
                     rate_limit_kind: None,
                     will_auto_resume: false,
@@ -2794,6 +2809,7 @@ pub fn run() {
             session_commands::start_or_queue_branch_session,
             session_commands::queue_branch_session,
             session_commands::start_queued_session_now,
+            session_commands::start_queued_session_in_parallel,
             session_commands::start_project_session,
             // Actions
             actions::commands::detect_repo_actions,

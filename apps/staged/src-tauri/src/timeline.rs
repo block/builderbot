@@ -251,6 +251,8 @@ fn parse_commit_lines(
                 session_error_message: resolved.error_message,
                 pipeline_kind: None,
                 independent_phase: resolved.independent_phase,
+                session_provider: None,
+                resumes_conversation: false,
                 rate_limit_resets_at: resolved.rate_limit_resets_at,
                 rate_limit_kind: resolved.rate_limit_kind,
                 will_auto_resume: resolved.will_auto_resume,
@@ -293,6 +295,8 @@ fn map_local_commits(
                 session_error_message: resolved.error_message,
                 pipeline_kind: None,
                 independent_phase: resolved.independent_phase,
+                session_provider: None,
+                resumes_conversation: false,
                 rate_limit_resets_at: resolved.rate_limit_resets_at,
                 rate_limit_kind: resolved.rate_limit_kind,
                 will_auto_resume: resolved.will_auto_resume,
@@ -577,6 +581,16 @@ fn build_branch_timeline(store: &Arc<Store>, branch_id: &str) -> Result<BranchTi
                 .session_id
                 .as_deref()
                 .and_then(|sid| store.get_session(sid).ok().flatten());
+            // A queued row with a conversation is one launch resume put back
+            // on the queue: when its turn comes it carries on in the
+            // branch's worktree, where a fresh row starts from its prompt.
+            let resumes_conversation = session.as_ref().is_some_and(|session| {
+                session.status == crate::store::SessionStatus::Queued
+                    && matches!(
+                        crate::session_commands::queued_start_kind(session),
+                        crate::session_commands::QueuedStartKind::Resume { .. }
+                    )
+            });
 
             commits.push(CommitTimelineItem {
                 id: Some(dc.id.clone()),
@@ -597,6 +611,8 @@ fn build_branch_timeline(store: &Arc<Store>, branch_id: &str) -> Result<BranchTi
                 session_error_message: resolved.error_message,
                 pipeline_kind: session.and_then(|s| s.pipeline).and_then(|p| p.kind),
                 independent_phase: resolved.independent_phase,
+                session_provider: resolved.provider,
+                resumes_conversation,
                 rate_limit_resets_at: resolved.rate_limit_resets_at,
                 rate_limit_kind: resolved.rate_limit_kind,
                 will_auto_resume: resolved.will_auto_resume,
@@ -2287,6 +2303,95 @@ mod tests {
         );
     }
 
+    /// A pending commit row says which agent its session is set to run on,
+    /// and whether a queued one has a conversation to resume. The client
+    /// reads both to offer "Start in parallel" only where the backend would
+    /// take it: the mode depends on the agent, and a session launch resume
+    /// put back on the queue has already worked in the branch's worktree.
+    #[test]
+    fn build_branch_timeline_pending_commit_carries_provider_and_resume() {
+        let (repo, _visible_sha, _stale_sha) = repo_with_visible_and_stale_commit();
+        let (store, branch) = store_with_branch(&repo);
+
+        let fresh = Session::new_queued("add a cache").with_branch(&branch.id);
+        let on_codex = Session::new_queued("add an index")
+            .with_branch(&branch.id)
+            .with_provider("codex");
+        // An immediate start's placeholder is not a conversation.
+        let placeholder = Session::new_queued("add a queue")
+            .with_branch(&branch.id)
+            .with_agent(&format!(
+                "{}1",
+                crate::session_commands::PENDING_BRANCH_START_AGENT_ID_PREFIX
+            ));
+        // Ran, cut short by a quit, and re-queued with its conversation.
+        let requeued = Session::new_running("add more tests", Path::new("/tmp"))
+            .with_branch(&branch.id)
+            .with_agent("acp-live");
+        // The same conversation, at work: only a queued row waits to resume.
+        let running = Session::new_running("add a log", Path::new("/tmp"))
+            .with_branch(&branch.id)
+            .with_agent("acp-busy");
+        let sessions = [&fresh, &on_codex, &placeholder, &requeued, &running];
+        let commits: Vec<Commit> = sessions
+            .iter()
+            .map(|session| {
+                store.create_session(session).unwrap();
+                let commit = Commit::new_pending(&branch.id).with_session(&session.id);
+                store.create_commit(&commit).unwrap();
+                commit
+            })
+            .collect();
+        assert!(store
+            .transition_from_running(
+                &requeued.id,
+                crate::store::SessionStatus::Cancelled,
+                None,
+                Some(&crate::store::CompletionReason::AppQuit),
+            )
+            .unwrap());
+        assert!(store.transition_app_quit_to_queued(&requeued.id).unwrap());
+
+        let timeline = build_branch_timeline(&store, &branch.id).unwrap();
+
+        let row = |index: usize| {
+            timeline
+                .commits
+                .iter()
+                .find(|c| c.id.as_deref() == Some(commits[index].id.as_str()))
+                .unwrap()
+        };
+        let resumes: Vec<bool> = (0..sessions.len())
+            .map(|index| row(index).resumes_conversation)
+            .collect();
+        assert_eq!(resumes, [false, false, false, true, false]);
+        assert_eq!(row(0).session_provider, None);
+        assert_eq!(row(1).session_provider.as_deref(), Some("codex"));
+        // Git-backed rows carry neither.
+        assert!(timeline
+            .commits
+            .iter()
+            .filter(|c| c.session_id.is_none())
+            .all(|c| c.session_provider.is_none() && !c.resumes_conversation));
+
+        // On the wire: absent unless set, so existing rows serialise as
+        // they did.
+        let json = serde_json::to_value(&timeline).unwrap();
+        let wire_row = |index: usize| {
+            json["commits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == commits[index].id.as_str())
+                .unwrap()
+                .clone()
+        };
+        assert!(wire_row(0).get("sessionProvider").is_none());
+        assert!(wire_row(0).get("resumesConversation").is_none());
+        assert_eq!(wire_row(1)["sessionProvider"], "codex");
+        assert_eq!(wire_row(3)["resumesConversation"], true);
+    }
+
     #[test]
     fn build_branch_timeline_running_note_preserves_stored_title() {
         let (repo, _visible_sha, _stale_sha) = repo_with_visible_and_stale_commit();
@@ -2820,6 +2925,8 @@ mod tests {
             session_error_message: None,
             pipeline_kind: None,
             independent_phase: None,
+            session_provider: None,
+            resumes_conversation: false,
             rate_limit_resets_at: None,
             rate_limit_kind: None,
             will_auto_resume: false,

@@ -53,6 +53,7 @@ use crate::pipeline_dependency::DependencyGate;
 use crate::session_runner::{self, SessionConfig};
 use crate::store::{self, Store};
 
+mod convert;
 mod delivered_row;
 mod independent;
 mod integration;
@@ -60,6 +61,7 @@ pub(crate) mod project_stagedctl;
 mod restart;
 mod schedule;
 
+pub use convert::start_queued_session_in_parallel_for_branch;
 #[cfg(test)]
 pub(crate) use independent::independent_mode_refusal;
 pub use independent::CommitMode;
@@ -4525,6 +4527,10 @@ pub(crate) struct QueuedSessionClaim {
     session_id: String,
     kind: BranchSessionScheduleKind,
     mode: QueuedSessionStartMode,
+    /// Set on the claim "Start in parallel" makes: the row is a queued
+    /// serial commit session, and claiming it also turns it into an
+    /// independent one (see [`convert`]).
+    conversion: Option<convert::Conversion>,
 }
 
 impl QueuedSessionClaim {
@@ -4539,6 +4545,26 @@ impl QueuedSessionClaim {
             session_id: session_id.to_string(),
             kind,
             mode,
+            conversion: None,
+        }
+    }
+
+    /// The claim of a "Start in parallel": it takes a queued serial commit
+    /// session and turns it into an independent one in the same write, for
+    /// the start of an implementation that follows it.
+    ///
+    /// The user picked the row, as for a forced start, and what it is
+    /// claimed as is an implementation, which is what the path that starts
+    /// it expects of its claim.
+    fn converting(branch_id: &str, session_id: &str, conversion: convert::Conversion) -> Self {
+        Self {
+            conversion: Some(conversion),
+            ..Self::new(
+                branch_id,
+                session_id,
+                BranchSessionScheduleKind::IndependentImplement,
+                QueuedSessionStartMode::Force,
+            )
         }
     }
 
@@ -4564,9 +4590,19 @@ impl QueuedSessionClaim {
     /// and build context *before* claiming — they only need the branch.
     /// `session_commands::tests::queued_start_has_no_await_after_claim` pins
     /// this for each start path.
+    ///
+    /// A converting claim ([`Self::converting`]) has one more outcome and two
+    /// fewer. It is `Started`, or an `Err` with the reason it was refused:
+    /// the user asked for this row to change, so a row that is gone or a
+    /// branch that cannot take it is something they are told. A refusal
+    /// has written nothing.
     pub(crate) fn claim(&self, store: &Store) -> Result<QueuedSessionStart, String> {
         let launch_lock = branch_session_launch_lock_for(&self.branch_id);
         let _guard = launch_lock.lock().unwrap();
+        if let Some(conversion) = &self.conversion {
+            return convert::claim_conversion(store, &self.branch_id, &self.session_id, conversion)
+                .map(|()| QueuedSessionStart::Started);
+        }
         if crate::project_transfer::is_branch_transferring(&self.branch_id) {
             return Ok(QueuedSessionStart::Blocked);
         }
@@ -7160,6 +7196,36 @@ pub async fn start_queued_session_now(
     .await
 }
 
+/// Turn one queued commit session into an independent one and start it now,
+/// in a side worktree of its own, beside whatever the branch is doing.
+///
+/// What backs the "Start in parallel" context-menu action. The session has
+/// to be a serial commit session that is still waiting on the queue and has
+/// never started; the branch has to be local, set up, and have a parallel
+/// slot free; and the session's agent has to be one that can run an
+/// independent session. Anything else is an error with the reason, and the
+/// session stays as it was: serial, queued in its place. See [`convert`].
+#[tauri::command(rename_all = "camelCase")]
+pub async fn start_queued_session_in_parallel(
+    store: tauri::State<'_, Mutex<Option<Arc<Store>>>>,
+    registry: tauri::State<'_, Arc<session_runner::SessionRegistry>>,
+    app_handle: tauri::AppHandle,
+    branch_id: String,
+    session_id: String,
+    provider: Option<String>,
+) -> Result<(), String> {
+    let store = get_store(&store)?;
+    start_queued_session_in_parallel_for_branch(
+        store,
+        Arc::clone(&registry),
+        app_handle,
+        branch_id,
+        session_id,
+        provider,
+    )
+    .await
+}
+
 /// Force-start a single queued branch session, skipping the queue.
 ///
 /// Unlike the drain this reports refusals as errors rather than a silent
@@ -7244,6 +7310,10 @@ async fn force_start_queued_session(
     }
 }
 
+/// What a start the user asked for on one queued row is told while the
+/// branch has nowhere to run it yet.
+const BRANCH_STILL_BEING_SET_UP: &str = "Branch is still being set up";
+
 /// What a forced start learns from the store before it builds any context.
 #[derive(Debug)]
 enum ForcedStartPrecheck {
@@ -7280,7 +7350,7 @@ fn forced_start_precheck(
     session_id: &str,
 ) -> Result<ForcedStartPrecheck, String> {
     if branch_session_start_waits_for_provisioning(store, branch_id)? {
-        return Err("Branch is still being set up".to_string());
+        return Err(BRANCH_STILL_BEING_SET_UP.to_string());
     }
 
     let session = store

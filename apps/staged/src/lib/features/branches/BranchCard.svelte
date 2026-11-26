@@ -2336,6 +2336,26 @@
                     });
                   });
               }}
+              remote={isRemote}
+              onStartQueuedInParallel={(sid) => {
+                commands
+                  .startQueuedSessionInParallel(branch.id, sid)
+                  .then(() => loadTimeline())
+                  .catch((e) => {
+                    console.error('Failed to start queued session in parallel:', e);
+                    // The backend says why it refused, and has left the
+                    // session queued as it was.
+                    toast.error('Start in parallel failed', {
+                      description:
+                        e instanceof Error
+                          ? e.message
+                          : typeof e === 'string'
+                            ? e
+                            : 'Could not start the session in parallel. Please try again.',
+                    });
+                    void loadTimeline();
+                  });
+              }}
               onNewNote={() => sessionMgr.openNewSession('note')}
               onNewCommit={() => sessionMgr.openNewSession('commit')}
               onNewReview={hasCodeChanges || sessionMgr.hasCommitSessionInProgress

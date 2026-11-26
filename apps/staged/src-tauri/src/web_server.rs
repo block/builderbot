@@ -1845,6 +1845,8 @@ pub(crate) async fn dispatch(
                             session_error_message: None,
                             pipeline_kind: None,
                             independent_phase: None,
+                            session_provider: None,
+                            resumes_conversation: false,
                             rate_limit_resets_at: None,
                             rate_limit_kind: None,
                             will_auto_resume: false,
@@ -3734,6 +3736,26 @@ pub(crate) async fn dispatch(
 
             Ok(serde_json::to_value(result).unwrap())
         }
+        "start_queued_session_in_parallel" => {
+            let store = get_store(store_mutex)?;
+            let branch_id: String = arg(&args, "branchId")?;
+            let session_id: String = arg(&args, "sessionId")?;
+            let provider: Option<String> = opt_arg(&args, "provider")?;
+
+            detached(
+                session_commands::start_queued_session_in_parallel_for_branch(
+                    store,
+                    Arc::clone(session_registry),
+                    app_handle.clone(),
+                    branch_id,
+                    session_id,
+                    provider,
+                ),
+            )
+            .await?;
+
+            Ok(Value::Null)
+        }
         "cancel_session" => {
             let session_id: String = arg(&args, "sessionId")?;
             // Shared with the Tauri command so a browser Stop also takes the
@@ -5349,6 +5371,7 @@ mod tests {
             "_pipeline_for_branch(",
             "pull_or_queue_branch_for_branch(",
             "start_queued_session_now_for_branch(",
+            "start_queued_session_in_parallel_for_branch(",
             "resume_session_for_store(",
             "resume_or_queue_session_for_store(",
             "start_project_session_for_store(",
@@ -5363,6 +5386,7 @@ mod tests {
             "pull_or_queue_branch",
             "resume_session",
             "start_queued_session_now",
+            "start_queued_session_in_parallel",
             "start_project_session",
             "push_branch",
             "rebase_branch",

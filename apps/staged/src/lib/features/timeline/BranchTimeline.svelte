@@ -24,6 +24,7 @@
     HashtagItem,
     IndependentPhase,
     NoteSubtype,
+    PipelineKind,
     UpstreamRelation,
   } from '../../types';
   import { noteChatState, type NoteChatState, type NoteClickInfo } from '../sessions/noteFreshness';
@@ -66,8 +67,11 @@
   import {
     canStartQueuedSessionNow,
     queuedCommitKind,
+    startInParallelOffer,
     type QueuedSessionKind,
+    type StartInParallelOffer,
   } from './queuedSessionStart';
+  import { agentState } from '../agents/agent.svelte';
   import { queuedLabel } from '../projects/projectTransfer';
   import { failedArtifactSubtitle } from './sessionFailureCopy';
   import {
@@ -133,6 +137,13 @@
     onDeleteImage?: (imageId: string, opts?: { altKey: boolean }) => void;
     /** Start a specific queued session ahead of the branch queue. */
     onStartQueuedNow?: (sessionId: string) => void;
+    /**
+     * Turn a queued commit session into an independent one and start it now,
+     * in a worktree of its own ("Start in parallel").
+     */
+    onStartQueuedInParallel?: (sessionId: string) => void;
+    /** The branch is on a remote workstation, where no session runs in parallel. */
+    remote?: boolean;
     onNewNote?: () => void;
     onNewCommit?: () => void;
     /** Alt-click skips the prompt dialog; the overflow menu item passes no event. */
@@ -234,6 +245,8 @@
     onDeleteReview,
     onDeleteImage,
     onStartQueuedNow,
+    onStartQueuedInParallel,
+    remote = false,
     onNewNote,
     onNewCommit,
     onNewReview,
@@ -383,6 +396,16 @@
     completionReason?: string | null;
     /** Set on the row of an independent commit session (see `IndependentPhase`). */
     independentPhase?: IndependentPhase | null;
+    /**
+     * Set on a queued commit row the timeline reported: what "Start in
+     * parallel" asks about its session (see `startInParallelOffer`). A row
+     * that is only this client's placeholder for a start has none.
+     */
+    queuedCommit?: {
+      pipelineKind?: PipelineKind | null;
+      resumesConversation?: boolean;
+      sessionProvider?: string | null;
+    };
     /**
      * The row's session is `disconnected`: a Blox session whose agent may
      * still be working on the workstation, with nothing in Staged attached.
@@ -874,6 +897,14 @@
             : undefined,
         completionReason: commit.completionReason,
         independentPhase: commit.independentPhase,
+        queuedCommit:
+          type === 'queued-commit'
+            ? {
+                pipelineKind: commit.pipelineKind,
+                resumesConversation: commit.resumesConversation,
+                sessionProvider: commit.sessionProvider,
+              }
+            : undefined,
         disconnected: type === 'pending-commit' && isDisconnected,
         rateLimitResetsAt: commit.rateLimitResetsAt,
         rateLimitKind: commit.rateLimitKind,
@@ -1264,6 +1295,26 @@
     });
   }
 
+  /**
+   * How "Start in parallel" appears on a row's menu, or null when it is not
+   * on it. Withheld, like "Start now", from a row that is being deleted and
+   * while the branch's project is transferred; the rest is
+   * `startInParallelOffer`.
+   */
+  function startInParallel(item: DisplayItem): StartInParallelOffer | null {
+    if (!item.queuedCommit || !item.sessionId || item.deleting) return null;
+    if (!onStartQueuedInParallel || transferring) return null;
+    return startInParallelOffer({
+      independentPhase: item.independentPhase,
+      ...item.queuedCommit,
+      provisioning: !!provisioningLabel,
+      parallelSlotFree: hasParallelSlot,
+      remote,
+      providers: agentState.providers,
+      providersLoaded: agentState.loaded,
+    });
+  }
+
   function canSetNoteRead(item: DisplayItem): boolean {
     return !!item.noteReadState && !!item.noteId && !item.deleting && !!onSetNoteRead;
   }
@@ -1273,6 +1324,7 @@
       !!item.commitSha ||
       (!!item.hashtagRef && !!onNewSessionReferring) ||
       canStartNow(item) ||
+      !!startInParallel(item) ||
       canSetNoteRead(item) ||
       isDeletable(item)
     );
@@ -1281,12 +1333,19 @@
   function contextMenuActionForItem(item: DisplayItem): TimelineContextMenuAction | null {
     if (!hasContextMenuAction(item)) return null;
     const deleteDisabledReason = isDeletable(item) ? item.deleteDisabledReason : undefined;
+    const parallelStart = startInParallel(item);
 
     return {
       key: item.key,
       commitSha: item.commitSha,
       hashtagRef: item.hashtagRef,
       onStartNow: canStartNow(item) ? () => onStartQueuedNow!(item.sessionId!) : undefined,
+      startInParallel: parallelStart
+        ? {
+            onSelect: () => onStartQueuedInParallel!(item.sessionId!),
+            unavailableReason: parallelStart.unavailableReason,
+          }
+        : undefined,
       onMarkRead:
         canSetNoteRead(item) && item.noteReadState === 'unread'
           ? () => onSetNoteRead!(item.noteId!, true)

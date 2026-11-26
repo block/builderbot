@@ -5,7 +5,9 @@
 //! branch's serial queue and applies its commits to the branch's own
 //! worktree when its turn comes. [`IndependentPhase`] says which part of
 //! that life a session is in; a session with no phase is a serial one, and
-//! no write here ever matches it.
+//! one write here matches it: the conversion, which takes a serial session
+//! that is still waiting on the queue and has it implement independently
+//! instead.
 //!
 //! Each write is a single compare-and-set `UPDATE`: it names the phase (and,
 //! where the status moves too, the status) the caller believes the row is
@@ -14,6 +16,9 @@
 //! claim) learns so from the return value.
 //!
 //! ```text
+//! (serial, queued)
+//!       │ convert
+//!       ▼
 //! implementing ──park──▶ awaiting_integration ──claim──▶ integrating ──mark──▶ integrated
 //!       ▲                         ▲                           │                    │
 //!       │                         └───── return, requeue ─────┘                    │
@@ -63,6 +68,57 @@ impl Store {
             "UPDATE sessions SET independent_base_sha = ?1
              WHERE id = ?2 AND independent_phase = ?3",
             params![base_sha, id, IndependentPhase::Implementing.as_str()],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Turn a serial session that is waiting on its branch's queue into an
+    /// independent one and claim it, for this process: move a `queued` row
+    /// with no phase to `running` in [`IndependentPhase::Implementing`], on
+    /// `provider`.
+    ///
+    /// This is [`Self::transition_queued_to_running`] with the phase and the
+    /// provider written in the same statement, and it resets the same
+    /// fields. One write, so a session that is refused is left exactly as it
+    /// was, and one that is taken is never seen `queued` in the implementing
+    /// phase, where the drain would start it without having been asked.
+    ///
+    /// Only a session that has never started is taken. `expected_agent_id`
+    /// is the `agent_id` the caller read off the row and judged by: nothing,
+    /// or the marker of a start that never reached its agent. A row whose
+    /// `agent_id` is anything else by now has a conversation, and work in
+    /// the branch's worktree that a side worktree would not have. A pipeline
+    /// row (a rebase, a squash, a push) is never taken either.
+    ///
+    /// `provider` is the harness the caller checked can run an independent
+    /// session, written here so that it is the one that runs.
+    ///
+    /// Returns `false` if the row is not such a session any more: it was
+    /// claimed, cancelled, deleted or resumed since the caller read it, or
+    /// is already an independent session.
+    pub fn claim_queued_session_as_independent(
+        &self,
+        id: &str,
+        expected_agent_id: Option<&str>,
+        provider: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE sessions
+             SET status = 'running', independent_phase = ?1, provider = ?2,
+                 error_message = NULL, completion_reason = NULL, provider_metadata = NULL,
+                 rate_limit_resets_at = NULL, rate_limit_kind = NULL, updated_at = ?3,
+                 owner_pid = ?4, blox_command_id = NULL
+             WHERE id = ?5 AND status = 'queued' AND independent_phase IS NULL
+               AND agent_id IS ?6 AND pipeline IS NULL AND branch_id IS NOT NULL",
+            params![
+                IndependentPhase::Implementing.as_str(),
+                provider,
+                now_timestamp(),
+                std::process::id(),
+                id,
+                expected_agent_id,
+            ],
         )?;
         Ok(rows > 0)
     }

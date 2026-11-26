@@ -71,6 +71,11 @@ pub(crate) enum KickSource {
     /// An independent commit session was put on the queue by a caller that
     /// does not start it: a parallel slot may be free for it now.
     IndependentQueued,
+    /// A serial commit session that was waiting on the queue was turned
+    /// into an independent one and started ("Start in parallel"). It has
+    /// left the line for the branch's worktree, so a row that was held
+    /// behind it there may be able to start.
+    ConvertedToIndependent,
 }
 
 impl KickSource {
@@ -99,6 +104,7 @@ impl KickSource {
             Self::IndependentParked => "independent session parked",
             Self::IntegrationRequeued => "integration requeued",
             Self::IndependentQueued => "independent session queued",
+            Self::ConvertedToIndependent => "converted to independent",
         }
     }
 }

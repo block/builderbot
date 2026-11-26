@@ -9,6 +9,11 @@
 //! prompt gains ([`implementation_guidance`]), and the start of a row that
 //! waited on the queue for a parallel slot ([`start_queued_implementation`]).
 //!
+//! That last start is also how a serial session that was waiting on the
+//! queue is started once it is turned into an independent one
+//! (`convert`, "Start in parallel"): the claim it is handed converts the
+//! row as it takes it.
+//!
 //! Both ways in end in the same place. A start that finds a parallel slot
 //! free inserts its row `running` and finishes behind its response, like
 //! any immediate branch start (`complete_running_branch_session_start`). A
@@ -68,6 +73,11 @@ impl CommitMode {
         }
     }
 }
+
+/// What a request to run a note, a review or a pipeline in parallel is
+/// told: they make no commit of their own to land.
+pub(super) const ONLY_A_COMMIT_SESSION_RUNS_IN_PARALLEL: &str =
+    "Only a commit session can run in parallel";
 
 /// Why `branch` cannot take an independent commit session, if it cannot.
 ///
@@ -188,7 +198,7 @@ pub(crate) fn resolve_commit_mode_with(
         CommitMode::Serial => Ok(serial(provider, None)),
         CommitMode::Independent => {
             if !matches!(session_type, BranchSessionType::Commit) {
-                return Err("Only a commit session can run in parallel".to_string());
+                return Err(ONLY_A_COMMIT_SESSION_RUNS_IN_PARALLEL.to_string());
             }
             let branch = store
                 .get_branch(branch_id)

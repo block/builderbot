@@ -163,6 +163,42 @@ mod tests {
         );
     }
 
+    /// The request timeout as the CLI words it now, copied from sessions that
+    /// ended `error` / `crashed` with it on 2026-11-25. Its advice mentions a
+    /// "limit", so this also pins that it pauses as a network failure and is
+    /// not taken for a provider limit by the check that runs first.
+    #[test]
+    fn a_request_timeout_followed_by_advice_pauses_with_the_network_kind() {
+        const TIMEOUT_WITH_ADVICE_MESSAGE: &str = "Internal error: Request timed out. If the API is slow to answer, or a proxy or gateway holds responses, set API_TIMEOUT_MS above the limit in force (600000 by default).";
+        let mut session = Session::new_running("work", Path::new("/tmp")).with_provider("claude");
+        session.provider_metadata = Some(prompt_error_metadata(
+            "server_error",
+            TIMEOUT_WITH_ADVICE_MESSAGE,
+        ));
+
+        let decision = decide_failed_run(
+            Some(&session),
+            None,
+            &driver_error(TIMEOUT_WITH_ADVICE_MESSAGE),
+            true,
+            NOW_MS,
+        );
+
+        assert_eq!(decision.status(), "paused");
+        assert_eq!(decision.completion_reason, CompletionReason::RateLimited);
+        assert_eq!(
+            decision.recovery,
+            Some(RateLimitRecovery {
+                resets_at: None,
+                kind: Some("network".to_string()),
+            })
+        );
+        assert_eq!(
+            decision.network_failure,
+            Some(NetworkFailure::ClaudeRequestTimeout)
+        );
+    }
+
     /// The decision carried through the write `finish_session_run` makes with
     /// it: the row is parked for the scheduler with kind `network`.
     #[test]

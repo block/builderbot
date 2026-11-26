@@ -34,7 +34,9 @@ pre-commit:
             stage_fixed: true
 
 # Skip an area's checks when the branch changes none of the paths its CI
-# workflow watches (see scripts/unchanged). Penpal is left to its CI.
+# workflow watches (see scripts/unchanged). Penpal is left to its CI. The Rust
+# tests that do run are only those the branch's changes reach (see
+# scripts/selected-tests.mjs); `PRE_PUSH_ALL_TESTS=1 git push` runs them all.
 #
 # The groups keep the names `lint` and `test` so they replace the `lint` and
 # `test` jobs from a global or local lefthook config. On Blox workstations, lhm
@@ -59,7 +61,7 @@ pre-push:
       group:
         jobs:
           - name: crates-test
-            run: cargo test --workspace
+            run: node scripts/selected-tests.mjs crates
             skip:
               - run: scripts/unchanged crates
     - name: staged-ci

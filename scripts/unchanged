@@ -79,7 +79,7 @@ esac
 
 # Each workflow lists its own file; locally, the hooks and this script play
 # that part, so editing them runs every check.
-pattern="^(lefthook\.yml|scripts/unchanged)$|$pattern"
+pattern="^(lefthook\.yml|scripts/unchanged|scripts/selected-tests\.mjs)$|$pattern"
 
 default_ref=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD || echo origin/main)
 if ! base=$(git merge-base HEAD "$default_ref" 2> /dev/null); then

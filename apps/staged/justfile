@@ -206,10 +206,14 @@ ci-rust-lint: fmt-check-rust lint
 # Rust tests (CI "Rust test" job)
 ci-rust-test: test
 
+# The Rust unit tests this branch's changes reach (pre-push hook); `test` runs them all
+test-selected: stage-sidecar
+    node ../../scripts/selected-tests.mjs staged-rust
+
 # Verify everything without modifying files, one check at a time
 ci: ci-frontend ci-rust-lint ci-rust-test
 
-# Pre-push hook: `ci` with frontend and Rust run concurrently; skips Rust when no Rust-affecting file changed
+# Pre-push hook: `ci` with frontend and Rust run concurrently; skips Rust when no Rust-affecting file changed, and runs only the Rust tests the changes reach
 ci-local:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -242,8 +246,9 @@ ci-local:
     labels+=(frontend)
     if [[ $run_rust == true ]]; then
         # Lint, then test: clippy and the test build share cargo's build
-        # directory lock, so running them concurrently gains nothing.
-        run_group rust ci-rust-lint ci-rust-test < /dev/null &
+        # directory lock, so running them concurrently gains nothing. CI and
+        # `ci` run every test; the hook runs the ones the branch reaches.
+        run_group rust ci-rust-lint test-selected < /dev/null &
         pids+=("$!")
         labels+=(rust)
     fi

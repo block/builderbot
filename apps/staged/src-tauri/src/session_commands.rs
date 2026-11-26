@@ -1955,11 +1955,13 @@ pub(crate) async fn resume_session_for_store(
     // worktree to be resumed in: it starts its implementation over (see
     // `restart`). It is claimed through the continue gate, which holds it
     // to the branch's parallel cap under the launch lock, and prepared on a
-    // task of its own, so this returns once the row is claimed. A caller
-    // that claimed the row itself has an ordinary claim, which the
+    // task of its own, so this returns once the row is claimed. The user
+    // asked for this session, so the cap is all it is held to, as a
+    // stopped implementation is below (see `RestartRequest::Direct`). A
+    // caller that claimed the row itself has an ordinary claim, which the
     // preparation below refuses.
     if restart::restarts_implementation(&session) && claim == ResumeClaim::Transition {
-        let claimed = match continue_resume_gate(&store, &registry, session)? {
+        let claimed = match direct_restart_gate(&store, &registry, session)? {
             Ok(claimed) => claimed,
             Err(refused) => {
                 let reason = refused.reason().unwrap_or("it could not be claimed");
@@ -3204,14 +3206,37 @@ pub(crate) fn continue_resume_gate(
     registry: &Arc<session_runner::SessionRegistry>,
     session: store::Session,
 ) -> Result<Result<ClaimedResume, ContinueOutcome>, String> {
-    resume_gate_claiming(
+    resume_gate(
         store,
         registry,
         session,
+        RestartRequest::InQueueOrder,
         |session_id, agent_id_to_clear| {
             store.transition_to_running_clearing_agent_id(session_id, agent_id_to_clear)
         },
-        "the session started running again under this request; retry to reach it live",
+        RESUME_ALREADY_CLAIMED,
+    )
+}
+
+/// [`continue_resume_gate`] for a landed independent session the user
+/// continued on the session itself (`resume_session_for_store`). The checks
+/// and the claim are the same. What differs is what the restart waits for:
+/// a parallel slot, and not the implementations still queued on the branch
+/// (see [`RestartRequest::Direct`]).
+pub(crate) fn direct_restart_gate(
+    store: &Arc<Store>,
+    registry: &Arc<session_runner::SessionRegistry>,
+    session: store::Session,
+) -> Result<Result<ClaimedResume, ContinueOutcome>, String> {
+    resume_gate(
+        store,
+        registry,
+        session,
+        RestartRequest::Direct,
+        |session_id, agent_id_to_clear| {
+            store.transition_to_running_clearing_agent_id(session_id, agent_id_to_clear)
+        },
+        RESUME_ALREADY_CLAIMED,
     )
 }
 
@@ -3228,10 +3253,11 @@ pub(crate) fn wakeup_resume_gate(
     session: store::Session,
     armed_at: i64,
 ) -> Result<Result<ClaimedResume, ContinueOutcome>, String> {
-    resume_gate_claiming(
+    resume_gate(
         store,
         registry,
         session,
+        RestartRequest::InQueueOrder,
         |session_id, agent_id_to_clear| {
             store.transition_to_running_for_wakeup(session_id, agent_id_to_clear, armed_at)
         },
@@ -3239,18 +3265,24 @@ pub(crate) fn wakeup_resume_gate(
     )
 }
 
-/// The resume gate with the status write as a parameter: `claim_row` is the
-/// compare-and-swap that makes the row `running` (given the session and the
-/// temporary `agent_id` marker to clear), and `refused` is what the caller
-/// is told when it changed nothing.
+/// What a caller of the plain resume claim is told when it changed nothing.
+const RESUME_ALREADY_CLAIMED: &str =
+    "the session started running again under this request; retry to reach it live";
+
+/// The gate behind [`continue_resume_gate`], [`direct_restart_gate`] and
+/// [`wakeup_resume_gate`].
 ///
-/// An independent commit session that has landed is not claimed with
-/// `claim_row`: it starts its implementation over, and that claim is its own
-/// write (`Store::claim_independent_session_restart`).
-fn resume_gate_claiming(
+/// `claim_row` is the compare-and-swap that makes the row `running` (given
+/// the session and the temporary `agent_id` marker to clear), and `refused`
+/// is what the caller is told when it changed nothing. `request` matters
+/// only to a landed independent commit session, which starts its
+/// implementation over. That claim is its own write and not `claim_row`
+/// (`Store::claim_independent_session_restart`).
+fn resume_gate(
     store: &Arc<Store>,
     registry: &Arc<session_runner::SessionRegistry>,
     session: store::Session,
+    request: RestartRequest,
     claim_row: impl Fn(&str, Option<&str>) -> Result<bool, store::StoreError>,
     refused: &str,
 ) -> Result<Result<ClaimedResume, ContinueOutcome>, String> {
@@ -3337,7 +3369,14 @@ fn resume_gate_claiming(
             // in a new one, so the branch being busy holds neither and the
             // parallel cap holds both.
             let kind = continue_schedule_kind(&session_type, &session);
-            if should_queue_branch_session_start_as(store, &branch.id, kind)? {
+            // A restart the user asked for directly is held to the cap
+            // alone; everything else takes its place in the queue's order.
+            let waits = if restarting && request == RestartRequest::Direct {
+                direct_restart_waits(store, &branch.id)?
+            } else {
+                should_queue_branch_session_start_as(store, &branch.id, kind)?
+            };
+            if waits {
                 return Ok(Err(ContinueOutcome::blocked(continue_blocked_message(
                     kind,
                 ))));
@@ -4986,6 +5025,13 @@ pub struct BranchSessionResponse {
     /// The ID of the artifact created (commit or note).
     pub artifact_id: String,
     pub session_status: BranchSessionLaunchStatus,
+    /// The mode the session was started in: `independent` for a commit
+    /// session that implements in a side worktree, `serial` for every
+    /// other session. Always on the wire, so a caller that asked for
+    /// `commitMode` can tell an app that ran the session as asked from one
+    /// that does not know the argument and ignored it (`stagedctl` reports
+    /// the mode as unknown when the field is missing).
+    pub commit_mode: CommitMode,
     /// Why a start that asked for an independent commit session runs
     /// serially instead. Only a caller that asked for that fallback gets
     /// one (see `independent::UnavailableMode`); every other start leaves
@@ -5956,6 +6002,7 @@ fn insert_queued_branch_session(
         session_id: session.id,
         artifact_id,
         session_status: BranchSessionLaunchStatus::Queued,
+        commit_mode,
         serial_fallback_reason: None,
     })
 }
@@ -6444,6 +6491,7 @@ pub async fn start_or_queue_branch_session_for_store(
         session_id: created.session.id.clone(),
         artifact_id: created.artifact_id.clone(),
         session_status: BranchSessionLaunchStatus::Running,
+        commit_mode,
         serial_fallback_reason: None,
     };
 

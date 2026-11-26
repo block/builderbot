@@ -1284,6 +1284,13 @@ export interface BranchSessionResponse {
   artifactId: string;
   sessionStatus: BranchSessionLaunchStatus;
   /**
+   * The mode the session was started in. The backend always sends it; it is
+   * optional here because nothing in the app depends on it. `stagedctl`
+   * reads it to tell an app that ran the session as asked from one that
+   * ignored `commitMode`.
+   */
+  commitMode?: CommitMode;
+  /**
    * Why a start that asked for an independent commit session runs serially
    * instead. Only a control caller (`stagedctl`) is given that fallback; the
    * app's own start is refused with the reason, so it never sees this.

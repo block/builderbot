@@ -476,6 +476,47 @@ pub(super) fn should_queue_branch_session_start_as(
     Ok(!can_start_with_active_branch_sessions(kind, &active))
 }
 
+/// Who asked for a stopped session to be run again, which decides what a
+/// landed independent session is asked of its branch before it starts its
+/// implementation over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestartRequest {
+    /// A project session's continue, or the resume at launch. The restart
+    /// is a start like any other of its kind and keeps the queue's order:
+    /// it waits for a slot and behind an implementation that is still
+    /// queued ([`should_queue_branch_session_start_as`]).
+    InQueueOrder,
+    /// The user asked on the session itself: Resume, a follow-up, or a
+    /// queued follow-up being sent. It is held to the parallel cap alone
+    /// ([`direct_restart_waits`]).
+    Direct,
+}
+
+/// Whether a landed independent session the user continued directly
+/// ([`RestartRequest::Direct`]) has to wait before it starts its
+/// implementation over. Callers hold the branch launch lock.
+///
+/// It waits for a branch that has nowhere to run yet and for a parallel
+/// slot, and for nothing else. That is the rule a stopped implementation
+/// resumed directly is held to ([`claim_direct_resume`]), for the same
+/// reason: the user chose to run this session now, and the cap is about the
+/// machine, not about queue order. An implementation still queued on the
+/// branch is not a reason to refuse. The drain claims that row under the
+/// same lock and against the same count, so the two cannot both take the
+/// last slot, and the queued one starts when the next slot is free.
+///
+/// The app offers Resume on a landed row while a slot is free
+/// (`branchRowResumeOffer`), and a session's own pane offers it whatever
+/// the branch is doing. Held to the queue's order, the click was refused,
+/// with a reason about slots that were not taken, for as long as a queued
+/// implementation waited out its start retries.
+pub(super) fn direct_restart_waits(store: &Store, branch_id: &str) -> Result<bool, String> {
+    Ok(
+        branch_session_start_waits_for_provisioning(store, branch_id)?
+            || !independent_implement_slot_free(store, branch_id)?,
+    )
+}
+
 /// How many independent sessions may be implementing on one branch at once.
 ///
 /// Each has a worktree, an agent and whatever builds and tests the agent
@@ -496,9 +537,9 @@ pub(super) fn independent_implement_slots_free(implementing: usize) -> usize {
 /// this under the branch launch lock, with its `running` write under the
 /// same hold of the lock: a new start, the drain's claim, "Start now", a
 /// stopped session continued or restarted through `continue_resume_gate`,
-/// a rate-limit auto-resume, and a resume the user asks for directly
-/// ([`claim_direct_resume`]). That is what makes the cap hold however
-/// those interleave.
+/// a rate-limit auto-resume, and a resume or a restart the user asks for
+/// directly ([`claim_direct_resume`], [`direct_restart_waits`]). That is
+/// what makes the cap hold however those interleave.
 pub(crate) fn independent_implement_slot_free(
     store: &Store,
     branch_id: &str,

@@ -671,10 +671,45 @@ struct BranchStartResponse {
     session_id: String,
     artifact_id: String,
     session_status: String,
+    /// The mode the session runs in: `serial` or `independent`. The app
+    /// always sends it. An app from before the field does not, and that
+    /// app does not know `commitMode` either: it ignores the argument and
+    /// starts a serial session. So a missing mode is reported as unknown,
+    /// never read as "ran as asked".
+    #[serde(default)]
+    commit_mode: Option<String>,
     /// Why a session started with `--independent` runs serially instead;
     /// absent when it runs as asked.
     #[serde(default)]
     serial_fallback_reason: Option<String>,
+}
+
+/// What the app said about the mode of a session started with
+/// `--independent`.
+#[derive(Debug, PartialEq, Eq)]
+enum StartedMode<'a> {
+    Independent,
+    /// Run serially instead, with the app's reason when it gave one.
+    Serial(Option<&'a str>),
+    /// The app did not say, or said something this CLI does not know.
+    Unknown,
+}
+
+impl BranchStartResponse {
+    /// The mode the app reported for the session it started.
+    ///
+    /// A fallback reason without a mode still means serial: the app only
+    /// gives a reason for a session it ran serially.
+    fn started_mode(&self) -> StartedMode<'_> {
+        let reason = self.serial_fallback_reason.as_deref();
+        match self.commit_mode.as_deref() {
+            Some("independent") => StartedMode::Independent,
+            Some("serial") => StartedMode::Serial(reason),
+            Some(_) => StartedMode::Unknown,
+            None if reason.is_some() => StartedMode::Serial(reason),
+            None => StartedMode::Unknown,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1382,8 +1417,11 @@ fn branch_session_start_args(
 /// What `session start --repo` prints for the app's answer.
 ///
 /// A start that asked for `--independent` also says which mode the
-/// session runs in: the app runs it serially where the branch or the agent
-/// cannot take the mode, and gives the reason.
+/// session runs in, as the app reported it: the app runs it serially where
+/// the branch or the agent cannot take the mode, and gives the reason. An
+/// app that reported no mode is one that ignored the request (see
+/// `BranchStartResponse::commit_mode`), so the mode is printed as unknown,
+/// with how to find out.
 fn branch_session_start_output(
     response: &BranchStartResponse,
     session_type: SessionType,
@@ -1420,19 +1458,35 @@ fn branch_session_start_output(
         "branchId": branch_id,
     });
     if independent {
-        match response.serial_fallback_reason.as_deref() {
-            Some(reason) => {
-                human.push(format!("mode: serial, not independent: {reason}"));
-                json["commitMode"] = json!("serial");
-                json["serialFallbackReason"] = json!(reason);
-            }
-            None => {
+        match response.started_mode() {
+            StartedMode::Independent => {
                 human.push(
                     "mode: independent (implements in its own worktree, then lands on the \
                      branch in start order)"
                         .to_string(),
                 );
                 json["commitMode"] = json!("independent");
+            }
+            StartedMode::Serial(reason) => {
+                human.push(match reason {
+                    Some(reason) => format!("mode: serial, not independent: {reason}"),
+                    None => "mode: serial, not independent".to_string(),
+                });
+                json["commitMode"] = json!("serial");
+                if let Some(reason) = reason {
+                    json["serialFallbackReason"] = json!(reason);
+                }
+            }
+            StartedMode::Unknown => {
+                human.push(format!(
+                    "mode: unknown (the app did not say which mode the session runs in, so it \
+                     may have ignored --independent; an app from before independent sessions \
+                     starts a serial one. Restart Staged if it was updated, and check with \
+                     `stagedctl session status {}`, which shows a phase for an independent \
+                     session)",
+                    response.session_id
+                ));
+                json["commitMode"] = json!("unknown");
             }
         }
     }
@@ -2636,12 +2690,21 @@ mod tests {
         );
     }
 
-    fn branch_start_response(serial_fallback_reason: Option<&str>) -> BranchStartResponse {
+    /// The app's answer to a start: the mode it reports, and the reason
+    /// for a serial fallback. `None` for the mode is an app from before
+    /// the field, which sends neither.
+    fn branch_start_response(
+        commit_mode: Option<&str>,
+        serial_fallback_reason: Option<&str>,
+    ) -> BranchStartResponse {
         let mut raw = json!({
             "sessionId": "s1",
             "artifactId": "c1",
             "sessionStatus": "running",
         });
+        if let Some(mode) = commit_mode {
+            raw["commitMode"] = json!(mode);
+        }
         if let Some(reason) = serial_fallback_reason {
             raw["serialFallbackReason"] = json!(reason);
         }
@@ -2662,7 +2725,7 @@ mod tests {
 
     #[test]
     fn an_independent_start_reports_the_mode_it_runs_in() {
-        let output = start_output(&branch_start_response(None), true);
+        let output = start_output(&branch_start_response(Some("independent"), None), true);
         assert_eq!(output.json["commitMode"], "independent");
         assert!(output.json.get("serialFallbackReason").is_none());
         assert!(
@@ -2677,7 +2740,7 @@ mod tests {
     #[test]
     fn a_serial_fallback_is_reported_with_its_reason() {
         let reason = "Running a commit session in parallel is not available on a remote branch";
-        let output = start_output(&branch_start_response(Some(reason)), true);
+        let output = start_output(&branch_start_response(Some("serial"), Some(reason)), true);
         assert_eq!(output.json["commitMode"], "serial");
         assert_eq!(output.json["serialFallbackReason"], reason);
         assert!(
@@ -2692,28 +2755,83 @@ mod tests {
         assert!(output.human.ends_with("next: stagedctl session wait s1"));
     }
 
-    /// A start that did not ask for the mode prints what it always printed.
+    /// An app that was updated on disk but not restarted still answers the
+    /// handshake, does not know `commitMode`, and starts a serial session.
+    /// Its response has no mode and no reason. That is not "ran as asked":
+    /// the mode is unknown, in words and in JSON, with how to find out.
+    #[test]
+    fn an_app_that_reports_no_mode_is_not_read_as_independent() {
+        let output = start_output(&branch_start_response(None, None), true);
+        assert_eq!(output.json["commitMode"], "unknown");
+        assert!(output.json.get("serialFallbackReason").is_none());
+        assert!(
+            !output.human.contains("mode: independent"),
+            "{}",
+            output.human
+        );
+        let mode_line = output
+            .human
+            .lines()
+            .find(|line| line.starts_with("mode: "))
+            .expect("a mode line");
+        assert!(mode_line.starts_with("mode: unknown ("), "{mode_line}");
+        assert!(mode_line.contains("may have ignored --independent"));
+        assert!(mode_line.contains("`stagedctl session status s1`"));
+        // The session still started, and the rest of the output is as usual.
+        assert!(output.human.starts_with("session s1 running\n"));
+        assert!(output.human.ends_with("next: stagedctl session wait s1"));
+    }
+
+    /// The mode is the app's word, not an inference: a reason without a
+    /// mode is still a serial session, a serial mode without a reason is
+    /// reported as serial, and a spelling this CLI does not know is unknown.
+    #[test]
+    fn the_reported_mode_is_read_from_the_response() {
+        let mode = |commit_mode, reason| {
+            start_output(&branch_start_response(commit_mode, reason), true).json["commitMode"]
+                .clone()
+        };
+        assert_eq!(mode(Some("independent"), None), "independent");
+        assert_eq!(mode(Some("serial"), Some("why")), "serial");
+        assert_eq!(mode(None, Some("why")), "serial");
+        assert_eq!(mode(Some("serial"), None), "serial");
+        assert_eq!(mode(Some("sideways"), None), "unknown");
+        assert_eq!(mode(None, None), "unknown");
+
+        let serial = start_output(&branch_start_response(Some("serial"), None), true);
+        assert!(
+            serial.human.contains("\nmode: serial, not independent\n"),
+            "{}",
+            serial.human
+        );
+        assert!(serial.json.get("serialFallbackReason").is_none());
+    }
+
+    /// A start that did not ask for the mode prints what it always printed,
+    /// whether or not the app reports one.
     #[test]
     fn a_plain_start_says_nothing_about_the_mode() {
-        let output = start_output(&branch_start_response(None), false);
-        assert_eq!(
-            output.json,
-            json!({
-                "sessionId": "s1",
-                "artifactId": "c1",
-                "sessionStatus": "running",
-                "sessionType": "commit",
-                "projectId": "p1",
-                "branchId": "b1",
-            })
-        );
-        assert_eq!(
-            output.human,
-            "session s1 running\n\
-             type: commit on o/r (branch feature)\n\
-             artifact: pending commit c1 (becomes #commit:<sha> when it lands)\n\
-             next: stagedctl session wait s1"
-        );
+        for commit_mode in [None, Some("serial")] {
+            let output = start_output(&branch_start_response(commit_mode, None), false);
+            assert_eq!(
+                output.json,
+                json!({
+                    "sessionId": "s1",
+                    "artifactId": "c1",
+                    "sessionStatus": "running",
+                    "sessionType": "commit",
+                    "projectId": "p1",
+                    "branchId": "b1",
+                })
+            );
+            assert_eq!(
+                output.human,
+                "session s1 running\n\
+                 type: commit on o/r (branch feature)\n\
+                 artifact: pending commit c1 (becomes #commit:<sha> when it lands)\n\
+                 next: stagedctl session wait s1"
+            );
+        }
     }
 
     /// `session status` shows an independent session's phase with what it

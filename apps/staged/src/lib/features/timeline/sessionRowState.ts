@@ -99,6 +99,12 @@ export type BranchRowResumeOffer = 'resume' | 'retry-integration';
  * - One that has landed is resumed by starting it over in a new worktree of
  *   its own, so it is held to the parallel slots like one that is
  *   implementing, and not to the branch's worktree.
+ *
+ * A free slot is all the backend asks of either of those two when the user
+ * resumes the session itself (Rust `claim_direct_resume` for one that is
+ * implementing, `direct_restart_waits` for one that has landed). An
+ * implementation still queued on the branch does not withhold the offer:
+ * the resumed session takes the slot, and the queued one starts on the next.
  */
 export function branchRowResumeOffer(
   row: {

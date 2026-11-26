@@ -16,7 +16,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::super::{continue_resume_gate, independent_implement_slot_free, ContinueOutcome};
+use super::super::{
+    continue_resume_gate, direct_restart_gate, independent_implement_slot_free, ContinueOutcome,
+};
 use super::*;
 use crate::branches::independent_cleanup::{
     apply_lifetime_rule, sweep_side_worktrees_in, SideWorktree,
@@ -178,6 +180,24 @@ impl Fixture {
         continue_resume_gate(&self.store, &self.registry, session.clone())
             .unwrap()
             .expect_err("not claimed")
+    }
+
+    /// An independent session still waiting on the branch's queue to start
+    /// implementing, with its pending commit.
+    fn queued_implementation(&self) -> Session {
+        let session = Session::new_queued("parallel, queued")
+            .with_provider("claude")
+            .as_independent()
+            .with_branch(&self.branch.id);
+        self.store.create_session(&session).unwrap();
+        let commit = store::Commit::new_pending(&self.branch.id).with_session(&session.id);
+        self.store.create_commit(&commit).unwrap();
+        self.row(&session.id)
+    }
+
+    /// The restart's claim when the user continued the session itself.
+    fn claim_directly(&self, session: &Session) -> Result<ClaimedResume, ContinueOutcome> {
+        direct_restart_gate(&self.store, &self.registry, session.clone()).unwrap()
     }
 
     /// Where a restart of `session` makes its worktree in these tests.
@@ -359,6 +379,75 @@ fn a_restart_is_held_to_the_parallel_cap() {
     );
     // It holds the slot from the claim on, before it has a worktree.
     assert!(!independent_implement_slot_free(&f.store, &f.branch.id).unwrap());
+}
+
+/// The app offers Resume on a landed row while a parallel slot is free,
+/// and the session's own pane offers it always. A continue asked for there
+/// is held to the cap and not to the queue's order, so an implementation
+/// that is still queued does not have it refused. A project session's
+/// continue and the resume at launch keep the order.
+#[test]
+fn a_direct_restart_does_not_wait_behind_a_queued_implementation() {
+    let f = fixture();
+    let session = f.landed();
+    let queued = f.queued_implementation();
+    assert!(independent_implement_slot_free(&f.store, &f.branch.id).unwrap());
+
+    // In the queue's order the restart waits behind the queued row.
+    let refused = f.refused(&session);
+    assert_eq!(refused.delivery(), "blocked");
+    let row = f.row(&session.id);
+    assert_eq!(row.status, SessionStatus::Completed);
+    assert_eq!(row.independent_phase, Some(IndependentPhase::Integrated));
+
+    // Asked for on the session itself, it takes the free slot.
+    let claim = f
+        .claim_directly(&session)
+        .expect("a free slot is all a direct restart waits for");
+    assert!(restarts_implementation(&claim.session));
+    let row = f.row(&session.id);
+    assert_eq!(row.status, SessionStatus::Running);
+    assert_eq!(row.independent_phase, Some(IndependentPhase::Implementing));
+    assert_eq!(row.independent_base_sha, None);
+    // The queued row keeps its place, for the drain to start.
+    assert_eq!(f.row(&queued.id).status, SessionStatus::Queued);
+}
+
+/// The cap is about the machine, so a direct restart is held to it like
+/// every other start of an implementation. A refusal says so and leaves
+/// the row a landed session.
+#[test]
+fn a_direct_restart_is_held_to_the_parallel_cap() {
+    let f = fixture();
+    let session = f.landed();
+    let running: Vec<_> = (0..INDEPENDENT_IMPLEMENT_CAP)
+        .map(|_| f.implementing())
+        .collect();
+
+    let refused = f.claim_directly(&session).expect_err("the slots are taken");
+    assert_eq!(refused.delivery(), "blocked");
+    let reason = refused.reason().unwrap();
+    assert!(
+        reason.contains(&format!(
+            "{INDEPENDENT_IMPLEMENT_CAP} sessions working in parallel"
+        )),
+        "{reason}"
+    );
+    let row = f.row(&session.id);
+    assert_eq!(row.status, SessionStatus::Completed);
+    assert_eq!(row.independent_phase, Some(IndependentPhase::Integrated));
+
+    assert!(f
+        .store
+        .park_independent_session_for_integration(&running[0].id)
+        .unwrap());
+    let _claim = f.claim_directly(&session).expect("a slot is free");
+    assert_eq!(
+        f.store
+            .count_implementing_sessions_for_branch(&f.branch.id)
+            .unwrap(),
+        INDEPENDENT_IMPLEMENT_CAP
+    );
 }
 
 /// What the gate asks of any session it asks of this one, and where the
@@ -744,7 +833,7 @@ fn every_resume_path_starts_a_landed_session_over() {
         .find("restart::restarts_implementation(&session) && claim == ResumeClaim::Transition")
         .expect("a resume of a landed session restarts it");
     let gated = resume
-        .find("continue_resume_gate(&store, &registry, session)")
+        .find("direct_restart_gate(&store, &registry, session)")
         .expect("claimed through the gate");
     let spawned = resume.find("restart::spawn_restart(").expect("spawned");
     let prepared = resume.find("prepare_resume(&store").expect("preparation");
@@ -768,7 +857,7 @@ fn every_resume_path_starts_a_landed_session_over() {
     assert!(restarted < spawned && spawned < prepared);
     assert!(!claimed[..prepared].contains(".await"));
 
-    let gate = function_body(source, "fn resume_gate_claiming(");
+    let gate = function_body(source, "fn resume_gate(");
     let write = gate
         .find("store.claim_independent_session_restart(&session.id)")
         .expect("the restart's own claim");
@@ -778,6 +867,10 @@ fn every_resume_path_starts_a_landed_session_over() {
     let asked = gate
         .find("should_queue_branch_session_start_as(store, &branch.id, kind)?")
         .expect("schedule check");
+    let asked_directly = gate
+        .find("direct_restart_waits(store, &branch.id)?")
+        .expect("the cap check of a direct restart");
+    assert!(locked < asked_directly && asked_directly < asked);
     let claim_call = asked
         + gate[asked..]
             .find("claim()?")

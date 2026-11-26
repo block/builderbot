@@ -1,4 +1,4 @@
-import type { IndependentPhase } from '../types';
+import type { IndependentPhase, Session } from '../types';
 
 /**
  * Whether a commit session in `phase` is still implementing: waiting for a
@@ -25,6 +25,27 @@ export function isImplementingPhase(phase: IndependentPhase | null | undefined):
  */
 export function awaitsLanding(phase: IndependentPhase | null | undefined): boolean {
   return phase === 'awaiting_integration' || phase === 'integrating';
+}
+
+/**
+ * Whether `session` ended before its commits landed and can be sent back to
+ * its branch's queue to land them: the "Retry integration" a session's own
+ * pane offers.
+ *
+ * Any ending counts, not only a resumable one. A landing that does not pass
+ * its checks ends as an error with its turn complete, and a stopped one can
+ * carry the text that says the branch's worktree needs attention. The
+ * statuses are the ones the backend puts back on the queue (Rust
+ * `queue_for_integration`): a row still waiting there has nothing to retry,
+ * and a running one is reached through its turn.
+ */
+export function canRetryIntegration(
+  session: Pick<Session, 'status' | 'independentPhase'>
+): boolean {
+  if (!awaitsLanding(session.independentPhase)) return false;
+  return (
+    session.status === 'error' || session.status === 'cancelled' || session.status === 'paused'
+  );
 }
 
 /**

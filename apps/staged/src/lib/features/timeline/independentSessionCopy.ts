@@ -21,6 +21,11 @@ export const IMPLEMENTING_IN_PARALLEL = 'Implementing in parallel';
 export const INTEGRATING = 'Integrating';
 /** The row action that puts a stopped or failed landing back on the branch's queue. */
 export const RETRY_INTEGRATION_LABEL = 'Retry integration';
+/**
+ * What a session's pane says beside that action when the session ended
+ * while landing and left no reason of its own to show.
+ */
+export const COMMITS_NOT_LANDED_NOTICE = 'This session’s commits have not landed on the branch.';
 
 /**
  * The meta of a queued commit row: what it is waiting for. `serialMeta` is

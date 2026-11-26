@@ -662,24 +662,68 @@ fn the_tauri_commands_accept_and_pass_the_commit_mode() {
     }
 }
 
-/// The reason is on the wire only when there is one, so a start that did
-/// not fall back answers with exactly the fields it always had.
+/// The response always says which mode the session runs in, in the
+/// spelling the `commitMode` argument takes. `stagedctl` reads a response
+/// without it as an app that ignored the argument, so the field is never
+/// left off. The fallback reason is on the wire only when there is one.
 #[test]
-fn the_start_response_leaves_an_absent_fallback_reason_off_the_wire() {
-    let response = |serial_fallback_reason: Option<&str>| BranchSessionResponse {
+fn the_start_response_always_carries_the_mode_and_a_reason_only_when_there_is_one() {
+    let response = |commit_mode, serial_fallback_reason: Option<&str>| BranchSessionResponse {
         session_id: "s1".to_string(),
         artifact_id: "c1".to_string(),
         session_status: BranchSessionLaunchStatus::Running,
+        commit_mode,
         serial_fallback_reason: serial_fallback_reason.map(str::to_string),
     };
     assert_eq!(
-        serde_json::to_value(response(None)).unwrap(),
-        serde_json::json!({"sessionId": "s1", "artifactId": "c1", "sessionStatus": "running"})
+        serde_json::to_value(response(CommitMode::Serial, None)).unwrap(),
+        serde_json::json!({
+            "sessionId": "s1",
+            "artifactId": "c1",
+            "sessionStatus": "running",
+            "commitMode": "serial",
+        })
     );
     assert_eq!(
-        serde_json::to_value(response(Some("why"))).unwrap()["serialFallbackReason"],
-        "why"
+        serde_json::to_value(response(CommitMode::Independent, None)).unwrap(),
+        serde_json::json!({
+            "sessionId": "s1",
+            "artifactId": "c1",
+            "sessionStatus": "running",
+            "commitMode": "independent",
+        })
     );
+    let fallback = serde_json::to_value(response(CommitMode::Serial, Some("why"))).unwrap();
+    assert_eq!(fallback["commitMode"], "serial");
+    assert_eq!(fallback["serialFallbackReason"], "why");
+}
+
+/// The start answers with the mode the row was inserted in.
+#[test]
+fn a_start_answers_with_the_mode_of_the_row_it_inserted() {
+    let f = fixture();
+    for mode in [CommitMode::Serial, CommitMode::Independent] {
+        let response = insert_queued_branch_session(
+            &f.store,
+            None,
+            &f.branch.id,
+            "make the change",
+            &BranchSessionType::Commit,
+            mode,
+            None,
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(response.commit_mode, mode);
+        let row = f.session(&response.session_id);
+        assert_eq!(
+            row.independent_phase.is_some(),
+            mode == CommitMode::Independent
+        );
+    }
 }
 
 /// The mode is spelled the way the tool arguments spell it, both ways.

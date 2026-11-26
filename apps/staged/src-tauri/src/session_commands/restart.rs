@@ -13,9 +13,11 @@
 //! 1. **The claim** (`continue_resume_gate`), under the branch's launch
 //!    lock. The restarted session implements, so it is asked for a parallel
 //!    slot, not for the branch's worktree, and is held to the same cap as a
-//!    new independent start. The claim writes `running` and the
-//!    implementing phase in one statement, with the base cleared
-//!    (`Store::claim_independent_session_restart`).
+//!    new independent start. A continue the user asked for on the session
+//!    itself (`direct_restart_gate`) is held to that cap alone; any other
+//!    also waits behind an implementation that is still queued. The claim
+//!    writes `running` and the implementing phase in one statement, with
+//!    the base cleared (`Store::claim_independent_session_restart`).
 //! 2. **The worktree** ([`recreate_side_worktree`]), after the claim. The
 //!    rule that removes side worktrees reads the phase off the row, under
 //!    the clone's lock, and the run that landed the session may still be

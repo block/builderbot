@@ -24,7 +24,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{
     branch_session_start_still_owned, complete_running_branch_session_start,
@@ -37,7 +37,7 @@ use crate::session_runner;
 use crate::store::{self, Store};
 
 /// How a commit session runs on its branch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommitMode {
     /// In the branch's own worktree, one at a time, in the order started.

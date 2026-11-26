@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { shouldQueueBranchSession, type BranchSessionQueueTimeline } from './branchSessionQueue';
+import {
+  parallelSlotFree,
+  shouldQueueBranchSession,
+  type BranchSessionQueueTimeline,
+} from './branchSessionQueue';
 import type { BranchSessionType } from '../../types';
 
 function timeline(
@@ -190,6 +194,22 @@ describe('independent commit sessions', () => {
   it('queues behind an implementation that is itself still queued', () => {
     expect(startsNow(branch([implementing('queued')]))).toBe(false);
     expect(startsNow(branch([]), { hasPendingQueuedImplementation: true })).toBe(false);
+  });
+
+  it('has a slot for a session the user resumes while an implementation is queued', () => {
+    // A new start lines up behind the queued row. A Resume does not: the
+    // slot is all the backend asks of a stopped implementation or a landed
+    // session the user picks back up (Rust `claim_direct_resume`,
+    // `direct_restart_waits`), so the slot is what the row's offer reads.
+    const queuedAhead = branch([implementing('queued'), implementing('running')]);
+    expect(startsNow(queuedAhead)).toBe(false);
+    expect(parallelSlotFree(queuedAhead)).toBe(true);
+
+    const full = branch([
+      implementing('queued'),
+      ...Array.from({ length: CAP }, () => implementing('running')),
+    ]);
+    expect(parallelSlotFree(full)).toBe(false);
   });
 
   it('waits for a branch with no timeline yet, like every other start', () => {

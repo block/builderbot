@@ -55,7 +55,7 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
-use super::settle::{named, note_kept_work, set_aside_text, short};
+use super::settle::{named, note_kept_work, set_aside_note, set_aside_text, short};
 use crate::git::{self, HeadLeftAlone, RestoreFailed, RestoreOutcome, SinceSnapshot};
 use crate::store::{IndependentPhase, Session, SessionStatus, Store};
 
@@ -267,9 +267,8 @@ fn restore_branch_worktree(store: &Store, session: &Session, since: SinceSnapsho
     // Where what the restore took out of the worktree is: for whichever
     // text ends up on the row, and in the transcript, which keeps it.
     let pointer_to = |set_aside: &git::SetAside| {
-        let pointer = set_aside_text(set_aside);
-        note_kept_work(store, session_id, &pointer);
-        pointer
+        note_kept_work(store, session_id, &set_aside_note(set_aside));
+        set_aside_text(set_aside)
     };
     let taken_out = |set_aside: Option<&git::SetAside>| {
         set_aside

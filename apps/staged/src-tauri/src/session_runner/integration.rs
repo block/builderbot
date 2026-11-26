@@ -33,6 +33,7 @@
 //! row holds the branch's exclusive slot from its claim until its terminal
 //! write, and every restore happens before that write.
 
+mod literal;
 mod preflight;
 mod prompt;
 mod recover;

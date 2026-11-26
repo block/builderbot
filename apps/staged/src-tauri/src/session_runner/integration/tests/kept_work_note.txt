@@ -1,0 +1,14 @@
+A note from Staged, not from the agent, about work it kept while landing this session's commits. What was uncommitted in the branch worktree and was not there before the integration (`_gone_.txt`, `docs/*starred*.md`, `"new\nline.txt"`, `src/__init__.py`, ````we`ird ``` name.txt````) was taken out of it and is kept in the commit 1111111111111111111111111111111111111111, under refs/staged/kept/session-1/. To put the files back as they were, over what is at those paths now, run at the top of the branch worktree:
+
+```
+git --literal-pathspecs restore --source=1111111111111111111111111111111111111111 --worktree -- 'docs/*starred*.md' src/__init__.py
+```
+
+ and, for the files git did not track,
+
+````
+git --literal-pathspecs restore --source='1111111111111111111111111111111111111111^3' --worktree -- 'new
+line.txt' 'we`ird ``` name.txt'
+````
+
+ Not on disk then, so the commit has no file for them: `_gone_.txt`. That commit's first parent is where the branch was. Staged keeps a commit under refs/staged/kept/ until 30 days after its session has landed or been deleted.

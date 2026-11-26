@@ -13,8 +13,11 @@ use crate::git::{
 };
 use crate::store::Store;
 
+use super::literal::code_span;
 use super::prompt::IntegrationPrompt;
-use super::settle::{bring_back, named, note_kept_work, set_aside_text, short};
+use super::settle::{
+    bring_back, named, names, note_kept_work, set_aside_note, set_aside_text, short,
+};
 use super::IntegrationConfig;
 
 /// What the preparation came to.
@@ -352,9 +355,8 @@ fn restore_earlier_attempt(config: &IntegrationConfig, store: &Store) -> Result<
     // Where what a restore took out is, said on the row and in the
     // transcript.
     let taken_out_of = |set_aside: &git::SetAside| -> String {
-        let pointer = set_aside_text(set_aside);
-        note_kept_work(store, session_id, &pointer);
-        pointer
+        note_kept_work(store, session_id, &set_aside_note(set_aside));
+        set_aside_text(set_aside)
     };
     let main = config.main_worktree.as_path();
     let pinned = git::pinned_integration_snapshot(main, session_id)
@@ -443,16 +445,20 @@ fn restore_earlier_attempt(config: &IntegrationConfig, store: &Store) -> Result<
                     short(&head),
                 )),
                 Some(kept) => {
-                    let pointer = format!(
-                        "The uncommitted changes to tracked files that the branch worktree had \
-                         before an integration of this session that did not land are kept in \
-                         the commit {changes}, under {}, for any that are no longer in the \
-                         worktree.{}",
-                        kept.namespace(),
-                        bring_back_all(main, &kept.commit, "the branch worktree"),
-                        changes = kept.commit,
-                    );
-                    note_kept_work(store, session_id, &pointer);
+                    // For the row, and with `markdown` for the transcript.
+                    let pointer = |markdown: bool| {
+                        format!(
+                            "The uncommitted changes to tracked files that the branch worktree \
+                             had before an integration of this session that did not land are \
+                             kept in the commit {changes}, under {}, for any that are no longer \
+                             in the worktree.{}",
+                            kept.namespace(),
+                            bring_back_all(main, &kept.commit, "the branch worktree", markdown),
+                            changes = kept.commit,
+                        )
+                    };
+                    note_kept_work(store, session_id, &pointer(true));
+                    let pointer = pointer(false);
                     Err(format!(
                         "An earlier integration of this session left the branch worktree owed \
                          a restore to {}, and {} has moved since (it is at {}), so Staged did \
@@ -516,9 +522,9 @@ fn restore_earlier_attempt(config: &IntegrationConfig, store: &Store) -> Result<
 ///
 /// A commit whose files cannot be listed is still named by the caller,
 /// with nothing on how: a command that might not work is not printed.
-fn bring_back_all(repo: &Path, commit: &str, into: &str) -> String {
+fn bring_back_all(repo: &Path, commit: &str, into: &str, markdown: bool) -> String {
     match git::list_kept_commit_files(repo, commit) {
-        Ok(files) => bring_back(&files, commit, into),
+        Ok(files) => bring_back(&files, commit, into, markdown),
         Err(e) => {
             log::warn!("Could not list the files the kept commit {commit} holds: {e}");
             String::new()
@@ -575,25 +581,35 @@ fn keep_leftovers(
         );
         return Ok(());
     }
-    let nested = if kept.nested_repositories.is_empty() {
-        String::new()
-    } else {
+    // For the row, and with `markdown` for the transcript.
+    let pointer = |markdown: bool| {
+        let nested = if kept.nested_repositories.is_empty() {
+            String::new()
+        } else {
+            let side = side.display().to_string();
+            format!(
+                " Not in that commit, because each is a repository of its own: {}. Copy them \
+                 out of {} first if they matter.",
+                names(&kept.nested_repositories, markdown),
+                if markdown { code_span(&side) } else { side },
+            )
+        };
         format!(
-            " Not in that commit, because each is a repository of its own: {}. Copy them out \
-             of {} first if they matter.",
-            named(&kept.nested_repositories),
-            side.display()
+            "The uncommitted files this session's private worktree had that no integration has \
+             looked at ({}) are kept in the commit {commit}, under {}.{}{nested}",
+            names(&kept.paths, markdown),
+            kept.kept.namespace(),
+            bring_back_all(
+                side,
+                &kept.kept.commit,
+                "a worktree of this repository",
+                markdown
+            ),
+            commit = kept.kept.commit,
         )
     };
-    let pointer = format!(
-        "The uncommitted files this session's private worktree had that no integration has \
-         looked at ({}) are kept in the commit {commit}, under {}.{}{nested}",
-        named(&kept.paths),
-        kept.kept.namespace(),
-        bring_back_all(side, &kept.kept.commit, "a worktree of this repository"),
-        commit = kept.kept.commit,
-    );
-    note_kept_work(store, session_id, &pointer);
+    note_kept_work(store, session_id, &pointer(true));
+    let pointer = pointer(false);
     Err(format!(
         "The session's commits are on {} already, so there is nothing left to apply, and its \
          private worktree is removed once the landing is recorded. {pointer} Retry to record \

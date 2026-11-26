@@ -261,37 +261,76 @@ impl Lab {
     }
 }
 
-/// The git commands `text` prints: every span in backticks that starts
-/// with `git`.
+/// The git commands `text` prints, in the order it prints them. A row's
+/// text has each between backticks. A transcript's note is Markdown, and
+/// has the ones to copy in a code block each, read here the way Markdown
+/// reads one: from a line that is a fence to the next line that is the
+/// same fence.
 pub(super) fn printed_commands(text: &str) -> Vec<String> {
-    text.split('`')
-        .skip(1)
-        .step_by(2)
-        .filter(|span| span.starts_with("git "))
-        .map(str::to_string)
-        .collect()
+    let is_fence = |line: &str| line.len() >= 3 && line.chars().all(|c| c == '`');
+    let mut commands = Vec::new();
+    let mut lines = text.split('\n');
+    while let Some(line) = lines.next() {
+        if is_fence(line) {
+            let block: Vec<&str> = lines
+                .by_ref()
+                .take_while(|within| *within != line)
+                .collect();
+            commands.push(block.join("\n"));
+        } else {
+            commands.extend(line.split('`').skip(1).step_by(2).map(str::to_string));
+        }
+    }
+    commands.retain(|command| command.starts_with("git "));
+    commands
 }
 
-/// Run every command `text` prints, as it prints them, in a shell at the
-/// top of `worktree`. Each has to succeed. Returns what each wrote.
+/// The shells a printed command has to work in as it is printed: `sh`,
+/// and zsh where the machine has it, as it starts with no configuration
+/// and with `extendedglob` set, which reads `^`, `#` and `~` as patterns.
+fn shells() -> Vec<Vec<&'static str>> {
+    let mut shells = vec![vec!["sh", "-c"]];
+    let has_zsh = std::process::Command::new("zsh")
+        .args(["-f", "-c", "exit 0"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if has_zsh {
+        shells.push(vec!["zsh", "-f", "-c"]);
+        shells.push(vec!["zsh", "-f", "-o", "extendedglob", "-c"]);
+    }
+    shells
+}
+
+/// Run every command `text` prints, as it prints them, at the top of
+/// `worktree`, in each of the [`shells`]. Each has to succeed in each, and
+/// to write the same there. Returns what each wrote.
 pub(super) fn run_as_printed(worktree: &Path, text: &str) -> Vec<(String, String)> {
     let commands = printed_commands(text);
     assert!(!commands.is_empty(), "no command is printed in: {text}");
     commands
         .into_iter()
         .map(|command| {
-            let mut shell = std::process::Command::new("sh");
-            shell.arg("-c").arg(&command).current_dir(worktree);
-            git::strip_git_env(&mut shell);
-            let output = shell.output().unwrap();
+            let written: Vec<String> = shells()
+                .into_iter()
+                .map(|shell| {
+                    let mut run = std::process::Command::new(shell[0]);
+                    run.args(&shell[1..]).arg(&command).current_dir(worktree);
+                    git::strip_git_env(&mut run);
+                    let output = run.output().unwrap();
+                    assert!(
+                        output.status.success(),
+                        "`{command}` failed under {shell:?} in {}: {}",
+                        worktree.display(),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    String::from_utf8_lossy(&output.stdout).into_owned()
+                })
+                .collect();
             assert!(
-                output.status.success(),
-                "`{command}` failed in {}: {}",
-                worktree.display(),
-                String::from_utf8_lossy(&output.stderr)
+                written.iter().all(|wrote| *wrote == written[0]),
+                "`{command}` wrote something else in another shell: {written:?}"
             );
-            let written = String::from_utf8_lossy(&output.stdout).into_owned();
-            (command, written)
+            (command, written[0].clone())
         })
         .collect()
 }
@@ -1555,6 +1594,17 @@ fn a_retry_over_a_moved_branch_says_where_the_old_snapshots_changes_are() {
             "git --literal-pathspecs restore --source={changes} --worktree -- keep.txt"
         )]
     );
+    // The transcript has the same command, in a code block of its own.
+    let notes = lab.kept_work_notes();
+    let note = notes
+        .iter()
+        .find(|note| note.contains("The uncommitted changes to tracked files"))
+        .expect("the transcript says it too");
+    assert!(
+        note.contains("\n\n```\ngit --literal-pathspecs restore "),
+        "{note}"
+    );
+    assert_eq!(printed_commands(note), printed_commands(&refusal));
     run_as_printed(&lab.repo.main, &refusal);
     assert_eq!(lab.main_state(), before);
     try_git(&lab.repo.main, &["checkout", "--", "keep.txt"]).unwrap();
@@ -1983,6 +2033,12 @@ fn leftovers_in_the_side_worktree_are_kept_before_a_landing_found_by_git_is_reco
         notes[0].contains(&format!("kept in the commit {kept}")),
         "{notes:?}"
     );
+    // It is written for the chat pane: each name in a code span, each
+    // command in a code block, and the commands are the row's.
+    assert!(notes[0].contains("`feature.txt`"), "{notes:?}");
+    assert!(notes[0].contains("`scratch/notes.txt`"), "{notes:?}");
+    assert!(notes[0].contains("\n\n```\ngit "), "{notes:?}");
+    assert_eq!(printed_commands(&notes[0]), printed_commands(&refusal));
 }
 
 /// Files that change between the refusal and the retry are not the ones

@@ -10,6 +10,7 @@ use crate::git::{
 use crate::store::{CompletionReason, IndependentPhase, MessageRole, SessionStatus, Store};
 
 use super::super::late_stop::{self, TerminalDecision};
+use super::literal::{code_block, code_span, quoted, shell_word};
 
 /// What a run that lands an independent commit session carries about the
 /// branch's worktree, from before its turn to after it
@@ -372,7 +373,14 @@ pub(super) struct Landed<'a> {
 ///
 /// A landing is also when the commits kept for the session start to count
 /// their time ([`git::restamp_kept_refs`]): until now the row has kept
-/// them, whatever their age.
+/// them, whatever their age. Their refs are given the new time before the
+/// phase is written, while the row still keeps them. The sweep at launch
+/// (`independent_cleanup::sweep_kept_refs_in`) runs beside the queue, and
+/// lets go of an old ref the moment its row reads as landed: written the
+/// other way round, a sweep that read the row between the two would delete
+/// the ref this was about to renew, and leave the commit with none. A
+/// landing that then fails to record has only had the time moved on refs
+/// its row goes on keeping.
 ///
 /// The row is read first, so one that a Stop's own write or a delete ended
 /// still has its snapshot to be put back from. The phase write is a
@@ -414,17 +422,20 @@ pub(super) fn record_landing(
     if seams::record_is_cut_short() {
         return LandingRecord::Unrecorded("the write was cut short by a test".to_string());
     }
+    // Once the phase is written the row no longer keeps the session's kept
+    // commits, so their time runs from here and not from when each was
+    // kept. Before the write, not after: see above.
+    if let Err(e) = git::restamp_kept_refs(main_worktree, session_id) {
+        log::warn!(
+            "Session {session_id}: could not count the time of its kept commits from its \
+             landing: {e}"
+        );
+    }
     match store.mark_independent_session_integrated(session_id) {
         Ok(true) => {
+            #[cfg(test)]
+            seams::the_phase_is_written();
             discard_landing_marks(main_worktree, session_id);
-            // The row no longer keeps the session's kept commits, so their
-            // time runs from here and not from when each was kept.
-            if let Err(e) = git::restamp_kept_refs(main_worktree, session_id) {
-                log::warn!(
-                    "Session {session_id}: could not count the time of its kept commits from \
-                     its landing: {e}"
-                );
-            }
             LandingRecord::Recorded
         }
         Ok(false) => LandingRecord::Unrecorded("its row had already ended".to_string()),
@@ -435,10 +446,11 @@ pub(super) fn record_landing(
 /// What a test reaches into [`record_landing`] with.
 #[cfg(test)]
 pub(super) mod seams {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     thread_local! {
         static CUT_SHORT: Cell<bool> = const { Cell::new(false) };
+        static ONCE_WRITTEN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     }
 
     /// The next landing recorded from this thread stops where a crash or a
@@ -450,6 +462,20 @@ pub(super) mod seams {
 
     pub(super) fn record_is_cut_short() -> bool {
         CUT_SHORT.with(|cut| cut.replace(false))
+    }
+
+    /// The next landing recorded from this thread runs `then` the moment
+    /// its row reads as landed, before it does anything else: where
+    /// something that runs beside the landing, and goes by the row, gets
+    /// its first look at a landed one.
+    pub(in super::super) fn once_the_phase_is_written(then: impl FnOnce() + 'static) {
+        ONCE_WRITTEN.with(|once| *once.borrow_mut() = Some(Box::new(then)));
+    }
+
+    pub(super) fn the_phase_is_written() {
+        if let Some(then) = ONCE_WRITTEN.with(|once| once.borrow_mut().take()) {
+            then();
+        }
     }
 }
 
@@ -479,8 +505,9 @@ pub(super) struct Restored {
     /// Whether the restore took something out of the worktree that is now
     /// only in a kept commit, which the text names.
     pub(super) set_aside: bool,
-    /// The part of the text that says where that is and how to get it
-    /// back, when `set_aside`.
+    /// Where that is and how to get it back, when `set_aside`: what the
+    /// text says of it, written for the session's transcript
+    /// ([`set_aside_note`]).
     pub(super) pointer: Option<String>,
 }
 
@@ -541,17 +568,14 @@ fn describe_restore(
         }
     };
     // What the restore took out, said after whatever else there is to say.
-    let said = |text: String, set_aside: Option<&SetAside>, needs_attention: bool| {
-        let pointer = set_aside.map(set_aside_text);
-        Restored {
-            text: match &pointer {
-                Some(pointer) => format!("{text} {pointer}"),
-                None => text,
-            },
-            needs_attention,
-            set_aside: pointer.is_some(),
-            pointer,
-        }
+    let said = |text: String, set_aside: Option<&SetAside>, needs_attention: bool| Restored {
+        text: match set_aside {
+            Some(set_aside) => format!("{text} {}", set_aside_text(set_aside)),
+            None => text,
+        },
+        needs_attention,
+        set_aside: set_aside.is_some(),
+        pointer: set_aside.map(set_aside_note),
     };
     let outcome = outcome
         .map(|outcome| match outcome {
@@ -677,7 +701,8 @@ fn worth_saying(turn: &IntegrationTurn, set_aside: Option<SetAside>) -> Option<S
 }
 
 /// Where what a restore took out of the branch's worktree is, and how to
-/// get it back, for a session's row and its transcript. Every caller that
+/// get it back, for a session's row, which shows it as plain text
+/// ([`set_aside_note`] is the same for its transcript). Every caller that
 /// reports a restore says this, whatever else became of the restore: the
 /// kept commits may be the only place that work is.
 ///
@@ -686,7 +711,8 @@ fn worth_saying(turn: &IntegrationTurn, set_aside: Option<SetAside>) -> Option<S
 /// again (`git::restamp_kept_refs`), and this text is read long after.
 ///
 /// **Every command in it works as printed**, run where it says, against
-/// whatever the restore left. So there is no `git stash apply`: the kept
+/// whatever the restore left, in `sh` and in zsh, with `extendedglob` set
+/// or not ([`shell_word`], [`quoted`]). So there is no `git stash apply`: the kept
 /// commit holds the worktree's whole uncommitted state, the snapshot's own
 /// changes with it, and the restore has just put those back, so the apply
 /// stops at the first file both have (`Your local changes to the following
@@ -697,18 +723,30 @@ fn worth_saying(turn: &IntegrationTurn, set_aside: Option<SetAside>) -> Option<S
 /// ([`SetAside::untracked`], [`SetAside::deleted`]): one path it does not
 /// know fails the whole command.
 pub(super) fn set_aside_text(set_aside: &SetAside) -> String {
+    set_aside_said(set_aside, false)
+}
+
+/// [`set_aside_text`] for the session's transcript ([`note_kept_work`]),
+/// which the chat pane renders as Markdown: the same words, with every
+/// file name and every command written so that it is shown as it is.
+pub(super) fn set_aside_note(set_aside: &SetAside) -> String {
+    set_aside_said(set_aside, true)
+}
+
+fn set_aside_said(set_aside: &SetAside, markdown: bool) -> String {
     let mut said = Vec::new();
     if let Some(kept) = &set_aside.changes {
         said.push(format!(
             "What was uncommitted in the branch worktree and was not there before the \
              integration ({}) was taken out of it and is kept in the commit {commit}, under \
              {}.{} That commit's first parent is where the branch was.",
-            named(&set_aside.paths),
+            names(&set_aside.paths, markdown),
             kept.namespace(),
             bring_back(
                 &set_aside_files(set_aside),
                 &kept.commit,
-                "the branch worktree"
+                "the branch worktree",
+                markdown
             ),
             commit = kept.commit,
         ));
@@ -743,7 +781,12 @@ fn set_aside_files(set_aside: &SetAside) -> KeptFiles {
 /// How to take `files` back out of `commit`, the one that holds them, with
 /// commands to run at the top of `into`: a sentence that starts with a
 /// space, or nothing when the commit has no file to take.
-pub(super) fn bring_back(files: &KeptFiles, commit: &str, into: &str) -> String {
+///
+/// `markdown` is for a text the chat pane renders ([`note_kept_work`]):
+/// each command to copy is a code block of its own there, and each file
+/// name a code span. A row's text is shown as it is written, and has the
+/// commands between backticks.
+pub(super) fn bring_back(files: &KeptFiles, commit: &str, into: &str, markdown: bool) -> String {
     let tracked: Vec<&str> = files.tracked.iter().map(String::as_str).collect();
     let untracked: Vec<&str> = files.untracked.iter().map(String::as_str).collect();
     // The tracked files are the commit's own tree, and the ones git did
@@ -761,65 +804,71 @@ pub(super) fn bring_back(files: &KeptFiles, commit: &str, into: &str) -> String 
             ),
             _ => String::new(),
         };
-        format!(
-            "`git --literal-pathspecs restore --source={source} --worktree -- {}`{rest}",
+        let command = format!(
+            "git --literal-pathspecs restore --source={source} --worktree -- {}",
             words.join(" ")
-        )
+        );
+        if markdown {
+            format!("{}{}", code_block(&command), rest.trim_start())
+        } else {
+            format!(" `{command}`{rest}")
+        }
     };
+    // The names a listing prints are for reading: without `quotePath` git
+    // writes one that is not ASCII as octal escapes.
     let tracked_command = (!tracked.is_empty()).then(|| {
         restore(
             commit,
             &tracked,
-            format!("git diff --name-only --diff-filter=d {commit}^1 {commit}"),
+            format!(
+                "git -c core.quotePath=false diff --name-only --diff-filter=d {} {commit}",
+                quoted(&format!("{commit}^1"))
+            ),
         )
     });
+    let third_parent = quoted(&format!("{commit}^3"));
     let untracked_command = (!untracked.is_empty()).then(|| {
         restore(
-            &format!("{commit}^3"),
+            &third_parent,
             &untracked,
-            format!("git ls-tree -r --name-only {commit}^3"),
+            format!("git -c core.quotePath=false ls-tree -r --name-only {third_parent}"),
         )
     });
     let commands = match (tracked_command, untracked_command) {
         (Some(tracked), Some(untracked)) => {
-            format!("{tracked} and, for the files git did not track, {untracked}")
+            format!("{tracked} and, for the files git did not track,{untracked}")
         }
         (Some(command), None) | (None, Some(command)) => command,
         (None, None) => String::new(),
     };
     let mut said = String::new();
     if !commands.is_empty() {
+        // A sentence that ends in a code block ends there.
+        let stop = if markdown { "\n\n" } else { "." };
         said.push_str(&format!(
             " To put the files back as they were, over what is at those paths now, run at the \
-             top of {into}: {commands}."
+             top of {into}:{}{stop}",
+            commands.trim_end()
         ));
     }
     if !files.deleted.is_empty() {
         said.push_str(&format!(
             " Not on disk then, so the commit has no file for them: {}.",
-            named(&files.deleted)
+            names(&files.deleted, markdown)
         ));
     }
     said
 }
 
-/// `path` as one word of a POSIX shell command line: as it is when it has
-/// nothing a shell reads, and in single quotes otherwise.
-fn shell_word(path: &str) -> String {
-    let plain = !path.is_empty()
-        && path
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_./-+@%,:=".contains(c));
-    if plain {
-        path.to_string()
-    } else {
-        format!("'{}'", path.replace('\'', r"'\''"))
-    }
-}
-
 /// Say in the session's transcript where work is that Staged kept under
 /// one of the session's kept refs: `pointer` names the commit and how to
 /// get the work back.
+///
+/// The chat pane renders the transcript as Markdown, so `pointer` is
+/// written for that ([`set_aside_note`], `bring_back` and [`names`] with
+/// `markdown`): a file name outside a code span is read as markup
+/// (`src/__init__.py` shows a bold "init"), and a command in a code span
+/// is cut short by a backtick or a line break in a name.
 ///
 /// The row's error text says it first, and does not last. A paused
 /// integration is put back on the queue when its limit clears, a row a
@@ -859,11 +908,21 @@ pub(super) fn note_kept_work(store: &Store, session_id: &str, pointer: &str) {
 /// How many paths a text names before it counts the rest.
 const NAMED_PATHS: usize = 10;
 
+/// `paths` for a row's text, which is shown as it is written.
 pub(super) fn named(paths: &[String]) -> String {
+    names(paths, false)
+}
+
+/// [`named`], or with `markdown` the same list for a text the chat pane
+/// renders, each name a code span ([`code_span`]).
+pub(super) fn names(paths: &[String], markdown: bool) -> String {
     let listed = paths
         .iter()
         .take(NAMED_PATHS)
-        .map(String::as_str)
+        .map(|path| match markdown {
+            true => code_span(path),
+            false => path.clone(),
+        })
         .collect::<Vec<_>>()
         .join(", ");
     match paths.len().saturating_sub(NAMED_PATHS) {

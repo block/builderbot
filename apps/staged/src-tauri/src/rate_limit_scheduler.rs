@@ -38,7 +38,7 @@ use retry_schedule::{
     retry_schedule, RetrySchedule, USAGE_LIMIT_BACKOFF_REASON, USAGE_LIMIT_RETRY_INTERVAL_MS,
     USAGE_LIMIT_RETRY_JITTER_MS,
 };
-pub(crate) use will_resume::will_auto_resume;
+pub(crate) use will_resume::{manual_resume_reason, will_auto_resume};
 
 /// The resume prompt for a session paused by a provider limit.
 ///

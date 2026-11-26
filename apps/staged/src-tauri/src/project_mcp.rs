@@ -682,8 +682,17 @@ impl ProjectToolsHandler {
         // the scheduler marked manual-only or gave up on stays paused until
         // someone resumes it, so the parent is told which kind this is; the
         // wait ends at once on the kind it cannot outwait (`wait.rs`).
+        //
+        // Nor does "will not resume" say whether resuming is safe. The
+        // scheduler holds back a session whose turn stopped with a tool call
+        // that may have been running, and a parent that resumed every such
+        // child would undo that. So the reason is reported with the answer.
         if session_status == SessionStatus::Paused {
             payload["will_auto_resume"] = serde_json::Value::Bool(session.will_auto_resume);
+            if let Some(reason) = crate::rate_limit_scheduler::manual_resume_reason(&session) {
+                payload["manual_resume_reason"] =
+                    serde_json::Value::String(reason.as_str().to_string());
+            }
         }
         // A completed child has no error to report. The only message a
         // completed row carries is the hold-stopped note sweep's own marker
@@ -986,7 +995,7 @@ impl ProjectToolsHandler {
     }
 
     #[tool(
-        description = "Wait for a repo session started by `start_repo_session`. Returns the current state and any available artifacts for the opaque `repo_session_id`; note content references attached images and videos by local file path. `wait_for_completion_seconds` defaults to 240. Calls without an MCP progress token return within 30 seconds; repeat the wait if the session is still queued or running, disconnected (a remote session Staged lost its connection to; it may still be working), or paused with `will_auto_resume` true (its agent hit a provider limit or lost its network connection, and Staged will resume it by itself, so it needs no follow-up). A paused session with `will_auto_resume` false will not restart by itself, so the wait returns at once: Staged gave up retrying, or the turn stopped where resuming it unattended was not safe. Resume it with `continue_repo_session`, telling it to check the state of its work before it carries on, or tell the user it needs a manual resume; repeating the wait changes nothing. A `failed` session reports `completion_reason` and `error_message`; `remote_agent_lost` means its remote workspace agent died under it (the message names why, such as the workstation restarting), so work it left may be uncommitted on the workspace. A completed session has finished its one goal: follow up with `continue_repo_session` only to answer a question it ended on or to fix that outcome, and start a new repo session for whatever comes next."
+        description = "Wait for a repo session started by `start_repo_session`. Returns the current state and any available artifacts for the opaque `repo_session_id`; note content references attached images and videos by local file path. `wait_for_completion_seconds` defaults to 240. Calls without an MCP progress token return within 30 seconds; repeat the wait if the session is still queued or running, disconnected (a remote session Staged lost its connection to; it may still be working), or paused with `will_auto_resume` true (its agent hit a provider limit or lost its network connection, and Staged will resume it by itself, so it needs no follow-up). A paused session with `will_auto_resume` false and a `manual_resume_reason` will not restart by itself, so the wait returns at once and repeating the wait changes nothing; the reason says what to do. `gave_up_retrying`: Staged retried and stopped, and nothing was running when the turn stopped, so resume it with `continue_repo_session` once the limit or the connection has likely recovered, or tell the user. `tool_call_may_have_been_running`: the turn stopped while a tool call may have been running, and Staged held the session back because nothing records whether that call finished, stopped partway or never ran. Do not resume it blindly: tell the user it needs a manual resume, or resume it with `continue_repo_session` only after you have checked the state of its work yourself, and tell it what you found; if you cannot check, tell the user. `no_agent_session`: it has no agent conversation to resume, so `continue_repo_session` cannot restart it; tell the user, or cancel it and start a new repo session. With `will_auto_resume` false and no `manual_resume_reason`, Staged has not decided yet: repeat the wait. A `failed` session reports `completion_reason` and `error_message`; `remote_agent_lost` means its remote workspace agent died under it (the message names why, such as the workstation restarting), so work it left may be uncommitted on the workspace. A completed session has finished its one goal: follow up with `continue_repo_session` only to answer a question it ended on or to fix that outcome, and start a new repo session for whatever comes next."
     )]
     async fn wait_for_repo_session(
         &self,
@@ -1043,7 +1052,7 @@ impl ProjectToolsHandler {
     }
 
     #[tool(
-        description = "Send a follow-up message to a repo session started by `start_repo_session`, only to keep it on course toward the goal it already has: a correction mid-run, the answer to a question it raised, or a retry or fix of a failed, cancelled, or unsatisfactory result for that same outcome. Do not use it to hand the session new work: each repo session is one artifact with one goal, not an ongoing worker, so a next step, a follow-up note, another commit, a review of a commit, or applying review feedback as a new commit each needs a new `start_repo_session`, even in the same repo — earlier notes and artifacts are already in the branch history of new sessions in the same repo, where hashtag references can point to them. A running session receives the message within seconds without being stopped, so its work so far is kept; a completed, cancelled, failed, or paused session is resumed with the message as its next instruction. A session that has not started yet cannot take a message — wait for it to run, or cancel it and start a new one. When correcting or retrying the session's own goal and its work so far is still wanted, prefer this over cancelling and starting over. Returns the session's current state together with how the message was delivered, or why it was not. The activity's last user-message time is when the session's agent most recently received any user message — the original instructions included, not only this one — so to confirm this message landed, compare it with the time you made this call."
+        description = "Send a follow-up message to a repo session started by `start_repo_session`, only to keep it on course toward the goal it already has: a correction mid-run, the answer to a question it raised, or a retry or fix of a failed, cancelled, or unsatisfactory result for that same outcome. Do not use it to hand the session new work: each repo session is one artifact with one goal, not an ongoing worker, so a next step, a follow-up note, another commit, a review of a commit, or applying review feedback as a new commit each needs a new `start_repo_session`, even in the same repo — earlier notes and artifacts are already in the branch history of new sessions in the same repo, where hashtag references can point to them. A running session receives the message within seconds without being stopped, so its work so far is kept; a completed, cancelled, failed, or paused session is resumed with the message as its next instruction. Do not resume a paused session that Staged held back because a tool call may have been running until the state of its work has been checked (see `wait_for_repo_session`). A session that has not started yet cannot take a message — wait for it to run, or cancel it and start a new one. When correcting or retrying the session's own goal and its work so far is still wanted, prefer this over cancelling and starting over. Returns the session's current state together with how the message was delivered, or why it was not. The activity's last user-message time is when the session's agent most recently received any user message — the original instructions included, not only this one — so to confirm this message landed, compare it with the time you made this call."
     )]
     async fn continue_repo_session(
         &self,
@@ -1906,13 +1915,47 @@ mod tests {
         assert!(repeat.contains("Staged will resume it by itself"));
         assert!(!repeat.contains("Staged resumes a paused session by itself"));
         let manual = &repeat[repeat
-            .find("A paused session with `will_auto_resume` false")
+            .find("A paused session with `will_auto_resume` false and a `manual_resume_reason`")
             .expect("manual-resume clause")..];
         assert!(manual.contains("will not restart by itself"));
         assert!(manual.contains("the wait returns at once"));
-        assert!(manual.contains("Resume it with `continue_repo_session`"));
-        assert!(manual.contains("check the state of its work"));
         assert!(manual.contains("repeating the wait changes nothing"));
+        // "Will not resume" covers a session Staged gave up on and one it
+        // held back for safety. The parent is told which, and is offered a
+        // plain resume only for the first.
+        let clause = |reason: &str, next: &str| {
+            let from = manual
+                .find(reason)
+                .unwrap_or_else(|| panic!("{reason} clause"));
+            let rest = &manual[from..];
+            &rest[..rest
+                .find(next)
+                .unwrap_or_else(|| panic!("{next} after {reason}"))]
+        };
+        let gave_up = clause("`gave_up_retrying`:", "`tool_call_may_have_been_running`:");
+        assert!(gave_up.contains("nothing was running when the turn stopped"));
+        assert!(gave_up.contains("resume it with `continue_repo_session`"));
+        let held_back = clause("`tool_call_may_have_been_running`:", "`no_agent_session`:");
+        assert!(held_back.contains("Do not resume it blindly"));
+        assert!(held_back.contains("tell the user it needs a manual resume"));
+        assert!(held_back.contains(
+            "resume it with `continue_repo_session` only after you have checked the state of its work yourself"
+        ));
+        assert!(held_back.contains("if you cannot check, tell the user"));
+        assert!(
+            held_back.find("tell the user it needs a manual resume")
+                < held_back.find("resume it with `continue_repo_session`"),
+            "handing the session to the user comes first: {held_back}"
+        );
+        let no_agent = clause(
+            "`no_agent_session`:",
+            "With `will_auto_resume` false and no",
+        );
+        assert!(no_agent.contains("`continue_repo_session` cannot restart it"));
+        // A paused row whose bookkeeping is not written yet is undecided.
+        assert!(manual.contains(
+            "With `will_auto_resume` false and no `manual_resume_reason`, Staged has not decided yet: repeat the wait"
+        ));
         assert!(!wait_description.contains("`activity` progress fields"));
         assert!(!wait_description.contains("`last_activity_at`"));
         assert!(!wait_description.contains("`last_tool_result`"));
@@ -1941,6 +1984,9 @@ mod tests {
         assert!(description.contains("Send a follow-up message"));
         assert!(description.contains("without being stopped"));
         assert!(description.contains("resumed with the message"));
+        assert!(description.contains(
+            "Do not resume a paused session that Staged held back because a tool call may have been running until the state of its work has been checked"
+        ));
         assert!(description.contains("has not started yet cannot take a message"));
         assert!(description.contains("toward the goal it already has"));
         assert!(description.contains("unsatisfactory result for that same outcome"));
@@ -2421,11 +2467,89 @@ mod tests {
         assert_eq!(waiting["state"], "paused");
         assert_eq!(waiting["completion_reason"], "rate_limited");
         assert_eq!(waiting["will_auto_resume"], true);
+        assert!(waiting.get("manual_resume_reason").is_none());
 
         let manual = paused_child(true);
         assert_eq!(manual["state"], "paused");
         assert_eq!(manual["completion_reason"], "rate_limited");
         assert_eq!(manual["will_auto_resume"], false);
+        assert_eq!(
+            manual["manual_resume_reason"],
+            "tool_call_may_have_been_running"
+        );
+    }
+
+    /// A child Staged gave up on and one it held back for safety both report
+    /// `will_auto_resume` false. The reason tells a parent which it has, so
+    /// it does not resume unattended the one the scheduler left for a
+    /// person.
+    #[test]
+    fn a_paused_child_that_will_not_resume_says_why() {
+        use crate::rate_limit_scheduler::{pause_for_rate_limit, NETWORK_PAUSE_KIND};
+        use crate::store::{Session, Store};
+
+        let store = Store::in_memory().unwrap();
+        let payload_of = |session: &Session| {
+            let handle = RepoSessionHandle {
+                session_id: session.id.clone(),
+                artifact_kind: RepoArtifactKind::Commit,
+                artifact_id: "commit-artifact".to_string(),
+            };
+            ProjectToolsHandler::repo_session_payload(&store, "repo-session", &handle).unwrap()
+        };
+        let pause = |session: &Session, now: i64| {
+            assert!(pause_for_rate_limit(
+                &store,
+                None,
+                &session.id,
+                Some("Internal error: API Error: Unable to connect to API (ECONNREFUSED)"),
+                None,
+                Some(NETWORK_PAUSE_KIND),
+                now,
+            )
+            .unwrap());
+        };
+
+        // Given up on: the bookkeeping the scheduler stores once a network
+        // pause's own probes keep failing.
+        let gave_up = Session::new_running("fix the flake", std::path::Path::new("/tmp"))
+            .with_agent("agent-session");
+        store.create_session(&gave_up).unwrap();
+        pause(&gave_up, 10_000);
+        store
+            .merge_session_provider_metadata(
+                &gave_up.id,
+                &serde_json::json!({ "staged": { "rateLimitAutoRecovery": {
+                    "nextRetryAt": null,
+                    "gaveUpAt": 20_000,
+                    "reason": "probe_limit_exceeded",
+                } } }),
+            )
+            .unwrap();
+        let payload = payload_of(&gave_up);
+        assert_eq!(payload["will_auto_resume"], false);
+        assert_eq!(payload["manual_resume_reason"], "gave_up_retrying");
+
+        // No agent conversation to resume.
+        let no_agent = Session::new_running("fix the flake", std::path::Path::new("/tmp"));
+        store.create_session(&no_agent).unwrap();
+        pause(&no_agent, 10_000);
+        let payload = payload_of(&no_agent);
+        assert_eq!(payload["will_auto_resume"], false);
+        assert_eq!(payload["manual_resume_reason"], "no_agent_session");
+
+        // Paused with no bookkeeping yet: undecided, so no reason, and the
+        // wait keeps going (`wait.rs`).
+        let undecided = Session::new_running("fix the flake", std::path::Path::new("/tmp"))
+            .with_agent("agent-session");
+        store.create_session(&undecided).unwrap();
+        assert!(store
+            .transition_running_to_rate_limited(&undecided.id, None, None, Some(NETWORK_PAUSE_KIND))
+            .unwrap());
+        let payload = payload_of(&undecided);
+        assert_eq!(payload["state"], "paused");
+        assert_eq!(payload["will_auto_resume"], false);
+        assert!(payload.get("manual_resume_reason").is_none());
     }
 
     /// Only a paused child carries the answer: for any other state it would
@@ -2447,6 +2571,7 @@ mod tests {
 
         assert_eq!(payload()["state"], "running");
         assert!(payload().get("will_auto_resume").is_none());
+        assert!(payload().get("manual_resume_reason").is_none());
 
         store
             .update_session_status(
@@ -2458,6 +2583,7 @@ mod tests {
             .unwrap();
         assert_eq!(payload()["state"], "completed");
         assert!(payload().get("will_auto_resume").is_none());
+        assert!(payload().get("manual_resume_reason").is_none());
     }
 
     /// A parent project agent reads a child's note through this payload, so

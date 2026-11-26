@@ -177,10 +177,6 @@ const CLAUDE_INTERNAL_ERROR_PREFIX: &str = "Internal error: ";
 /// which emits no token for a timeout. See [`is_claude_request_timeout`].
 const CLAUDE_REQUEST_TIMED_OUT: &str = "Request timed out";
 
-/// What separates [`CLAUDE_REQUEST_TIMED_OUT`] from the advice the CLI now
-/// prints after it.
-const CLAUDE_SENTENCE_BREAK: &str = ". ";
-
 /// Claude row 3: both must appear. A gateway or captive-portal page answered
 /// in place of the API; the bridge has no kind for it beyond `unknown`.
 const CLAUDE_GATEWAY_PAGE_MARKERS: [&str; 2] = ["(HTTP 200)", "empty or malformed response"];
@@ -217,16 +213,24 @@ fn matched_fallback_signal(agent: NetworkAgent, message: &str) -> Option<Network
 }
 
 /// Claude row 2. The CLI's timeout message is [`CLAUDE_REQUEST_TIMED_OUT`]
-/// directly after the bridge's prefix, either alone (older CLIs) or as a
-/// sentence of its own followed by advice about `API_TIMEOUT_MS` (newer
-/// ones). The advice is not matched, so a reworded hint still classifies.
-/// Anything that continues the sentence ("Request timed out while ...") is a
-/// different error, and so is the phrase behind any other prefix.
+/// directly after the bridge's prefix, as a sentence of its own: alone
+/// (older CLIs), closed by a period, or closed by a period and followed by
+/// advice about `API_TIMEOUT_MS` (newer ones). The sentence ends at the end
+/// of the message or at a period that whitespace or nothing follows, so the
+/// advice may start on the same line or the next. The advice is not
+/// matched, so a reworded hint still classifies.
+///
+/// Anything that continues the sentence ("Request timed out while ...",
+/// "Request timed out: ...", "Request timed out.retry") is a different
+/// error, and so is the phrase behind any other prefix.
 fn is_claude_request_timeout(message: &str) -> bool {
     message
         .strip_prefix(CLAUDE_INTERNAL_ERROR_PREFIX)
         .and_then(|rest| rest.strip_prefix(CLAUDE_REQUEST_TIMED_OUT))
-        .is_some_and(|after| after.is_empty() || after.starts_with(CLAUDE_SENTENCE_BREAK))
+        .is_some_and(|after| match after.strip_prefix('.') {
+            Some(advice) => advice.is_empty() || advice.starts_with(char::is_whitespace),
+            None => after.is_empty(),
+        })
 }
 
 /// The text inside a `(...)` that ends the message, if the message ends
@@ -300,6 +304,27 @@ mod tests {
         );
     }
 
+    /// The timeout sentence closed by a period with no advice after it, or
+    /// with the advice starting on another line: neither was seen in a
+    /// stored row, and both are the same timeout.
+    #[test]
+    fn a_timeout_sentence_ends_at_a_period_followed_by_nothing_or_whitespace() {
+        for message in [
+            "Internal error: Request timed out.",
+            "Internal error: Request timed out.\n",
+            "Internal error: Request timed out.\nIf the API is slow to answer, set API_TIMEOUT_MS.",
+            "Internal error: Request timed out.\r\nIf the API is slow to answer, set API_TIMEOUT_MS.",
+            "Internal error: Request timed out.\tSet API_TIMEOUT_MS.",
+            "Internal error: Request timed out.  Set API_TIMEOUT_MS.",
+        ] {
+            assert_eq!(
+                classify("claude", &claude_error("server_error", message)),
+                Some(NetworkFailure::ClaudeRequestTimeout),
+                "{message:?}"
+            );
+        }
+    }
+
     #[test]
     fn every_allow_listed_errno_token_matches_and_names_itself() {
         for token in CLAUDE_NETWORK_ERRNO_TOKENS {
@@ -326,6 +351,9 @@ mod tests {
             "Internal error: API Error: Request timed out. If the API is slow to answer, set API_TIMEOUT_MS.",
             "Internal error: Request timed out: upstream answered 504",
             "Internal error: Request timed out.retry",
+            "Internal error: Request timed out.. retry",
+            "Internal error: Request timed out.5 seconds elapsed",
+            "Internal error: Request timed out\nwhile waiting for tool output",
             "Request timed out. If the API is slow to answer, set API_TIMEOUT_MS.",
             // One gateway marker without the other.
             "Internal error: API Error: unexpected body (HTTP 200)",

@@ -7,6 +7,7 @@ use super::super::{
     pause_for_rate_limit, PauseAccounting, RateLimitAutoRecovery, MAX_AUTO_RETRY_ATTEMPTS,
     NETWORK_PAUSE_KIND,
 };
+use super::{manual_resume_reason, ManualResumeReason};
 use crate::store::{
     CompletionReason, MessageRole, Project, ProjectNote, Session, SessionStatus, Store,
 };
@@ -48,8 +49,8 @@ fn state(
     build_recovery_state(existing, kind, accounting, None, now, blocker, 0)
 }
 
-/// Every state the scheduler writes, by whether it resumes the row. The
-/// reasons are the ones stored in the bookkeeping.
+/// Every state the scheduler writes, by whether it resumes the row and, if
+/// not, why. The reasons are the ones stored in the bookkeeping.
 #[test]
 fn each_stored_state_says_whether_a_resume_is_coming() {
     let network = Some(NETWORK_PAUSE_KIND);
@@ -64,16 +65,19 @@ fn each_stored_state_says_whether_a_resume_is_coming() {
             state(None, network, PauseAccounting::Waiting, 10_000, None),
             "network_wait",
             true,
+            None,
         ),
         (
             state(None, None, PauseAccounting::Counted, 10_000, None),
             "backoff",
             true,
+            None,
         ),
         (
             state(None, network, PauseAccounting::Counted, 10_000, None),
             "backoff",
             true,
+            None,
         ),
         (
             state(
@@ -85,6 +89,7 @@ fn each_stored_state_says_whether_a_resume_is_coming() {
             ),
             "pending_tool_call",
             false,
+            Some(ManualResumeReason::ToolCallMayHaveBeenRunning),
         ),
         (
             state(
@@ -96,6 +101,7 @@ fn each_stored_state_says_whether_a_resume_is_coming() {
             ),
             "missing_agent_session_id",
             false,
+            Some(ManualResumeReason::NoAgentSession),
         ),
         (
             state(
@@ -107,6 +113,7 @@ fn each_stored_state_says_whether_a_resume_is_coming() {
             ),
             "probe_limit_exceeded",
             false,
+            Some(ManualResumeReason::GaveUpRetrying),
         ),
         (
             state(
@@ -118,6 +125,7 @@ fn each_stored_state_says_whether_a_resume_is_coming() {
             ),
             "retry_cap_exceeded",
             false,
+            Some(ManualResumeReason::GaveUpRetrying),
         ),
         (
             state(
@@ -129,12 +137,16 @@ fn each_stored_state_says_whether_a_resume_is_coming() {
             ),
             "retry_window_elapsed",
             false,
+            Some(ManualResumeReason::GaveUpRetrying),
         ),
     ];
 
-    for (state, reason, coming) in cases {
+    for (state, reason, coming, manual) in cases {
         assert_eq!(state.reason.as_deref(), Some(reason));
         assert_eq!(state.resume_is_coming(), coming, "{reason}");
+        // A state says why no resume is coming exactly when none is.
+        assert_eq!(state.manual_resume_reason(), manual, "{reason}");
+        assert_eq!(manual.is_none(), coming, "{reason}");
         // The tick admits a row only if a resume is coming, and then only
         // once its retry time has passed.
         let far_future = i64::MAX;
@@ -196,6 +208,10 @@ fn a_pause_with_a_tool_call_that_may_be_running_will_not_resume() {
         Some(CompletionReason::RateLimited)
     );
     assert!(!paused.will_auto_resume);
+    assert_eq!(
+        manual_resume_reason(&paused),
+        Some(ManualResumeReason::ToolCallMayHaveBeenRunning)
+    );
 }
 
 #[test]
@@ -206,7 +222,12 @@ fn a_pause_with_no_agent_session_will_not_resume() {
 
     pause(&store, &session.id, None, 10_000);
 
-    assert!(!row(&store, &session.id).will_auto_resume);
+    let paused = row(&store, &session.id);
+    assert!(!paused.will_auto_resume);
+    assert_eq!(
+        manual_resume_reason(&paused),
+        Some(ManualResumeReason::NoAgentSession)
+    );
 }
 
 #[test]
@@ -214,7 +235,9 @@ fn a_pause_the_scheduler_gave_up_on_will_not_resume() {
     let store = Store::in_memory().unwrap();
     let session = running_session(&store);
     pause(&store, &session.id, Some(NETWORK_PAUSE_KIND), 10_000);
-    assert!(row(&store, &session.id).will_auto_resume);
+    let waiting = row(&store, &session.id);
+    assert!(waiting.will_auto_resume);
+    assert_eq!(manual_resume_reason(&waiting), None);
 
     let gave_up = state(
         None,
@@ -227,7 +250,51 @@ fn a_pause_the_scheduler_gave_up_on_will_not_resume() {
         .merge_session_provider_metadata(&session.id, &metadata_for_state(&gave_up))
         .unwrap();
 
-    assert!(!row(&store, &session.id).will_auto_resume);
+    let paused = row(&store, &session.id);
+    assert!(!paused.will_auto_resume);
+    assert_eq!(
+        manual_resume_reason(&paused),
+        Some(ManualResumeReason::GaveUpRetrying)
+    );
+}
+
+/// A manual-only row whose reason this build does not know was still held
+/// back by something, so it is read as the case that must not be resumed
+/// blindly.
+#[test]
+fn an_unknown_manual_only_reason_reads_as_the_unsafe_case() {
+    let held_back = RateLimitAutoRecovery {
+        reason: Some("held_by_a_later_build".to_string()),
+        ..state(
+            None,
+            None,
+            PauseAccounting::Counted,
+            10_000,
+            Some("pending_tool_call"),
+        )
+    };
+
+    assert_eq!(
+        held_back.manual_resume_reason(),
+        Some(ManualResumeReason::ToolCallMayHaveBeenRunning)
+    );
+}
+
+/// The values the project tool's description names.
+#[test]
+fn the_reasons_are_reported_under_the_names_the_tool_description_uses() {
+    assert_eq!(
+        ManualResumeReason::ToolCallMayHaveBeenRunning.as_str(),
+        "tool_call_may_have_been_running"
+    );
+    assert_eq!(
+        ManualResumeReason::NoAgentSession.as_str(),
+        "no_agent_session"
+    );
+    assert_eq!(
+        ManualResumeReason::GaveUpRetrying.as_str(),
+        "gave_up_retrying"
+    );
 }
 
 /// A paused row with no bookkeeping is one the pause path never writes. The
@@ -245,6 +312,28 @@ fn a_paused_row_with_no_bookkeeping_promises_nothing() {
     assert_eq!(paused.provider_metadata, None);
     assert!(is_actionable_for_auto_resume(&paused));
     assert!(!paused.will_auto_resume);
+    // Nor is it left for a person: the next tick writes its bookkeeping.
+    assert_eq!(manual_resume_reason(&paused), None);
+}
+
+/// Manual-only bookkeeping left on a row that was resumed says nothing about
+/// it either: it is running, not waiting for a person.
+#[test]
+fn only_a_paused_session_has_a_manual_resume_reason() {
+    let store = Store::in_memory().unwrap();
+    let session = running_session(&store);
+    let held_back = metadata_for_state(&state(
+        None,
+        Some(NETWORK_PAUSE_KIND),
+        PauseAccounting::Waiting,
+        10_000,
+        Some("pending_tool_call"),
+    ));
+    store
+        .merge_session_provider_metadata(&session.id, &held_back)
+        .unwrap();
+
+    assert_eq!(manual_resume_reason(&row(&store, &session.id)), None);
 }
 
 /// Bookkeeping left on a row that is not paused says nothing about it: a

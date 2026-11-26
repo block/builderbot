@@ -785,6 +785,32 @@ impl Store {
         }
     }
 
+    /// The hidden rows that show where a session's turns start and end, in
+    /// id order: each connection's `initialize`, and the `prompt_response` or
+    /// `prompt_error` that answered a `session/prompt`.
+    ///
+    /// A user row alone does not say whether it started a turn or was
+    /// steered into one in flight; these rows do, read beside the visible
+    /// transcript ([`Self::get_session_messages`], which leaves them out).
+    /// A `prompt_response` is written only when the agent reported usage
+    /// with it, and a turn that died with its process has neither end row.
+    pub fn get_session_turn_boundary_messages(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<SessionMessage>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT {SESSION_MESSAGE_COLUMNS}
+             FROM session_messages
+             WHERE session_id = ?1
+               AND acp_event_kind IN ('initialize', 'prompt_response', 'prompt_error')
+             ORDER BY id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![session_id], session_message_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     /// Whether the agent has answered message `message_id` of a session: a
     /// row of its own output for the turn — text, a tool call or its result,
     /// a plan, the turn's response — follows it. The rows a connection writes

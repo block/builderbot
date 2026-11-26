@@ -1,16 +1,17 @@
 //! Putting a worktree back to where an integration turn found it.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::super::cli::{self, GitError};
 use super::super::refs::is_ancestor;
+use super::capture::{capture, differing_paths, Captured};
+use super::kept::{keep_changes, KeptChanges};
 use super::operation::{operation_in_progress, GitOperation};
 use super::snapshot::{
-    discard_integration_snapshot, integration_snapshot_namespace, keep_changes,
-    list_uncommitted_paths, parents, pinned_integration_snapshot, record_branch_left_at,
-    KeptChanges, PinnedSnapshot,
+    discard_integration_snapshot, integration_snapshot_namespace, list_uncommitted_paths, parents,
+    pinned_integration_snapshot, record_branch_left_at, PinnedSnapshot,
 };
 
 /// How long a restore keeps trying a git command that found the index
@@ -22,6 +23,12 @@ const INDEX_LOCK_POLL: Duration = Duration::from_millis(100);
 /// What the caller of a restore knows about the worktree since the
 /// snapshot was taken. A restore resets the branch, so it has to know that
 /// what it would take off the branch is the attempt's and nobody else's.
+///
+/// It says nothing about what is uncommitted there. The row that holds a
+/// worktree keeps Staged's other sessions out of it, and nobody else: the
+/// user, or an editor's tooling, can write there during a turn. So every
+/// restore, whatever it knows, first records what is in the worktree and
+/// keeps what is not the snapshot's under a ref ([`SetAside`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SinceSnapshot {
     /// The caller has kept every other writer Staged starts out of the
@@ -34,19 +41,12 @@ pub enum SinceSnapshot {
     /// attempt is recorded to have left it at
     /// ([`PinnedSnapshot::branch_last_seen_at`]): anywhere else, something
     /// has landed or been taken off since, and a reset would undo it.
-    ///
-    /// The same goes for what is uncommitted there now. It may be the
-    /// attempt's leftovers, another session's unfinished work, or the
-    /// user's, and nothing tells them apart. So the tracked changes are
-    /// set aside in a commit of their own before the reset
-    /// ([`RestoreOutcome::Restored::set_aside`]), which the caller has to
-    /// tell someone about, and no untracked file is removed.
     Released,
     /// [`Self::Released`], from a caller that has nowhere to say what was
-    /// set aside: a pass at launch, with no user asking for it. Where
-    /// there is something to set aside it resets nothing
-    /// ([`HeadLeftAlone::UncommittedWorkSince`]) and leaves the restore to
-    /// a caller that can say.
+    /// set aside: a pass at launch, with no user asking for it. Where the
+    /// worktree has uncommitted work that is not the snapshot's, it
+    /// changes nothing at all ([`HeadLeftAlone::UncommittedWorkSince`])
+    /// and leaves the restore to a caller that can say.
     ReleasedUnattended,
 }
 
@@ -73,16 +73,14 @@ pub enum RestoreOutcome {
         /// The operation that was in progress and has been ended.
         aborted: Option<GitOperation>,
         /// Where `HEAD` was before the restore. When that is not the tip,
-        /// the commits up to it are no longer on the branch; they stay
-        /// reachable from the worktree's reflog.
+        /// the commits up to it are no longer on the branch, and
+        /// `set_aside` says which ref keeps them.
         head_before: String,
         /// The untracked files that had appeared since the snapshot and
-        /// were removed, sorted. Always empty for a restore that did not
-        /// hold the worktree, which removes none.
+        /// were removed, sorted. Each is in the commit `set_aside` names.
         removed_untracked: Vec<String>,
-        /// For a [`SinceSnapshot::Released`] restore: the uncommitted
-        /// changes to tracked files that were in the worktree and were not
-        /// the snapshot's. They are no longer there.
+        /// What was in the worktree, was not the snapshot's, and is no
+        /// longer there. `None` when there was nothing of the kind.
         set_aside: Option<SetAside>,
     },
     /// `HEAD` is not where the turn could have left it, so something else
@@ -96,20 +94,70 @@ pub enum RestoreOutcome {
         /// Where `HEAD` is.
         head: String,
         why: HeadLeftAlone,
+        /// What ending the operation in progress took out of the worktree.
+        /// `None` when nothing was in progress: nothing was changed then.
+        set_aside: Option<SetAside>,
     },
 }
 
-/// Uncommitted changes a restore took out of the worktree before it reset.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a restore took out of a worktree, each part under a ref of the
+/// session's kept refs ([`keep_changes`]) before the restore changed
+/// anything.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SetAside {
-    /// The commit that holds them, which is the only place they are, and
-    /// the ref that keeps it. It was made on the commit the branch was at,
-    /// not on the tip, and holds the worktree's whole uncommitted state:
-    /// the snapshot's own changes too, where they were still there.
-    pub kept: KeptChanges,
-    /// The tracked files that had uncommitted changes, sorted.
+    /// The commit holding everything uncommitted that was in the worktree
+    /// (the index, the tracked files as they were on disk and the
+    /// untracked files that had appeared since the snapshot), and the ref
+    /// that keeps it. `None` when what was uncommitted was the snapshot's
+    /// own, which the restore puts back.
+    ///
+    /// It is shaped as a stash is, so `git stash apply <commit>` brings
+    /// the work back, untracked files included. It was made on the commit
+    /// `HEAD` was at, which is its first parent, so it also keeps the
+    /// commits that were on the branch then. It holds the worktree's whole
+    /// uncommitted state: the snapshot's own changes too, where they were
+    /// still there.
+    pub changes: Option<KeptChanges>,
+    /// The paths whose uncommitted state was not the snapshot's, sorted:
+    /// tracked files, unmerged files and new untracked files. Empty when
+    /// `changes` is `None`.
     pub paths: Vec<String>,
+    /// Commits that are no longer on the branch and that `changes` does
+    /// not reach, each the last of its line: where `HEAD` was, for a
+    /// worktree with nothing uncommitted to keep, and where the branch
+    /// was under a rebase that was aborted.
+    pub commits: Vec<KeptChanges>,
 }
+
+impl SetAside {
+    fn is_empty(&self) -> bool {
+        self.changes.is_none() && self.commits.is_empty()
+    }
+
+    /// Every commit that was kept.
+    fn kept(&self) -> impl Iterator<Item = &KeptChanges> {
+        self.changes.iter().chain(&self.commits)
+    }
+}
+
+/// A restore that failed part way.
+#[derive(Debug)]
+pub struct RestoreFailed {
+    pub error: GitError,
+    /// What the restore had kept by then. The failure may have come after
+    /// the worktree was changed, so this may be the only place that work
+    /// is now: whoever reports the failure has to name it. Boxed to keep
+    /// the error small.
+    pub set_aside: Option<Box<SetAside>>,
+}
+
+impl std::fmt::Display for RestoreFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for RestoreFailed {}
 
 /// Why a restore did not reset `HEAD`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,8 +175,9 @@ pub enum HeadLeftAlone {
     /// all was touched, an operation in progress included.
     MovedSinceAttempt { last_seen_at: String },
     /// For a [`SinceSnapshot::ReleasedUnattended`] restore: the worktree
-    /// has uncommitted changes to these tracked files that are not the
-    /// snapshot's, and a reset would have to set them aside.
+    /// has uncommitted work at these paths that is not the snapshot's, and
+    /// a reset would have to set it aside. Nothing at all was touched, an
+    /// operation in progress included.
     UncommittedWorkSince { paths: Vec<String> },
 }
 
@@ -136,6 +185,12 @@ pub enum HeadLeftAlone {
 /// `branch` checked out at the snapshot's tip, with the uncommitted changes
 /// the snapshot holds. For an integration turn that was stopped, failed,
 /// was paused, or left something that did not pass validation.
+///
+/// The rule every restore keeps: **nothing in the worktree is reset,
+/// aborted away or deleted unless a ref holds it first.** Whatever the
+/// caller knows about who else Staged let in ([`SinceSnapshot`]), the user
+/// or an editor may have written there since the snapshot, and nothing
+/// tells their work from what the turn left.
 ///
 /// In order:
 ///
@@ -150,39 +205,49 @@ pub enum HeadLeftAlone {
 /// 2. A restore that did not hold the worktree ([`SinceSnapshot::Released`])
 ///    goes no further unless `branch` is at the commit the attempt left it
 ///    at ([`HeadLeftAlone::MovedSinceAttempt`]).
-/// 3. An operation in progress is ended with its `--abort`.
-/// 4. If the worktree has `branch` checked out and `HEAD` descends from
-///    the tip, `git reset --hard <tip>`. If not, `HEAD` is someone else's
-///    doing and the restore stops here ([`RestoreOutcome::HeadLeftAlone`]).
+/// 3. With no operation in progress, a `HEAD` that is not the restore's to
+///    reset is known already: the worktree is off `branch`, or the branch
+///    no longer descends from the tip. The restore stops there, having
+///    changed nothing ([`RestoreOutcome::HeadLeftAlone`]).
+/// 4. **The capture.** What is in the worktree now is read, changing
+///    nothing: the index, the tracked files as they are on disk, and the
+///    untracked files that are not in the snapshot's list. Unmerged files
+///    are read as they are on disk. Where any of it is not the snapshot's
+///    own uncommitted state, all of it goes in one commit, made on `HEAD`
+///    and shaped as a stash, which is kept under a ref of the session's
+///    ([`keep_changes`]) and reported ([`SetAside`]). Where it is, and
+///    `HEAD` is past the tip, `HEAD` is kept instead: the reset takes
+///    those commits off the branch.
 ///
-///    A restore that did not hold the worktree first looks at what is
-///    uncommitted there now, which the reset is about to discard and which
-///    may be anyone's. Changes to tracked files that are not the
-///    snapshot's are set aside: committed as `git stash create` commits
-///    them, kept under a ref ([`keep_changes`]) and returned. Unmerged
-///    files, which no commit can hold, are an error, and so is an
-///    untracked file where the reset or step 6 would write one: it would
-///    be overwritten, or stop the re-apply half way.
-/// 5. For a restore that held the worktree, the untracked files that are
-///    not in the snapshot's list are removed, each by its own path: the
-///    turn made them. The ones in the list are kept: one the turn added to
-///    the index, or committed, is taken out of the index before step 3 so
-///    that it stays on disk, untracked as it was. A snapshot without a
-///    list, which is one from before the list was pinned, leaves untracked
-///    files alone, and a file that was untracked and that the turn had
-///    added then goes with the reset, though git still has its content.
-///
-///    A restore that did not hold the worktree removes no untracked file.
-///    One that appeared since may be the turn's, and may as well be the
-///    work of whoever was in the worktree after it, and no commit holds
-///    it.
-/// 6. The snapshot's changes are re-applied with `git stash apply --index`.
+///    A capture that fails is the end of the restore, with the worktree
+///    exactly as it was. So is an untracked repository nested where the
+///    restore would write, which no commit can hold. And a restore from a
+///    caller with nobody to tell ([`SinceSnapshot::ReleasedUnattended`])
+///    ends here, untouched, if there is uncommitted work to set aside
+///    ([`HeadLeftAlone::UncommittedWorkSince`]).
+/// 5. The files that were untracked when the snapshot was taken and have
+///    been added to the index since, by a `git add -A` for one, are taken
+///    out of it again, so that they stay on disk through what follows.
+/// 6. An operation in progress is ended with its `--abort`. If `HEAD` is
+///    then not the restore's to reset (step 3), the restore stops, and
+///    reports what the capture kept.
+/// 7. The untracked files the capture took are removed, each by its own
+///    path, and never one that was not captured: a file that appears after
+///    the capture stays. The ones in the snapshot's list are kept. A
+///    snapshot without a list, which is one from before the list was
+///    pinned, has every untracked file left alone, and a file that was
+///    untracked and that the turn had added then goes with the reset,
+///    though the captured commit has its content. A nested repository is
+///    left where it is.
+/// 8. `git reset --hard <tip>`.
+/// 9. The snapshot's changes are re-applied with `git stash apply --index`.
 ///    They were taken at the tip, so they apply as they were, staged and
 ///    unstaged.
-/// 7. The snapshot's refs are deleted.
+/// 10. The snapshot's refs are deleted.
 ///
 /// An error leaves the snapshot pinned, so the restore can be run again
-/// once whatever stopped it is out of the way. A command that finds the
+/// once whatever stopped it is out of the way, and carries what had been
+/// kept by then ([`RestoreFailed::set_aside`]). A command that finds the
 /// index locked is tried again for a bounded time.
 ///
 /// A restore that got past step 2 and did not finish records where it
@@ -194,12 +259,13 @@ pub enum HeadLeftAlone {
 /// `--abort` is refused by git when it would overwrite changes made since
 /// the operation stopped, a conflict half resolved for one. For a
 /// cherry-pick, revert or merge, which leave `HEAD` on the branch, the
-/// reset of step 4 discards those changes anyway and the operation is then
+/// reset of step 8 discards those changes anyway and the operation is then
 /// forgotten with `--quit`. A rebase or `git am` that cannot be aborted is
 /// an error.
 ///
 /// Not restored: untracked files that were there before and were changed or
-/// deleted since, which no snapshot holds, and ignored files.
+/// deleted since, which no snapshot holds, and ignored files. Neither is
+/// touched.
 ///
 /// [`snapshot_uncommitted_changes`]: super::snapshot_uncommitted_changes
 pub fn restore_worktree_to_snapshot(
@@ -207,7 +273,7 @@ pub fn restore_worktree_to_snapshot(
     branch: &str,
     session_id: &str,
     since: SinceSnapshot,
-) -> Result<RestoreOutcome, GitError> {
+) -> Result<RestoreOutcome, RestoreFailed> {
     restore_with(worktree, branch, session_id, since, INDEX_LOCK_WAIT)
 }
 
@@ -219,26 +285,43 @@ pub(super) fn restore_with(
     session_id: &str,
     since: SinceSnapshot,
     lock_wait: Duration,
-) -> Result<RestoreOutcome, GitError> {
-    let Some(pinned) = pinned_integration_snapshot(worktree, session_id)? else {
+) -> Result<RestoreOutcome, RestoreFailed> {
+    let before_anything = |error| RestoreFailed {
+        error,
+        set_aside: None,
+    };
+    let Some(pinned) =
+        pinned_integration_snapshot(worktree, session_id).map_err(before_anything)?
+    else {
         return Ok(RestoreOutcome::NothingPinned);
     };
 
     if since.released() {
         let last_seen_at = pinned.branch_last_seen_at();
-        if branch_commit(worktree, branch)?.as_deref() != Some(last_seen_at) {
+        let branch_at = branch_commit(worktree, branch).map_err(before_anything)?;
+        if branch_at.as_deref() != Some(last_seen_at) {
             return Ok(RestoreOutcome::HeadLeftAlone {
-                head: head_commit(worktree)?,
+                head: head_commit(worktree).map_err(before_anything)?,
                 why: HeadLeftAlone::MovedSinceAttempt {
                     last_seen_at: last_seen_at.to_string(),
                 },
                 tip: pinned.tip,
                 aborted: None,
+                set_aside: None,
             });
         }
     }
 
-    let outcome = restore_pinned(worktree, branch, session_id, pinned, since, lock_wait);
+    let mut set_aside = SetAside::default();
+    let outcome = restore_pinned(
+        worktree,
+        branch,
+        session_id,
+        pinned,
+        since,
+        lock_wait,
+        &mut set_aside,
+    );
     if !matches!(outcome, Ok(RestoreOutcome::Restored { .. })) {
         // The restore is still owed, and the caller is about to give the
         // worktree up. Where the branch is now is what a later restore
@@ -252,10 +335,45 @@ pub(super) fn restore_with(
             );
         }
     }
-    outcome
+    let set_aside = (!set_aside.is_empty()).then_some(set_aside);
+    match outcome {
+        Ok(RestoreOutcome::Restored {
+            tip,
+            aborted,
+            head_before,
+            removed_untracked,
+            ..
+        }) => Ok(RestoreOutcome::Restored {
+            tip,
+            aborted,
+            head_before,
+            removed_untracked,
+            set_aside,
+        }),
+        Ok(RestoreOutcome::HeadLeftAlone {
+            tip,
+            aborted,
+            head,
+            why,
+            ..
+        }) => Ok(RestoreOutcome::HeadLeftAlone {
+            tip,
+            aborted,
+            head,
+            why,
+            set_aside,
+        }),
+        Ok(RestoreOutcome::NothingPinned) => Ok(RestoreOutcome::NothingPinned),
+        Err(error) => Err(RestoreFailed {
+            error,
+            set_aside: set_aside.map(Box::new),
+        }),
+    }
 }
 
-/// The restore proper, of a snapshot the caller may put back.
+/// The restore proper, of a snapshot the caller may put back. What it
+/// keeps goes in `set_aside` as it is kept, so that an error has it too;
+/// the outcomes it returns leave theirs for the caller to fill in.
 fn restore_pinned(
     worktree: &Path,
     branch: &str,
@@ -263,18 +381,75 @@ fn restore_pinned(
     pinned: PinnedSnapshot,
     since: SinceSnapshot,
     lock_wait: Duration,
+    set_aside: &mut SetAside,
 ) -> Result<RestoreOutcome, GitError> {
     let untracked_before = pinned.untracked.as_deref();
-    let tip = pinned.tip;
+    let tip = pinned.tip.as_str();
 
+    let in_progress = operation_in_progress(worktree)?;
     // Read before the abort, which rewinds a cherry-pick's own commits.
     let head_at_start = head_commit(worktree)?;
-    // And before anything is undone: the abort and the reset both take a
-    // file off the disk along with its place in the index.
+    if in_progress.is_none() {
+        // Nothing below moves `HEAD` before the reset, so this is the
+        // answer, and it comes before anything is touched.
+        if let Some(why) = head_left_alone(worktree, branch, tip, &head_at_start)? {
+            return Ok(RestoreOutcome::HeadLeftAlone {
+                tip: pinned.tip,
+                aborted: None,
+                head: head_at_start,
+                why,
+                set_aside: None,
+            });
+        }
+    }
+
+    // What is here now, before the first thing that changes any of it.
+    let captured = capture(worktree, untracked_before)?;
+    let in_the_way = untracked_in_the_way(
+        worktree,
+        &captured.nested_repositories,
+        tip,
+        pinned.changes.as_deref(),
+    )?;
+    if !in_the_way.is_empty() {
+        return Err(GitError::CommandFailed(format!(
+            "a repository nested in the worktree is where the restore would write, and no \
+             commit can hold one, so nothing was changed: {}. Move it out of the way",
+            in_the_way.join(", ")
+        )));
+    }
+    let paths = paths_not_the_snapshots(worktree, &captured, &pinned)?;
+    if !paths.is_empty() {
+        if since == SinceSnapshot::ReleasedUnattended {
+            return Ok(RestoreOutcome::HeadLeftAlone {
+                tip: pinned.tip,
+                aborted: None,
+                head: head_at_start,
+                why: HeadLeftAlone::UncommittedWorkSince { paths },
+                set_aside: None,
+            });
+        }
+        let message = format!(
+            "Staged: what was in the worktree when it was restored for session {session_id}"
+        );
+        let (kept, _) = captured.keep(worktree, session_id, &message)?;
+        set_aside.changes = Some(kept);
+        set_aside.paths = paths;
+    } else if captured.head != tip {
+        // Nothing uncommitted to keep, and the commits `HEAD` is on are
+        // about to come off the branch, or go with a rebase's abort.
+        set_aside
+            .commits
+            .push(keep_changes(worktree, session_id, &captured.head)?);
+    }
+
+    // From here on the worktree is changed, and what was in it is kept.
+
+    // Before anything is undone: the abort and the reset both take a file
+    // off the disk along with its place in the index.
     if let Some(before) = untracked_before {
         untrack_again(worktree, before, lock_wait)?;
     }
-    let in_progress = operation_in_progress(worktree)?;
     let mut abort_refused = None;
     if let Some(operation) = in_progress {
         if let Err(error) = run_past_index_lock(worktree, &operation.abort_args(), lock_wait) {
@@ -288,60 +463,42 @@ fn restore_pinned(
     }
 
     let head = head_commit(worktree)?;
-    let checked_out = checked_out_branch(worktree)?;
-    let left_alone = if checked_out.as_deref() != Some(branch) {
-        Some(HeadLeftAlone::NotOnBranch { checked_out })
-    } else if !is_ancestor(worktree, &tip, &head)? {
-        Some(HeadLeftAlone::DoesNotDescendFromTip)
-    } else {
-        None
-    };
-    if let Some(why) = left_alone {
+    if let Some(why) = head_left_alone(worktree, branch, tip, &head)? {
         return match (in_progress, abort_refused) {
             (Some(operation), Some(error)) => Err(GitError::CommandFailed(format!(
                 "cannot abort the {operation} in progress, and HEAD is not where the \
                  integration left it, so it was not reset: {error}"
             ))),
             _ => Ok(RestoreOutcome::HeadLeftAlone {
-                tip,
+                tip: pinned.tip,
                 aborted: in_progress,
                 head,
                 why,
+                set_aside: None,
             }),
         };
     }
 
-    // What is uncommitted here now goes with the reset. A restore that held
-    // the worktree knows it is the turn's. One that did not sets it aside.
-    let mut set_aside = None;
-    if since.released() {
-        let present = present_changes(
-            worktree,
-            session_id,
-            &tip,
-            pinned.changes.as_deref(),
-            &head,
-            lock_wait,
-        )?;
-        if let Some(present) = present {
-            if since == SinceSnapshot::ReleasedUnattended {
-                return Ok(RestoreOutcome::HeadLeftAlone {
-                    tip,
-                    aborted: in_progress,
-                    head,
-                    why: HeadLeftAlone::UncommittedWorkSince {
-                        paths: present.paths,
-                    },
-                });
-            }
-            set_aside = Some(SetAside {
-                kept: keep_changes(worktree, session_id, &present.commit)?,
-                paths: present.paths,
-            });
+    // Where the abort put the branch back, which under a rebase is not
+    // where `HEAD` was. The reset takes what is past the tip off it.
+    if head != tip {
+        let mut held = false;
+        for kept in set_aside.kept() {
+            held = held || is_ancestor(worktree, &head, &kept.commit)?;
+        }
+        if !held {
+            set_aside
+                .commits
+                .push(keep_changes(worktree, session_id, &head)?);
         }
     }
 
-    run_past_index_lock(worktree, &["reset", "--hard", &tip], lock_wait)?;
+    // The captured untracked files, and no others: one that has appeared
+    // since the capture is in no commit. Before the reset, which may put a
+    // tracked file where one of them is.
+    let removed_untracked = remove_untracked(worktree, &captured.untracked)?;
+
+    run_past_index_lock(worktree, &["reset", "--hard", tip], lock_wait)?;
     if abort_refused.is_some() {
         // The reset took the stopped pick's own marks with it. What is left
         // is the rest of a sequence, if there was one.
@@ -349,16 +506,6 @@ fn restore_pinned(
             run_past_index_lock(worktree, &operation.quit_args(), lock_wait)?;
         }
     }
-
-    // Before the snapshot goes back on: a file it adds to the index may
-    // have been left behind as an untracked one, which would be in its way.
-    // Only the turn's are removed, and only a restore that held the
-    // worktree knows which those are; the other has checked that none is
-    // in the way.
-    let removed_untracked = match untracked_before {
-        Some(before) if !since.released() => remove_untracked_not_in(worktree, before)?,
-        _ => Vec::new(),
-    };
 
     if let Some(changes) = &pinned.changes {
         run_past_index_lock(
@@ -382,99 +529,69 @@ fn restore_pinned(
         _ => head_at_start,
     };
     Ok(RestoreOutcome::Restored {
-        tip,
+        tip: pinned.tip,
         aborted: in_progress,
         head_before,
         removed_untracked,
-        set_aside,
+        set_aside: None,
     })
 }
 
-/// Uncommitted changes to tracked files that a reset is about to discard.
-struct PresentChanges {
-    /// The commit `git stash create` made of them. Nothing names it yet.
-    commit: String,
-    /// The files, sorted.
-    paths: Vec<String>,
-}
-
-/// What a restore that did not hold `worktree` has to set aside before it
-/// resets: the uncommitted changes to tracked files there now, unless they
-/// are the very ones the snapshot holds, which the restore puts back. Reads
-/// only, and writes the commit's objects.
-///
-/// An error where the reset cannot be made safe:
-///
-/// - unmerged files, which `git stash create` cannot commit;
-/// - an untracked file at a path the reset or the re-apply writes. A reset
-///   writes over such a file without a word, and `git stash apply` stops
-///   at one. It is not removed to make way, as a restore that held the
-///   worktree would: nothing says it is the turn's.
-fn present_changes(
+/// Why `head`, where the worktree is, is not the restore's to reset, if it
+/// is not.
+fn head_left_alone(
     worktree: &Path,
-    session_id: &str,
+    branch: &str,
     tip: &str,
-    snapshot_changes: Option<&str>,
     head: &str,
-    lock_wait: Duration,
-) -> Result<Option<PresentChanges>, GitError> {
-    let now = list_uncommitted_paths(worktree)?;
-    if !now.conflicted.is_empty() {
-        return Err(GitError::CommandFailed(format!(
-            "the worktree has unmerged files that cannot be set aside before it is reset: {}. \
-             Resolve them, or abort what left them",
-            now.conflicted.join(", ")
-        )));
-    }
-    let in_the_way = untracked_in_the_way(worktree, &now.untracked, tip, snapshot_changes)?;
-    if !in_the_way.is_empty() {
-        return Err(GitError::CommandFailed(format!(
-            "untracked files are where the restore would write, and were left as they are: \
-             {}. Move them out of the way",
-            in_the_way.join(", ")
-        )));
-    }
-    if now.tracked.is_empty() {
-        return Ok(None);
-    }
-    let message = format!(
-        "Staged: uncommitted changes set aside before restoring the worktree for session \
-         {session_id}"
-    );
-    // It refreshes the index, so it waits for the lock like the reset.
-    let commit = run_past_index_lock(worktree, &["stash", "create", &message], lock_wait)?;
-    let commit = commit.trim().to_string();
-    if commit.is_empty() {
-        // Nothing git can stash, as for changes inside a submodule, which
-        // the reset leaves alone as well.
-        return Ok(None);
-    }
-    if let Some(snapshot_changes) = snapshot_changes {
-        if head == tip && same_changes(worktree, &commit, snapshot_changes)? {
-            return Ok(None);
-        }
-    }
-    Ok(Some(PresentChanges {
-        commit,
-        paths: now.tracked,
-    }))
+) -> Result<Option<HeadLeftAlone>, GitError> {
+    let checked_out = checked_out_branch(worktree)?;
+    Ok(if checked_out.as_deref() != Some(branch) {
+        Some(HeadLeftAlone::NotOnBranch { checked_out })
+    } else if !is_ancestor(worktree, tip, head)? {
+        Some(HeadLeftAlone::DoesNotDescendFromTip)
+    } else {
+        None
+    })
 }
 
-/// Whether two commits written by `git stash create` on the same `HEAD`
-/// hold the same files and the same index.
-fn same_changes(worktree: &Path, a: &str, b: &str) -> Result<bool, GitError> {
-    // The commit's own tree is the files, and its second parent's the index.
-    let trees_of = |commit: &str| {
-        cli::run(
-            worktree,
-            &[
-                "rev-parse",
-                &format!("{commit}^{{tree}}"),
-                &format!("{commit}^2^{{tree}}"),
-            ],
-        )
+/// The paths at which what is uncommitted in the worktree now is not what
+/// the snapshot holds, sorted: the work a reset would discard and the
+/// re-apply would not bring back.
+///
+/// An index entry counts when it differs from `HEAD`, which makes it
+/// uncommitted, and from the snapshot's index, which makes it not the
+/// snapshot's own; a file likewise, against the snapshot's files. So what
+/// the snapshot had staged and is now only unstaged holds nothing to lose,
+/// and neither does a file the snapshot had changed that is back as `HEAD`
+/// has it. An untracked file counts unless the snapshot has that very
+/// file, which is how what it had staged as new looks once unstaged.
+/// Unmerged files always count.
+fn paths_not_the_snapshots(
+    worktree: &Path,
+    captured: &Captured,
+    pinned: &PinnedSnapshot,
+) -> Result<Vec<String>, GitError> {
+    // What `git stash create` wrote for the snapshot: the commit's own
+    // tree is the files, and its second parent's the index. Without one,
+    // both were the tip.
+    let (snapshot_files, snapshot_index) = match &pinned.changes {
+        Some(changes) => (changes.clone(), format!("{changes}^2")),
+        None => (pinned.tip.clone(), pinned.tip.clone()),
     };
-    Ok(trees_of(a)? == trees_of(b)?)
+    let not_in_both = |tree: &str, snapshot: &str| -> Result<BTreeSet<String>, GitError> {
+        let uncommitted = differing_paths(worktree, &captured.head, tree)?;
+        let not_the_snapshots = differing_paths(worktree, snapshot, tree)?;
+        Ok(uncommitted
+            .intersection(&not_the_snapshots)
+            .cloned()
+            .collect())
+    };
+    let mut paths = not_in_both(&captured.index_tree, &snapshot_index)?;
+    paths.extend(not_in_both(&captured.files_tree, &snapshot_files)?);
+    paths.extend(captured.conflicted.iter().cloned());
+    paths.extend(captured.untracked_not_as_in(worktree, &snapshot_files)?);
+    Ok(paths.into_iter().collect())
 }
 
 /// The ones of `untracked` that are at a path the restore writes: a file
@@ -591,40 +708,28 @@ fn untrack_again(worktree: &Path, before: &[String], lock_wait: Duration) -> Res
 
 const UNTRACK_BATCH: usize = 200;
 
-/// Remove the untracked files of `worktree` that are not in `before`, and
-/// the directories that leaves empty. Returns what was removed, sorted.
-fn remove_untracked_not_in(worktree: &Path, before: &[String]) -> Result<Vec<String>, GitError> {
-    let before: HashSet<&str> = before.iter().map(String::as_str).collect();
-    let appeared: Vec<String> = list_uncommitted_paths(worktree)?
-        .untracked
-        .into_iter()
-        .filter(|path| !before.contains(path.as_str()))
-        .collect();
-    if appeared.is_empty() {
-        return Ok(appeared);
+/// Remove `captured`, untracked files of `worktree` that a capture has
+/// taken, and the directories that leaves empty. Returns what was removed,
+/// which is all of them: one that is gone already counts.
+fn remove_untracked(worktree: &Path, captured: &[String]) -> Result<Vec<String>, GitError> {
+    if captured.is_empty() {
+        return Ok(Vec::new());
     }
     // `git status` names paths from the top of the worktree, wherever in
     // it `worktree` points.
     let top = cli::run(worktree, &["rev-parse", "--show-toplevel"])?;
     let top = PathBuf::from(top.trim());
-    for path in &appeared {
-        remove_untracked(&top, path).map_err(|e| {
+    for path in captured {
+        remove_untracked_file(&top, path).map_err(|e| {
             GitError::CommandFailed(format!("cannot remove the untracked {path}: {e}"))
         })?;
     }
-    Ok(appeared)
+    Ok(captured.to_vec())
 }
 
-fn remove_untracked(top: &Path, path: &str) -> std::io::Result<()> {
+fn remove_untracked_file(top: &Path, path: &str) -> std::io::Result<()> {
     let target = top.join(path);
-    // A trailing slash is how git lists a repository nested in this one:
-    // as the one directory, whatever is in it.
-    let removed = if path.ends_with('/') {
-        std::fs::remove_dir_all(&target)
-    } else {
-        std::fs::remove_file(&target)
-    };
-    match removed {
+    match std::fs::remove_file(&target) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }

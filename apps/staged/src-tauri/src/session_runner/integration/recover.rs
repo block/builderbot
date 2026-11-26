@@ -34,9 +34,16 @@
 //! only a branch that is still where the attempt left it, and otherwise
 //! leaves everything as it is. Where another session is at work in the
 //! worktree right now, the restore is left to the session's next attempt.
-//! So it is where the worktree has uncommitted changes that are not the
-//! snapshot's: a reset would have to set them aside, and this pass has no
-//! row to say on where they went. The next attempt has.
+//! So it is where the worktree has uncommitted work that is not the
+//! snapshot's: a reset would have to set it aside, and this pass has no
+//! row to say on where it went. The next attempt has. Nothing at all is
+//! changed in such a worktree, an operation in progress included.
+//!
+//! Every restore keeps what it takes out of the worktree under a ref
+//! before it changes anything (see [`git::restore_worktree_to_snapshot`]):
+//! the row held the branch against Staged's other sessions, not against
+//! the user's editor. Where the dead-owner recovery set something aside,
+//! the row it ends says where.
 //!
 //! A row a Stop or a failure left in the integrating phase is not touched
 //! here. Its run settled it, and if that restore could not be done, its
@@ -46,8 +53,8 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
-use super::settle::short;
-use crate::git::{self, HeadLeftAlone, RestoreOutcome, SinceSnapshot};
+use super::settle::{named, set_aside_text, short};
+use crate::git::{self, HeadLeftAlone, RestoreFailed, RestoreOutcome, SinceSnapshot};
 use crate::store::{IndependentPhase, Session, SessionStatus, Store};
 
 /// One recovery at a time in this process: the launch pass and the
@@ -66,8 +73,10 @@ pub(crate) enum Recovered {
     /// run put it back before it went.
     NothingOwed,
     /// The worktree is back at the tip the turn started from, with the
-    /// uncommitted changes it had then.
-    Restored,
+    /// uncommitted changes it had then. `set_aside` is the text for the
+    /// session's row when the restore took something out of the worktree
+    /// that is now only in a kept commit.
+    Restored { set_aside: Option<String> },
     /// Another session is at work in the branch's worktree, or uncommitted
     /// work is there that a reset would have to set aside, so the restore
     /// is left to this session's next attempt, which runs it while it
@@ -81,11 +90,13 @@ pub(crate) enum Recovered {
 }
 
 impl Recovered {
-    /// The text for the session's row, when someone has to look.
+    /// The text for the session's row, when there is something to say:
+    /// someone has to look, or work was set aside.
     pub(crate) fn attention(&self) -> Option<&str> {
         match self {
             Self::NeedsAttention(text) => Some(text),
-            Self::NothingOwed | Self::Restored | Self::LeftToNextAttempt => None,
+            Self::Restored { set_aside } => set_aside.as_deref(),
+            Self::NothingOwed | Self::LeftToNextAttempt => None,
         }
     }
 }
@@ -251,6 +262,13 @@ fn restore_branch_worktree(store: &Store, session: &Session, since: SinceSnapsho
         }
         _ => String::new(),
     };
+    // What the restore took out of the worktree, for whichever text ends
+    // up on the row.
+    let taken_out = |set_aside: Option<&git::SetAside>| {
+        set_aside
+            .map(|set_aside| format!(" {}", set_aside_text(set_aside)))
+            .unwrap_or_default()
+    };
     match git::restore_worktree_to_snapshot(&main_worktree, &branch_name, session_id, since) {
         Ok(RestoreOutcome::NothingPinned) => Recovered::NothingOwed,
         Ok(RestoreOutcome::Restored {
@@ -259,17 +277,6 @@ fn restore_branch_worktree(store: &Store, session: &Session, since: SinceSnapsho
             set_aside,
             ..
         }) => {
-            if let Some(set_aside) = set_aside {
-                // Only from a caller that asked for it, and it has the
-                // row to say so on. Logged here as well.
-                log::warn!(
-                    "Session {session_id}: the uncommitted changes that were in the branch \
-                     worktree ({}) were set aside in the commit {}, kept at {}",
-                    set_aside.paths.join(", "),
-                    set_aside.kept.commit,
-                    set_aside.kept.reference
-                );
-            }
             log::info!(
                 "Session {session_id}: the integration was interrupted; put the branch worktree \
                  back to {was_at} (it was at {}{})",
@@ -278,7 +285,16 @@ fn restore_branch_worktree(store: &Store, session: &Session, since: SinceSnapsho
                     .map(|operation| format!(", in the middle of a {}", operation.command()))
                     .unwrap_or_default()
             );
-            Recovered::Restored
+            let set_aside = set_aside.map(|set_aside| {
+                let text = format!(
+                    "The integration was interrupted, and Staged put the branch worktree back \
+                     to {was_at}, where it was before it. {}",
+                    set_aside_text(&set_aside)
+                );
+                log::warn!("Session {session_id}: {text}");
+                text
+            });
+            Recovered::Restored { set_aside }
         }
         Ok(RestoreOutcome::HeadLeftAlone {
             why: HeadLeftAlone::UncommittedWorkSince { paths },
@@ -286,13 +302,19 @@ fn restore_branch_worktree(store: &Store, session: &Session, since: SinceSnapsho
         }) => {
             log::warn!(
                 "Session {session_id}: the integration was interrupted, and the branch \
-                 worktree has uncommitted changes that are not from before it ({}); leaving \
-                 the restore to the session's next attempt, which sets them aside and says so",
-                paths.join(", ")
+                 worktree has uncommitted work that is not from before it ({}); leaving the \
+                 restore to the session's next attempt, which keeps it in a commit and says so",
+                named(&paths)
             );
             Recovered::LeftToNextAttempt
         }
-        Ok(RestoreOutcome::HeadLeftAlone { head, why, .. }) => {
+        Ok(RestoreOutcome::HeadLeftAlone {
+            head,
+            why,
+            aborted,
+            set_aside,
+            ..
+        }) => {
             let what = match why {
                 HeadLeftAlone::NotOnBranch {
                     checked_out: Some(other),
@@ -312,24 +334,29 @@ fn restore_branch_worktree(store: &Store, session: &Session, since: SinceSnapsho
                 // Taken by the arm above.
                 HeadLeftAlone::UncommittedWorkSince { paths } => format!(
                     "the branch worktree has uncommitted changes made since ({})",
-                    paths.join(", ")
+                    named(&paths)
                 ),
             };
+            let ended = aborted
+                .map(|operation| format!(" The {operation} that was in progress there was ended."))
+                .unwrap_or_default();
             needs_attention(
                 session_id,
                 format!(
-                    "The integration was interrupted, and {what}, so Staged left it as it is \
-                     and it needs attention. It was at {was_at} before the integration.\
-                     {kept_changes}"
+                    "The integration was interrupted, and {what}, so Staged did not reset it \
+                     and it needs attention.{ended} It was at {was_at} before the integration.\
+                     {kept_changes}{}",
+                    taken_out(set_aside.as_ref())
                 ),
             )
         }
-        Err(e) => needs_attention(
+        Err(RestoreFailed { error, set_aside }) => needs_attention(
             session_id,
             format!(
                 "The integration was interrupted, and the branch worktree could not be put \
-                 back and needs attention: {e}. It was at {was_at} before the integration.\
-                 {kept_changes} Retrying the integration tries the restore again."
+                 back and needs attention: {error}. It was at {was_at} before the integration.\
+                 {kept_changes} Retrying the integration tries the restore again.{}",
+                taken_out(set_aside.as_deref())
             ),
         ),
     }

@@ -173,6 +173,7 @@ impl IntegrationRun {
             branch_name: self.config.branch_name.clone(),
             snapshot: prepared.snapshot.clone(),
             git_dir: prepared.git_dir.clone(),
+            side_head: prepared.side_head.clone(),
         }
     }
 
@@ -345,7 +346,13 @@ fn fast_forward_ending(
     stop_reason: impl FnOnce() -> CompletionReason,
 ) -> Ending {
     let session_id = config.session_id.as_str();
-    match settle::record_landing(store, &turn.main_worktree, session_id) {
+    // A fast-forward leaves the session's own commits on the branch: the
+    // last of them is where the branch is.
+    let landed = settle::Landed {
+        side_head: &turn.side_head,
+        at: &turn.side_head,
+    };
+    match settle::record_landing(store, &turn.main_worktree, session_id, Some(landed)) {
         LandingRecord::Recorded => {
             super::detect_session_commit(
                 session_id,
@@ -365,7 +372,7 @@ fn fast_forward_ending(
             let restored = settle::restore_main_worktree(turn, session_id);
             Ending {
                 status: SessionStatus::Cancelled,
-                error: restored.attention(),
+                error: restored.to_report(),
                 reason: stop_reason(),
             }
         }
@@ -397,8 +404,9 @@ fn fast_forward_ending(
 /// that is the last of them.
 ///
 /// It is the landing the session never got to record: the phase moves on
-/// ([`settle::record_landing`], which has no snapshot to let go of here)
-/// and `commit` goes on the session's commit row. Nothing is done to the
+/// ([`settle::record_landing`], which has no snapshot to let go of here,
+/// and deletes the mark an interrupted landing left) and `commit` goes on
+/// the session's commit row. Nothing is done to the
 /// branch's worktree, so a row that left `running` in the meantime has
 /// nothing to be put back.
 fn already_landed_ending(
@@ -408,7 +416,7 @@ fn already_landed_ending(
     stop_reason: impl FnOnce() -> CompletionReason,
 ) -> Ending {
     let session_id = config.session_id.as_str();
-    match settle::record_landing(store, &config.main_worktree, session_id) {
+    match settle::record_landing(store, &config.main_worktree, session_id, None) {
         LandingRecord::Recorded => {
             record_session_commit_at(store, session_id, commit);
             Ending {

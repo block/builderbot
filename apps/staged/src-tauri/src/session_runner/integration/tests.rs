@@ -121,6 +121,7 @@ impl Lab {
             branch_name: "feature".to_string(),
             snapshot: prepared.snapshot.clone(),
             git_dir: prepared.git_dir.clone(),
+            side_head: prepared.side_head.clone(),
         }
     }
 
@@ -160,6 +161,35 @@ impl Lab {
             .unwrap()
             .unwrap()
             .sha
+    }
+
+    /// The commits the session has kept under refs of its own.
+    fn kept(&self) -> Vec<String> {
+        git::list_kept_changes(&self.repo.main, &self.session_id).unwrap()
+    }
+
+    /// The kept commit `text`, a row's, tells its reader how to get work
+    /// back from. The row has to name it: nothing else says it is there.
+    fn kept_commit_named_in(&self, text: Option<&str>) -> String {
+        let text = text.expect("the row says nothing of what was taken out of the worktree");
+        self.kept()
+            .into_iter()
+            .find(|kept| text.contains(&format!("git stash apply {kept}")))
+            .unwrap_or_else(|| panic!("no kept commit is named in: {text}"))
+    }
+
+    /// What `revision` of a kept commit has at `path`.
+    fn held(&self, revision: &str, path: &str) -> String {
+        try_git(&self.repo.main, &["show", &format!("{revision}:{path}")])
+            .unwrap_or_else(|e| panic!("{path} is not in {revision}: {e}"))
+    }
+
+    /// A Retry that is refused, and why.
+    fn retry_refused(&self) -> String {
+        match self.prepare() {
+            Preflight::Refused(refusal) => refusal,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 
     /// The agent's step 1: pick the session's commits onto the branch.
@@ -789,9 +819,16 @@ fn a_stop_puts_the_branch_worktree_back() {
     lab.agent_picks().unwrap_err();
     assert_ne!(lab.main_state(), before);
 
-    let decided = lab.settle(&prepared, stopped());
+    let (status, error, reason, recovery) = lab.settle(&prepared, stopped());
 
-    assert_eq!(decided, stopped());
+    assert_eq!(
+        (status, &reason, &recovery),
+        ("cancelled", &CompletionReason::Interrupted, &None)
+    );
+    // Ending the pick took the conflict out of the worktree. It is in a
+    // commit, and the stopped row says which.
+    let kept = lab.kept_commit_named_in(error.as_deref());
+    assert!(lab.held(&kept, "shared.txt").contains("<<<<<<<"));
     assert_eq!(lab.main_state(), before);
     assert_eq!(lab.phase(), Some(IndependentPhase::Integrating));
     assert_eq!(lab.recorded_commit(), None);
@@ -828,7 +865,17 @@ fn an_error_puts_the_branch_worktree_back_and_says_so() {
     assert_eq!(recovery, None);
     let error = error.unwrap();
     assert!(error.starts_with("The agent process exited. The branch worktree was put back to"));
-    assert!(error.contains(&format!("can still be reached from {landed}")));
+    // What was left is in a commit made on where the branch was, so the
+    // commits that came off it are held too.
+    let kept = lab.kept_commit_named_in(Some(&error));
+    assert_eq!(lab.held(&kept, "keep.txt"), "keep, edited by the agent\n");
+    assert_eq!(lab.held(&format!("{kept}^3"), "debug.log"), "left behind\n");
+    assert_eq!(
+        try_git(&lab.repo.main, &["rev-parse", &format!("{kept}^1")])
+            .unwrap()
+            .trim(),
+        landed
+    );
     assert_eq!(lab.main_state(), before);
     assert_eq!(lab.phase(), Some(IndependentPhase::Integrating));
     assert!(!lab.pinned());
@@ -857,8 +904,19 @@ fn a_pause_puts_the_branch_worktree_back_and_the_session_waits_again() {
     let decided = lab.settle(&prepared, paused.clone());
 
     // The pause stands as decided, recovery details and all: they are what
-    // makes the write that follows a pause.
-    assert_eq!(decided, paused);
+    // makes the write that follows a pause. Its text gains where the
+    // stopped pick went.
+    assert_eq!(
+        (decided.0, &decided.2, &decided.3),
+        (paused.0, &paused.2, &paused.3)
+    );
+    let text = decided.1.as_deref().unwrap();
+    assert!(
+        text.starts_with("You have hit your usage limit. "),
+        "{text}"
+    );
+    let kept = lab.kept_commit_named_in(Some(text));
+    assert!(lab.held(&kept, "shared.txt").contains("<<<<<<<"));
     assert_eq!(lab.main_state(), before);
     assert!(!lab.pinned());
 
@@ -991,6 +1049,7 @@ fn a_stop_that_ended_the_row_before_it_was_recorded_takes_the_commits_back() {
     let before = lab.main_state();
     let prepared = lab.prepared_turn();
     lab.agent_lands_over_the_conflict();
+    let landed = lab.main_head();
     assert!(lab
         .store
         .transition_from_running(
@@ -1001,9 +1060,21 @@ fn a_stop_that_ended_the_row_before_it_was_recorded_takes_the_commits_back() {
         )
         .unwrap());
 
-    let decided = lab.settle(&prepared, completed());
+    let (status, error, reason, recovery) = lab.settle(&prepared, completed());
 
-    assert_eq!(decided, stopped());
+    assert_eq!(
+        (status, &reason, &recovery),
+        ("cancelled", &CompletionReason::Interrupted, &None)
+    );
+    // The commits hold a conflict resolved by hand, which the session's
+    // own do not: they are under a ref, and the row says which.
+    assert_eq!(lab.kept(), [landed.clone()]);
+    let error = error.expect("where the commits went");
+    assert!(error.contains(&landed), "{error}");
+    assert!(
+        error.contains(&git::kept_changes_namespace(&lab.session_id).unwrap()),
+        "{error}"
+    );
     assert_eq!(lab.main_state(), before);
     assert_eq!(lab.phase(), Some(IndependentPhase::Integrating));
     assert!(!lab.pinned());
@@ -1057,7 +1128,7 @@ fn recording_a_landing_lets_the_snapshot_go_first() {
     assert!(lab.pinned());
 
     assert_eq!(
-        settle::record_landing(&lab.store, &lab.repo.main, &lab.session_id),
+        settle::record_landing(&lab.store, &lab.repo.main, &lab.session_id, None),
         LandingRecord::Recorded
     );
 
@@ -1108,7 +1179,7 @@ fn a_late_stop_over_a_restored_worktree_adds_nothing() {
     lab.repo.implement();
     lab.repo.land_a_conflicting_commit();
     let prepared = lab.prepared_turn();
-    lab.agent_picks().unwrap_err();
+    // The agent failed before it had touched the worktree.
     let failed: TerminalDecision = (
         "error",
         Some("the agent failed".to_string()),
@@ -1128,6 +1199,34 @@ fn a_late_stop_over_a_restored_worktree_adds_nothing() {
         Some(CompletionReason::Interrupted),
     );
     assert_eq!(stopped_late, stopped());
+}
+
+/// A late Stop over a worktree the restore took something out of still
+/// says where it went: the kept commit is named nowhere else.
+#[test]
+fn a_late_stop_keeps_where_the_restore_put_what_it_took_out() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    let prepared = lab.prepared_turn();
+    lab.agent_picks().unwrap_err();
+    let failed: TerminalDecision = (
+        "error",
+        Some("the agent failed".to_string()),
+        CompletionReason::TurnComplete,
+        None,
+    );
+    let settled = settle_turn(&lab.turn(&prepared), &lab.session_id, &lab.store, failed);
+
+    let (status, error, _, _) = decision_after_late_stop(
+        settled.decision,
+        settled.attention,
+        Some(CompletionReason::Interrupted),
+    );
+
+    assert_eq!(status, "cancelled");
+    let kept = lab.kept_commit_named_in(error.as_deref());
+    assert!(lab.held(&kept, "shared.txt").contains("<<<<<<<"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1177,6 +1276,15 @@ fn an_earlier_attempts_unrestored_worktree_is_restored_first() {
     assert!(lab.pinned());
     assert_eq!(lab.main_head(), tip);
 
+    // The restore ends the pick, which takes the conflict out of the
+    // worktree, and nothing says the attempt left it and not someone
+    // since. It is in a commit, and the Retry is refused once to say so.
+    let refusal = lab.retry_refused();
+    let kept = lab.kept_commit_named_in(Some(&refusal));
+    assert!(lab.held(&kept, "shared.txt").contains("<<<<<<<"));
+    assert_eq!(lab.main_state(), before);
+    assert!(!lab.pinned());
+
     let prepared = lab.prepared_turn();
 
     assert_eq!(prepared.tip, tip);
@@ -1215,6 +1323,43 @@ fn an_earlier_attempts_commits_are_taken_back_when_nothing_landed_since() {
     let abandoned = lab.prepared_turn();
     lab.agent_picks().unwrap_err();
     assert_ne!(lab.main_head(), tip, "the first pick is on the branch");
+    let left_at = lab.main_head();
+    lab.an_earlier_restore_gave_up();
+    drop(abandoned);
+
+    // Refused once, to say where the stopped pick went. The commit is
+    // made on where the branch was, so it holds the turn's commit too.
+    let refusal = lab.retry_refused();
+    let kept = lab.kept_commit_named_in(Some(&refusal));
+    assert_eq!(
+        try_git(&lab.repo.main, &["rev-parse", &format!("{kept}^1")])
+            .unwrap()
+            .trim(),
+        left_at
+    );
+    assert_eq!(lab.main_head(), tip);
+    assert_eq!(lab.main_state(), before);
+
+    let prepared = lab.prepared_turn();
+
+    assert_eq!(prepared.tip, tip);
+    assert_eq!(lab.main_state(), before);
+}
+
+/// A turn that left commits and nothing else has nothing uncommitted to
+/// set aside. Its commits come off the branch, under a ref, and the Retry
+/// goes ahead without a refusal: they are the attempt's own, and the
+/// session's are still in its side worktree.
+#[test]
+fn an_earlier_attempts_commits_alone_do_not_refuse_the_retry() {
+    let lab = lab();
+    let (first, _) = lab.repo.implement();
+    let tip = lab.repo.land_a_conflicting_commit();
+    leave_unrelated_changes(&lab.repo.main, false);
+    let before = lab.main_state();
+    let abandoned = lab.prepared_turn();
+    try_git(&lab.repo.main, &["cherry-pick", &first]).unwrap();
+    let left_at = lab.main_head();
     lab.an_earlier_restore_gave_up();
     drop(abandoned);
 
@@ -1222,6 +1367,7 @@ fn an_earlier_attempts_commits_are_taken_back_when_nothing_landed_since() {
 
     assert_eq!(prepared.tip, tip);
     assert_eq!(lab.main_state(), before);
+    assert_eq!(lab.kept(), [left_at]);
 }
 
 /// The reset a Retry must not make. The earlier attempt ended with its
@@ -1312,9 +1458,15 @@ fn a_retry_over_a_moved_branch_says_where_the_old_snapshots_changes_are() {
     // what nothing names.
     let kept = git::list_kept_changes(&lab.repo.main, &lab.session_id).unwrap();
     assert_eq!(kept, [changes.clone()]);
-    let kept_ref = format!(
-        "{}{changes}",
-        git::kept_changes_namespace(&lab.session_id).unwrap()
+    let kept_ref = git::list_kept_refs(&lab.repo.main)
+        .unwrap()
+        .into_iter()
+        .find(|kept| kept.commit == changes)
+        .expect("the ref")
+        .reference;
+    assert!(
+        kept_ref.starts_with(&git::kept_changes_namespace(&lab.session_id).unwrap()),
+        "{kept_ref}"
     );
     assert!(refusal.contains(&kept_ref), "{refusal}");
     try_git(&lab.repo.main, &["gc", "-q", "--prune=now"]).unwrap();
@@ -1337,9 +1489,10 @@ fn a_retry_over_a_moved_branch_says_where_the_old_snapshots_changes_are() {
 /// started in the branch's worktree and stopped before it committed, with
 /// an edit to a tracked file and a new file there. Then A is retried.
 ///
-/// The branch is where A left it, so A's restore resets it. B's edit is
-/// set aside in a commit, B's new file stays, and the Retry is refused
-/// once to say so. The next Retry integrates.
+/// The branch is where A left it, so A's restore resets it. B's edit and
+/// B's new file are set aside in a commit, the worktree goes back to how
+/// A's turn found it, and the Retry is refused once to say so. The next
+/// Retry integrates.
 #[test]
 fn a_retrys_restore_sets_aside_the_work_another_session_left_in_the_worktree() {
     let lab = lab();
@@ -1360,34 +1513,24 @@ fn a_retrys_restore_sets_aside_the_work_another_session_left_in_the_worktree() {
     );
     write(&lab.repo.main, "b/new.txt", "new, not committed yet\n");
 
-    let refusal = match lab.prepare() {
-        Preflight::Refused(refusal) => refusal,
-        other => panic!("expected a refusal, got {other:?}"),
-    };
+    let refusal = lab.retry_refused();
 
-    // The row says where B's edit went.
-    let kept = git::list_kept_changes(&lab.repo.main, &lab.session_id).unwrap();
-    let [kept] = kept.as_slice() else {
-        panic!("one commit set aside, got {kept:?}");
-    };
-    assert!(
-        refusal.contains(&format!("git stash apply {kept}")),
-        "{refusal}"
-    );
+    // The row says where B's work went: the edit and the new file.
+    let kept = lab.kept_commit_named_in(Some(&refusal));
+    assert_eq!(lab.kept(), [kept.clone()], "one commit set aside");
     assert!(refusal.contains("other.txt"), "{refusal}");
+    assert!(refusal.contains("b/new.txt"), "{refusal}");
     assert_eq!(
-        try_git(&lab.repo.main, &["show", &format!("{kept}:other.txt")]).unwrap(),
+        lab.held(&kept, "other.txt"),
         "half done by the next session\n"
     );
-    // B's new file was not deleted.
     assert_eq!(
-        read(&lab.repo.main, "b/new.txt"),
+        lab.held(&format!("{kept}^3"), "b/new.txt"),
         "new, not committed yet\n"
     );
     // A's pick is off the branch and the worktree is as A's turn found it.
     assert_eq!(lab.main_head(), tip);
     assert!(!lab.pinned());
-    std::fs::remove_dir_all(lab.repo.main.join("b")).unwrap();
     assert_eq!(lab.main_state(), before);
 
     // The next Retry has nothing owed and integrates.
@@ -1546,6 +1689,238 @@ fn a_landing_found_under_later_commits_is_recorded_at_the_sessions_own_commit() 
     assert_eq!(lab.main_head(), later);
 }
 
+impl Lab {
+    /// A turn that resolved a conflict by hand, validated, and whose
+    /// record was then cut short between letting the snapshot go and the
+    /// phase write, by the code that records it. Returns the commit the
+    /// branch was left at. The row is then as a dead owner's is once it
+    /// has been recovered and claimed again.
+    fn a_hand_resolved_landing_was_never_recorded(&self) -> String {
+        self.repo.implement();
+        self.repo.land_a_conflicting_commit();
+        leave_unrelated_changes(&self.repo.main, false);
+        let prepared = self.prepared_turn();
+        self.agent_lands_over_the_conflict();
+        let landed = self.main_head();
+        settle::seams::cut_the_next_record_short();
+
+        let (status, error, _, _) = self.settle(&prepared, completed());
+
+        assert_eq!(status, "error");
+        let error = error.unwrap();
+        assert!(error.contains("could not be marked as landed"), "{error}");
+        assert!(!self.pinned(), "the snapshot went before the write");
+        assert_eq!(self.main_head(), landed, "the commits stay on the branch");
+        self.the_landing_was_never_recorded();
+        landed
+    }
+
+    fn landing_marks(&self) -> Vec<String> {
+        git::list_landing_marks(&self.repo.main).unwrap()
+    }
+}
+
+/// A landing whose pick was resolved by hand makes a different change
+/// from the session's own commit, so git cannot find it on the branch by
+/// what it changes. The run that validated it marked it in the clone
+/// before it let the snapshot go, and the next attempt reads the mark:
+/// the landing is recorded where it was made, with no turn.
+#[test]
+fn a_hand_resolved_landing_that_was_never_recorded_is_recorded_by_the_next_attempt() {
+    let lab = lab();
+    let landed = lab.a_hand_resolved_landing_was_never_recorded();
+    assert_eq!(lab.landing_marks(), std::slice::from_ref(&lab.session_id));
+
+    let commit = lab.found_already_landed();
+
+    assert_eq!(commit, landed);
+    assert_eq!(
+        lab.record_already_landed(&commit),
+        Ending {
+            status: SessionStatus::Completed,
+            error: None,
+            reason: CompletionReason::TurnComplete,
+        }
+    );
+    assert_eq!(lab.phase(), Some(IndependentPhase::Integrated));
+    assert_eq!(lab.recorded_commit(), Some(landed.clone()));
+    assert_eq!(lab.main_head(), landed);
+    assert_eq!(lab.landing_marks(), [""; 0], "the row says it now");
+}
+
+/// The same under commits that landed on top since: the mark names the
+/// session's own landing, not the branch's head.
+#[test]
+fn a_marked_landing_is_found_under_later_commits() {
+    let lab = lab();
+    let landed = lab.a_hand_resolved_landing_was_never_recorded();
+    let later = lab.repo.commit_file(
+        &lab.repo.main,
+        "later.txt",
+        "later\n",
+        "feat: landed on top",
+    );
+
+    let commit = lab.found_already_landed();
+
+    assert_eq!(commit, landed);
+    lab.record_already_landed(&commit);
+    assert_eq!(lab.recorded_commit(), Some(landed));
+    assert_eq!(lab.main_head(), later);
+}
+
+/// Without the mark the session could never land: git does not recognise
+/// the resolved pick, so the attempt goes to a turn whose every pick
+/// comes out empty.
+#[test]
+fn git_alone_does_not_find_a_hand_resolved_landing() {
+    let lab = lab();
+    let landed = lab.a_hand_resolved_landing_was_never_recorded();
+    git::discard_landing_marks(&lab.repo.main, &lab.session_id).unwrap();
+
+    let prepared = lab.prepared_turn();
+
+    assert_eq!(prepared.tip, landed);
+}
+
+/// A mark counts only while the commit it names is on the branch, and
+/// only for the commits it was written for. A branch that was reset to
+/// before the landing has not got the session's commits, whatever the
+/// mark says; and a mark left from an earlier landing says nothing of the
+/// commits a continued session has made since.
+#[test]
+fn a_mark_speaks_only_for_its_own_commits_while_they_are_on_the_branch() {
+    let lab = lab();
+    lab.a_hand_resolved_landing_was_never_recorded();
+    let tip_before = git::get_head_sha(&lab.repo.main).unwrap();
+    // Taken back off the branch by hand.
+    try_git(&lab.repo.main, &["reset", "-q", "--hard", "HEAD~2"]).unwrap();
+    let reset_to = lab.main_head();
+    assert_ne!(reset_to, tip_before);
+
+    assert_eq!(lab.prepared_turn().tip, reset_to);
+
+    // Back on the branch, and the session has a commit more.
+    git::discard_integration_snapshot(&lab.repo.main, &lab.session_id).unwrap();
+    try_git(&lab.repo.main, &["reset", "-q", "--hard", &tip_before]).unwrap();
+    lab.repo
+        .commit_file(&lab.repo.side, "more.txt", "more\n", "feat: one more");
+    assert_eq!(lab.prepared_turn().tip, tip_before);
+}
+
+// ---------------------------------------------------------------------------
+// Leftovers in the side worktree of a session found already landed
+// ---------------------------------------------------------------------------
+
+/// The session's commits got onto the branch with no turn of its own:
+/// applied by hand. Recording that ends the run, and the end of the run
+/// removes the side worktree, with files in it that no agent was ever
+/// asked about. They are kept in a commit first, and the attempt is
+/// refused once to say where. The retry records the landing.
+#[test]
+fn leftovers_in_the_side_worktree_are_kept_before_a_landing_found_by_git_is_recorded() {
+    let lab = lab();
+    let (_, second) = lab.repo.implement();
+    try_git(&lab.repo.main, &["merge", "-q", "--ff-only", &second]).unwrap();
+    write(
+        &lab.repo.side,
+        "feature.txt",
+        "feature, edited after the commit\n",
+    );
+    write(&lab.repo.side, "scratch/notes.txt", "never committed\n");
+    let side_before = State::of(&lab.repo.side);
+    let main_before = lab.main_state();
+
+    let refusal = lab.retry_refused();
+
+    assert_eq!(
+        lab.phase(),
+        Some(IndependentPhase::Integrating),
+        "not landed yet"
+    );
+    assert_eq!(
+        State::of(&lab.repo.side),
+        side_before,
+        "the side worktree is untouched"
+    );
+    assert_eq!(lab.main_state(), main_before);
+    let kept = lab.kept_commit_named_in(Some(&refusal));
+    assert!(refusal.contains("feature.txt"), "{refusal}");
+    assert!(refusal.contains("scratch/notes.txt"), "{refusal}");
+    assert_eq!(
+        lab.held(&kept, "feature.txt"),
+        "feature, edited after the commit\n"
+    );
+    assert_eq!(
+        lab.held(&format!("{kept}^3"), "scratch/notes.txt"),
+        "never committed\n"
+    );
+
+    // The retry finds those very files held, and records the landing.
+    let commit = lab.found_already_landed();
+    assert_eq!(commit, second);
+    assert_eq!(
+        lab.record_already_landed(&commit).status,
+        SessionStatus::Completed
+    );
+    assert_eq!(lab.phase(), Some(IndependentPhase::Integrated));
+    assert_eq!(lab.kept(), [kept.clone()], "and keeps nothing more");
+
+    // The files come back from the commit as the row said.
+    std::fs::remove_dir_all(lab.repo.side.join("scratch")).unwrap();
+    try_git(&lab.repo.side, &["checkout", "--", "feature.txt"]).unwrap();
+    try_git(&lab.repo.side, &["stash", "apply", "-q", &kept]).unwrap();
+    assert_eq!(State::of(&lab.repo.side), side_before);
+}
+
+/// Files that change between the refusal and the retry are not the ones
+/// that were kept: they are kept in turn, and the attempt refused again.
+#[test]
+fn leftovers_that_changed_since_they_were_kept_are_kept_again() {
+    let lab = lab();
+    let (_, second) = lab.repo.implement();
+    try_git(&lab.repo.main, &["merge", "-q", "--ff-only", &second]).unwrap();
+    write(&lab.repo.side, "scratch.txt", "never committed\n");
+    let first = lab.kept_commit_named_in(Some(&lab.retry_refused()));
+    write(&lab.repo.side, "scratch.txt", "and edited since\n");
+
+    let refusal = lab.retry_refused();
+
+    let again = lab
+        .kept()
+        .into_iter()
+        .find(|kept| *kept != first)
+        .expect("a second commit");
+    assert!(
+        refusal.contains(&format!("git stash apply {again}")),
+        "{refusal}"
+    );
+    assert_eq!(
+        lab.held(&format!("{again}^3"), "scratch.txt"),
+        "and edited since\n"
+    );
+    assert_eq!(lab.phase(), Some(IndependentPhase::Integrating));
+}
+
+/// A landing a turn of the session's made is another matter: the turn
+/// was shown what was left in the side worktree and chose what to do
+/// with it. Its record goes through without a refusal.
+#[test]
+fn a_landing_a_turn_made_is_recorded_over_leftovers_the_turn_was_shown() {
+    let lab = lab();
+    let landed = lab.a_hand_resolved_landing_was_never_recorded();
+    write(
+        &lab.repo.side,
+        "scratch.txt",
+        "left by the agent on purpose\n",
+    );
+
+    let commit = lab.found_already_landed();
+
+    assert_eq!(commit, landed);
+    assert_eq!(lab.kept(), [""; 0]);
+}
+
 /// A session with one of its commits still to come has not landed: the
 /// attempt goes on to its turn.
 #[test]
@@ -1620,10 +1995,20 @@ fn a_retrys_restore_keeps_a_file_that_was_untracked_before_the_turn() {
     try_git(&lab.repo.main, &["add", "-A"]).unwrap();
     drop(abandoned);
 
-    lab.prepared_turn();
+    // Refused once: the file the turn made and its stopped pick are in a
+    // commit, since nothing says they were the turn's.
+    let refusal = lab.retry_refused();
+    let kept = lab.kept_commit_named_in(Some(&refusal));
+    assert_eq!(
+        lab.held(&format!("{kept}^2"), "made-by-the-turn.txt"),
+        "the turn's\n",
+        "as it was staged"
+    );
 
     assert_eq!(read(&lab.repo.main, "notes.txt"), "untracked\n");
     assert!(!lab.repo.main.join("made-by-the-turn.txt").exists());
+    assert_eq!(lab.main_state(), before);
+    lab.prepared_turn();
     assert_eq!(lab.main_state(), before);
 }
 
@@ -1754,12 +2139,15 @@ fn a_stopped_turn_keeps_its_row_running_until_the_branch_worktree_is_back() {
     });
 
     assert_eq!(recorded.status, "cancelled");
-    assert_eq!(recorded.error, None);
+    // The stopped pick is in a commit, and the row says which.
+    let kept = lab.kept_commit_named_in(recorded.error.as_deref());
+    assert!(lab.held(&kept, "shared.txt").contains("<<<<<<<"));
     assert!(recorded.transitioned);
     assert!(!recorded.completed_successfully);
     assert_eq!(lab.main_state(), before);
     assert!(!lab.pinned());
     let row = lab.row();
+    assert_eq!(row.error_message, recorded.error);
     assert_eq!(row.status, SessionStatus::Cancelled);
     assert_eq!(row.independent_phase, Some(IndependentPhase::Integrating));
     assert!(!lab.branch_is_held());
@@ -1896,9 +2284,170 @@ fn a_stop_during_the_settling_ends_a_row_whose_worktree_is_back() {
     });
 
     assert_eq!(recorded.status, "cancelled");
-    assert_eq!(recorded.error, None, "the worktree needs no attention");
+    // The worktree needs no attention. What the row says is where the
+    // stopped pick went.
+    let error = recorded.error.as_deref();
+    lab.kept_commit_named_in(error);
+    assert!(!error.unwrap().contains("needs attention"), "{error:?}");
     assert_eq!(lab.main_state(), before);
     assert_eq!(lab.row().status, SessionStatus::Cancelled);
+}
+
+// ---------------------------------------------------------------------------
+// Someone else writing in the branch's worktree during the turn
+// ---------------------------------------------------------------------------
+
+/// The row that holds the branch's worktree keeps Staged's other sessions
+/// out of it, and nobody else. An editor open on the branch saves an edit
+/// to a file the session does not touch, and a new file, while the turn
+/// runs.
+fn an_editor_writes_during_the_turn(lab: &Lab) {
+    write(
+        &lab.repo.main,
+        "other.txt",
+        "edited in an editor during the turn\n",
+    );
+    write(
+        &lab.repo.main,
+        "editor/new.txt",
+        "made in an editor during the turn\n",
+    );
+}
+
+/// The turn did not land, so the worktree is back as the turn found it,
+/// which is what the design asks. The editor's work is not there any
+/// more, and it is not gone either: it is in a commit under a ref, the
+/// row names the commit and the paths, and what the row says to run
+/// brings both files back.
+fn assert_the_editors_work_is_kept(lab: &Lab, row_text: Option<&str>, before: &State) {
+    assert_eq!(
+        &lab.main_state(),
+        before,
+        "the worktree as the turn found it"
+    );
+    let kept = lab.kept_commit_named_in(row_text);
+    let text = row_text.unwrap();
+    assert!(text.contains("other.txt"), "{text}");
+    assert!(text.contains("editor/new.txt"), "{text}");
+    assert_eq!(
+        lab.held(&kept, "other.txt"),
+        "edited in an editor during the turn\n"
+    );
+    assert_eq!(
+        lab.held(&format!("{kept}^3"), "editor/new.txt"),
+        "made in an editor during the turn\n"
+    );
+    let kept_ref = git::list_kept_refs(&lab.repo.main)
+        .unwrap()
+        .into_iter()
+        .find(|reference| reference.commit == kept)
+        .expect("a ref holds the commit");
+    assert!(text.contains(&kept_ref.reference), "{text}");
+    // A prune of what nothing names leaves it.
+    try_git(&lab.repo.main, &["gc", "-q", "--prune=now"]).unwrap();
+    // As the row says.
+    assert!(
+        text.contains(&format!("git checkout {kept} -- <file>")),
+        "{text}"
+    );
+    try_git(&lab.repo.main, &["checkout", &kept, "--", "other.txt"]).unwrap();
+    try_git(
+        &lab.repo.main,
+        &["checkout", &format!("{kept}^3"), "--", "editor/new.txt"],
+    )
+    .unwrap();
+    assert_eq!(
+        read(&lab.repo.main, "other.txt"),
+        "edited in an editor during the turn\n"
+    );
+    assert_eq!(
+        read(&lab.repo.main, "editor/new.txt"),
+        "made in an editor during the turn\n"
+    );
+}
+
+/// The agent landed its commits, and the check fails on what the editor
+/// left: an uncommitted change that was not there before, and a new file.
+#[test]
+fn an_editors_work_survives_a_turn_that_fails_its_check() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    leave_unrelated_changes(&lab.repo.main, false);
+    let before = lab.main_state();
+    let end = lab.run_end(lab.prepared_turn());
+    lab.agent_lands_over_the_conflict();
+    an_editor_writes_during_the_turn(&lab);
+
+    let recorded = lab.record(&end, completed());
+
+    assert_eq!(recorded.status, "error");
+    let row = lab.row();
+    assert_eq!(row.status, SessionStatus::Error);
+    assert_eq!(row.error_message, recorded.error);
+    assert!(row
+        .error_message
+        .as_deref()
+        .unwrap()
+        .starts_with("The integration did not land: "));
+    assert_the_editors_work_is_kept(&lab, row.error_message.as_deref(), &before);
+}
+
+/// The same with a Stop in the middle of the agent's pick.
+#[test]
+fn an_editors_work_survives_a_stop() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    leave_unrelated_changes(&lab.repo.main, false);
+    let before = lab.main_state();
+    let end = lab.run_end(lab.prepared_turn());
+    lab.agent_picks().unwrap_err();
+    an_editor_writes_during_the_turn(&lab);
+    end.token.cancel();
+
+    let recorded = lab.record(&end, stopped());
+
+    assert_eq!(recorded.status, "cancelled");
+    let row = lab.row();
+    assert_eq!(row.status, SessionStatus::Cancelled);
+    assert_eq!(row.error_message, recorded.error);
+    assert_the_editors_work_is_kept(&lab, row.error_message.as_deref(), &before);
+}
+
+/// And with a pause for a provider limit, whose row goes back to waiting
+/// for the branch with the limit's own text in front.
+#[test]
+fn an_editors_work_survives_a_pause() {
+    let lab = lab();
+    lab.repo.implement();
+    lab.repo.land_a_conflicting_commit();
+    leave_unrelated_changes(&lab.repo.main, false);
+    let before = lab.main_state();
+    let end = lab.run_end(lab.prepared_turn());
+    lab.agent_picks().unwrap_err();
+    an_editor_writes_during_the_turn(&lab);
+
+    let recorded = lab.record(
+        &end,
+        (
+            "paused",
+            Some("You have hit your usage limit.".to_string()),
+            CompletionReason::RateLimited,
+            Some(RateLimitRecovery::default()),
+        ),
+    );
+
+    assert_eq!(recorded.status, "paused");
+    let row = lab.row();
+    assert_eq!(row.status, SessionStatus::Paused);
+    assert_eq!(row.error_message, recorded.error);
+    assert!(row
+        .error_message
+        .as_deref()
+        .unwrap()
+        .starts_with("You have hit your usage limit. "));
+    assert_the_editors_work_is_kept(&lab, row.error_message.as_deref(), &before);
 }
 
 // ---------------------------------------------------------------------------

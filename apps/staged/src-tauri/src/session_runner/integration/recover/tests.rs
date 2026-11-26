@@ -17,6 +17,8 @@ struct Lab {
     session_id: String,
     /// The branch's worktree as the integration turn found it.
     before: State,
+    /// The branch's tip then.
+    tip: String,
 }
 
 /// The branch has moved since the session's base, the user has a change of
@@ -47,7 +49,7 @@ fn lab() -> Lab {
     store.create_commit(&commit).unwrap();
 
     let (first, second) = repo.implement();
-    repo.land_a_conflicting_commit();
+    let tip = repo.land_a_conflicting_commit();
     write(&repo.main, "keep.txt", "the user's own change\n");
     write(&repo.main, "untracked-before.txt", "was here\n");
     let before = State::of(&repo.main);
@@ -69,6 +71,7 @@ fn lab() -> Lab {
         branch,
         session_id: session.id,
         before,
+        tip,
     }
 }
 
@@ -133,17 +136,20 @@ impl Lab {
         assert_eq!(State::of(&self.repo.main), self.before);
     }
 
-    /// The same after a restore that did not hold the worktree. It cannot
-    /// tell the file the turn left untracked from one somebody made since,
-    /// so that file is still there. Nothing else differs.
-    fn assert_main_restored_but_for_untracked_files(&self) {
-        assert_eq!(
-            read(&self.repo.main, "made-by-the-turn.txt"),
-            "untracked\n",
-            "a restore that did not hold the worktree removes no untracked file"
-        );
+    /// The turn left commits on the branch and nothing else: the pick
+    /// that stopped was given up with the commit before it kept, and the
+    /// file the turn made is gone. Nothing uncommitted is in the worktree
+    /// that the snapshot does not hold.
+    fn the_turn_left_only_commits(&self) {
+        try_git(&self.repo.main, &["cherry-pick", "--skip"]).unwrap();
         std::fs::remove_file(self.repo.main.join("made-by-the-turn.txt")).unwrap();
-        self.assert_main_restored();
+        assert_eq!(git::operation_in_progress(&self.repo.main).unwrap(), None);
+        assert_ne!(self.main_head(), self.tip);
+    }
+
+    /// The commits the session has kept under refs of its own.
+    fn kept(&self) -> Vec<String> {
+        git::list_kept_changes(&self.repo.main, &self.session_id).unwrap()
     }
 
     fn assert_main_mid_cherry_pick(&self) {
@@ -183,7 +189,27 @@ fn a_dead_owners_integration_is_put_back_and_waits_for_the_branch_again() {
         row.independent_phase,
         Some(IndependentPhase::AwaitingIntegration)
     );
-    assert_eq!(row.error_message, None);
+    // What the turn left in the worktree may not all have been the
+    // turn's: the stopped pick and the new file are in a commit, and the
+    // row says which and how to get them back.
+    let [kept] = lab.kept().try_into().expect("one kept commit");
+    let text = row.error_message.expect("where the work went");
+    assert!(text.contains(&format!("git stash apply {kept}")), "{text}");
+    assert!(text.contains("made-by-the-turn.txt"), "{text}");
+    assert_eq!(
+        try_git(
+            &lab.repo.main,
+            &["show", &format!("{kept}^3:made-by-the-turn.txt")]
+        )
+        .unwrap(),
+        "untracked\n"
+    );
+    assert!(
+        try_git(&lab.repo.main, &["show", &format!("{kept}:shared.txt")])
+            .unwrap()
+            .contains("<<<<<<<"),
+        "the conflict as it stood"
+    );
     let commit = lab
         .store
         .get_commit_by_session(&lab.session_id)
@@ -232,7 +258,14 @@ fn the_restore_of_a_dead_owners_integration_holds_the_row_running() {
 
     let held = restore_before_ending(&lab.store, &lab.row()).expect("an integration");
 
-    assert_eq!(held.recovered, Recovered::Restored);
+    assert!(
+        matches!(
+            &held.recovered,
+            Recovered::Restored { set_aside: Some(text) } if text.contains("git stash apply")
+        ),
+        "{:?}",
+        held.recovered
+    );
     assert_eq!(lab.row().status, SessionStatus::Running);
     assert_eq!(
         lab.row().independent_phase,
@@ -312,20 +345,25 @@ fn a_restore_that_cannot_be_done_is_reported_on_the_row() {
 
 /// A run that settled inside the quit's budget, and could not put the
 /// worktree back, leaves the row ended as `app_quit` in the integrating
-/// phase, with the branch's worktree in the middle of the cherry-pick and
-/// the snapshot pinned with where the branch was left. Nothing has landed
-/// since, so the launch pass puts the worktree back, and returns the
-/// session to the waiting phase, where the launch resume re-queues it.
+/// phase, with the turn's commits on the branch and the snapshot pinned
+/// with where the branch was left. Nothing has landed since and nothing
+/// uncommitted is there but the snapshot's own, so the launch pass puts
+/// the worktree back, and returns the session to the waiting phase, where
+/// the launch resume re-queues it. The commits it took off the branch are
+/// under a ref.
 #[test]
 fn the_launch_pass_restores_an_integration_a_quit_left_unsettled() {
     let lab = lab();
+    lab.the_turn_left_only_commits();
+    let left_at = lab.main_head();
     lab.the_runs_restore_gave_up();
     lab.end_by_quit();
 
     let moved = recover_interrupted_integrations(&lab.store);
 
     assert_eq!(moved, std::slice::from_ref(&lab.session_id));
-    lab.assert_main_restored_but_for_untracked_files();
+    lab.assert_main_restored();
+    assert_eq!(lab.kept(), [left_at]);
     assert!(!lab.pinned());
     let row = lab.row();
     assert_eq!(row.status, SessionStatus::Cancelled);
@@ -371,6 +409,7 @@ fn the_launch_pass_moves_a_settled_integration_without_touching_the_worktree() {
 #[test]
 fn the_launch_pass_unsticks_a_row_queued_in_the_integrating_phase() {
     let lab = lab();
+    lab.the_turn_left_only_commits();
     lab.the_runs_restore_gave_up();
     lab.end_by_quit();
     assert!(lab
@@ -386,7 +425,7 @@ fn the_launch_pass_unsticks_a_row_queued_in_the_integrating_phase() {
     let moved = recover_interrupted_integrations(&lab.store);
 
     assert_eq!(moved, std::slice::from_ref(&lab.session_id));
-    lab.assert_main_restored_but_for_untracked_files();
+    lab.assert_main_restored();
     let row = lab.row();
     assert_eq!(row.status, SessionStatus::Queued);
     assert_eq!(
@@ -511,6 +550,7 @@ fn the_launch_pass_does_not_reset_a_branch_it_cannot_prove_is_the_attempts() {
 #[test]
 fn the_launch_pass_restores_beside_a_running_implementation() {
     let lab = lab();
+    lab.the_turn_left_only_commits();
     lab.the_runs_restore_gave_up();
     lab.end_by_quit();
     let implementing = Session::new_running("parallel", lab.repo.root())
@@ -520,7 +560,36 @@ fn the_launch_pass_restores_beside_a_running_implementation() {
 
     recover_interrupted_integrations(&lab.store);
 
-    lab.assert_main_restored_but_for_untracked_files();
+    lab.assert_main_restored();
+}
+
+/// The quit left the worktree in the middle of the pick, with a file
+/// beside it that git does not track. Ending the pick and resetting would
+/// take both out of the worktree, and nothing says they are the turn's
+/// and not what someone did there since. The pass has no row to say on
+/// where a commit of them is, so it changes nothing, the index and the
+/// pick included, and leaves the restore to the session's next attempt.
+#[test]
+fn the_launch_pass_leaves_a_stopped_pick_exactly_as_it_is() {
+    let lab = lab();
+    // The agent had swept the user's untracked file into the index, which
+    // is what a restore takes back out before anything else.
+    try_git(&lab.repo.main, &["add", "untracked-before.txt"]).unwrap();
+    lab.the_runs_restore_gave_up();
+    lab.end_by_quit();
+    let before = State::of(&lab.repo.main);
+
+    let moved = recover_interrupted_integrations(&lab.store);
+
+    assert_eq!(moved, std::slice::from_ref(&lab.session_id));
+    assert_eq!(State::of(&lab.repo.main), before, "nothing was touched");
+    lab.assert_main_mid_cherry_pick();
+    assert!(lab.pinned(), "the restore is still owed");
+    assert_eq!(lab.kept(), [""; 0]);
+    assert_eq!(
+        lab.row().independent_phase,
+        Some(IndependentPhase::AwaitingIntegration)
+    );
 }
 
 /// Between the quit and this launch the user went on working in the
@@ -555,9 +624,7 @@ fn the_launch_pass_leaves_work_done_in_the_worktree_since_the_quit() {
         lab.row().independent_phase,
         Some(IndependentPhase::AwaitingIntegration)
     );
-    assert!(git::list_kept_changes(&lab.repo.main, &lab.session_id)
-        .unwrap()
-        .is_empty());
+    assert_eq!(lab.kept(), [""; 0]);
 }
 
 // ---------------------------------------------------------------------------

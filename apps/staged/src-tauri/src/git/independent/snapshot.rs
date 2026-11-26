@@ -10,6 +10,7 @@ use std::path::Path;
 use super::super::cli::{self, GitError};
 use super::super::status_parse::is_conflicted_status;
 use super::super::worktree::is_plain_id_segment;
+use super::kept::{keep_changes, KeptChanges};
 
 /// The refs a session's snapshot is pinned under, all inside
 /// `refs/staged/integration/<session-id>/`:
@@ -57,62 +58,6 @@ pub fn integration_snapshot_namespace(session_id: &str) -> Result<String, GitErr
         )));
     }
     Ok(format!("refs/staged/integration/{session_id}/"))
-}
-
-/// `refs/staged/kept/<session-id>/`, which holds the commits of uncommitted
-/// changes Staged took out of the branch's worktree, or let go of, without
-/// knowing they are anywhere else ([`keep_changes`]).
-///
-/// It is outside [`integration_snapshot_namespace`] on purpose: nothing
-/// that drops a snapshot, for a session that landed or one that is gone,
-/// reaches it. Staged never deletes these refs. Each is somebody's work
-/// until they have looked, and `git update-ref -d` lets go of one.
-pub fn kept_changes_namespace(session_id: &str) -> Result<String, GitError> {
-    if !is_plain_id_segment(session_id) {
-        return Err(GitError::CommandFailed(format!(
-            "session id cannot name a ref: {session_id:?}"
-        )));
-    }
-    Ok(format!("refs/staged/kept/{session_id}/"))
-}
-
-/// A commit of uncommitted changes that [`keep_changes`] put under a ref.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeptChanges {
-    /// The commit, as `git stash create` writes one: `git stash apply
-    /// <commit>` in the worktree brings the changes back.
-    pub commit: String,
-    /// The ref that keeps it from being pruned.
-    pub reference: String,
-}
-
-/// Keep `commit`, a commit of uncommitted changes, under a ref of its own
-/// in [`kept_changes_namespace`], so that `git gc` does not prune it once
-/// nothing else names it. The ref is named by the commit, so keeping one
-/// never replaces another. `repo` is the clone or any worktree of it.
-pub fn keep_changes(repo: &Path, session_id: &str, commit: &str) -> Result<KeptChanges, GitError> {
-    let namespace = kept_changes_namespace(session_id)?;
-    let Some(commit) = resolve_commit(repo, commit)? else {
-        return Err(GitError::CommandFailed(format!(
-            "cannot keep {commit}: it is not a commit"
-        )));
-    };
-    let reference = format!("{namespace}{commit}");
-    cli::run(repo, &["update-ref", &reference, &commit])?;
-    Ok(KeptChanges { commit, reference })
-}
-
-/// The commits kept for a session under [`kept_changes_namespace`], sorted.
-pub fn list_kept_changes(repo: &Path, session_id: &str) -> Result<Vec<String>, GitError> {
-    let namespace = kept_changes_namespace(session_id)?;
-    let output = cli::run_lite(
-        repo,
-        &["for-each-ref", "--format=%(objectname)", &namespace],
-    )?;
-    let mut commits: Vec<String> = output.lines().map(str::to_string).collect();
-    commits.sort();
-    commits.dedup();
-    Ok(commits)
 }
 
 /// The paths of a worktree's uncommitted changes, each list sorted.
@@ -523,7 +468,7 @@ fn read_path_list(repo: &Path, reference: &str) -> Result<Option<Vec<String>>, G
 }
 
 /// The commit `revision` names, or `None` when it names nothing.
-fn resolve_commit(repo: &Path, revision: &str) -> Result<Option<String>, GitError> {
+pub(super) fn resolve_commit(repo: &Path, revision: &str) -> Result<Option<String>, GitError> {
     let commit = format!("{revision}^{{commit}}");
     let output = cli::run_output(repo, &["rev-parse", "--verify", "--quiet", &commit])?;
     match output.code {

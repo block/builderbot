@@ -8,12 +8,13 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::git::{
-    self, HeadLeftAlone, RestoreOutcome, SinceSnapshot, UncommittedPaths, WorktreeSnapshot,
+    self, HeadLeftAlone, RestoreFailed, RestoreOutcome, SinceSnapshot, UncommittedPaths,
+    WorktreeSnapshot,
 };
 use crate::store::Store;
 
 use super::prompt::IntegrationPrompt;
-use super::settle::short;
+use super::settle::{named, set_aside_text, short};
 use super::IntegrationConfig;
 
 /// What the preparation came to.
@@ -47,13 +48,12 @@ pub(super) struct PreparedTurn {
     /// The git directory the clone's worktrees share, which a turn writes
     /// in beside the branch's worktree.
     pub(super) git_dir: PathBuf,
+    /// `HEAD` of the session's side worktree: the last of its commits.
+    pub(super) side_head: String,
 }
 
 /// How often the wait for the harness looks for a Stop.
 const SETTLE_POLL: Duration = Duration::from_millis(100);
-
-/// How many paths a refusal names before it counts the rest.
-const NAMED_PATHS: usize = 10;
 
 /// Prepare the branch's worktree for the session's integration, on the
 /// runner thread, with the row claimed and the branch's exclusive slot
@@ -69,7 +69,10 @@ const NAMED_PATHS: usize = 10;
 ///    branch is still where that attempt left it, and dropped if not.
 /// 3. A session whose commits are all on the branch already
 ///    ([`already_on_branch`]) is done: there is no turn, no snapshot and
-///    no change to the worktree.
+///    no change to the worktree. If no turn of the session's put them
+///    there, what is uncommitted in its side worktree is kept under a ref
+///    first, and the session is refused once to say so
+///    ([`keep_leftovers`]).
 /// 4. The branch's worktree: the branch checked out, no operation in
 ///    progress, no unmerged files, and no uncommitted change to a file the
 ///    session's commits touch. Each refuses, naming what is in the way.
@@ -156,14 +159,19 @@ fn prepare_inner(
     restore_earlier_attempt(config)?;
 
     // 3. Commits that are there already.
-    if let Some(commit) = already_on_branch(config, base, &side_head)? {
+    if let Some(landed) = already_on_branch(config, base, &side_head)? {
+        if !landed.by_a_turn {
+            keep_leftovers(config, &leftovers)?;
+        }
         log::info!(
             "Session {session_id}: its commits are on {} already (the last of them is {}); \
              recording the landing without a turn",
             config.branch_name,
-            short(&commit)
+            short(&landed.commit)
         );
-        return Ok(Preflight::AlreadyLanded { commit });
+        return Ok(Preflight::AlreadyLanded {
+            commit: landed.commit,
+        });
     }
 
     // Read early, to tell a turn from a fast-forward: only a turn waits for
@@ -214,6 +222,7 @@ fn prepare_inner(
                     snapshot,
                     prompt: String::new(),
                     git_dir,
+                    side_head,
                 }));
             }
             Err(e) => {
@@ -230,6 +239,7 @@ fn prepare_inner(
                             branch_name: config.branch_name.clone(),
                             snapshot,
                             git_dir,
+                            side_head,
                         },
                         session_id,
                     );
@@ -286,6 +296,7 @@ fn prepare_inner(
         snapshot,
         prompt,
         git_dir,
+        side_head,
     }))
 }
 
@@ -325,8 +336,11 @@ fn discard(config: &IntegrationConfig) {
 /// A branch that has not moved is reset, and what is uncommitted in the
 /// worktree now goes with that. It need not be this session's: the
 /// branch's next session may have been stopped there with its work half
-/// done. The restore sets it aside in a commit and leaves untracked files
-/// where they are, and the attempt is refused once to say so.
+/// done. The restore keeps it in a commit before it changes anything, and
+/// the attempt is refused once to say where. A restore that only took the
+/// earlier attempt's own commits back off the branch has nothing of
+/// anyone's to report: the ref that keeps them is logged, and the attempt
+/// goes on.
 fn restore_earlier_attempt(config: &IntegrationConfig) -> Result<(), String> {
     let session_id = config.session_id.as_str();
     let main = config.main_worktree.as_path();
@@ -356,23 +370,29 @@ fn restore_earlier_attempt(config: &IntegrationConfig) -> Result<(), String> {
             set_aside: Some(set_aside),
             tip,
             ..
-        }) => Err(format!(
+        }) if set_aside.changes.is_some() => Err(format!(
             "An earlier integration of this session left the branch worktree owed a restore, \
-             and Staged has now put it back to {}, where it was before that integration. The \
-             worktree had uncommitted changes that were not all there before that integration \
-             ({}). They were set aside in the commit {commit}, kept at {}: `git stash apply \
-             {commit}` in the branch worktree brings them back, and `git checkout {commit} -- \
-             <file>` takes one file from it. Files git does not track were left where they \
-             are. Retry to integrate.",
+             and Staged has now put it back to {}, where it was before that integration. {} \
+             Retry to integrate.",
             short(&tip),
-            named(&set_aside.paths),
-            set_aside.kept.reference,
-            commit = set_aside.kept.commit,
+            set_aside_text(&set_aside),
         )),
+        Ok(RestoreOutcome::Restored {
+            set_aside: Some(set_aside),
+            ..
+        }) => {
+            log::warn!(
+                "Session {session_id}: restored the branch worktree for its earlier \
+                 integration. {}",
+                set_aside_text(&set_aside)
+            );
+            Ok(())
+        }
         Ok(RestoreOutcome::Restored { .. } | RestoreOutcome::NothingPinned) => Ok(()),
         Ok(RestoreOutcome::HeadLeftAlone {
             why: HeadLeftAlone::DoesNotDescendFromTip | HeadLeftAlone::MovedSinceAttempt { .. },
             head,
+            set_aside,
             ..
         }) => {
             log::warn!(
@@ -393,15 +413,29 @@ fn restore_earlier_attempt(config: &IntegrationConfig) -> Result<(), String> {
             // replaced by the next attempt. It gets a ref of its own first.
             let kept = git::discard_integration_snapshot_keeping_changes(main, session_id)
                 .map_err(|e| format!("Could not delete an earlier integration's snapshot: {e}"))?;
+            // What ending an operation in progress took out, if the
+            // restore got that far before it found the branch moved.
+            let taken_out = set_aside
+                .as_ref()
+                .map(|set_aside| format!(" {}", set_aside_text(set_aside)))
+                .unwrap_or_default();
             match kept {
-                None => Ok(()),
+                None if taken_out.is_empty() => Ok(()),
+                None => Err(format!(
+                    "An earlier integration of this session left the branch worktree owed a \
+                     restore to {}, and {} has moved since (it is at {}), so Staged did not \
+                     reset it.{taken_out} Retry to integrate from the branch as it is.",
+                    short(&pinned.tip),
+                    config.branch_name,
+                    short(&head),
+                )),
                 Some(kept) => Err(format!(
                     "An earlier integration of this session left the branch worktree owed a \
                      restore to {}, and {} has moved since (it is at {}), so Staged did not \
                      reset it. The uncommitted changes the worktree had before that integration \
                      are kept in the commit {changes}, at {}: if they are no longer in the \
-                     worktree, `git stash apply {changes}` there brings them back. Retry to \
-                     integrate from the branch as it is.",
+                     worktree, `git stash apply {changes}` there brings them back.{taken_out} \
+                     Retry to integrate from the branch as it is.",
                     short(&pinned.tip),
                     config.branch_name,
                     short(&head),
@@ -422,27 +456,111 @@ fn restore_earlier_attempt(config: &IntegrationConfig) -> Result<(), String> {
         )),
         Ok(RestoreOutcome::HeadLeftAlone {
             why: HeadLeftAlone::NotOnBranch { checked_out },
+            set_aside,
             ..
         }) => Err(format!(
             "The branch worktree is {}, not on {}, and an earlier integration left it owed a \
-             restore to {}. Check {} out there, then retry.",
+             restore to {}. Check {} out there, then retry.{}",
             checked_out
                 .map(|other| format!("on {other}"))
                 .unwrap_or_else(|| "on a detached HEAD".to_string()),
             config.branch_name,
             short(&pinned.tip),
-            config.branch_name
+            config.branch_name,
+            set_aside
+                .as_ref()
+                .map(|set_aside| format!(" {}", set_aside_text(set_aside)))
+                .unwrap_or_default(),
         )),
-        Err(e) => Err(format!(
+        // The failure may have come after the worktree was changed, so
+        // what the restore had kept by then is said with it.
+        Err(RestoreFailed { error, set_aside }) => Err(format!(
             "The branch worktree is still owed a restore from an earlier integration, and it \
-             failed again: {e}"
+             failed again: {error}.{}",
+            set_aside
+                .as_ref()
+                .map(|set_aside| format!(" {}", set_aside_text(set_aside)))
+                .unwrap_or_default(),
         )),
     }
 }
 
+/// Keep what is uncommitted in the session's side worktree before a
+/// landing is recorded that no turn of the session's made.
+///
+/// Recording the landing ends the run, and the end of the run removes the
+/// side worktree with whatever is in it. Ordinarily a turn has seen those
+/// files first: they keep the session off the fast path, and the turn's
+/// prompt names them for the agent to commit or to leave. Commits that got
+/// onto the branch some other way, applied by hand after a failed
+/// integration for one, skip the turn, and the files with it.
+///
+/// So they go in a commit under the session's kept refs
+/// ([`git::keep_uncommitted_state`]) and the attempt is refused once, to
+/// say on the row where they are. The retry finds the same files held by
+/// that commit and records the landing. A worktree whose files cannot be
+/// kept is refused each time: the landing is not worth the files.
+fn keep_leftovers(config: &IntegrationConfig, leftovers: &[String]) -> Result<(), String> {
+    if leftovers.is_empty() {
+        return Ok(());
+    }
+    let session_id = config.session_id.as_str();
+    let side = config.working_dir.as_path();
+    let kept = git::keep_uncommitted_state(side, session_id).map_err(|e| {
+        format!(
+            "The session's commits are on {} already, but its private worktree has uncommitted \
+             files that no integration has looked at ({}), and they could not be saved before \
+             the worktree is removed: {e}",
+            config.branch_name,
+            named(leftovers)
+        )
+    })?;
+    let Some(kept) = kept else {
+        return Ok(());
+    };
+    if kept.already_kept {
+        log::info!(
+            "Session {session_id}: the uncommitted files of its private worktree are held by \
+             {}",
+            kept.kept.reference
+        );
+        return Ok(());
+    }
+    let nested = if kept.nested_repositories.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Not in that commit, because each is a repository of its own: {}. Copy them out \
+             of {} first if they matter.",
+            named(&kept.nested_repositories),
+            side.display()
+        )
+    };
+    Err(format!(
+        "The session's commits are on {} already, so there is nothing left to apply. Its \
+         private worktree still has uncommitted files that no integration has looked at ({}), \
+         and it is removed once the landing is recorded. They are kept in the commit {commit}, \
+         at {}: `git stash apply {commit}` in a worktree of this repository brings them back.\
+         {nested} Retry to record the landing.",
+        config.branch_name,
+        named(&kept.paths),
+        kept.kept.reference,
+        commit = kept.kept.commit,
+    ))
+}
+
+/// A session's commits found on its branch.
+struct OnBranch {
+    /// The commit of the branch that is the last of them.
+    commit: String,
+    /// Whether a turn of this session's put them there: the landing was
+    /// marked by the run that validated it. Otherwise git found them.
+    by_a_turn: bool,
+}
+
 /// Whether the session's commits (`base..side_head`) are all on the branch
-/// already, and if so the commit of the branch that is the last of them
-/// ([`git::range_landed_at`]). Reads only.
+/// already, and if so the commit of the branch that is the last of them.
+/// Reads only.
 ///
 /// Nothing in the ordinary course leaves a session like that: a landing
 /// is recorded by the run that made it. What does is a landing whose
@@ -453,6 +571,18 @@ fn restore_earlier_attempt(config: &IntegrationConfig) -> Result<(), String> {
 /// restore that could not be done, once other sessions have landed on top
 /// of what its turn left, and so does someone applying the commits by
 /// hand.
+///
+/// Two things say the commits are there:
+///
+/// - **The landing's mark** ([`git::marked_landing`]), which the run that
+///   validated a landing writes before it lets the snapshot go and deletes
+///   once the row says the same. It is there after exactly the interrupted
+///   record above, whatever the commits look like: a pick whose conflict
+///   was resolved by hand, a merge, an empty commit. It counts while the
+///   commit it names is still on the branch.
+/// - **Git itself** ([`git::range_landed_at`]), for commits that got there
+///   with no landing of this session's: as themselves, or as copies that
+///   make the same changes.
 ///
 /// Without this the session could never land. Its next turn is asked to
 /// cherry-pick commits that are all there, every pick comes out empty, the
@@ -466,7 +596,7 @@ fn already_on_branch(
     config: &IntegrationConfig,
     base: &str,
     side_head: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<OnBranch>, String> {
     let main = config.main_worktree.as_path();
     if !matches!(git::get_current_branch(main), Ok(checked_out) if checked_out == config.branch_name)
     {
@@ -478,9 +608,23 @@ fn already_on_branch(
         return Ok(None);
     }
     let tip = read_tip(main)?;
-    git::range_landed_at(main, base, side_head, &tip).map_err(|e| {
+    let cannot_tell = |e: git::GitError| {
         format!("Could not tell whether the session's commits are on the branch already: {e}")
-    })
+    };
+    let marked = git::marked_landing(main, &config.session_id, side_head).map_err(cannot_tell)?;
+    if let Some(commit) = marked {
+        if git::is_ancestor(main, &commit, &tip).map_err(cannot_tell)? {
+            return Ok(Some(OnBranch {
+                commit,
+                by_a_turn: true,
+            }));
+        }
+    }
+    let found = git::range_landed_at(main, base, side_head, &tip).map_err(cannot_tell)?;
+    Ok(found.map(|commit| OnBranch {
+        commit,
+        by_a_turn: false,
+    }))
 }
 
 /// The checks on the branch's worktree that refuse an integration. Reads
@@ -534,19 +678,6 @@ fn check_main_worktree(
         ));
     }
     Ok(uncommitted)
-}
-
-fn named(paths: &[String]) -> String {
-    let listed = paths
-        .iter()
-        .take(NAMED_PATHS)
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .join(", ");
-    match paths.len().saturating_sub(NAMED_PATHS) {
-        0 => listed,
-        more => format!("{listed} and {more} more"),
-    }
 }
 
 /// Wait until the harness can load the session's conversation again

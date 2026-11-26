@@ -4,7 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::git::{
-    self, HeadLeftAlone, IntegratedWorktree, RestoreOutcome, SinceSnapshot, WorktreeSnapshot,
+    self, HeadLeftAlone, IntegratedWorktree, RestoreFailed, RestoreOutcome, SetAside,
+    SinceSnapshot, WorktreeSnapshot,
 };
 use crate::store::{CompletionReason, IndependentPhase, SessionStatus, Store};
 
@@ -33,6 +34,9 @@ pub struct IntegrationTurn {
     /// The git directory the clone's worktrees share. A commit in the
     /// branch's worktree is written here, not under the worktree's root.
     pub(super) git_dir: PathBuf,
+    /// `HEAD` of the session's side worktree: the last of the commits the
+    /// turn is to land. A landing is marked under it ([`record_landing`]).
+    pub(super) side_head: String,
 }
 
 impl IntegrationTurn {
@@ -59,6 +63,7 @@ impl IntegrationTurn {
                 untracked_paths: Vec::new(),
             },
             git_dir,
+            side_head: "2222222222222222222222222222222222222222".to_string(),
         }
     }
 }
@@ -68,10 +73,11 @@ impl IntegrationTurn {
 pub(in super::super) struct Settled {
     /// The decision the run records.
     pub(in super::super) decision: TerminalDecision,
-    /// What someone has to look at in the branch's worktree, when settling
-    /// could not leave it as it should be. It is in the decision's error
-    /// already, and is kept here as well because a Stop that lands after
-    /// this replaces the whole decision: see [`decision_after_late_stop`].
+    /// What someone has to be told about the branch's worktree: settling
+    /// could not leave it as it should be, or took work out of it that is
+    /// now only in a kept commit. It is in the decision's error already,
+    /// and is kept here as well because a Stop that lands after this
+    /// replaces the whole decision: see [`decision_after_late_stop`].
     pub(in super::super) attention: Option<String>,
 }
 
@@ -90,7 +96,10 @@ pub(in super::super) struct Settled {
 ///   that says why.
 /// - **Any other end** (a Stop, an error, a pause for a provider limit or
 ///   the network) puts the worktree back and keeps the decision. A failed
-///   turn's message gains what was done to the worktree.
+///   turn's message gains what was done to the worktree. A stopped or
+///   paused one gains it only where there is something to say: the
+///   worktree needs attention, or the restore took something out of it and
+///   kept it under a ref ([`Restored::to_report`]).
 ///
 /// The phase of a turn that did not land is left `integrating`, which is
 /// what Retry looks for, except for a pause: see [`wait_again`].
@@ -120,7 +129,7 @@ pub(in super::super) fn settle_turn(
                         CompletionReason::TurnComplete,
                         None,
                     ),
-                    attention: restored.attention(),
+                    attention: restored.to_report(),
                 }
             }
             Landing::RowEnded => {
@@ -128,11 +137,11 @@ pub(in super::super) fn settle_turn(
                 Settled {
                     decision: (
                         SessionStatus::Cancelled.as_str(),
-                        restored.attention(),
+                        restored.to_report(),
                         CompletionReason::Interrupted,
                         None,
                     ),
-                    attention: restored.attention(),
+                    attention: restored.to_report(),
                 }
             }
             Landing::Unrecorded(text) => {
@@ -158,15 +167,16 @@ pub(in super::super) fn settle_turn(
         })
     } else {
         // A stopped or paused row says nothing of a worktree that is back
-        // as it was. One that is not has to say so somewhere.
-        match (error, restored.attention()) {
-            (Some(error), Some(attention)) => Some(format!("{error} {attention}")),
-            (error, attention) => error.or(attention),
+        // as it was with nothing taken out of it. One that is not, or that
+        // had something set aside, has to say so somewhere.
+        match (error, restored.to_report()) {
+            (Some(error), Some(report)) => Some(format!("{error} {report}")),
+            (error, report) => error.or(report),
         }
     };
     Settled {
         decision: (status, error, reason, recovery),
-        attention: restored.attention(),
+        attention: restored.to_report(),
     }
 }
 
@@ -241,7 +251,11 @@ fn land(turn: &IntegrationTurn, session_id: &str, store: &Store) -> Landing {
     );
     match checked {
         Ok(IntegratedWorktree::Landed { head }) => {
-            match record_landing(store, &turn.main_worktree, session_id) {
+            let landed = Landed {
+                side_head: &turn.side_head,
+                at: &head,
+            };
+            match record_landing(store, &turn.main_worktree, session_id, Some(landed)) {
                 LandingRecord::Recorded => {
                     log::info!(
                         "Session {session_id}: integrated; the branch is at {}",
@@ -287,19 +301,36 @@ pub(super) enum LandingRecord {
     Unrecorded(String),
 }
 
-/// Record that the commits of `session_id` are on its branch: let go of the
-/// snapshot of the branch's worktree, then move the session to the
-/// integrated phase.
+/// Where a landing put the session's commits, for [`record_landing`] to
+/// mark.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Landed<'a> {
+    /// `HEAD` of the session's side worktree: the last of its own commits.
+    pub(super) side_head: &'a str,
+    /// The commit of the branch that is the last of them there.
+    pub(super) at: &'a str,
+}
+
+/// Record that the commits of `session_id` are on its branch: mark the
+/// landing in the clone, let go of the snapshot of the branch's worktree,
+/// then move the session to the integrated phase.
 ///
-/// In that order, so that a snapshot never outlives the landing it was
-/// taken for. A snapshot still pinned on a landed session would be
-/// restored by the session's next integration, after it is continued, and
-/// that restore resets the branch to before the landing. Here a crash
-/// between the two writes, or a phase write that fails, leaves a row that
-/// has not landed with its commits on the branch and nothing pinned. The
-/// session's next attempt finds them there and records the landing
-/// without a turn (`preflight::already_on_branch`). A snapshot that cannot
-/// be deleted stops the landing from being recorded at all.
+/// The snapshot goes before the phase is written, so that a snapshot never
+/// outlives the landing it was taken for. A snapshot still pinned on a
+/// landed session would be restored by the session's next integration,
+/// after it is continued, and that restore resets the branch to before the
+/// landing. Here a crash between the two writes, or a phase write that
+/// fails, leaves a row that has not landed with its commits on the branch
+/// and nothing pinned.
+///
+/// The mark is what tells the session's next attempt that this happened
+/// ([`git::mark_landing`], read by `preflight::already_on_branch`): it is
+/// written first, at `landed`, and deleted once the phase says the same.
+/// Git alone can often tell that the commits are there, but not for a pick
+/// that was resolved by hand. A mark that cannot be written stops the
+/// landing from being recorded at all, and so does a snapshot that cannot
+/// be deleted. `landed` is `None` for a landing that was itself found by
+/// its mark or by git, which needs no new one.
 ///
 /// The row is read first, so one that a Stop's own write or a delete ended
 /// still has its snapshot to be put back from. The phase write is a
@@ -309,6 +340,7 @@ pub(super) fn record_landing(
     store: &Store,
     main_worktree: &Path,
     session_id: &str,
+    landed: Option<Landed<'_>>,
 ) -> LandingRecord {
     match store.get_session(session_id) {
         Ok(Some(row))
@@ -321,16 +353,62 @@ pub(super) fn record_landing(
             ))
         }
     }
+    if let Some(landed) = landed {
+        if let Err(e) = git::mark_landing(main_worktree, session_id, landed.side_head, landed.at) {
+            return LandingRecord::SnapshotKept(format!(
+                "the landing could not be marked in the repository ({e})"
+            ));
+        }
+    }
     if let Err(e) = git::discard_integration_snapshot(main_worktree, session_id) {
+        // The caller takes the commits back off the branch.
+        discard_landing_marks(main_worktree, session_id);
         return LandingRecord::SnapshotKept(format!(
             "the snapshot of the branch worktree taken before the integration could not be \
              let go of ({e})"
         ));
     }
+    #[cfg(test)]
+    if seams::record_is_cut_short() {
+        return LandingRecord::Unrecorded("the write was cut short by a test".to_string());
+    }
     match store.mark_independent_session_integrated(session_id) {
-        Ok(true) => LandingRecord::Recorded,
+        Ok(true) => {
+            discard_landing_marks(main_worktree, session_id);
+            LandingRecord::Recorded
+        }
         Ok(false) => LandingRecord::Unrecorded("its row had already ended".to_string()),
         Err(e) => LandingRecord::Unrecorded(e.to_string()),
+    }
+}
+
+/// What a test reaches into [`record_landing`] with.
+#[cfg(test)]
+pub(super) mod seams {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CUT_SHORT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// The next landing recorded from this thread stops where a crash or a
+    /// failed write would stop it: the mark written, the snapshot let go,
+    /// and the phase never moved.
+    pub(in super::super) fn cut_the_next_record_short() {
+        CUT_SHORT.with(|cut| cut.set(true));
+    }
+
+    pub(super) fn record_is_cut_short() -> bool {
+        CUT_SHORT.with(|cut| cut.replace(false))
+    }
+}
+
+/// Delete the session's landing marks. One that stays is harmless: it
+/// speaks only for the commits it was written for, and only while the
+/// commit it names is on the branch.
+fn discard_landing_marks(main_worktree: &Path, session_id: &str) {
+    if let Err(e) = git::discard_landing_marks(main_worktree, session_id) {
+        log::warn!("Session {session_id}: could not delete its landing mark: {e}");
     }
 }
 
@@ -344,15 +422,20 @@ pub(super) fn discard_snapshot(main_worktree: &Path, session_id: &str) {
 
 /// What a restore did, in words for the session's row.
 pub(super) struct Restored {
+    /// What became of the worktree, and where anything taken out of it is.
     pub(super) text: String,
     /// Whether the worktree was left in a state someone has to look at.
     pub(super) needs_attention: bool,
+    /// Whether the restore took something out of the worktree that is now
+    /// only in a kept commit, which the text names.
+    pub(super) set_aside: bool,
 }
 
 impl Restored {
-    /// The text, for a row that only carries it when something is wrong.
-    pub(super) fn attention(&self) -> Option<String> {
-        self.needs_attention.then(|| self.text.clone())
+    /// The text, for a row that carries it only when there is something
+    /// to say: the worktree needs attention, or work was set aside.
+    pub(super) fn to_report(&self) -> Option<String> {
+        (self.needs_attention || self.set_aside).then(|| self.text.clone())
     }
 }
 
@@ -369,6 +452,8 @@ pub(super) fn restore_main_worktree(turn: &IntegrationTurn, session_id: &str) ->
     let restored = describe_restore(turn, session_id, outcome);
     if restored.needs_attention {
         log::error!("Session {session_id}: {}", restored.text);
+    } else if restored.set_aside {
+        log::warn!("Session {session_id}: {}", restored.text);
     } else {
         log::info!("Session {session_id}: {}", restored.text);
     }
@@ -378,7 +463,7 @@ pub(super) fn restore_main_worktree(turn: &IntegrationTurn, session_id: &str) ->
 fn describe_restore(
     turn: &IntegrationTurn,
     session_id: &str,
-    outcome: Result<RestoreOutcome, git::GitError>,
+    outcome: Result<RestoreOutcome, RestoreFailed>,
 ) -> Restored {
     let branch = &turn.branch_name;
     let was_at = short(&turn.snapshot.tip);
@@ -393,27 +478,79 @@ fn describe_restore(
             Err(_) => String::new(),
         }
     };
+    // What the restore took out, said after whatever else there is to say.
+    let with_set_aside = |text: String, set_aside: Option<&SetAside>| match set_aside {
+        Some(set_aside) => format!("{text} {}", set_aside_text(set_aside)),
+        None => text,
+    };
+    let outcome = outcome
+        .map(|outcome| match outcome {
+            RestoreOutcome::Restored {
+                tip,
+                aborted,
+                head_before,
+                removed_untracked,
+                set_aside,
+            } => RestoreOutcome::Restored {
+                tip,
+                aborted,
+                head_before,
+                removed_untracked,
+                set_aside: worth_saying(turn, set_aside),
+            },
+            RestoreOutcome::HeadLeftAlone {
+                tip,
+                aborted,
+                head,
+                why,
+                set_aside,
+            } => RestoreOutcome::HeadLeftAlone {
+                tip,
+                aborted,
+                head,
+                why,
+                set_aside: worth_saying(turn, set_aside),
+            },
+            RestoreOutcome::NothingPinned => RestoreOutcome::NothingPinned,
+        })
+        .map_err(|RestoreFailed { error, set_aside }| RestoreFailed {
+            error,
+            set_aside: worth_saying(turn, set_aside.map(|set_aside| *set_aside)).map(Box::new),
+        });
     match outcome {
         Ok(RestoreOutcome::NothingPinned) => Restored {
             text: "The branch worktree was not changed.".to_string(),
             needs_attention: false,
+            set_aside: false,
         },
         Ok(RestoreOutcome::Restored {
-            tip, head_before, ..
-        }) if head_before != tip => Restored {
-            text: format!(
-                "The branch worktree was put back to {}, where it was before the integration. \
-                 The commits made there since are off the branch and can still be reached from \
-                 {head_before}.",
-                short(&tip)
-            ),
-            needs_attention: false,
-        },
-        Ok(RestoreOutcome::Restored { .. }) => Restored {
-            text: "The branch worktree was put back as it was before the integration.".to_string(),
-            needs_attention: false,
-        },
-        Ok(RestoreOutcome::HeadLeftAlone { head, why, .. }) => {
+            tip,
+            head_before,
+            set_aside,
+            ..
+        }) => {
+            let put_back = if head_before != tip {
+                format!(
+                    "The branch worktree was put back to {}, where it was before the \
+                     integration.",
+                    short(&tip)
+                )
+            } else {
+                "The branch worktree was put back as it was before the integration.".to_string()
+            };
+            Restored {
+                text: with_set_aside(put_back, set_aside.as_ref()),
+                needs_attention: false,
+                set_aside: set_aside.is_some(),
+            }
+        }
+        Ok(RestoreOutcome::HeadLeftAlone {
+            head,
+            why,
+            aborted,
+            set_aside,
+            ..
+        }) => {
             let what = match why {
                 HeadLeftAlone::NotOnBranch {
                     checked_out: Some(other),
@@ -432,27 +569,97 @@ fn describe_restore(
                 HeadLeftAlone::UncommittedWorkSince { paths } => format!(
                     "The branch worktree has uncommitted changes made since the integration \
                      ({})",
-                    paths.join(", ")
+                    named(&paths)
                 ),
             };
+            let ended = aborted
+                .map(|operation| format!(" The {operation} that was in progress there was ended."))
+                .unwrap_or_default();
             Restored {
-                text: format!(
-                    "{what}, so Staged left it as it is and it needs attention. It was at \
-                     {was_at} before the integration.{}",
-                    kept_changes()
+                text: with_set_aside(
+                    format!(
+                        "{what}, so Staged did not reset it and it needs attention.{ended} It \
+                         was at {was_at} before the integration.{}",
+                        kept_changes()
+                    ),
+                    set_aside.as_ref(),
                 ),
                 needs_attention: true,
+                set_aside: set_aside.is_some(),
             }
         }
-        Err(e) => Restored {
-            text: format!(
-                "The branch worktree could not be put back and needs attention: {e}. It was \
-                 at {was_at} before the integration.{} Retrying the integration tries the \
-                 restore again.",
-                kept_changes()
+        Err(RestoreFailed { error, set_aside }) => Restored {
+            text: with_set_aside(
+                format!(
+                    "The branch worktree could not be put back and needs attention: {error}. \
+                     It was at {was_at} before the integration.{} Retrying the integration \
+                     tries the restore again.",
+                    kept_changes()
+                ),
+                set_aside.as_deref(),
             ),
             needs_attention: true,
+            set_aside: set_aside.is_some(),
         },
+    }
+}
+
+/// What of `set_aside` a row has to say. Commits that came off the branch
+/// and are the session's own, as its side worktree still has them, are
+/// not work anyone could miss: a fast-forward that a Stop beat leaves
+/// exactly those. Everything else is said.
+fn worth_saying(turn: &IntegrationTurn, set_aside: Option<SetAside>) -> Option<SetAside> {
+    let mut set_aside = set_aside?;
+    set_aside.commits.retain(|kept| {
+        !git::is_ancestor(&turn.main_worktree, &kept.commit, &turn.side_head).unwrap_or(false)
+    });
+    (set_aside.changes.is_some() || !set_aside.commits.is_empty()).then_some(set_aside)
+}
+
+/// Where what a restore took out of the branch's worktree is, and how to
+/// get it back, for a session's row. Every caller that reports a restore
+/// says this, whatever else became of the restore: the kept commits may be
+/// the only place that work is.
+///
+/// The commits are named in full. A kept ref is only let go of once no
+/// row names its commit (`independent_cleanup::sweep_kept_refs_in`).
+pub(super) fn set_aside_text(set_aside: &SetAside) -> String {
+    let mut said = Vec::new();
+    if let Some(kept) = &set_aside.changes {
+        said.push(format!(
+            "What was uncommitted in the branch worktree and was not there before the \
+             integration ({}) was taken out of it and is kept in the commit {commit}, at \
+             {}: in the branch worktree, `git checkout {commit} -- <file>` takes one file \
+             from it (`{commit}^3` for a file git did not track), and `git stash apply \
+             {commit}` brings all of it back. That commit's first parent is where the branch \
+             was.",
+            named(&set_aside.paths),
+            kept.reference,
+            commit = kept.commit,
+        ));
+    }
+    for kept in &set_aside.commits {
+        said.push(format!(
+            "The commits that were on the branch up to {} are off it and are kept at {}.",
+            kept.commit, kept.reference
+        ));
+    }
+    said.join(" ")
+}
+
+/// How many paths a text names before it counts the rest.
+const NAMED_PATHS: usize = 10;
+
+pub(super) fn named(paths: &[String]) -> String {
+    let listed = paths
+        .iter()
+        .take(NAMED_PATHS)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    match paths.len().saturating_sub(NAMED_PATHS) {
+        0 => listed,
+        more => format!("{listed} and {more} more"),
     }
 }
 

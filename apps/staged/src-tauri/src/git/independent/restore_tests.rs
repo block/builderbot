@@ -154,9 +154,105 @@ impl Damage {
     }
 }
 
+impl Damage {
+    /// What the restore took out of the worktree is under a ref: nothing
+    /// the turn, or anyone else, left there is only gone.
+    fn assert_held_by_a_ref(
+        self,
+        start: Start,
+        f: &Fixture,
+        set_aside: Option<&SetAside>,
+        head_before: &str,
+        case: &str,
+    ) {
+        let uncommitted = self.stopped_mid_cherry_pick
+            || self.extra_uncommitted_changes
+            || self.new_untracked_files;
+        if !uncommitted && !self.commits_made {
+            assert_eq!(set_aside, None, "nothing but the snapshot's own: {case}");
+            return;
+        }
+        let set_aside = set_aside.unwrap_or_else(|| panic!("nothing was set aside: {case}"));
+        let refs = kept_refs(f);
+        if !uncommitted {
+            // Only the commits, which the reset took off the branch.
+            assert_eq!(set_aside.changes, None, "{case}");
+            assert_eq!(set_aside.paths, [""; 0], "{case}");
+            let [kept] = set_aside.commits.as_slice() else {
+                panic!("{case}: {set_aside:?}");
+            };
+            assert_eq!(kept.commit, head_before, "{case}");
+            assert!(refs.contains(&kept.reference), "{case}");
+            return;
+        }
+        let kept = set_aside
+            .changes
+            .as_ref()
+            .unwrap_or_else(|| panic!("no commit of the uncommitted work: {case}"));
+        assert!(refs.contains(&kept.reference), "{case}");
+        let held = |revision: &str, path: &str| {
+            try_git(
+                &f.main,
+                &["show", &format!("{}{revision}:{path}", kept.commit)],
+            )
+            .unwrap_or_else(|e| panic!("{path} is not held, {case}: {e}"))
+        };
+        // Made on where `HEAD` was, so the commits are held with it.
+        assert_eq!(
+            run_git_in(&f.main, &["rev-parse", &format!("{}^1", kept.commit)]),
+            head_before,
+            "{case}"
+        );
+        if self.extra_uncommitted_changes {
+            assert_eq!(
+                held("", "keep.txt"),
+                "keep, overwritten by the turn\n",
+                "{case}"
+            );
+            assert_eq!(
+                held("", "other.txt"),
+                "other, overwritten by the turn\n",
+                "{case}"
+            );
+            assert_eq!(
+                held("^2", "dir/extra.rs"),
+                "left staged\n",
+                "the index: {case}"
+            );
+            let shared = if self.stopped_mid_cherry_pick {
+                "one\nresolved again\nthree\n"
+            } else {
+                "one\nhalf resolved\nthree\n"
+            };
+            assert_eq!(held("", "shared.txt"), shared, "{case}");
+            if start.has_staged_changes() {
+                assert_eq!(
+                    held("^3", "staged-new.txt"),
+                    "overwritten by the turn\n",
+                    "untracked by then: {case}"
+                );
+            }
+            for path in ["keep.txt", "other.txt", "dir/extra.rs", "shared.txt"] {
+                assert!(set_aside.paths.iter().any(|p| p == path), "{path}: {case}");
+            }
+        } else if self.stopped_mid_cherry_pick {
+            // The conflict as it stood, markers and all.
+            assert!(held("", "shared.txt").contains("<<<<<<<"), "{case}");
+            assert!(set_aside.paths.iter().any(|p| p == "shared.txt"), "{case}");
+        }
+        if self.new_untracked_files {
+            assert_eq!(held("^3", "turn-output.log"), "log\n", "{case}");
+            assert_eq!(held("^3", "turn-dir/deep/file.txt"), "file\n", "{case}");
+            assert_eq!(held("^3", "dir/turn-file.txt"), "file\n", "{case}");
+        }
+    }
+}
+
 /// Every combination of damage against one starting state. The worktree is
 /// used for all of them in turn, which only works if each restore really
-/// does put everything back.
+/// does put everything back. What each takes out of the worktree is not
+/// the turn's for certain (an editor can write there too), so it is
+/// discarded from the worktree and held by a ref.
 fn restores_every_damage_from(start: Start) {
     let f = Fixture::new();
     let (first, second) = f.implement();
@@ -186,7 +282,7 @@ fn restores_every_damage_from(start: Start) {
         else {
             panic!("{case}: {outcome:?}");
         };
-        assert_eq!(set_aside, None, "a restore that held the worktree: {case}");
+        damage.assert_held_by_a_ref(start, &f, set_aside.as_ref(), &head_before, &case);
         assert_eq!(restored_to, tip, "{case}");
         assert_eq!(
             aborted,
@@ -355,14 +451,27 @@ fn a_branch_reset_underneath_is_left_where_it_was_put() {
 
     let outcome = restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Held, LOCK_WAIT).unwrap();
 
-    assert_eq!(
-        outcome,
-        RestoreOutcome::HeadLeftAlone {
-            tip: tip.clone(),
-            aborted: Some(GitOperation::CherryPick),
-            head: put.clone(),
-            why: HeadLeftAlone::DoesNotDescendFromTip,
-        }
+    let RestoreOutcome::HeadLeftAlone {
+        tip: pinned_tip,
+        aborted,
+        head,
+        why,
+        set_aside: Some(set_aside),
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(pinned_tip, tip);
+    assert_eq!(aborted, Some(GitOperation::CherryPick));
+    assert_eq!(head, put);
+    assert_eq!(why, HeadLeftAlone::DoesNotDescendFromTip);
+    // Ending the pick took the conflict out of the worktree, so the
+    // worktree as it stood was kept first.
+    let kept = set_aside.changes.expect("the stopped pick was not kept");
+    assert!(
+        try_git(&f.main, &["show", &format!("{}:shared.txt", kept.commit)])
+            .unwrap()
+            .contains("<<<<<<<")
     );
     // The pick was ended, and that is all: no reset, nothing re-applied,
     // nothing removed.
@@ -399,6 +508,7 @@ fn a_branch_reset_underneath_is_left_where_it_was_put() {
             aborted: None,
             head: put,
             why: HeadLeftAlone::DoesNotDescendFromTip,
+            set_aside: None,
         }
     );
     assert_eq!(State::of(&f.main), before);
@@ -426,6 +536,7 @@ fn a_worktree_no_longer_on_the_branch_is_not_reset() {
             aborted: None,
             head: detached_at.clone(),
             why: HeadLeftAlone::NotOnBranch { checked_out: None },
+            set_aside: None,
         }
     );
     assert_eq!(get_head_sha(&f.main).unwrap(), detached_at);
@@ -444,6 +555,7 @@ fn a_worktree_no_longer_on_the_branch_is_not_reset() {
             why: HeadLeftAlone::NotOnBranch {
                 checked_out: Some("elsewhere".to_string()),
             },
+            set_aside: None,
         }
     );
     assert_eq!(get_head_sha(&f.main).unwrap(), detached_at);
@@ -518,11 +630,14 @@ fn without_the_list_of_untracked_files_none_is_removed() {
         aborted,
         head_before,
         removed_untracked,
-        set_aside: None,
+        set_aside: Some(set_aside),
     } = outcome
     else {
         panic!("{outcome:?}");
     };
+    // The stopped pick is held; the untracked file is not, and stays.
+    assert!(set_aside.changes.is_some());
+    assert_eq!(set_aside.paths, ["shared.txt"]);
     assert_eq!(restored_to, tip);
     assert_eq!(aborted, Some(GitOperation::CherryPick));
     assert_ne!(head_before, tip, "the pick of {first} had landed");
@@ -737,6 +852,7 @@ fn a_branch_others_landed_on_since_the_attempt_is_not_reset() {
             aborted: None,
             head: landed.clone(),
             why: HeadLeftAlone::MovedSinceAttempt { last_seen_at: tip },
+            set_aside: None,
         }
     );
     assert_eq!(get_head_sha(&f.main).unwrap(), landed);
@@ -860,6 +976,7 @@ fn a_branch_that_moved_on_from_where_a_restore_left_it_is_not_reset() {
             why: HeadLeftAlone::MovedSinceAttempt {
                 last_seen_at: left_at
             },
+            set_aside: None,
         }
     );
     assert_eq!(State::of(&f.main), before);
@@ -912,14 +1029,19 @@ fn a_discarded_snapshot_leaves_no_ref_behind() {
 
     discard_integration_snapshot(&f.main, SESSION).unwrap();
 
+    // Nothing but what the failed restore kept, which is not the
+    // snapshot's to take: the commit it was about to reset off the branch.
     assert_eq!(
         try_git(
             &f.main,
             &["for-each-ref", "--format=%(refname)", "refs/staged/"]
         )
-        .unwrap(),
-        ""
+        .unwrap()
+        .lines()
+        .collect::<Vec<_>>(),
+        kept_refs(&f)
     );
+    assert_eq!(kept_refs(&f).len(), 1);
     assert!(list_pinned_integration_snapshots(f.clone.path())
         .unwrap()
         .is_empty());
@@ -941,6 +1063,12 @@ fn record_left_at_by_a_failed_restore(f: &Fixture) {
     std::fs::remove_file(&lock).unwrap();
 }
 
+/// Have the snapshot record where the branch was left without a restore
+/// having run at all, for a test of what the first one does.
+fn record_left_at_by_a_failed_restore_that_changed_nothing(f: &Fixture) {
+    super::snapshot::record_branch_left_at(&f.main, BRANCH, SESSION).unwrap();
+}
+
 /// The refs kept for [`SESSION`] outside its snapshot, by name.
 fn kept_refs(f: &Fixture) -> Vec<String> {
     let namespace = kept_changes_namespace(SESSION).unwrap();
@@ -959,8 +1087,9 @@ fn kept_refs(f: &Fixture) -> Vec<String> {
 /// branch's next session, B, was started in the worktree and stopped with
 /// its work half done: an edit to a tracked file and a new file. Then A is
 /// retried. The branch has not moved, so the retry's restore resets it,
-/// and B's work is not A's to throw away: the edit is kept in a commit and
-/// the new file stays where it is.
+/// and B's work is not A's to throw away: the worktree goes back to how
+/// A's turn found it, and the edit and the new file are in a commit that
+/// gives them back.
 #[test]
 fn work_left_in_the_worktree_after_the_attempt_survives_the_retrys_restore() {
     let f = Fixture::new();
@@ -1000,12 +1129,13 @@ fn work_left_in_the_worktree_after_the_attempt_survives_the_retrys_restore() {
     };
     assert_eq!(restored_to, tip);
     assert_eq!(head_before, left_at);
-    assert_eq!(removed_untracked, [""; 0], "no untracked file is removed");
-    assert_eq!(set_aside.paths, ["keep.txt", "other.txt"]);
+    assert_eq!(removed_untracked, ["next-session/new.txt"]);
+    // `keep.txt` is as the snapshot has it, so it is not B's.
+    assert_eq!(set_aside.paths, ["next-session/new.txt", "other.txt"]);
 
-    // The edit is in the commit, under a ref that outlasts the snapshot.
-    let kept = &set_aside.kept;
-    assert_eq!(kept_refs(&f), [kept.reference.clone()]);
+    // Both are in the commit, under a ref that outlasts the snapshot.
+    let kept = set_aside.changes.expect("B's work was not kept");
+    assert!(kept_refs(&f).contains(&kept.reference));
     assert_eq!(
         try_git(&f.main, &["rev-parse", &kept.reference])
             .unwrap()
@@ -1016,23 +1146,39 @@ fn work_left_in_the_worktree_after_the_attempt_survives_the_retrys_restore() {
         try_git(&f.main, &["show", &format!("{}:other.txt", kept.commit)]).unwrap(),
         "other, half done by the next session\n"
     );
-    assert_eq!(pinned_integration_snapshot(&f.main, SESSION).unwrap(), None);
-    // The new file is where it was.
     assert_eq!(
-        read(&f.main, "next-session/new.txt"),
+        try_git(
+            &f.main,
+            &["show", &format!("{}^3:next-session/new.txt", kept.commit)]
+        )
+        .unwrap(),
         "new, and not committed yet\n"
     );
+    assert_eq!(pinned_integration_snapshot(&f.main, SESSION).unwrap(), None);
 
-    // Everything else is as A's turn found it.
-    assert_eq!(read(&f.main, "other.txt"), "other\n");
-    std::fs::remove_dir_all(f.main.join("next-session")).unwrap();
+    // The worktree is as A's turn found it.
     assert_eq!(State::of(&f.main), started);
 
-    // And the commit gives the edit back.
+    // And the commit gives B's work back, the new file with it, the way
+    // the row's text says.
     try_git(&f.main, &["checkout", &kept.commit, "--", "other.txt"]).unwrap();
+    try_git(
+        &f.main,
+        &[
+            "checkout",
+            &format!("{}^3", kept.commit),
+            "--",
+            "next-session/new.txt",
+        ],
+    )
+    .unwrap();
     assert_eq!(
         read(&f.main, "other.txt"),
         "other, half done by the next session\n"
+    );
+    assert_eq!(
+        read(&f.main, "next-session/new.txt"),
+        "new, and not committed yet\n"
     );
 }
 
@@ -1070,8 +1216,9 @@ fn edits_made_on_top_of_a_snapshot_applied_by_hand_are_set_aside() {
         panic!("{outcome:?}");
     };
     assert_eq!(State::of(&f.main), started);
+    let kept = set_aside.changes.expect("the edit was not kept");
     try_git(&f.main, &["checkout", "--", "keep.txt"]).unwrap();
-    try_git(&f.main, &["stash", "apply", "-q", &set_aside.kept.commit]).unwrap();
+    try_git(&f.main, &["stash", "apply", "-q", &kept.commit]).unwrap();
     assert_eq!(
         read(&f.main, "keep.txt"),
         "keep, edited, and edited again\n"
@@ -1107,17 +1254,48 @@ fn the_snapshots_own_changes_are_not_set_aside() {
     assert_eq!(kept_refs(&f), [""; 0]);
 }
 
-/// An untracked file that has appeared where the snapshot adds one would
-/// stop the re-apply half way, after the reset. A restore that held the
-/// worktree removes it, as the turn's. One that did not cannot tell whose
-/// it is: it refuses before it resets anything, and the file stays.
+/// Neither is what the snapshot had staged and an agent only unstaged to
+/// get its pick through: the same content, which the restore stages again.
 #[test]
-fn an_untracked_file_in_the_way_of_the_re_apply_refuses_a_released_restore() {
+fn the_snapshots_changes_unstaged_are_not_set_aside() {
+    let f = Fixture::new();
+    f.implement();
+    f.land_a_conflicting_commit();
+    Start::Mixed.set_up(&f.main);
+    let started = State::of(&f.main);
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+    // `staged-new.txt` is an untracked file after this, and `gone.txt` a
+    // file deleted and not staged.
+    try_git(&f.main, &["reset", "-q"]).unwrap();
+
+    let outcome = restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Held, LOCK_WAIT).unwrap();
+
+    assert!(
+        matches!(
+            outcome,
+            RestoreOutcome::Restored {
+                set_aside: None,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(State::of(&f.main), started);
+    assert_eq!(kept_refs(&f), [""; 0]);
+}
+
+/// An untracked file that has appeared where the snapshot adds one would
+/// stop the re-apply half way, after the reset. Nobody can tell whose it
+/// is, so it is kept in a commit before it is taken out of the way, and
+/// the restore goes through.
+#[test]
+fn an_untracked_file_in_the_way_of_the_re_apply_is_set_aside() {
     let f = Fixture::new();
     f.implement();
     let tip = f.land_a_conflicting_commit();
     write(&f.main, "staged-new.txt", "new and staged\n");
     try_git(&f.main, &["add", "staged-new.txt"]).unwrap();
+    let started = State::of(&f.main);
     snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
     // A restore that reset and then could not re-apply; and since then a
     // file of the same name, with something else in it, and an edit.
@@ -1128,42 +1306,46 @@ fn an_untracked_file_in_the_way_of_the_re_apply_refuses_a_released_restore() {
         "someone else's file of that name\n",
     );
     write(&f.main, "other.txt", "other, edited since\n");
-    let before = State::of(&f.main);
 
-    let error = restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Released, LOCK_WAIT)
-        .unwrap_err()
-        .to_string();
-
-    assert!(error.contains("staged-new.txt"), "{error}");
-    assert_eq!(State::of(&f.main), before, "nothing was touched");
-    assert!(pinned_integration_snapshot(&f.main, SESSION)
-        .unwrap()
-        .is_some());
-    assert_eq!(kept_refs(&f), [""; 0]);
-
-    // Out of the way, the restore goes through and sets the edit aside.
-    std::fs::remove_file(f.main.join("staged-new.txt")).unwrap();
     let outcome =
         restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Released, LOCK_WAIT).unwrap();
-    assert!(
-        matches!(
-            &outcome,
-            RestoreOutcome::Restored { set_aside: Some(set_aside), .. }
-                if set_aside.paths == ["other.txt"]
-        ),
-        "{outcome:?}"
+
+    let RestoreOutcome::Restored {
+        removed_untracked,
+        set_aside: Some(set_aside),
+        ..
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(removed_untracked, ["staged-new.txt"]);
+    assert_eq!(set_aside.paths, ["other.txt", "staged-new.txt"]);
+    let kept = set_aside.changes.expect("the file in the way was not kept");
+    assert_eq!(
+        try_git(
+            &f.main,
+            &["show", &format!("{}^3:staged-new.txt", kept.commit)]
+        )
+        .unwrap(),
+        "someone else's file of that name\n"
+    );
+    assert_eq!(
+        try_git(&f.main, &["show", &format!("{}:other.txt", kept.commit)]).unwrap(),
+        "other, edited since\n"
     );
     assert_eq!(read(&f.main, "staged-new.txt"), "new and staged\n");
+    assert_eq!(State::of(&f.main), started);
 }
 
 /// An untracked file where the tip has a tracked one is written over by
 /// the reset itself. That takes an index with the file taken out of it,
-/// which `git rm --cached` leaves.
+/// which `git rm --cached` leaves. The file is kept first.
 #[test]
-fn an_untracked_file_the_reset_would_write_over_refuses_a_released_restore() {
+fn an_untracked_file_the_reset_would_write_over_is_set_aside() {
     let f = Fixture::new();
     f.implement();
     f.land_a_conflicting_commit();
+    let started = State::of(&f.main);
     snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
     record_left_at_by_a_failed_restore(&f);
     try_git(&f.main, &["rm", "-q", "--cached", "keep.txt"]).unwrap();
@@ -1179,41 +1361,359 @@ fn an_untracked_file_the_reset_would_write_over_refuses_a_released_restore() {
         ["keep.txt"]
     );
 
-    let error = restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Released, LOCK_WAIT)
-        .unwrap_err()
-        .to_string();
+    let outcome =
+        restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Released, LOCK_WAIT).unwrap();
 
-    assert!(error.contains("keep.txt"), "{error}");
-    assert_eq!(read(&f.main, "keep.txt"), "kept out of git, and edited\n");
+    let RestoreOutcome::Restored {
+        set_aside: Some(set_aside),
+        ..
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    let kept = set_aside.changes.expect("the untracked file was not kept");
+    assert_eq!(
+        try_git(&f.main, &["show", &format!("{}^3:keep.txt", kept.commit)]).unwrap(),
+        "kept out of git, and edited\n"
+    );
+    assert_eq!(State::of(&f.main), started);
 }
 
-/// Unmerged files cannot be committed, so they cannot be set aside. With
-/// no operation in progress to abort, they are someone's merge by hand.
+/// A repository nested in the worktree is the one thing no commit can
+/// hold. Where the restore would write over it, the restore stops before
+/// it has changed anything; anywhere else it is left where it is.
 #[test]
-fn unmerged_files_with_nothing_in_progress_refuse_a_released_restore() {
+fn a_nested_repository_in_the_way_stops_the_restore_before_it_changes_anything() {
+    let f = Fixture::new();
+    f.implement();
+    let tip = f.land_a_conflicting_commit();
+    write(&f.main, "staged-new/file.txt", "new and staged\n");
+    try_git(&f.main, &["add", "staged-new/file.txt"]).unwrap();
+    let started = State::of(&f.main);
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+    try_git(&f.main, &["reset", "-q", "--hard", &tip]).unwrap();
+    for nested in ["staged-new", "elsewhere"] {
+        let nested = f.main.join(nested);
+        std::fs::create_dir_all(&nested).unwrap();
+        try_git(&nested, &["init", "-q"]).unwrap();
+        write(&nested, "inside.txt", "inside\n");
+    }
+    write(&f.main, "other.txt", "other, edited since\n");
+    let before = State::of(&f.main);
+
+    let failed =
+        restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Released, LOCK_WAIT).unwrap_err();
+
+    assert!(failed.to_string().contains("staged-new/"), "{failed}");
+    assert_eq!(failed.set_aside, None, "nothing had been changed");
+    assert_eq!(State::of(&f.main), before, "nothing was touched");
+    assert_eq!(kept_refs(&f), [""; 0]);
+    assert!(pinned_integration_snapshot(&f.main, SESSION)
+        .unwrap()
+        .is_some());
+
+    // Out of the way, the restore goes through, sets the edit aside, and
+    // leaves the other repository alone.
+    std::fs::remove_dir_all(f.main.join("staged-new")).unwrap();
+    let outcome =
+        restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Released, LOCK_WAIT).unwrap();
+    assert!(
+        matches!(
+            &outcome,
+            RestoreOutcome::Restored { set_aside: Some(set_aside), .. }
+                if set_aside.paths == ["other.txt"]
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(read(&f.main, "elsewhere/inside.txt"), "inside\n");
+    std::fs::remove_dir_all(f.main.join("elsewhere")).unwrap();
+    assert_eq!(State::of(&f.main), started);
+}
+
+/// Unmerged files with no operation in progress to abort are someone's
+/// merge by hand. An index with them in it cannot be stashed, so they are
+/// kept as the files are, markers and all.
+#[test]
+fn unmerged_files_with_nothing_in_progress_are_set_aside() {
     let f = Fixture::new();
     let (_, second) = f.implement();
     f.land_a_conflicting_commit();
+    let started = State::of(&f.main);
     snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
     record_left_at_by_a_failed_restore(&f);
     // `-n` applies the change and records no pick to go back to.
     try_git(&f.main, &["cherry-pick", "-n", &second]).expect_err("the pick did not conflict");
     assert_eq!(operation_in_progress(&f.main).unwrap(), None);
+    let conflict = read(&f.main, "shared.txt");
+    assert!(conflict.contains("<<<<<<<"));
+
+    let outcome =
+        restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Released, LOCK_WAIT).unwrap();
+
+    let RestoreOutcome::Restored {
+        set_aside: Some(set_aside),
+        ..
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert!(set_aside.paths.iter().any(|path| path == "shared.txt"));
+    let kept = set_aside.changes.expect("the merge by hand was not kept");
+    assert_eq!(
+        try_git(&f.main, &["show", &format!("{}:shared.txt", kept.commit)]).unwrap(),
+        conflict
+    );
+    assert_eq!(State::of(&f.main), started);
+}
+
+// ---------------------------------------------------------------------------
+// The three ways a restore that did not hold the worktree used to lose work
+// ---------------------------------------------------------------------------
+
+/// The first: work staged under a pick that stopped. Ending the pick is
+/// what discards it, so a look at the worktree after the abort finds
+/// nothing to set aside. It is kept before the abort.
+#[test]
+fn work_staged_under_a_stopped_pick_is_kept_before_the_pick_is_ended() {
+    let f = Fixture::new();
+    let (_, second) = f.implement();
+    f.land_a_conflicting_commit();
+    write(&f.main, "keep.txt", "keep, edited\n");
+    let started = State::of(&f.main);
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+    try_git(&f.main, &["checkout", "--", "keep.txt"]).unwrap();
+    try_git(&f.main, &["cherry-pick", &second]).expect_err("the pick did not stop");
+    record_left_at_by_a_failed_restore(&f);
+    // The worktree was given up with the pick still stopped. Someone
+    // works there since, and stages what they did.
+    write(&f.main, "other.txt", "other, staged since\n");
+    write(&f.main, "since/new.txt", "new, and staged since\n");
+    try_git(&f.main, &["add", "other.txt", "since/new.txt"]).unwrap();
+
+    let outcome =
+        restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Released, LOCK_WAIT).unwrap();
+
+    let RestoreOutcome::Restored {
+        aborted,
+        set_aside: Some(set_aside),
+        ..
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(aborted, Some(GitOperation::CherryPick));
+    for path in ["other.txt", "since/new.txt"] {
+        assert!(set_aside.paths.iter().any(|p| p == path), "{path}");
+    }
+    let kept = set_aside.changes.expect("the staged work was not kept");
+    // In the commit's index, as it was staged.
+    assert_eq!(
+        try_git(&f.main, &["show", &format!("{}^2:other.txt", kept.commit)]).unwrap(),
+        "other, staged since\n"
+    );
+    assert_eq!(
+        try_git(
+            &f.main,
+            &["show", &format!("{}^2:since/new.txt", kept.commit)]
+        )
+        .unwrap(),
+        "new, and staged since\n"
+    );
+    assert_eq!(State::of(&f.main), started);
+}
+
+/// The second: the restore takes the snapshot's untracked files out of
+/// the index itself, where an agent's `git add -A` had put them, before
+/// anything else. Read after that, the index shows a staged deletion the
+/// restore made, which is nobody's work. A restore nobody asked for must
+/// not take it for some and give up with the index already changed.
+#[test]
+fn the_restores_own_untracking_is_not_taken_for_someones_work() {
+    let f = Fixture::new();
+    let (first, _) = f.implement();
+    f.land_a_conflicting_commit();
+    write(&f.main, "notes.txt", "the user's notes\n");
+    let started = State::of(&f.main);
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+    // The turn commits the user's untracked file with its pick.
+    try_git(&f.main, &["cherry-pick", &first]).unwrap();
+    try_git(&f.main, &["add", "notes.txt"]).unwrap();
+    try_git(&f.main, &["commit", "-q", "--amend", "--no-edit"]).unwrap();
+    record_left_at_by_a_failed_restore_that_changed_nothing(&f);
     let before = State::of(&f.main);
+    let kept_before = kept_refs(&f);
 
-    let error = restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Released, LOCK_WAIT)
-        .unwrap_err()
-        .to_string();
+    let outcome = restore_with(
+        &f.main,
+        BRANCH,
+        SESSION,
+        SinceSnapshot::ReleasedUnattended,
+        LOCK_WAIT,
+    )
+    .unwrap();
 
-    assert!(error.contains("shared.txt"), "{error}");
+    // Nothing uncommitted is in the worktree, so there is nothing to tell
+    // anyone about and the restore goes through.
+    let RestoreOutcome::Restored { set_aside, .. } = outcome else {
+        panic!("{outcome:?}: {before:?}");
+    };
+    assert_eq!(set_aside.and_then(|set_aside| set_aside.changes), None);
+    assert_eq!(kept_refs(&f).len(), kept_before.len() + 1, "the commit");
+    assert_eq!(read(&f.main, "notes.txt"), "the user's notes\n");
+    assert_eq!(State::of(&f.main), started);
+}
+
+/// And with work there for real, the unattended restore that gives up has
+/// changed nothing: the index still has the file in it.
+#[test]
+fn an_unattended_restore_that_gives_up_has_not_touched_the_index() {
+    let f = Fixture::new();
+    let (first, _) = f.implement();
+    f.land_a_conflicting_commit();
+    write(&f.main, "notes.txt", "the user's notes\n");
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+    try_git(&f.main, &["cherry-pick", &first]).unwrap();
+    try_git(&f.main, &["add", "notes.txt"]).unwrap();
+    try_git(&f.main, &["commit", "-q", "--amend", "--no-edit"]).unwrap();
+    record_left_at_by_a_failed_restore_that_changed_nothing(&f);
+    write(&f.main, "other.txt", "other, edited since\n");
+    let before = State::of(&f.main);
+    let kept_before = kept_refs(&f);
+
+    let outcome = restore_with(
+        &f.main,
+        BRANCH,
+        SESSION,
+        SinceSnapshot::ReleasedUnattended,
+        LOCK_WAIT,
+    )
+    .unwrap();
+
+    assert!(
+        matches!(
+            &outcome,
+            RestoreOutcome::HeadLeftAlone {
+                why: HeadLeftAlone::UncommittedWorkSince { paths },
+                set_aside: None,
+                ..
+            } if paths == &["other.txt"]
+        ),
+        "{outcome:?}"
+    );
     assert_eq!(State::of(&f.main), before, "nothing was touched");
-    assert!(pinned_integration_snapshot(&f.main, SESSION)
-        .unwrap()
-        .is_some());
+    assert_eq!(kept_refs(&f), kept_before);
+}
+
+/// The third: a restore that fails after it kept something still says
+/// what it kept. The failure may have come after the worktree was
+/// changed, and then the commit is the only place the work is.
+#[test]
+fn a_restore_that_fails_after_keeping_work_still_names_what_it_kept() {
+    let f = Fixture::new();
+    f.implement();
+    let tip = f.land_a_conflicting_commit();
+    write(&f.main, "keep.txt", "keep, edited\n");
+    let started = State::of(&f.main);
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+    try_git(&f.main, &["reset", "-q", "--hard", &tip]).unwrap();
+    write(&f.main, "other.txt", "other, edited since\n");
+    write(&f.main, "since.txt", "new since\n");
+    // The index is locked for good: the capture reads through a copy and
+    // goes through, and the reset after it cannot.
+    let lock = index_lock_of(&f.main);
+    std::fs::write(&lock, "").unwrap();
+
+    let failed = restore_with(
+        &f.main,
+        BRANCH,
+        SESSION,
+        SinceSnapshot::Released,
+        Duration::from_millis(300),
+    )
+    .unwrap_err();
+    std::fs::remove_file(&lock).unwrap();
+
+    assert!(failed.to_string().contains("index.lock"), "{failed}");
+    let set_aside = failed.set_aside.expect("the error lost what was kept");
+    assert_eq!(set_aside.paths, ["other.txt", "since.txt"]);
+    let kept = set_aside.changes.expect("no commit of the work");
+    assert_eq!(kept_refs(&f), [kept.reference.clone()]);
+    assert_eq!(
+        try_git(&f.main, &["show", &format!("{}:other.txt", kept.commit)]).unwrap(),
+        "other, edited since\n"
+    );
+    assert_eq!(
+        try_git(&f.main, &["show", &format!("{}^3:since.txt", kept.commit)]).unwrap(),
+        "new since\n"
+    );
+    // The new file went before the reset that failed: the commit is the
+    // only place it is.
+    assert!(!f.main.join("since.txt").exists());
+
+    // Tried again over what is left, the restore finishes, and what it
+    // keeps this time is a commit of its own.
+    let outcome =
+        restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Released, LOCK_WAIT).unwrap();
+    assert!(
+        matches!(outcome, RestoreOutcome::Restored { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(State::of(&f.main), started);
+    assert!(kept_refs(&f).contains(&kept.reference));
+}
+
+/// A restore tried again over a worktree nothing has touched keeps the
+/// one commit, not one a try.
+#[test]
+fn a_restore_tried_again_over_the_same_worktree_keeps_one_commit() {
+    let f = Fixture::new();
+    let (_, second) = f.implement();
+    f.land_a_conflicting_commit();
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+    try_git(&f.main, &["cherry-pick", &second]).expect_err("the pick did not stop");
+
+    record_left_at_by_a_failed_restore(&f);
+    let kept = kept_refs(&f);
+    assert_eq!(kept.len(), 1);
+    record_left_at_by_a_failed_restore(&f);
+
+    assert_eq!(kept_refs(&f), kept);
+}
+
+/// The capture must not miss an edit made in the same second as the last
+/// git command: git trusts a file's time against its index's, and a copy
+/// of the index with a newer time would pass the edit for unchanged.
+#[test]
+fn an_edit_made_in_the_same_second_as_the_last_git_command_is_captured() {
+    let f = Fixture::new();
+    f.implement();
+    f.land_a_conflicting_commit();
+    let started = State::of(&f.main);
+    snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
+    // Same size as what is there, so that only the time can tell.
+    try_git(&f.main, &["status"]).unwrap();
+    assert_eq!(read(&f.main, "other.txt"), "other\n");
+    write(&f.main, "other.txt", "OTHER\n");
+
+    let outcome = restore_with(&f.main, BRANCH, SESSION, SinceSnapshot::Held, LOCK_WAIT).unwrap();
+
+    let RestoreOutcome::Restored {
+        set_aside: Some(set_aside),
+        ..
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    let kept = set_aside.changes.expect("the edit was not kept");
+    assert_eq!(
+        try_git(&f.main, &["show", &format!("{}:other.txt", kept.commit)]).unwrap(),
+        "OTHER\n"
+    );
+    assert_eq!(State::of(&f.main), started);
 }
 
 /// A restore nobody asked for has no one to tell what it set aside. Where
-/// there is something, it resets nothing and leaves the snapshot pinned
+/// there is something, it changes nothing and leaves the snapshot pinned
 /// for a restore that can say.
 #[test]
 fn an_unattended_restore_leaves_work_in_the_worktree_where_it_is() {
@@ -1223,6 +1723,7 @@ fn an_unattended_restore_leaves_work_in_the_worktree_where_it_is() {
     let started = State::of(&f.main);
     snapshot_uncommitted_changes(&f.main, SESSION).unwrap();
     try_git(&f.main, &["cherry-pick", &first]).unwrap();
+    let left_at = get_head_sha(&f.main).unwrap();
     record_left_at_by_a_failed_restore(&f);
     write(
         &f.main,
@@ -1230,6 +1731,7 @@ fn an_unattended_restore_leaves_work_in_the_worktree_where_it_is() {
         "other, edited while Staged was closed\n",
     );
     let before = State::of(&f.main);
+    let kept_before = kept_refs(&f);
 
     let unattended = || {
         restore_with(
@@ -1248,6 +1750,7 @@ fn an_unattended_restore_leaves_work_in_the_worktree_where_it_is() {
             &outcome,
             RestoreOutcome::HeadLeftAlone {
                 why: HeadLeftAlone::UncommittedWorkSince { paths },
+                set_aside: None,
                 ..
             } if paths == &["other.txt"]
         ),
@@ -1257,20 +1760,27 @@ fn an_unattended_restore_leaves_work_in_the_worktree_where_it_is() {
     assert!(pinned_integration_snapshot(&f.main, SESSION)
         .unwrap()
         .is_some());
-    assert_eq!(kept_refs(&f), [""; 0]);
+    assert_eq!(kept_refs(&f), kept_before);
 
-    // With nothing to set aside it restores like any other.
+    // With nothing uncommitted to set aside it restores like any other.
+    // The turn's commit comes off the branch, and stays under its ref.
     try_git(&f.main, &["checkout", "--", "other.txt"]).unwrap();
     let outcome = unattended();
-    assert!(
-        matches!(
-            outcome,
-            RestoreOutcome::Restored {
-                set_aside: None,
-                ..
-            }
-        ),
-        "{outcome:?}"
+    let RestoreOutcome::Restored {
+        set_aside: Some(set_aside),
+        ..
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(set_aside.changes, None);
+    assert_eq!(
+        set_aside
+            .commits
+            .iter()
+            .map(|kept| kept.commit.as_str())
+            .collect::<Vec<_>>(),
+        [left_at.as_str()]
     );
     assert_eq!(State::of(&f.main), started);
 }

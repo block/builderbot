@@ -20,8 +20,14 @@
 //!   every session of the branch that still has one.
 //! - **At launch** ([`sweep_orphaned_side_worktrees`]): the directories a
 //!   crash, a failed removal or a row deleted while its agent ran left
-//!   behind, and the snapshot refs of sessions that have landed or are
-//!   gone.
+//!   behind, and the snapshot refs and landing marks of sessions that have
+//!   landed or are gone.
+//!
+//! The commits Staged keeps under `refs/staged/kept/` have a rule of their
+//! own, and it is not the session's: each is work that was taken out of a
+//! worktree, and deleting a session is itself one of the things that
+//! keeps one. They are let go of by age, at launch, and only once no row
+//! could still be pointing someone at them ([`sweep_kept_refs_in`]).
 //!
 //! Every removal takes the clone's worktree lock, like every other
 //! `git worktree` change Staged makes in a clone, and none of them fails
@@ -30,6 +36,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod deleting;
 
@@ -329,6 +336,11 @@ pub(crate) fn release_session(
 /// in the log: a restore that reset the worktree and then could not
 /// re-apply them leaves that commit as the only place they are.
 fn discard_snapshot(repo: &Path, session_id: &str) {
+    // A mark left by a landing whose record was cut short speaks for a
+    // session that will never be asked again.
+    if let Err(e) = git::discard_landing_marks(repo, session_id) {
+        log::warn!("Session {session_id}: could not delete its landing mark: {e}");
+    }
     match git::pinned_integration_snapshot(repo, session_id) {
         Ok(None) => return,
         Ok(Some(pinned)) => log::warn!(
@@ -399,6 +411,7 @@ pub(crate) fn sweep_orphaned_side_worktrees(store: &Arc<Store>) -> usize {
         let clones = project_clones(store, &project);
         for clone in &clones {
             sweep_snapshots_in(store, clone);
+            sweep_kept_refs_in(store, clone, SystemTime::now());
         }
         let outcome = sweep_side_worktrees_in(store, &root, &clones);
         if !outcome.removed.is_empty() || !outcome.left.is_empty() {
@@ -450,7 +463,101 @@ pub(crate) fn sweep_snapshots_in(store: &Store, clone: &Path) -> Vec<String> {
         discard_snapshot(clone, &session_id);
         dropped.push(session_id);
     }
+    // The marks of landings whose record was cut short, for sessions that
+    // have landed since or are gone: nothing will ask about them again.
+    for session_id in git::list_landing_marks(clone).unwrap_or_default() {
+        let Ok(session) = store.get_session(&session_id) else {
+            continue;
+        };
+        if keeps_side_worktree(session.as_ref()) {
+            continue;
+        }
+        if let Err(e) = git::discard_landing_marks(clone, &session_id) {
+            log::warn!("Session {session_id}: could not delete its landing mark: {e}");
+        }
+    }
     dropped
+}
+
+/// How long a kept commit stays once nothing points anyone at it.
+pub(crate) const KEPT_REF_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Let go of the kept refs in `clone` (`refs/staged/kept/`, see
+/// [`git::keep_changes`]) that have had their time. Returns the refs that
+/// were deleted. `now` is passed in for the tests.
+///
+/// A kept commit is work Staged took out of a worktree: what a restore
+/// set aside, the changes of a snapshot that was dropped, the files of a
+/// side worktree that was removed. Nothing ever reads one back, so each
+/// would stay for good. One goes when both of these hold:
+///
+/// - **It was kept [`KEPT_REF_LIFETIME`] ago or more**, by the time in the
+///   ref's own name. A name that gives no time is never old.
+/// - **No row points at it.** While the session's row exists and the
+///   session has not landed, its text may name the commit, and its next
+///   Retry may say it again: the ref stays, however old. A row that has
+///   landed keeps a ref for as long as its text still names the commit. A
+///   row that is gone points at nothing.
+///
+/// It is not removed with the session. Deleting a session is one of the
+/// things that keeps a commit (the uncommitted changes its unfinished
+/// integration had pinned), and the text that named the others goes with
+/// the row, so the delete is when the clock is most needed, not when the
+/// work is safe to drop. A store that cannot say keeps the ref.
+pub(crate) fn sweep_kept_refs_in(store: &Store, clone: &Path, now: SystemTime) -> Vec<String> {
+    let kept = match git::list_kept_refs(clone) {
+        Ok(kept) => kept,
+        Err(e) => {
+            log::warn!("Could not list the kept refs in {}: {e}", clone.display());
+            return Vec::new();
+        }
+    };
+    let now = now
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0);
+    let mut dropped = Vec::new();
+    for kept in kept {
+        let old_enough = kept
+            .kept_at
+            .is_some_and(|kept_at| now.saturating_sub(kept_at) >= KEPT_REF_LIFETIME.as_secs());
+        if !old_enough {
+            continue;
+        }
+        let Ok(session) = store.get_session(&kept.session_id) else {
+            continue;
+        };
+        if row_points_at(session.as_ref(), &kept.commit) {
+            continue;
+        }
+        match git::delete_kept_ref(clone, &kept) {
+            Ok(()) => {
+                log::info!(
+                    "Session {}: let go of the commit {} it had kept at {} for more than {} days",
+                    kept.session_id,
+                    kept.commit,
+                    kept.reference,
+                    KEPT_REF_LIFETIME.as_secs() / (24 * 60 * 60)
+                );
+                dropped.push(kept.reference);
+            }
+            Err(e) => log::warn!("Could not delete the kept ref {}: {e}", kept.reference),
+        }
+    }
+    dropped
+}
+
+/// Whether the row of a session may still point someone at `commit`, one
+/// of its kept commits: it has yet to land, so its text names the commit
+/// or its next attempt may, or its text names the commit all the same.
+fn row_points_at(session: Option<&store::Session>, commit: &str) -> bool {
+    session.is_some_and(|session| {
+        keeps_side_worktree(Some(session))
+            || session
+                .error_message
+                .as_deref()
+                .is_some_and(|text| text.contains(commit))
+    })
 }
 
 /// The clones the local branches of `project` have their worktrees in.

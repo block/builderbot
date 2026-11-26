@@ -807,6 +807,234 @@ fn pin_bare_snapshot(f: &Fixture, session_id: &str) {
     assert!(f.pinned(session_id));
 }
 
+// ---------------------------------------------------------------------------
+// The lifetime of kept commits and landing marks
+// ---------------------------------------------------------------------------
+
+const DAY: u64 = 24 * 60 * 60;
+/// When the kept commits of these tests were kept, in seconds.
+const KEPT_AT: u64 = 1_800_000_000;
+
+fn days_after_keeping(days: u64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + Duration::from_secs(KEPT_AT + days * DAY)
+}
+
+impl Fixture {
+    /// Keep a commit for `session_id`, as a restore that set work aside
+    /// does, at [`KEPT_AT`].
+    fn keep_a_commit(&self, session_id: &str) -> git::KeptChanges {
+        std::fs::write(
+            self.main_worktree.join("tracked.txt"),
+            format!("work set aside for {session_id}\n"),
+        )
+        .unwrap();
+        let commit = run_git_in(&self.main_worktree, &["stash", "create"]);
+        run_git_in(&self.main_worktree, &["checkout", "--", "tracked.txt"]);
+        git::keep_changes_at(&self.main_worktree, session_id, &commit, KEPT_AT).unwrap()
+    }
+
+    fn kept_refs(&self) -> Vec<String> {
+        git::list_kept_refs(self.clone.path())
+            .unwrap()
+            .into_iter()
+            .map(|kept| kept.reference)
+            .collect()
+    }
+
+    fn sweep_kept(&self, days: u64) -> Vec<String> {
+        sweep_kept_refs_in(&self.store, self.clone.path(), days_after_keeping(days))
+    }
+}
+
+/// A kept commit is work Staged took out of a worktree, and a session
+/// that has yet to land may still be pointing its user at it: the row's
+/// text names the commit, and a Retry replaces that text without the
+/// work having been looked at. However old, it stays while the row does.
+#[test]
+fn a_kept_commit_stays_for_as_long_as_its_session_has_yet_to_land() {
+    let f = fixture();
+    let stopped = f.session(Stage::Stopped);
+    let waiting = f.session(Stage::Waiting);
+    let integrating = f.session(Stage::Integrating);
+    for session in [&stopped, &waiting, &integrating] {
+        f.keep_a_commit(&session.id);
+    }
+    let kept = f.kept_refs();
+    assert_eq!(kept.len(), 3);
+
+    assert_eq!(f.sweep_kept(10 * 365), [""; 0]);
+
+    assert_eq!(f.kept_refs(), kept);
+}
+
+/// Deleting the session does not take its kept commits: the delete is
+/// itself something that keeps one, and the row's text, which said where
+/// the others are, goes with the row. They stay for the lifetime, counted
+/// from when each was kept, and go after it.
+#[test]
+fn a_deleted_sessions_kept_commit_goes_after_its_lifetime_and_not_before() {
+    let f = fixture();
+    let session = f.session(Stage::Stopped);
+    let kept = f.keep_a_commit(&session.id);
+    f.store.delete_session(&session.id).unwrap();
+    let cleanup = release_deleted_session(&f.store, &f.registry, session.clone());
+    cleanup.expect("a cleanup thread").join().unwrap();
+    assert_eq!(
+        f.kept_refs(),
+        [kept.reference.clone()],
+        "the delete left it"
+    );
+
+    assert_eq!(f.sweep_kept(0), [""; 0]);
+    assert_eq!(f.sweep_kept(29), [""; 0]);
+    assert_eq!(f.kept_refs(), [kept.reference.clone()]);
+    // Still a commit a prune leaves alone.
+    f.clone.run_git(&["gc", "-q", "--prune=now"]);
+    f.clone.run_git(&["cat-file", "-e", &kept.commit]);
+
+    assert_eq!(f.sweep_kept(30), [kept.reference]);
+
+    assert_eq!(f.kept_refs(), [""; 0]);
+    assert_eq!(f.sweep_kept(31), [""; 0]);
+}
+
+/// A session that has landed goes the same way, unless its row's text
+/// still names the commit: then someone is still being pointed at it.
+#[test]
+fn a_landed_sessions_kept_commit_goes_after_its_lifetime_unless_its_row_names_it() {
+    let f = fixture();
+    let landed = f.session(Stage::Landed);
+    let forgotten = f.keep_a_commit(&landed.id);
+    // Landed, with a row that says where something of its went.
+    let named = f.session(Stage::Integrating);
+    let pointed_at = f.keep_a_commit(&named.id);
+    assert!(f
+        .store
+        .mark_independent_session_integrated(&named.id)
+        .unwrap());
+    let text = format!(
+        "kept in the commit {}: `git stash apply {}`",
+        pointed_at.commit, pointed_at.commit
+    );
+    assert!(f
+        .store
+        .transition_from_running(
+            &named.id,
+            SessionStatus::Error,
+            Some(&text),
+            Some(&CompletionReason::TurnComplete),
+        )
+        .unwrap());
+    assert_eq!(
+        f.store
+            .get_session(&named.id)
+            .unwrap()
+            .unwrap()
+            .error_message
+            .as_deref(),
+        Some(text.as_str())
+    );
+
+    assert_eq!(f.sweep_kept(29), [""; 0]);
+    assert_eq!(f.sweep_kept(400), [forgotten.reference]);
+
+    assert_eq!(f.kept_refs(), [pointed_at.reference.clone()]);
+
+    // The row goes, and the commit after it.
+    f.store.delete_session(&named.id).unwrap();
+    assert_eq!(f.sweep_kept(400), [pointed_at.reference]);
+}
+
+/// A ref whose name says nothing of when it was kept is never taken for
+/// an old one.
+#[test]
+fn a_kept_ref_that_does_not_say_when_it_was_kept_is_left_alone() {
+    let f = fixture();
+    let session = f.session(Stage::Stopped);
+    let kept = f.keep_a_commit(&session.id);
+    let undated = format!(
+        "{}{}",
+        git::kept_changes_namespace(&session.id).unwrap(),
+        kept.commit
+    );
+    f.clone.run_git(&["update-ref", &undated, &kept.commit]);
+    f.store.delete_session(&session.id).unwrap();
+
+    assert_eq!(f.sweep_kept(10 * 365), [kept.reference]);
+
+    assert_eq!(f.kept_refs(), [undated]);
+}
+
+/// Keeping a commit the session has kept already keeps the ref it has,
+/// and the time: a restore tried again does not make the work younger,
+/// and does not leave a second ref to go later.
+#[test]
+fn keeping_a_commit_again_keeps_its_ref_and_its_time() {
+    let f = fixture();
+    let session = f.session(Stage::Stopped);
+    let kept = f.keep_a_commit(&session.id);
+
+    let again = git::keep_changes(&f.main_worktree, &session.id, &kept.commit).unwrap();
+
+    assert_eq!(again, kept);
+    assert_eq!(f.kept_refs(), [kept.reference]);
+}
+
+/// The mark of a landing whose record was cut short is read by the
+/// session's next attempt, so it stays while the session has yet to land.
+/// For a session that landed since, or one that is gone, nothing will
+/// ask: the launch sweep and the session's own release drop it.
+#[test]
+fn landing_marks_go_with_sessions_that_landed_or_are_gone() {
+    let f = fixture();
+    let head = run_git_in(&f.main_worktree, &["rev-parse", "HEAD"]);
+    let mark = |session: &Session| {
+        git::mark_landing(&f.main_worktree, &session.id, &head, &head).unwrap();
+    };
+    let integrating = f.session(Stage::Integrating);
+    let landed = f.session(Stage::Landed);
+    let deleted = f.session(Stage::Stopped);
+    let released = f.session(Stage::Stopped);
+    for session in [&integrating, &landed, &deleted, &released] {
+        mark(session);
+    }
+    f.store.delete_session(&deleted.id).unwrap();
+
+    // The session's own release, as a delete or a branch teardown runs it.
+    release_session(&released.id, Some(&f.main_worktree), None, None);
+    let mut expected = vec![
+        integrating.id.clone(),
+        landed.id.clone(),
+        deleted.id.clone(),
+    ];
+    expected.sort();
+    assert_eq!(git::list_landing_marks(f.clone.path()).unwrap(), expected);
+
+    sweep_snapshots_in(&f.store, f.clone.path());
+
+    assert_eq!(
+        git::list_landing_marks(f.clone.path()).unwrap(),
+        [integrating.id.clone()]
+    );
+    assert_eq!(
+        git::marked_landing(&f.main_worktree, &integrating.id, &head).unwrap(),
+        Some(head)
+    );
+}
+
+/// The launch sweep is where the kept refs are looked at, for each of a
+/// project's clones.
+#[test]
+fn the_launch_sweep_lets_go_of_old_kept_commits() {
+    let source = include_str!("../independent_cleanup.rs");
+    let sweep = source
+        .split("pub(crate) fn sweep_orphaned_side_worktrees")
+        .nth(1)
+        .expect("the launch sweep");
+    let sweep = &sweep[..sweep.find("\n}\n").expect("end of function")];
+    assert!(sweep.contains("sweep_kept_refs_in(store, clone, SystemTime::now())"));
+}
+
 /// The launch sweep is where that runs, for each of a project's clones.
 #[test]
 fn the_launch_sweep_drops_snapshots_before_it_removes_worktrees() {

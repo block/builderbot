@@ -4,7 +4,7 @@
 // ci` and `just check` still run every test.
 //
 // Usage: node scripts/selected-tests.mjs crates|staged-rust [--dry-run]
-//            [--outside-reads] [--root DIR] [-- PATH...]
+//            [--outside-reads] [--unresolved-reads] [--root DIR] [-- PATH...]
 //
 //   crates       `cargo test` for the workspace crates the branch changes, the
 //                crates that read a changed file, and the crates that depend
@@ -20,13 +20,20 @@
 //   --dry-run        print the selection and the commands without running them
 //   --outside-reads  print the files and directories that each crate, or
 //                    module of the app, reads outside its own crate, as
-//                    `NAME<tab>PATH` lines, and run nothing. The script's
-//                    tests check that the path lists which decide whether the
-//                    hook and CI run at all cover them.
+//                    `NAME<tab>PATH` lines, and run nothing. A directory ends
+//                    in a slash. The script's tests check that the path lists
+//                    which decide whether the hook and CI run at all cover
+//                    them.
+//   --unresolved-reads
+//                    print the places where a crate, or module of the app,
+//                    builds a path the script can't follow (see below), as
+//                    `NAME<tab>FILE:LINE` lines, and run nothing. The script's
+//                    tests hold them to a known list.
 //   --root DIR       treat DIR as the repository, for the script's tests
-//   -- PATH...       select for these repo-relative paths instead of the
-//                    branch's changes. Everything after `--` is a path, so
-//                    the options go before it.
+//   -- PATH...       select for these paths instead of the branch's changes.
+//                    Everything after `--` is a path, so the options go before
+//                    it. Each is relative to the repository's root, as git
+//                    prints it: no leading `-`, `/`, `./` or `../`.
 //
 // A crate or module "reads" a file when its Rust source names it in a way the
 // script can resolve: a string with `../` in it, taken from the source file's
@@ -37,6 +44,13 @@
 // below). A module of the app also reads a file when it quotes the file's name
 // as the end of a string, whatever directory that is in, which covers paths
 // put together at run time.
+//
+// What the script can't follow is a path built in more than one expression: a
+// `CARGO_MANIFEST_DIR` that is not joined to a string literal on the spot
+// (kept in a variable, or followed by `.parent()`), and a `read_dir("src")`
+// that counts on the directory cargo runs the tests in. Such a read selects
+// nothing, so `--unresolved-reads` lists them and the script's tests fail on a
+// new one.
 //
 // "Changes" are the same as in scripts/unchanged: the working tree, including
 // uncommitted and untracked files, against the point where HEAD forked from
@@ -62,7 +76,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'n
 import path from 'node:path';
 
 const USAGE =
-  'usage: node scripts/selected-tests.mjs crates|staged-rust [--dry-run] [--outside-reads] [--root DIR] [-- PATH...]';
+  'usage: node scripts/selected-tests.mjs crates|staged-rust [--dry-run] [--outside-reads] [--unresolved-reads] [--root DIR] [-- PATH...]';
 
 // Changes that can affect any test, in either mode.
 const ALWAYS_ALL = [
@@ -100,6 +114,7 @@ function main(argv) {
   if (mode !== 'crates' && mode !== 'staged-rust') fail(USAGE);
   let dryRun = false;
   let outsideReads = false;
+  let unresolvedReads = false;
   let root = null;
   let explicitPaths = null;
   while (args.length) {
@@ -108,10 +123,22 @@ function main(argv) {
       dryRun = true;
     } else if (arg === '--outside-reads') {
       outsideReads = true;
+    } else if (arg === '--unresolved-reads') {
+      unresolvedReads = true;
     } else if (arg === '--root' && args.length) {
       root = args.shift();
     } else if (arg === '--') {
       explicitPaths = args.splice(0);
+      // An option here would be taken for a path, and `--dry-run` as one
+      // starts the tests. A path in another form matches nothing by its
+      // directory, and is then placed by its name alone. One that doesn't
+      // exist is fine: the branch may delete it.
+      const stray = explicitPaths.find(
+        (p) => p.startsWith('-') || path.isAbsolute(p) || /^\.\.?(\/|$)/.test(p)
+      );
+      if (stray !== undefined) {
+        fail(`${stray}: not a repo-relative path. Options go before \`--\`.\n${USAGE}`);
+      }
     } else {
       fail(USAGE);
     }
@@ -121,8 +148,12 @@ function main(argv) {
   const top = root
     ? realpathSync(root)
     : run('git', ['rev-parse', '--show-toplevel'], process.cwd()).trim();
-  if (outsideReads) {
-    const reads = mode === 'crates' ? cratesOutsideReads(top) : stagedOutsideReads(top);
+  if (outsideReads || unresolvedReads) {
+    const reads = unresolvedReads
+      ? unresolvedIn(top, mode)
+      : mode === 'crates'
+        ? cratesOutsideReads(top)
+        : stagedOutsideReads(top);
     for (const line of reads.map(([name, file]) => `${name}\t${file}`).sort()) console.log(line);
     return;
   }
@@ -263,9 +294,10 @@ function planStagedRust(top, changes) {
     let named = false;
     for (const [name, unit] of modules) {
       // By name, which covers every path `names` would find and the ones put
-      // together at run time. A crate's file by its path only: the modules'
-      // test data is full of "src/main.rs".
-      const namesIt = p.startsWith('crates/') ? names(unit, p) : quotes(unit.source, p);
+      // together at run time. A file of a crate or of stagedctl by its path
+      // only: the modules' test data is full of "src/main.rs" and "lib.rs".
+      const byPath = p.startsWith('crates/') || p.startsWith(`${STAGEDCTL_DIR}/`);
+      const namesIt = byPath ? names(unit, p) : quotes(unit.source, p);
       if (namesIt || walks(unit, p)) reading.add(name);
       named ||= namesIt;
     }
@@ -380,11 +412,15 @@ const TEST_ATTRIBUTE = /#\[\s*(\w+::)*\w*test\w*\b/;
 // has a file, and a name, of its own.
 const INLINE_TEST_MODULE =
   /#\[cfg\([^\]]*\btest\b[^\]]*\]\s*(#\[[^\]]*\]\s*)*(pub(\([^)]*\))?\s+)?mod\s+\w+\s*\{/;
+// `#[path = "…"]`, or `#[cfg_attr(test, path = "…")]`.
+const PATH_ATTRIBUTE = /#\[[^\]]*\bpath\s*=/;
 
 // Why the module filters can't reach every test of the app, or null when they
 // can. A test defined in lib.rs or main.rs is named from the crate root
 // (`tests::…`), and an integration test or a test of another binary from its
-// own file, so no `<module>::` filter matches any of them.
+// own file, so no `<module>::` filter matches any of them. A module that
+// lib.rs or main.rs places by `#[path]` is named as declared, while the
+// script takes a module's name from where its file is.
 function testsOutsideModules(top) {
   for (const file of ['lib.rs', 'main.rs']) {
     let source;
@@ -401,6 +437,9 @@ function testsOutsideModules(top) {
         `${STAGED_SRC}/${file} defines tests, which no module filter selects ` +
         `(move them to ${STAGED_SRC}/lib_tests.rs)`
       );
+    }
+    if (PATH_ATTRIBUTE.test(source)) {
+      return `${STAGED_SRC}/${file} places a module by #[path], so its file does not tell its tests' names`;
     }
   }
   if (existsSync(path.join(top, STAGED_DIR, 'tests'))) {
@@ -443,21 +482,32 @@ function stagedctlUnit(top) {
 //           Most are files, and some don't exist: nothing checks, so that a
 //           deleted file still counts as read.
 //   dirs    the directories among those paths, each with a trailing slash
+//   unresolved  `FILE:LINE` for each path they build that the script can't
+//           follow (see unresolvedReads)
 function readUnit(top, crateDir, roots) {
   const crate = path.join(top, crateDir);
+  const repoRelative = (target) => path.relative(top, target).split(path.sep).join('/');
   const texts = [];
   const files = new Set();
   const dirs = new Set();
+  const unresolved = [];
   for (const { file, text } of roots.flatMap((root) => rustSources(path.join(top, root)))) {
     texts.push(text);
     for (const target of pathsReadBy(file, text, crate)) {
-      const relative = path.relative(top, target).split(path.sep).join('/');
+      const relative = repoRelative(target);
       if (relative.startsWith('..')) continue; // outside the repository
       if (isDirectory(target)) dirs.add(relative === '' ? '' : `${relative}/`);
       else files.add(relative);
     }
+    for (const { index, cwdDir } of unresolvedReads(text)) {
+      // A directory of the unit's own is no gap: a change in it selects the
+      // unit already.
+      const dir = cwdDir === undefined ? null : `${repoRelative(path.resolve(crate, cwdDir))}/`;
+      if (dir && roots.some((root) => dir.startsWith(`${root}/`))) continue;
+      unresolved.push(`${repoRelative(file)}:${text.slice(0, index).split('\n').length}`);
+    }
   }
-  return { source: texts.join('\n'), files, dirs: [...dirs] };
+  return { source: texts.join('\n'), files, dirs: [...dirs], unresolved };
 }
 
 // A string with `../` in it and no spaces: a relative path. Matched one string
@@ -488,6 +538,27 @@ function pathsReadBy(file, text, crate) {
     targets.push(path.resolve(crate, `./${joined ?? embedded}`));
   }
   return targets;
+}
+
+// A relative string handed to `read_dir`, which is taken from the directory
+// cargo runs the tests in. One with `../` in it is a RELATIVE_PATH.
+const CWD_READ_DIR = /\bread_dir\(\s*&?\s*"(?!\/)([^"\s]*)"/g;
+
+// Where the Rust source `text` builds a path that pathsReadBy can't follow, as
+// offsets into it: a `CARGO_MANIFEST_DIR` outside any MANIFEST_PATH, and a
+// CWD_READ_DIR, given with its directory as `cwdDir`. Line comments don't
+// count.
+function unresolvedReads(text) {
+  const inComment = (index) => text.slice(text.lastIndexOf('\n', index) + 1, index).includes('//');
+  const resolved = [...text.matchAll(MANIFEST_PATH)].map((m) => [m.index, m.index + m[0].length]);
+  const found = [];
+  for (const { index } of text.matchAll(/CARGO_MANIFEST_DIR/g)) {
+    if (!resolved.some(([start, end]) => start <= index && index < end)) found.push({ index });
+  }
+  for (const { index, 1: cwdDir } of text.matchAll(CWD_READ_DIR)) {
+    if (!cwdDir.includes('../')) found.push({ index, cwdDir });
+  }
+  return found.filter(({ index }) => !inComment(index));
 }
 
 function isDirectory(file) {
@@ -535,11 +606,22 @@ function stagedOutsideReads(top) {
   );
 }
 
-// The paths a unit reads that exist and are not under `dir`.
+// The paths a unit reads that exist and are not under `dir`. A directory keeps
+// its trailing slash.
 function outsideReads(top, unit, dir) {
-  return [...unit.files, ...unit.dirs.map((d) => d.slice(0, -1))]
-    .filter((file) => !`${file}/`.startsWith(`${dir}/`) && existsSync(path.join(top, file)))
+  return [...unit.files, ...unit.dirs]
+    .filter((file) => !file.startsWith(`${dir}/`) && existsSync(path.join(top, file)))
     .sort();
+}
+
+// `NAME, FILE:LINE` for each path that a crate, or a module of the app or
+// stagedctl, builds in a way the script can't follow.
+function unresolvedIn(top, mode) {
+  const units =
+    mode === 'crates'
+      ? workspaceCrates(top).map((crate) => [crate.name, readUnit(top, crate.dir, [crate.dir])])
+      : [...stagedModules(top), ['stagedctl', stagedctlUnit(top)]];
+  return units.flatMap(([name, unit]) => unit.unresolved.map((where) => [name, where]));
 }
 
 // Whether `source` refers to top-level module `name`: `crate::name` or an item

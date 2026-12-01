@@ -16,7 +16,8 @@
 //   of each shape the script looks for, including the ones this repository
 //   must not have, such as a test in lib.rs. These assert whole selections.
 // - Checks that the path lists which decide whether the hook and CI run at
-//   all name every file a Rust source reads from outside its crate.
+//   all name every file a Rust source reads from outside its crate, and that
+//   no Rust source builds a path the script can't follow.
 //
 // SELECTED_TESTS_SCRIPT runs the tests against another copy of the script,
 // to check that they fail when a rule in it is broken.
@@ -220,6 +221,23 @@ const CASES = {
       not: ['store', 'pikchr_validation'],
     },
     {
+      name: 'a stagedctl file selects only the module that reads it, not the ones that quote its name',
+      // control_server's enrol tests include_str! the CLI's commands. blox,
+      // doctor, web_server and workspace_setup quote other files of that name.
+      paths: [`${STAGEDCTL}/src/commands.rs`],
+      stagedctl: true,
+      select: ['control_server'],
+      not: ['blox', 'doctor', 'web_server', 'workspace_setup'],
+    },
+    ...['main.rs', 'lib.rs'].map((file) => ({
+      name: `stagedctl's ${file} selects no module whose test data quotes "${file}"`,
+      // "src/main.rs" and "lib.rs" are file names in the test data of git,
+      // store, session_runner and others. No module reads stagedctl's.
+      paths: [`${STAGEDCTL}/src/${file}`],
+      stagedctl: true,
+      not: ['git', 'store', 'session_runner', 'project_transfer'],
+    })),
+    {
       name: "a module file that stagedctl embeds runs stagedctl's tests",
       // stagedctl pins its verbs to control_server.rs's table.
       paths: [`${SRC}/control_server.rs`],
@@ -337,8 +355,13 @@ mod lib_tests;
   [`${SRC}/store.rs`]: 'pub fn open() {}\n',
   // Names store only in a group.
   [`${SRC}/api.rs`]: 'use crate::{\n    plain::{self as p},\n    store,\n};\n',
-  // "../" is test data, not a directory this module reads.
-  [`${SRC}/plain.rs`]: 'pub fn plain() {}\n\npub const UP: &str = "../";\n',
+  // "../" is test data, not a directory this module reads, and the file names
+  // are test data too, not stagedctl's files or a crate's.
+  [`${SRC}/plain.rs`]: `pub fn plain() {}
+
+pub const UP: &str = "../";
+pub const CHANGED: [&str; 3] = ["src/main.rs", "lib.rs", "client.rs"];
+`,
   // Walks every source file, too, with the directory spelled another way.
   [`${SRC}/scan.rs`]: 'pub const SOURCES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");\n',
   [`${SRC}/uses_alpha.rs`]: 'pub fn run() {\n    alpha::alpha()\n}\n',
@@ -383,6 +406,7 @@ pub const CLI_ONLY: &str = include_str!("../../../resources/cli-only.md");
 pub const TAGS: &str = include_str!("../../../../src/lib/tags.ts");
 pub const GONE: &str = include_str!("../../../../src/lib/gone.ts");
 `,
+  [`${STAGEDCTL}/src/main.rs`]: 'fn main() {}\n',
   [`${STAGEDCTL}/tests/pins.rs`]: `const PLAIN: &str = include_str!("../../../src/plain.rs");
 
 fn walked() -> std::path::PathBuf {
@@ -475,6 +499,7 @@ const FIXTURE_CASES = {
     },
     {
       name: 'a crate change selects only the modules using that crate',
+      // Not plain, whose test data quotes "lib.rs".
       paths: ['crates/beta/src/lib.rs'],
       exactly: ['uses_beta', 'lib_tests'],
     },
@@ -546,9 +571,15 @@ const FIXTURE_CASES = {
       nothing: true,
     },
     {
-      name: 'a stagedctl file that a module embeds selects the module',
+      name: 'a stagedctl file selects the module that embeds it, not one that quotes its name',
       paths: [`${STAGEDCTL}/src/client.rs`],
       exactly: ['embeds', 'lib_tests'],
+      stagedctl: true,
+    },
+    {
+      name: "a stagedctl file whose name is in a module's test data runs stagedctl's tests alone",
+      paths: [`${STAGEDCTL}/src/main.rs`],
+      exactly: [],
       stagedctl: true,
     },
     {
@@ -589,6 +620,29 @@ const FIXTURE_CASES = {
       paths: STORE_CHANGE,
       everything: true,
       because: DEFINES_TESTS,
+    },
+    // A module's tests are named as lib.rs declares it, not by where its file is.
+    ...[
+      ['lib.rs', 'a #[path] module', '#[path = "rules/shared.rs"]\nmod moved;\n'],
+      [
+        'lib.rs',
+        'a #[cfg_attr(test, path = …)] module',
+        '#[cfg_attr(test, path = "rules/shared.rs")]\nmod moved;\n',
+      ],
+      ['main.rs', 'a #[path] module', '#[path = "rules/shared.rs"]\nmod moved;\n'],
+    ].map(([file, what, source]) => ({
+      name: `${file} with ${what} runs every test`,
+      files: { [`${SRC}/${file}`]: `${FIXTURE[`${SRC}/${file}`]}\n${source}` },
+      paths: STORE_CHANGE,
+      everything: true,
+      because: new RegExp(`${file.replace('.', '\\.')} places a module by #\\[path\\]`),
+    })),
+    {
+      name: 'lib.rs with #[path] in a comment is selected from as usual',
+      files: { [`${SRC}/lib.rs`]: `${LIB}\n// No #[path = "x.rs"] here.\n` },
+      paths: STORE_CHANGE,
+      exactly: ['store', 'api', 'lib_tests', 'guard', 'scan'],
+      stagedctl: true,
     },
     {
       name: 'an integration test directory runs every test',
@@ -637,13 +691,38 @@ test('a mode other than crates or staged-rust is a usage error', () => {
   assert.match(result.stderr, /^usage: /);
 });
 
+// What follows `--` is a path as git prints it. Anything else would be
+// selected for by its name alone, or not at all. A path that doesn't exist is
+// still one, as the cases with UNQUOTED show, and so is one that starts with
+// a dot, like .github/workflows/staged-ci.yml. Each case here also has
+// `--dry-run` before the `--`, so that a script which lets one through
+// starts no tests.
+for (const [what, stray] of [
+  ['an option', '--dry-run'],
+  ['a short option', '-n'],
+  ['an absolute path', path.join(REPO, SRC, 'store/mod.rs')],
+  ['a path that starts with ./', `./${SRC}/store/mod.rs`],
+  ['a path that starts with ../', `../${SRC}/store/mod.rs`],
+  ['the current directory', '.'],
+]) {
+  test(`${what} after -- is a usage error`, () => {
+    const args = [SCRIPT, 'staged-rust', '--dry-run', '--', `${SRC}/store/mod.rs`, stray];
+    const result = spawnSync(process.execPath, args, { cwd: REPO, encoding: 'utf8' });
+    assert.equal(result.status, 2, `the script printed:\n${result.stderr}`);
+    assert.ok(result.stderr.includes(`${stray}: not a repo-relative path`), result.stderr);
+    assert.match(result.stderr, /^usage: /m);
+    assert.doesNotMatch(result.stderr, /cargo test/);
+  });
+}
+
 // The hook and CI ask a path list whether to run the Rust checks at all, before
 // the script sees a change. A file that a Rust test reads from outside its
 // crate has to be on those lists, or changing it alone runs nothing.
 
 test('fixture: --outside-reads lists what each crate and module reads outside its crate', () => {
+  // A directory ends in a slash.
   assert.deepEqual(outsideReads('crates', fixture()), [
-    ['delta', 'crates/alpha/fixtures'],
+    ['delta', 'crates/alpha/fixtures/'],
     ['gamma', `${TAURI}/resources/cwd.txt`],
     ['gamma', `${TAURI}/resources/tool.cjs`],
     ['gamma', `${SRC}/rules/shared.rs`],
@@ -653,7 +732,7 @@ test('fixture: --outside-reads lists what each crate and module reads outside it
     ['embeds', `${FRONTEND}/front.ts`],
     ['embeds', 'crates/alpha/fixtures/data.txt'],
     ['stagedctl', `${FRONTEND}/tags.ts`],
-    ['stagedctl', `${FRONTEND}/walked`],
+    ['stagedctl', `${FRONTEND}/walked/`],
   ]);
 });
 
@@ -673,12 +752,12 @@ test('crates: the hook and Crates CI watch every file a crate reads outside crat
   const patterns = [...area[1].replace(/^\s*#.*$/gm, '').matchAll(/'([^']+)'/g)];
   const hook = new RegExp(`^(${patterns.map((m) => m[1]).join('|')})`);
 
-  for (const file of read) {
-    for (const globs of events) {
-      assert.ok(matchesGlob(globs, file), `crates-ci.yml: on.paths should list ${file}`);
-    }
-    assert.match(file, hook, `scripts/unchanged: the crates area should list ${file}`);
+  for (const globs of events) {
+    const missing = uncovered(read, (file) => matchesGlob(globs, file));
+    assert.deepEqual(missing, [], 'crates-ci.yml: on.paths should list these');
   }
+  const missing = uncovered(read, (file) => hook.test(file));
+  assert.deepEqual(missing, [], 'scripts/unchanged: the crates area should list these');
 });
 
 test("staged-rust: the hook and Staged CI run the Rust checks for every file the app's Rust reads", () => {
@@ -697,10 +776,126 @@ test("staged-rust: the hook and Staged CI run the Rust checks for every file the
   assert.ok(parts.length > 0, 'the ci-local recipe sets rust_paths');
   const hook = new RegExp(parts.join(''));
 
-  for (const file of read) {
-    assert.ok(matchesGlob(globs, file), `staged-ci.yml: the rust filter should list ${file}`);
-    assert.match(file, hook, `apps/staged/justfile: rust_paths should list ${file}`);
-  }
+  const unfiltered = uncovered(read, (file) => matchesGlob(globs, file));
+  assert.deepEqual(unfiltered, [], 'staged-ci.yml: the rust filter should list these');
+  const unhooked = uncovered(read, (file) => hook.test(file));
+  assert.deepEqual(unhooked, [], 'apps/staged/justfile: rust_paths should list these');
+});
+
+// No crate or module reads a directory outside its crate today, so the two
+// tests above never meet one. This holds their check to the fixture's.
+test('a directory read is covered by a list entry for everything under it, and by no less', () => {
+  const walked = `${FRONTEND}/walked/`;
+  const read = outsideReads('staged-rust', fixture()).map(([, file]) => file);
+  assert.ok(read.includes(walked), `found only: ${read.join(', ')}`);
+  const files = read.filter((file) => file !== walked);
+  // A workflow's globs, and a hook's patterns, which match from the start of
+  // the path.
+  const globs = (...more) => uncovered(read, (file) => matchesGlob([...files, ...more], file));
+  const patterns = (...more) =>
+    uncovered(read, (file) => new RegExp(`^(${[...files, ...more].join('|')})`).test(file));
+
+  assert.deepEqual(globs(`${walked}**`), []);
+  assert.deepEqual(patterns(walked), []);
+  // Not listed, listed as if a file, and listed one level deep.
+  assert.deepEqual(globs(), [walked]);
+  assert.deepEqual(globs(walked.slice(0, -1)), [walked]);
+  assert.deepEqual(globs(`${walked}*`), [walked]);
+  assert.deepEqual(patterns(), [walked]);
+  assert.deepEqual(patterns(`${walked.slice(0, -1)}$`), [walked]);
+  assert.deepEqual(patterns(`${walked}[^/]*$`), [walked]);
+});
+
+// A path the script can't follow selects nothing when the file it reads
+// changes, and nothing else would notice.
+
+const UNRESOLVED_HELP = `
+scripts/selected-tests.mjs can't tell which path the lines above read, so a
+change to that file or directory would not select these tests on pre-push.
+
+For a new line, build the path in one expression, which the script resolves:
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("literal/path")
+    concat!(env!("CARGO_MANIFEST_DIR"), "/literal/path")
+    include_str!("../literal/path")
+and not through a variable, a constant, \`.parent()\` or a \`read_dir("src")\`
+that counts on the working directory. Check it with
+    node scripts/selected-tests.mjs crates|staged-rust --dry-run -- PATH/OF/THE/FILE/READ
+
+If the tests are selected for that file anyway, as a module of the app is for
+a file whose name it quotes at the end of a string, add the line's module and
+file to KNOWN_UNRESOLVED in scripts/selected-tests.test.mjs. If a line is gone,
+take it off that list.`;
+
+// session_commands joins CARGO_MANIFEST_DIR to two constants, for the Pikchr
+// grammar and the stagedctl guide. It quotes both file names, which selects it.
+const KNOWN_UNRESOLVED = {
+  crates: [],
+  'staged-rust': [
+    ['session_commands', `${SRC}/session_commands.rs`],
+    ['session_commands', `${SRC}/session_commands.rs`],
+  ],
+};
+
+for (const [mode, known] of Object.entries(KNOWN_UNRESOLVED)) {
+  test(`${mode}: no Rust source builds a path the script can't follow, but the known ones`, () => {
+    const found = unresolvedReads(mode);
+    assert.deepEqual(
+      found.map(([name, where]) => [name, where.replace(/:\d+$/, '')]),
+      known,
+      `${found.map((pair) => pair.join('  ')).join('\n') || '(none)'}\n${UNRESOLVED_HELP}`
+    );
+  });
+}
+
+test("fixture: --unresolved-reads lists the paths the script can't follow", () => {
+  const root = fixture({
+    [`${SRC}/shapes.rs`]: `use std::path::{Path, PathBuf};
+
+// CARGO_MANIFEST_DIR in a comment builds no path, and neither does read_dir("src").
+fn followed() {
+    let _ = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let _ = concat!(env!("CARGO_MANIFEST_DIR"), "/resources/grammar.md");
+    let _ = std::fs::read_dir("../resources");
+    let _ = std::fs::read_dir("/proc");
+    let _ = std::fs::read_dir(Path::new("src"));
+}
+
+fn not_followed() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let _ = root.join("src");
+    let _ = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("src/lib");
+    let _ = std::fs::read_dir("src");
+    let _ = std::fs::read_dir(&"resources");
+}
+`,
+    // Each reads a directory of its own from where cargo runs its tests,
+    // which is no gap, and then builds a path in two steps.
+    'crates/delta/tests/own.rs': `fn own() {
+    let _ = std::fs::read_dir("src");
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let _ = root.join("src");
+}
+`,
+    [`${STAGEDCTL}/tests/own.rs`]: `fn own() {
+    let _ = std::fs::read_dir("tests/fixtures");
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let _ = root.join("src");
+}
+`,
+  });
+  assert.deepEqual(unresolvedReads('staged-rust', root), [
+    // .join(GRAMMAR), a constant.
+    ['runtime', `${SRC}/runtime.rs:5`],
+    ['shapes', `${SRC}/shapes.rs:13`],
+    ['shapes', `${SRC}/shapes.rs:15`],
+    ['shapes', `${SRC}/shapes.rs:19`],
+    ['shapes', `${SRC}/shapes.rs:20`],
+    ['stagedctl', `${STAGEDCTL}/tests/own.rs:3`],
+  ]);
+  assert.deepEqual(unresolvedReads('crates', root), [['delta', 'crates/delta/tests/own.rs:3']]);
 });
 
 // Runs the script and returns the commands it would run: each as printed, and
@@ -815,13 +1010,29 @@ after(() => fixtures.forEach((root) => rmSync(root, { recursive: true, force: tr
 
 // The `[NAME, PATH]` pairs that `--outside-reads` prints.
 function outsideReads(mode, root = null) {
-  const args = [SCRIPT, mode, '--outside-reads', ...(root ? ['--root', root] : [])];
+  return report('--outside-reads', mode, root);
+}
+
+// The `[NAME, FILE:LINE]` pairs that `--unresolved-reads` prints.
+function unresolvedReads(mode, root = null) {
+  return report('--unresolved-reads', mode, root);
+}
+
+function report(option, mode, root) {
+  const args = [SCRIPT, mode, option, ...(root ? ['--root', root] : [])];
   const result = spawnSync(process.execPath, args, { cwd: REPO, encoding: 'utf8' });
   assert.equal(result.status, 0, `the script failed:\n${result.stderr}`);
   return result.stdout
     .split('\n')
     .filter(Boolean)
     .map((line) => line.split('\t'));
+}
+
+// The reads that a path list doesn't cover, given what tells whether the list
+// matches a path. A directory is covered when the list matches files at any
+// depth under it.
+function uncovered(reads, matches) {
+  return reads.filter((read) => !matches(read.endsWith('/') ? `${read}a/b` : read));
 }
 
 // Each `paths:` list of a workflow's triggers, as its globs.

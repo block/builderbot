@@ -188,6 +188,10 @@ impl LaunchResumeState {
     /// it, which another Staged process answering its own offer may have
     /// moved past this process's copy; the later of the two counts.
     pub(crate) fn answer_gate(&self, handled_through_on_disk: i64) -> AnswerGate {
+        // Read first. An answer lists what it restarts before it clears the
+        // offer, so a session it chose is covered by the open offer read
+        // here or by the restarting set read below, never by neither.
+        let offer_pending = self.offer.lock().unwrap().is_some();
         let handled_through = (*self.handled_through.lock().unwrap()).max(handled_through_on_disk);
         let restarting = self
             .restarting
@@ -196,7 +200,7 @@ impl LaunchResumeState {
             .keys()
             .cloned()
             .collect::<Vec<_>>();
-        AnswerGate::new(handled_through, restarting)
+        AnswerGate::new(handled_through, restarting).with_offer_pending(offer_pending)
     }
 
     /// The branches whose deferred push waits on the offer, taken once.

@@ -26,6 +26,14 @@
 //!
 //! [`AnswerGate`] is those facts taken at one moment, so the question can be
 //! asked of a row without touching the state or the file again.
+//!
+//! A fourth fact answers a narrower question: whether this process still has
+//! an offer open. "Newer than the marker" is also true of a row no offer of
+//! this process will ever cover (one the dead-owner sweep, or another Staged
+//! process's quit, ended after this launch looked), and that row stays
+//! undecided until the next launch. A wake-up's check-in exists to cover a
+//! target that will not move by itself, so it is held back only for a row
+//! whose answer is on its way here ([`AnswerGate::holds_check_in`]).
 
 use std::collections::HashSet;
 
@@ -36,6 +44,7 @@ use crate::store::{CompletionReason, Session, SessionStatus};
 pub(crate) struct AnswerGate {
     handled_through: i64,
     restarting: HashSet<String>,
+    offer_pending: bool,
 }
 
 impl AnswerGate {
@@ -43,7 +52,15 @@ impl AnswerGate {
         Self {
             handled_through,
             restarting: restarting.into_iter().collect(),
+            offer_pending: false,
         }
+    }
+
+    /// The gate of a process whose launch offer is still open (`true`):
+    /// built and not yet answered.
+    pub(crate) fn with_offer_pending(mut self, offer_pending: bool) -> Self {
+        self.offer_pending = offer_pending;
+        self
     }
 
     /// A gate with no offer outstanding: every quit-ended row has had its
@@ -74,5 +91,22 @@ impl AnswerGate {
         quit_ended
             && session.branch_id.is_some()
             && (session.updated_at > self.handled_through || self.restarting.contains(&session.id))
+    }
+
+    /// Whether a wake-up waiting on `session` should hold its check-in back:
+    /// the session awaits an answer ([`Self::awaits_answer`]) and the answer
+    /// is coming in this process, because its launch offer is still open or
+    /// an answer is being carried out on the session.
+    ///
+    /// A check-in delivered then starts an agent turn before the user has
+    /// said whether the sessions run again. The turn can learn nothing, and
+    /// an agent that starts replacements for sessions the offer is about to
+    /// restart does the work twice.
+    ///
+    /// A row that awaits an answer with no offer open here is not held. No
+    /// answer is coming before the next launch, and the check-in is the one
+    /// thing that releases a wake-up waiting on it.
+    pub(crate) fn holds_check_in(&self, session: &Session) -> bool {
+        self.awaits_answer(session) && (self.offer_pending || self.restarting.contains(&session.id))
     }
 }

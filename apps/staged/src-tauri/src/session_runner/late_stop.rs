@@ -13,6 +13,11 @@
 //!   a network failure under the same pause, is not terminal — the scheduler
 //!   restarts it — so the run reads the Stop out as it deregisters and ends
 //!   the row.
+//!
+//! A terminal row keeps what its turn earned, but the Stop still means that
+//! nothing further should start in the session. [`deregister_finished_run`]
+//! reads it out for the one thing that would otherwise start by itself: a
+//! wake-up the session armed.
 
 use super::{RateLimitRecovery, RegistrationEpoch, SessionRegistry};
 use crate::store::{CompletionReason, SessionStatus, Store};
@@ -100,6 +105,34 @@ pub(super) fn deregister_paused_run<R: tauri::Runtime>(
         crate::session_queue::KickSource::TerminalState,
     );
     true
+}
+
+/// Deregister a run whose terminal write is done, and say whether the user
+/// asked for it to stop: its entry had accepted a cancellation, and not a
+/// quit's.
+///
+/// The read and the removal happen under one lock, as in
+/// [`deregister_paused_run`], so this sees every Stop the entry answered
+/// `true`: the one the run's own terminal decision recorded as `cancelled`,
+/// one the late-Stop check folded in, and one that landed after the write,
+/// which changed no row because the turn was over
+/// (`completed_turn_survives_late_cancel`). The row cannot tell that last
+/// one from a turn nobody stopped, and the row of a turn whose agent process
+/// exited under a background hold reads `hold_stopped` with no Stop at all.
+/// So what must not start after a Stop is decided by this answer, not by the
+/// row: `session_wakeups::run_ended` removes the session's wake-up on it.
+///
+/// `false` when a successor has taken the id over (see
+/// [`RegistrationEpoch`]): the entry is the successor's, and so is any Stop
+/// on it.
+pub(super) fn deregister_finished_run(
+    registry: &SessionRegistry,
+    session_id: &str,
+    epoch: RegistrationEpoch,
+) -> bool {
+    registry
+        .deregister_reporting_cancellation_of(session_id, epoch)
+        .is_some_and(|reason| reason != CompletionReason::AppQuit)
 }
 
 #[cfg(test)]
@@ -492,15 +525,92 @@ mod tests {
             deregister < announce,
             "a paused row a Stop ended must not then be announced as `paused`"
         );
-        // The pause branch has no other way out of the registry: a plain
-        // `deregister` there would drop the Stop its entry accepted.
+        // The pause branch has no other way out of the registry: the other
+        // branch's deregister there would leave a stopped row `paused`.
         let pause_branch = &body[position("if transitioned && rate_limit_recovery.is_some() {")..];
-        let plain_deregister = pause_branch
-            .find("registry.deregister(")
-            .expect("the non-pause branch deregisters plainly");
+        let finished_deregister = pause_branch
+            .find("late_stop::deregister_finished_run(")
+            .expect("the non-pause branch deregisters through `deregister_finished_run`");
         assert!(
-            pause_branch[..plain_deregister].contains("late_stop::deregister_paused_run("),
+            pause_branch[..finished_deregister].contains("late_stop::deregister_paused_run("),
             "the pause branch must deregister through `deregister_paused_run`"
         );
+        // Neither branch drops the Stop its entry accepted: a plain
+        // `deregister` would, and the Stop is what removes a wake-up the row
+        // does not show as stopped.
+        assert!(
+            !body.contains("registry.deregister("),
+            "`finish_session_run` must read the accepted Stop out when it deregisters"
+        );
+        let wakeup_settled = pause_branch[finished_deregister..]
+            .find("crate::session_wakeups::run_ended(")
+            .expect("the run's end is reported to the wake-up service after the deregister");
+        assert!(
+            pause_branch[finished_deregister + wakeup_settled..].contains("stop_requested,"),
+            "the wake-up service must be told whether the run was stopped"
+        );
+    }
+
+    /// A run at the point `finish_session_run` deregisters it after a
+    /// terminal write: registered and marked finished.
+    fn finished_run(registry: &SessionRegistry) -> RegistrationEpoch {
+        let (_token, epoch) = registry.register("finished");
+        registry.mark_finished("finished", epoch);
+        epoch
+    }
+
+    /// A Stop pressed while a finished turn is being recorded changes no
+    /// row, so the deregister is where it is read out. It used to be dropped
+    /// there, and a wake-up the session had armed stayed armed and could
+    /// start a new turn at once.
+    #[test]
+    fn a_stop_accepted_after_the_terminal_write_is_reported_at_the_deregister() {
+        for reason in [
+            CompletionReason::Interrupted,
+            CompletionReason::ProjectSessionInterrupted,
+        ] {
+            let registry = SessionRegistry::new();
+            let epoch = finished_run(&registry);
+            assert!(registry.cancel_with_completion_reason("finished", reason));
+
+            assert!(deregister_finished_run(&registry, "finished", epoch));
+            assert!(!registry.is_live("finished"));
+        }
+    }
+
+    #[test]
+    fn a_run_nobody_stopped_reports_no_stop_at_the_deregister() {
+        let registry = SessionRegistry::new();
+        let epoch = finished_run(&registry);
+
+        assert!(!deregister_finished_run(&registry, "finished", epoch));
+        assert!(!registry.is_live("finished"));
+    }
+
+    /// A quit cancels every registered session and is no Stop: what the
+    /// session had waiting for it is still there at the next launch.
+    #[test]
+    fn a_quit_is_not_reported_as_a_stop_at_the_deregister() {
+        let registry = SessionRegistry::new();
+        let epoch = finished_run(&registry);
+        assert!(registry.cancel_with_completion_reason("finished", CompletionReason::AppQuit));
+
+        assert!(!deregister_finished_run(&registry, "finished", epoch));
+        assert!(!registry.is_live("finished"));
+    }
+
+    /// A Resume that won the row since the terminal write registered a
+    /// successor under the same id. Its entry stays, and a Stop on it is its
+    /// own to report.
+    #[test]
+    fn a_successors_entry_is_left_alone_and_its_stop_is_not_reported() {
+        let registry = SessionRegistry::new();
+        let epoch = finished_run(&registry);
+        let (_token, successor) = registry.register("finished");
+        assert!(registry.cancel("finished"));
+
+        assert!(!deregister_finished_run(&registry, "finished", epoch));
+        assert!(registry.is_live("finished"));
+        assert!(deregister_finished_run(&registry, "finished", successor));
     }
 }

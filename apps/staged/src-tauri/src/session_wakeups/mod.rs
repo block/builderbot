@@ -30,13 +30,14 @@
 //! deadline.
 //!
 //! A wake-up is never delivered into a live turn. It waits while its session
-//! is running, paused, or has a follow-up message queued, and fires after
-//! the turn that follows. It is removed without firing when its session is
-//! stopped or fails: from then on the user decides what the session does.
-//! That rule has one statement (`evaluate::drop_reason`) and two callers: a
-//! pass, for every way a session can end, and the runner at the end of a
-//! run ([`run_ended`]), so that the row is already gone when the run's end
-//! reaches the user.
+//! is running, paused, or has a follow-up message queued (that last one
+//! until its check-in time), and fires after the turn that follows. It is
+//! removed without firing when its session is stopped or fails: from then on
+//! the user decides what the session does. That rule has one statement
+//! (`evaluate::drop_reason`) and two callers: a pass, for every way a
+//! session can end that its row records, and the runner at the end of a run
+//! ([`run_ended`]), which also knows whether the user asked for that run to
+//! stop and has the row gone by the time the run's end reaches the user.
 
 pub(crate) mod arm;
 pub(crate) mod changed;
@@ -76,6 +77,21 @@ const SETTLE: Duration = Duration::from_millis(250);
 const RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRIES: u32 = 10;
 
+/// How long after the service starts before it delivers a check-in.
+///
+/// A check-in reports the sessions that have not ended, and one that fell
+/// due while Staged was closed is overdue at the first pass of the next
+/// launch. Right then the rows are not yet what they are about to be: the
+/// launch offer for the sessions the quit ended may not have been built
+/// (once it is, `AnswerGate::holds_check_in` holds the check-in until it is
+/// answered), and a session a lost connection left `disconnected` is being
+/// settled against its workstation. A turn started on that picture learns
+/// nothing it would not learn a moment later, and may act on it.
+///
+/// Only check-ins wait. A wake-up whose sessions have ended is delivered as
+/// soon as the rows say so.
+const LAUNCH_CHECK_IN_GRACE: Duration = Duration::from_secs(120);
+
 static SPAWNED: AtomicBool = AtomicBool::new(false);
 
 /// Start the wake-up service: a task that runs a pass whenever the store's
@@ -104,6 +120,8 @@ pub fn spawn(
     }
     tauri::async_runtime::spawn(async move {
         let signal = Arc::clone(store.session_status_signal());
+        let check_ins_from =
+            crate::store::now_timestamp() + LAUNCH_CHECK_IN_GRACE.as_millis() as i64;
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + TICK, TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut retries = 0;
@@ -122,6 +140,7 @@ pub fn spawn(
                 &action_executor,
                 &action_registry,
                 &app_handle,
+                check_ins_from,
             )
             .await;
             retries = if report.retry_soon && retries < MAX_RETRIES {
@@ -134,16 +153,19 @@ pub fn spawn(
 }
 
 /// One pass with the app's own clock, launch-resume state, note guidance and
-/// resume.
+/// resume. `check_ins_from` is when the launch grace ends
+/// ([`LAUNCH_CHECK_IN_GRACE`]).
 async fn run_app_pass(
     store: &Arc<Store>,
     registry: &Arc<SessionRegistry>,
     action_executor: &Arc<ActionExecutor>,
     action_registry: &Arc<ActionRegistry>,
     app_handle: &tauri::AppHandle,
+    check_ins_from: i64,
 ) -> PassReport {
     let env = PassEnv {
         now: crate::store::now_timestamp(),
+        check_ins_from,
         gate: || crate::launch_resume::answer_gate(app_handle),
         note_guidance: |session: &Session| note_guidance_for(app_handle, session),
         quitting: || crate::app_lifecycle::is_quitting(app_handle),
@@ -171,11 +193,18 @@ async fn run_app_pass(
 /// A run of `session_id` has ended and the runner has let go of the session:
 /// the runner's call, made for every run.
 ///
+/// `stop_requested` is whether the user asked for the run to stop, as the
+/// session's registry entry recorded it; a quit's cancel is not one. Only
+/// the runner knows this. A Stop that arrives once the turn's work is done
+/// is recorded as `completed`, and so is the agent process exiting under a
+/// background hold, which is no Stop at all; the row reads the same for
+/// both.
+///
 /// A run that was stopped or that failed takes the session's wake-up with it
 /// here and now, by the rule a pass applies (`evaluate::drop_reason`), so
 /// clients hear that the session is no longer waiting along with the news
-/// that it stopped. A pass would reach the same decision a moment later,
-/// from the same row; nothing depends on this call having been made.
+/// that it stopped. For a run whose row says so (`cancelled`, `error`) a
+/// pass would reach the same decision a moment later, from the same row.
 ///
 /// A wake-up that stays armed is looked at by a pass straight away: the turn
 /// that just finished may be the one it was waiting behind. The status write
@@ -185,8 +214,9 @@ pub(crate) fn run_ended<R: tauri::Runtime>(
     store: &Store,
     app_handle: &tauri::AppHandle<R>,
     session_id: &str,
+    stop_requested: bool,
 ) {
-    match pass::settle_ended_run(store, session_id) {
+    match pass::settle_ended_run(store, session_id, stop_requested) {
         EndedRun::NotArmed => {}
         EndedRun::Removed => changed::emit_changed(app_handle, store, session_id),
         EndedRun::Armed => store.session_status_signal().raise(),

@@ -16,9 +16,20 @@
  * Only armed wake-ups are kept. A session that was asked about and has none
  * is remembered as asked, so the notes list asks once per session and not on
  * every reload of the list.
+ *
+ * Events are heard from this Staged process only. Another instance on the
+ * same database can deliver or arm a wake-up without a word here, and an
+ * event whose store read failed is never sent. So what is known is also
+ * asked for again at the moments the page re-reads its sessions: the armed
+ * ones on every rehydration (`refreshArmed`), everything known when the
+ * event listener comes back (`refreshKnown`), and a project's finished
+ * sessions when the project comes back on screen (`refresh`).
+ *
+ * Stop waiting lives here too, so that the request in flight belongs to the
+ * session it was made for and not to whichever pane made it.
  */
 
-import { getSessionWakeup } from '../commands';
+import { cancelSessionWakeup, getSessionWakeup } from '../commands';
 import type { SessionWakeup, SessionWakeupPayload } from '../types';
 
 class SessionWakeupsStore {
@@ -28,7 +39,10 @@ class SessionWakeupsStore {
   private known = new Set<string>();
   /** Events applied per session, so a snapshot can tell one overtook it. */
   private eventCounts = new Map<string, number>();
+  /** The latest request per session. An answer to an earlier one is dropped. */
   private inFlight = new Map<string, Promise<void>>();
+  /** Sessions with a Stop waiting request in flight. */
+  private stopping = new Set<string>();
 
   /** A `session-wakeup-changed` event: the session's wake-up as it is now. */
   applyEvent(payload: SessionWakeupPayload): void {
@@ -71,33 +85,57 @@ class SessionWakeupsStore {
    * so the next `ensure` asks again.
    */
   refresh(sessionId: string): Promise<void> {
-    const pending = this.inFlight.get(sessionId);
-    if (pending) return pending;
-    this.known.add(sessionId);
-    const eventsBefore = this.eventCounts.get(sessionId) ?? 0;
-    const request = getSessionWakeup(sessionId)
-      .then((wakeup) => {
-        // An event landed while this was in flight: it is newer.
-        if ((this.eventCounts.get(sessionId) ?? 0) !== eventsBefore) return;
-        this.set(sessionId, wakeup);
-      })
-      .catch((e) => {
-        console.error('Failed to fetch session wake-up:', e);
-        if ((this.eventCounts.get(sessionId) ?? 0) === eventsBefore) this.known.delete(sessionId);
-      })
-      .finally(() => {
-        this.inFlight.delete(sessionId);
-      });
-    this.inFlight.set(sessionId, request);
-    return request;
+    return this.inFlight.get(sessionId) ?? this.ask(sessionId);
   }
 
   /**
    * Ask again about every session known so far. For a listener that has just
    * been (re)established: whatever changed while it was down was not heard.
+   *
+   * A request already in flight is not joined but replaced. It may have been
+   * answered before the listener went down, and its answer would overwrite
+   * what was missed during the gap.
    */
   refreshKnown(): void {
-    for (const sessionId of [...this.known]) void this.refresh(sessionId);
+    for (const sessionId of [...this.known]) void this.ask(sessionId);
+  }
+
+  /**
+   * Ask again about every session with an armed wake-up. For the moments the
+   * page re-reads its sessions: a wake-up another Staged instance delivered,
+   * or one whose removal was never announced, would otherwise read as
+   * waiting until restart. They are few, so this is cheap to do often.
+   */
+  refreshArmed(): void {
+    for (const sessionId of [...this.armed.keys()]) void this.refresh(sessionId);
+  }
+
+  /**
+   * Stop waiting: remove the session's wake-up. The backend announces the
+   * removal to every client; it is recorded here as soon as the request
+   * succeeds, so the surfaces showing the wait change with the click. A
+   * `false` answer (already delivered or removed) clears it just the same.
+   *
+   * Rejects when the request fails, with the wake-up left as it was known.
+   * A call for a session whose stop is already in flight does nothing.
+   */
+  async stop(sessionId: string): Promise<void> {
+    if (this.stopping.has(sessionId)) return;
+    this.stopping.add(sessionId);
+    this.version++;
+    try {
+      await cancelSessionWakeup(sessionId);
+      this.markCleared(sessionId);
+    } finally {
+      this.stopping.delete(sessionId);
+      this.version++;
+    }
+  }
+
+  /** Whether a Stop waiting request is in flight for the session. */
+  isStopping(sessionId: string | null | undefined): boolean {
+    this.version;
+    return !!sessionId && this.stopping.has(sessionId);
   }
 
   /** Forget everything. For tests. */
@@ -106,7 +144,36 @@ class SessionWakeupsStore {
     this.known.clear();
     this.eventCounts.clear();
     this.inFlight.clear();
+    this.stopping.clear();
     this.version++;
+  }
+
+  /**
+   * Send a request for the session's wake-up, replacing any in flight: only
+   * the latest request's answer is applied, and only if no event landed
+   * after it was sent.
+   */
+  private ask(sessionId: string): Promise<void> {
+    this.known.add(sessionId);
+    const eventsBefore = this.eventCounts.get(sessionId) ?? 0;
+    // Neither replaced by a later request nor overtaken by an event, which
+    // is newer than any answer.
+    const current = () =>
+      this.inFlight.get(sessionId) === request &&
+      (this.eventCounts.get(sessionId) ?? 0) === eventsBefore;
+    const request: Promise<void> = getSessionWakeup(sessionId)
+      .then((wakeup) => {
+        if (current()) this.set(sessionId, wakeup);
+      })
+      .catch((e) => {
+        console.error('Failed to fetch session wake-up:', e);
+        if (current()) this.known.delete(sessionId);
+      })
+      .finally(() => {
+        if (this.inFlight.get(sessionId) === request) this.inFlight.delete(sessionId);
+      });
+    this.inFlight.set(sessionId, request);
+    return request;
   }
 
   private set(sessionId: string, wakeup: SessionWakeup | null): void {

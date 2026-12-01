@@ -15,8 +15,9 @@
 //! on the same database with a periodic read of its own.
 //!
 //! It is raised by every writer of `sessions.status`, by a session's
-//! deletion, and by writes to the `session_wakeups` table, whose consumer is
-//! the same one. Other writes to a session row (its title, its usage
+//! deletion, by writes to the `session_wakeups` table, whose consumer is
+//! the same one, and by the removal of a queued follow-up, which that
+//! consumer holds a wake-up back for. Other writes to a session row (its title, its usage
 //! metadata, its pipeline steps) do not raise it: they arrive many times a
 //! second while an agent is streaming and change nothing a status watcher
 //! reads.

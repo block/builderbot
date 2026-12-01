@@ -5,7 +5,7 @@
 //!
 //! No agent runs here. A delivery is everything up to the resume being
 //! claimed, with the resume itself a recorder: the claim is the real one
-//! (`session_commands::continue_resume_gate`), so the row is `running` when
+//! (`session_commands::wakeup_resume_gate`), so the row is `running` when
 //! the recorder is called, as it is in the app.
 
 mod arm;
@@ -164,11 +164,24 @@ impl Fixture {
     }
 
     async fn pass_with(&self, resumes: &Resumes, now: i64, gate: AnswerGate) -> PassReport {
+        self.pass_launched(resumes, now, 0, gate).await
+    }
+
+    /// A pass at `now` in a process whose check-ins are held until
+    /// `check_ins_from` (the grace after launch).
+    async fn pass_launched(
+        &self,
+        resumes: &Resumes,
+        now: i64,
+        check_ins_from: i64,
+        gate: AnswerGate,
+    ) -> PassReport {
         run_pass(
             &self.store,
             &self.registry,
             PassEnv {
                 now,
+                check_ins_from,
                 gate: move || gate,
                 note_guidance: |_: &Session| GUIDANCE.to_string(),
                 quitting: || false,

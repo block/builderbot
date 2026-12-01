@@ -236,6 +236,42 @@ describe('SessionChatPane for a session waiting on repo sessions', () => {
     expect(document.body.textContent).toContain('Failed to stop waiting: backend unavailable');
   });
 
+  // The pane is reused across sessions. A Stop waiting still in flight for
+  // the session it showed before must not disable the next session's button.
+  it('keeps Stop waiting available for another session while one is being stopped', async () => {
+    const OTHER_ID = 'other-waiting-session';
+    commandMocks.getSessionWakeup.mockImplementation(async () => ARMED);
+    let finishStop!: (removed: boolean) => void;
+    commandMocks.cancelSessionWakeup.mockImplementationOnce(
+      () => new Promise<boolean>((resolve) => (finishStop = resolve))
+    );
+    const props = await mountPane();
+
+    stopButton().click();
+    await settle();
+    expect(stopButton().disabled).toBe(true);
+
+    props.sessionId = OTHER_ID;
+    await settle();
+    expect(notice()).not.toBeNull();
+    expect(stopButton().disabled).toBe(false);
+
+    // And it works there, while the first request is still out.
+    stopButton().click();
+    await settle();
+    expect(commandMocks.cancelSessionWakeup.mock.calls).toEqual([[SESSION_ID], [OTHER_ID]]);
+    expect(notice()).toBeNull();
+    expect(sessionWakeupsStore.get(SESSION_ID)).toEqual(ARMED);
+
+    // Back on the first session, its stop is still in flight, then lands.
+    props.sessionId = SESSION_ID;
+    await settle();
+    expect(stopButton().disabled).toBe(true);
+    finishStop(true);
+    await settle();
+    expect(notice()).toBeNull();
+  });
+
   it('renders the wake-up message as a card with no user bubble under it', async () => {
     state.transcript = [
       ...state.transcript,

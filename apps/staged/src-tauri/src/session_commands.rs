@@ -3026,6 +3026,52 @@ pub(crate) fn continue_resume_gate(
     registry: &Arc<session_runner::SessionRegistry>,
     session: store::Session,
 ) -> Result<Result<ClaimedResume, ContinueOutcome>, String> {
+    resume_gate_claiming(
+        store,
+        registry,
+        session,
+        |session_id, agent_id_to_clear| {
+            store.transition_to_running_clearing_agent_id(session_id, agent_id_to_clear)
+        },
+        "the session started running again under this request; retry to reach it live",
+    )
+}
+
+/// [`continue_resume_gate`] for the resume that delivers a wake-up: the same
+/// checks under the same lock, with a claim that also requires what the
+/// delivery was decided on to still hold, the row `completed` and the
+/// wake-up armed at `armed_at` still armed
+/// (`Store::transition_to_running_for_wakeup`). A delivery decides from a
+/// snapshot, and a run that ended stopped or failed, or a "Stop waiting",
+/// can land before the claim; either refuses it, and nothing is resumed.
+pub(crate) fn wakeup_resume_gate(
+    store: &Arc<Store>,
+    registry: &Arc<session_runner::SessionRegistry>,
+    session: store::Session,
+    armed_at: i64,
+) -> Result<Result<ClaimedResume, ContinueOutcome>, String> {
+    resume_gate_claiming(
+        store,
+        registry,
+        session,
+        |session_id, agent_id_to_clear| {
+            store.transition_to_running_for_wakeup(session_id, agent_id_to_clear, armed_at)
+        },
+        "the session is no longer idle with this wake-up armed",
+    )
+}
+
+/// The resume gate with the status write as a parameter: `claim_row` is the
+/// compare-and-swap that makes the row `running` (given the session and the
+/// temporary `agent_id` marker to clear), and `refused` is what the caller
+/// is told when it changed nothing.
+fn resume_gate_claiming(
+    store: &Arc<Store>,
+    registry: &Arc<session_runner::SessionRegistry>,
+    session: store::Session,
+    claim_row: impl Fn(&str, Option<&str>) -> Result<bool, store::StoreError>,
+    refused: &str,
+) -> Result<Result<ClaimedResume, ContinueOutcome>, String> {
     if resumable_agent_session_id(session.agent_id.as_deref()).is_none() {
         return Ok(Err(ContinueOutcome::not_resumable(
             "the session has no agent conversation to resume; start a new session instead",
@@ -3047,12 +3093,12 @@ pub(crate) fn continue_resume_gate(
         pending_branch_start_agent_id(session.agent_id.as_deref()).map(ToString::to_string);
     // The status CAS, with the liveness hold taken first (see
     // `SessionRegistry::hold`): `Some` holds the claimed row live, `None`
-    // (the row is already `running`) releases the hold again.
+    // (the CAS changed nothing: the row is already `running`, or no longer
+    // as `claim_row` requires) releases the hold again.
     let claim = || -> Result<Option<session_runner::LivenessHold>, String> {
         let liveness = registry.hold(&session.id);
-        let claimed = store
-            .transition_to_running_clearing_agent_id(&session.id, pending_start_agent_id.as_deref())
-            .map_err(|e| e.to_string())?;
+        let claimed =
+            claim_row(&session.id, pending_start_agent_id.as_deref()).map_err(|e| e.to_string())?;
         Ok(claimed.then_some(liveness))
     };
     let liveness = match (branch, session_type) {
@@ -3074,9 +3120,7 @@ pub(crate) fn continue_resume_gate(
         _ => claim()?,
     };
     let Some(liveness) = liveness else {
-        return Ok(Err(ContinueOutcome::blocked(
-            "the session started running again under this request; retry to reach it live",
-        )));
+        return Ok(Err(ContinueOutcome::blocked(refused)));
     };
     Ok(Ok(ClaimedResume {
         session,

@@ -177,10 +177,26 @@ fn cancelling_removes_the_wake_up_and_tells_clients_once() {
 
 #[test]
 fn a_stopped_or_failed_run_takes_the_wake_up_with_it_at_once() {
-    for (status, reason) in [
-        (SessionStatus::Cancelled, CompletionReason::Interrupted),
-        (SessionStatus::Error, CompletionReason::Crashed),
-        (SessionStatus::Completed, CompletionReason::HoldStopped),
+    // The last two are a Stop the row does not show: one pressed while a
+    // finished turn was being recorded, and one during a turn's wait on
+    // background work. The runner says so (`stop_requested`).
+    for (status, reason, stop_requested) in [
+        (
+            SessionStatus::Cancelled,
+            CompletionReason::Interrupted,
+            true,
+        ),
+        (SessionStatus::Error, CompletionReason::Crashed, false),
+        (
+            SessionStatus::Completed,
+            CompletionReason::TurnComplete,
+            true,
+        ),
+        (
+            SessionStatus::Completed,
+            CompletionReason::HoldStopped,
+            true,
+        ),
     ] {
         let f = fixture();
         let (_child, target) = f.note_child();
@@ -189,7 +205,7 @@ fn a_stopped_or_failed_run_takes_the_wake_up_with_it_at_once() {
         let events = wakeup_events(&app);
 
         run_parent_turn(&f, status.clone(), reason);
-        run_ended(&f.store, app.handle(), &f.parent.id);
+        run_ended(&f.store, app.handle(), &f.parent.id, stop_requested);
 
         // No pass has run: the runner applied the rule itself.
         assert_eq!(f.armed(), None, "{status:?}");
@@ -210,7 +226,7 @@ fn a_turn_that_finishes_keeps_the_wake_up_and_asks_for_a_pass() {
 
     run_parent_turn(&f, SessionStatus::Completed, CompletionReason::TurnComplete);
     let raises = f.store.session_status_signal().raises();
-    run_ended(&f.store, app.handle(), &f.parent.id);
+    run_ended(&f.store, app.handle(), &f.parent.id, false);
 
     assert_eq!(f.armed(), Some(wakeup));
     assert!(taken(&events).is_empty(), "nothing changed for a client");
@@ -219,6 +235,25 @@ fn a_turn_that_finishes_keeps_the_wake_up_and_asks_for_a_pass() {
         raises + 1,
         "the pass that found the runner still holding the session is run again"
     );
+}
+
+/// The agent process exiting under a turn's wait on background work records
+/// `completed`/`hold_stopped`, the same row a Stop during that wait leaves.
+/// Nobody stopped this run, so its wake-up stays, as a queued follow-up
+/// would still be sent.
+#[test]
+fn an_agent_exit_under_the_hold_keeps_the_wake_up() {
+    let f = fixture();
+    let (_child, target) = f.note_child();
+    let wakeup = f.arm(WakeupMode::All, &[&target]);
+    let app = mock_app();
+    let events = wakeup_events(&app);
+
+    run_parent_turn(&f, SessionStatus::Completed, CompletionReason::HoldStopped);
+    run_ended(&f.store, app.handle(), &f.parent.id, false);
+
+    assert_eq!(f.armed(), Some(wakeup));
+    assert!(taken(&events).is_empty());
 }
 
 #[test]
@@ -230,7 +265,7 @@ fn a_run_the_quit_ended_keeps_the_wake_up() {
     let events = wakeup_events(&app);
 
     run_parent_turn(&f, SessionStatus::Cancelled, CompletionReason::AppQuit);
-    run_ended(&f.store, app.handle(), &f.parent.id);
+    run_ended(&f.store, app.handle(), &f.parent.id, false);
 
     assert_eq!(f.armed(), Some(wakeup));
     assert!(taken(&events).is_empty());
@@ -244,7 +279,7 @@ fn the_end_of_a_run_with_no_wake_up_changes_nothing() {
 
     run_parent_turn(&f, SessionStatus::Cancelled, CompletionReason::Interrupted);
     let raises = f.store.session_status_signal().raises();
-    run_ended(&f.store, app.handle(), &f.parent.id);
+    run_ended(&f.store, app.handle(), &f.parent.id, false);
 
     assert!(taken(&events).is_empty());
     assert_eq!(f.store.session_status_signal().raises(), raises);

@@ -2,7 +2,7 @@
 //! armed wake-up should do.
 
 use super::super::evaluate::{
-    check_in_at, condition_met, decide, target_ended, waiting_session_state, Decision,
+    check_in_at, condition_met, decide, drop_reason, target_ended, waiting_session_state, Decision,
     WaitingSession, WakeReason, DEFAULT_CHECK_IN_MINUTES, MAX_CHECK_IN_MINUTES,
     MIN_CHECK_IN_MINUTES,
 };
@@ -223,8 +223,10 @@ fn the_waiting_session_is_idle_busy_or_stopped() {
         (Completed, Some(TurnComplete), Idle),
         (Completed, Some(HeldUntilCap), Idle),
         (Completed, None, Idle),
-        // A Stop during the turn's wait on background work.
-        (Completed, Some(HoldStopped), Stopped),
+        // A Stop during the turn's wait on background work, and also the
+        // agent process exiting under that wait: the row cannot say which,
+        // so it is not what removes a wake-up (`drop_reason`).
+        (Completed, Some(HoldStopped), Idle),
         (Queued, None, Busy),
         (Running, None, Busy),
         (Disconnected, None, Busy),
@@ -298,7 +300,7 @@ fn a_wakeup_checks_in_once_its_deadline_passes() {
 }
 
 #[test]
-fn a_wakeup_waits_while_its_session_is_busy_or_has_a_message_queued() {
+fn a_wakeup_waits_while_its_session_is_busy() {
     let gate = answered();
     // Due on both counts, so only the session's own state holds it back.
     let due = || snapshot(WakeupMode::All, vec![completed()]);
@@ -316,10 +318,106 @@ fn a_wakeup_waits_while_its_session_is_busy_or_has_a_message_queued() {
         snapshot.session = Some(row(status.clone(), reason));
         assert_eq!(decide(&snapshot, &gate, now), Decision::Wait, "{status:?}");
     }
+}
 
-    let mut queued = due();
-    queued.has_queued_message = true;
-    assert_eq!(decide(&queued, &gate, now), Decision::Wait);
+/// The user's queued message goes first, but only until the check-in time.
+/// A follow-up can stay queued with nothing left to send it (a failed drain,
+/// a late Stop), and a wake-up that waited behind it without limit would
+/// never be delivered.
+#[test]
+fn a_queued_message_holds_a_wakeup_back_until_its_check_in_and_no_longer() {
+    let gate = answered();
+
+    let mut met = snapshot(WakeupMode::All, vec![completed()]);
+    met.has_queued_message = true;
+    assert_eq!(decide(&met, &gate, 2_000), Decision::Wait);
+    assert_eq!(decide(&met, &gate, 9_999), Decision::Wait);
+    // Delivered for what it is: the sessions ended. Not a check-in.
+    assert_eq!(
+        decide(&met, &gate, 10_000),
+        Decision::Fire(WakeReason::TargetsEnded)
+    );
+
+    // The check-in itself does not wait for the queue either.
+    let mut unmet = snapshot(WakeupMode::All, vec![running()]);
+    unmet.has_queued_message = true;
+    assert_eq!(decide(&unmet, &gate, 9_999), Decision::Wait);
+    assert_eq!(
+        decide(&unmet, &gate, 10_000),
+        Decision::Fire(WakeReason::CheckIn)
+    );
+}
+
+/// An overdue check-in does not start a turn while the launch offer that
+/// covers one of its sessions is still open: the user has not said whether
+/// that session runs again, and the turn could only guess.
+#[test]
+fn a_check_in_is_held_while_the_launch_offer_is_open() {
+    let now = 20_000;
+    let waiting = || {
+        snapshot(
+            WakeupMode::All,
+            vec![
+                Some(quit_ended_row(SessionStatus::Cancelled, 500)),
+                completed(),
+            ],
+        )
+    };
+
+    // The offer is open and unanswered: the marker is behind the row.
+    let offered = AnswerGate::new(499, []).with_offer_pending(true);
+    assert_eq!(decide(&waiting(), &offered, now), Decision::Wait);
+
+    // Answered, and the session is one the answer is restarting.
+    let mut snapshot = waiting();
+    let restarted = snapshot.targets[0].as_ref().unwrap().id.clone();
+    let restarting = AnswerGate::new(500, [restarted]);
+    assert_eq!(decide(&snapshot, &restarting, now), Decision::Wait);
+
+    // Answered with nothing restarted: the row is the end of that session,
+    // so the condition holds and the wake-up says so.
+    let declined = AnswerGate::new(500, []);
+    assert_eq!(
+        decide(&snapshot, &declined, now),
+        Decision::Fire(WakeReason::TargetsEnded)
+    );
+
+    // Restarted and running again, with the offer closed: an ordinary
+    // overdue check-in.
+    snapshot.targets[0] = running();
+    assert_eq!(
+        decide(&snapshot, &declined, now),
+        Decision::Fire(WakeReason::CheckIn)
+    );
+}
+
+/// A quit-ended row newer than the marker with no offer open in this process
+/// (the dead-owner sweep, or another Staged process's quit, ended it after
+/// this launch looked) has no answer coming before the next launch. The
+/// check-in is the only thing that releases a wake-up waiting on it, so it
+/// is not held.
+#[test]
+fn a_check_in_is_not_held_for_a_row_no_open_offer_covers() {
+    let waiting = snapshot(
+        WakeupMode::All,
+        vec![Some(quit_ended_row(SessionStatus::Error, 500))],
+    );
+    let no_offer = AnswerGate::new(499, []);
+    // The condition still waits for the next launch's answer.
+    assert_eq!(decide(&waiting, &no_offer, 9_999), Decision::Wait);
+    assert_eq!(
+        decide(&waiting, &no_offer, 10_000),
+        Decision::Fire(WakeReason::CheckIn)
+    );
+
+    // An open offer holds only sessions that await an answer: one that is
+    // simply still running checks in as usual.
+    let running_target = snapshot(WakeupMode::All, vec![running()]);
+    let offered = AnswerGate::new(499, []).with_offer_pending(true);
+    assert_eq!(
+        decide(&running_target, &offered, 10_000),
+        Decision::Fire(WakeReason::CheckIn)
+    );
 }
 
 #[test]
@@ -335,10 +433,6 @@ fn a_wakeup_is_dropped_with_a_session_that_was_stopped_failed_or_deleted() {
             Some(CompletionReason::Interrupted),
         ),
         (SessionStatus::Error, Some(CompletionReason::Crashed)),
-        (
-            SessionStatus::Completed,
-            Some(CompletionReason::HoldStopped),
-        ),
     ] {
         let mut snapshot = due();
         snapshot.session = Some(row(status.clone(), reason));
@@ -364,4 +458,64 @@ fn a_wakeup_is_dropped_with_a_session_that_was_stopped_failed_or_deleted() {
     // A row whose targets could not be read (see `store::session_wakeups`).
     let nothing_to_wait_on = snapshot(WakeupMode::All, vec![]);
     assert!(dropped(&nothing_to_wait_on));
+}
+
+/// `completed`/`hold_stopped` is what a Stop during a turn's wait on
+/// background work records, and also what the agent process exiting under
+/// that wait records, which is a healthy end. The row alone must not remove
+/// the wake-up, or a session whose agent exited would look finished with
+/// nothing waiting.
+#[test]
+fn a_hold_stopped_row_alone_does_not_remove_the_wakeup() {
+    let gate = answered();
+    let mut held = snapshot(WakeupMode::All, vec![running()]);
+    held.session = Some(row(
+        SessionStatus::Completed,
+        Some(CompletionReason::HoldStopped),
+    ));
+    assert_eq!(drop_reason(&held, false), None);
+    assert_eq!(decide(&held, &gate, 2_000), Decision::Wait);
+
+    held.targets = vec![completed()];
+    assert_eq!(
+        decide(&held, &gate, 2_000),
+        Decision::Fire(WakeReason::TargetsEnded)
+    );
+}
+
+/// What the row cannot say, the runner does: a Stop the user asked for
+/// removes the wake-up whatever the run was recorded as. A Stop that lands
+/// while a finished turn is being recorded leaves `completed`/`turn_complete`,
+/// which reads like any finished turn.
+#[test]
+fn a_requested_stop_removes_the_wakeup_whatever_the_row_reads() {
+    for reason in [
+        CompletionReason::TurnComplete,
+        CompletionReason::HeldUntilCap,
+        CompletionReason::HoldStopped,
+    ] {
+        let mut stopped = snapshot(WakeupMode::All, vec![running()]);
+        stopped.session = Some(row(SessionStatus::Completed, Some(reason.clone())));
+        assert_eq!(drop_reason(&stopped, false), None, "{reason:?}");
+        assert_eq!(
+            drop_reason(&stopped, true),
+            Some("its session was stopped"),
+            "{reason:?}"
+        );
+    }
+
+    // The rows that say so themselves do not need the runner's word.
+    let mut cancelled = snapshot(WakeupMode::All, vec![running()]);
+    cancelled.session = Some(row(
+        SessionStatus::Cancelled,
+        Some(CompletionReason::Interrupted),
+    ));
+    assert!(drop_reason(&cancelled, false).is_some());
+    // A quit is not a stop, and is never reported as one (`run_ended`).
+    let mut quit = snapshot(WakeupMode::All, vec![running()]);
+    quit.session = Some(row(
+        SessionStatus::Cancelled,
+        Some(CompletionReason::AppQuit),
+    ));
+    assert_eq!(drop_reason(&quit, false), None);
 }

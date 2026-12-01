@@ -668,6 +668,14 @@
     // none may have had a child resumed while this project was off screen.
     childlessParents.clear();
     activeSessionIds = new Set(activeSessionIds);
+    // And about its wake-up: `ensure` asks once per session, and one armed
+    // or delivered by another Staged instance since is announced to nobody
+    // here.
+    for (const note of projectNotes) {
+      if (note.sessionId && note.sessionStatus === 'completed') {
+        void sessionWakeupsStore.refresh(note.sessionId);
+      }
+    }
   });
 
   /** Alt-click deletes straight away; otherwise the user confirms first. */

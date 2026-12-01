@@ -37,8 +37,8 @@ use crate::session_runner::{self, SessionRegistry};
 use crate::store::{CompletionReason, Session, SessionStatus, Store};
 
 use super::plan::{
-    classify_candidate, plan_launch_resume, LaunchAction, PlannedSession,
-    PROJECT_SESSION_RESUME_PROMPT, REPO_SESSION_RESUME_PROMPT,
+    classify_candidate, plan_launch_resume, project_session_resume_prompt, LaunchAction,
+    PlannedSession, REPO_SESSION_RESUME_PROMPT,
 };
 use super::LaunchResumeSummary;
 
@@ -412,7 +412,10 @@ pub(crate) async fn run_launch_resume(
     } else {
         run_project_phase(&store, &registry, &plan.project, |claim| {
             let deps = deps.clone();
-            async move { deps.resume(claim, PROJECT_SESSION_RESUME_PROMPT).await }
+            async move {
+                let prompt = project_session_resume_prompt(&deps.store, &claim.session.id);
+                deps.resume(claim, prompt).await
+            }
         })
         .await
     };

@@ -74,7 +74,6 @@
   import {
     buildNoteFollowupMessage,
     cancelSession,
-    cancelSessionWakeup,
     createImage,
     createImageFromData,
     deleteImage,
@@ -397,8 +396,6 @@
   let loading = $state(true);
   let error = $state<string | null>(null);
   let cancelling = $state(false);
-  /** A Stop waiting request is in flight. */
-  let stoppingWakeup = $state(false);
   /**
    * A "Check now" the backend hasn't answered yet: pending while the
    * session's reconcile state is still the one it was clicked against (every
@@ -2708,20 +2705,20 @@
    * Stop waiting on repo sessions: remove the session's wake-up. Nothing else
    * changes; the repo sessions keep running and this session stays as its
    * last turn left it. The backend announces the removal to every client, and
-   * this pane records it at once so the notice goes with the click.
+   * the store records it at once so the notice goes with the click.
+   *
+   * The request in flight is the session's, kept in the store, not this
+   * pane's: the pane is reused across sessions, and a flag of its own would
+   * leave the next session's button disabled until this request settled.
    */
   async function handleStopWaiting() {
     const id = sessionId;
-    if (!id || stoppingWakeup) return;
-    stoppingWakeup = true;
+    if (!id || sessionWakeupsStore.isStopping(id)) return;
     beginComposerAction();
     try {
-      await cancelSessionWakeup(id);
-      sessionWakeupsStore.markCleared(id);
+      await sessionWakeupsStore.stop(id);
     } catch (e) {
       sendError = `Failed to stop waiting: ${e instanceof Error ? e.message : String(e)}`;
-    } finally {
-      stoppingWakeup = false;
     }
   }
 
@@ -4143,7 +4140,7 @@
       <SessionWakeupNotice
         {sessionId}
         wakeup={waitingWakeup}
-        stopping={stoppingWakeup}
+        stopping={sessionWakeupsStore.isStopping(sessionId)}
         onStopWaiting={handleStopWaiting}
       />
     {/if}

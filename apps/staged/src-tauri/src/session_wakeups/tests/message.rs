@@ -2,8 +2,8 @@
 
 use super::super::evaluate::WakeReason;
 use super::super::message::{
-    build_wake_up_message, summarize_target, summarize_targets, TargetSummary, DELETED_STATE,
-    WAKE_UP_TAG,
+    build_wake_up_message, is_wake_up_message, summarize_target, summarize_targets, TargetSummary,
+    DELETED_STATE, WAKE_UP_TAG,
 };
 use super::{end, fixture, GUIDANCE};
 use crate::launch_resume::AnswerGate;
@@ -114,6 +114,62 @@ fn an_artifact_is_referenced_only_once_it_has_something_to_show() {
         reference(&review),
         Some(format!("#review:{}", review.artifact_id))
     );
+}
+
+/// The artifact kind and id in a handle are the agent's to supply, and only
+/// the handle's session is checked when a wake-up is armed. A handle that
+/// pairs one of the caller's sessions with another session's artifact gets
+/// no reference: the summary must not confirm that some other artifact
+/// exists and has content.
+#[test]
+fn an_artifact_that_is_not_the_session_s_own_is_not_referenced() {
+    let f = fixture();
+    let gate = answered();
+    let reference = |target: &WakeupTarget| {
+        let session = f.store.get_session(&target.session_id).unwrap();
+        summarize_target(&f.store, target, session.as_ref(), &gate).artifact_reference
+    };
+
+    // Three finished artifacts, each with something to show.
+    let (note_session, note) = f.note_child();
+    let (commit_session, commit) = f.child(WakeupArtifactKind::Commit);
+    let (review_session, review) = f.child(WakeupArtifactKind::Review);
+    f.store
+        .update_note_title_and_content(&note.artifact_id, "Findings", "It works.", None, None)
+        .unwrap();
+    f.store
+        .update_commit_sha(&commit.artifact_id, "0123abcd")
+        .unwrap();
+    f.store.mark_review_completed(&review.artifact_id).unwrap();
+    for target in [&note, &commit, &review] {
+        assert!(reference(target).is_some(), "{target:?}");
+    }
+
+    // Each artifact named by a handle for a session that does not own it.
+    let (other, _) = f.note_child();
+    for (target, owner) in [
+        (&note, &note_session),
+        (&commit, &commit_session),
+        (&review, &review_session),
+    ] {
+        assert_ne!(owner.id, other.id);
+        let forged = WakeupTarget {
+            session_id: other.id.clone(),
+            artifact_kind: target.artifact_kind,
+            artifact_id: target.artifact_id.clone(),
+        };
+        assert_eq!(reference(&forged), None, "{forged:?}");
+    }
+
+    // An artifact with no session at all is nobody's.
+    let orphan = store::Note::new(&f.branch.id, "Loose", "Not from a session.");
+    f.store.create_note(&orphan).unwrap();
+    let forged = WakeupTarget {
+        session_id: other.id.clone(),
+        artifact_kind: WakeupArtifactKind::Note,
+        artifact_id: orphan.id.clone(),
+    };
+    assert_eq!(reference(&forged), None);
 }
 
 #[test]
@@ -330,7 +386,15 @@ fn a_check_in_says_the_sessions_have_not_ended_and_what_can_be_done() {
     );
     assert!(all.contains("to check in"));
     assert!(all.contains("they have not all ended yet"));
-    assert!(all.contains("keep waiting by calling `wake_when_repo_sessions_end` again"));
+    // The check-in is the one delivery where sessions are unfinished by
+    // definition. An agent that takes "keep waiting" to mean "end the turn"
+    // leaves nothing armed, so it is told the wake-up is spent and what not
+    // arming again costs.
+    assert!(all.contains("This wake-up is used up. Decide what to do"));
+    assert!(all.contains(
+        "to keep waiting, call `wake_when_repo_sessions_end` again with their handles before \
+         you end this turn, or Staged will not start another turn for them"
+    ));
     assert!(all.contains("stop one with `cancel_repo_session`"));
     assert!(all.contains("only the user can fix"));
     assert!(!all.contains("has ended. Nobody"));
@@ -343,6 +407,71 @@ fn a_check_in_says_the_sessions_have_not_ended_and_what_can_be_done() {
         GUIDANCE,
     );
     assert!(any.contains("none has ended yet"));
+    assert!(any.contains("This wake-up is used up."));
+}
+
+/// Every delivery says the wake-up is spent, whatever fired it.
+#[test]
+fn every_wake_up_message_says_the_wake_up_is_used_up() {
+    let f = fixture();
+    let (_, target) = f.note_child();
+    let ended = summary("completed", true);
+    let running = summary("running", false);
+    for (mode, reason, summaries) in [
+        (
+            WakeupMode::All,
+            WakeReason::TargetsEnded,
+            vec![ended.clone()],
+        ),
+        (
+            WakeupMode::Any,
+            WakeReason::TargetsEnded,
+            vec![ended.clone(), running.clone()],
+        ),
+        (WakeupMode::All, WakeReason::CheckIn, vec![running.clone()]),
+        (WakeupMode::Any, WakeReason::CheckIn, vec![running.clone()]),
+    ] {
+        let message = build_wake_up_message(
+            &wakeup(mode, &[&target]),
+            reason,
+            &summaries,
+            2_000,
+            GUIDANCE,
+        );
+        assert!(
+            message.contains("This wake-up is used up"),
+            "{mode:?} {reason:?}: {message}"
+        );
+    }
+}
+
+/// The runner tells a run a wake-up started by its prompt.
+#[test]
+fn a_wake_up_message_is_recognised_as_one() {
+    let f = fixture();
+    let (_, target) = f.note_child();
+    for reason in [WakeReason::TargetsEnded, WakeReason::CheckIn] {
+        let message = build_wake_up_message(
+            &wakeup(WakeupMode::All, &[&target]),
+            reason,
+            &[summary("completed", true)],
+            2_000,
+            GUIDANCE,
+        );
+        assert!(is_wake_up_message(&message));
+        assert!(is_wake_up_message(&format!("\n  {message}")));
+    }
+
+    for other in [
+        "",
+        "How is it going?",
+        "<action>\nRevise the note.\n</action>",
+        "<wake-up-later>\n</wake-up-later>",
+        "Tell me about <wake-up> blocks",
+        "wake-up",
+    ] {
+        assert!(!is_wake_up_message(other), "{other:?}");
+    }
 }
 
 /// The guidance a wake-up carries is the guidance a note follow-up sent

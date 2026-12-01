@@ -144,6 +144,47 @@ async fn a_check_in_wakes_the_session_with_the_targets_as_they_are() {
     assert_eq!(f.armed(), None);
 }
 
+/// For a while after launch a check-in is not delivered even when it is
+/// long overdue: the launch offer has not been built yet and sessions the
+/// last run left `disconnected` are still being settled, so the turn would
+/// report states that are about to change. The condition is not held: what
+/// has ended has ended.
+#[tokio::test]
+async fn a_check_in_overdue_at_launch_waits_out_the_grace() {
+    let f = fixture();
+    let (child, target) = f.note_child();
+    let wakeup = f.arm(WakeupMode::All, &[&target]);
+    let check_in_at = wakeup.check_in_at.expect("a default check-in");
+    let resumes = Resumes::default();
+    // Relaunched the next morning, with the check-in hours overdue.
+    let launched = check_in_at + 8 * 3_600_000;
+    let check_ins_from = launched + 120_000;
+    let gate = AnswerGate::all_answered;
+
+    for now in [launched, check_ins_from - 1] {
+        let report = f.pass_launched(&resumes, now, check_ins_from, gate()).await;
+        assert_eq!(report, PassReport::default());
+        assert!(resumes.sessions().is_empty());
+        assert!(f.armed().is_some());
+    }
+
+    let report = f
+        .pass_launched(&resumes, check_ins_from, check_ins_from, gate())
+        .await;
+    assert_eq!(report, delivered_to(&f));
+    assert!(resumes.messages()[0].contains("to check in"));
+
+    // A condition that holds is delivered inside the grace.
+    f.complete(&f.parent.id);
+    f.arm(WakeupMode::All, &[&target]);
+    f.complete(&child.id);
+    let report = f
+        .pass_launched(&resumes, launched, check_ins_from, gate())
+        .await;
+    assert_eq!(report, delivered_to(&f));
+    assert!(resumes.messages()[1].contains("has ended"));
+}
+
 #[tokio::test]
 async fn wake_ups_for_several_sessions_are_each_decided_on_their_own() {
     let f = fixture();
@@ -239,6 +280,41 @@ async fn a_queued_message_from_the_user_goes_first() {
     assert_eq!(resumes.sessions().len(), 1);
 }
 
+/// A follow-up can be left queued with nothing to send it: its drain failed
+/// and released it, or a late Stop skipped the drain, and a project session
+/// has no branch queue to kick it later. The wake-up waits behind it until
+/// its check-in time and is delivered then, as what it is.
+#[tokio::test]
+async fn a_message_stuck_in_the_queue_does_not_hold_a_wake_up_past_its_check_in() {
+    let f = fixture();
+    let (child, target) = f.note_child();
+    let wakeup = f.arm(WakeupMode::All, &[&target]);
+    let check_in_at = wakeup.check_in_at.expect("a default check-in");
+    let resumes = Resumes::default();
+    // Queued during a turn of the user's that then ended without the drain
+    // sending it.
+    assert!(f.store.transition_to_running(&f.parent.id).unwrap());
+    f.store
+        .add_queued_session_message(&f.parent.id, "one more thing", &[], None)
+        .unwrap();
+    f.complete(&f.parent.id);
+    f.complete(&child.id);
+
+    let report = f
+        .pass_with(&resumes, check_in_at - 1, AnswerGate::all_answered())
+        .await;
+    assert_eq!(report, PassReport::default());
+    assert!(f.armed().is_some());
+
+    let report = f
+        .pass_with(&resumes, check_in_at, AnswerGate::all_answered())
+        .await;
+    assert_eq!(report, delivered_to(&f));
+    let message = &resumes.messages()[0];
+    assert!(message.contains("every repo session you asked to be woken for has ended"));
+    assert!(!message.contains("to check in"));
+}
+
 /// The row reads `completed` a moment before the runner lets go of the
 /// session. A pass in that window does not claim it; it asks to be run
 /// again.
@@ -281,6 +357,7 @@ async fn nothing_is_delivered_while_the_app_is_quitting() {
             &f.registry,
             PassEnv {
                 now: store::now_timestamp(),
+                check_ins_from: 0,
                 gate: AnswerGate::all_answered,
                 note_guidance: |_: &Session| GUIDANCE.to_string(),
                 quitting: || quitting.load(Ordering::SeqCst),
@@ -314,6 +391,7 @@ async fn a_quit_that_begins_mid_pass_stops_the_delivery() {
         &f.registry,
         PassEnv {
             now: store::now_timestamp(),
+            check_ins_from: 0,
             gate: AnswerGate::all_answered,
             note_guidance: |_: &Session| GUIDANCE.to_string(),
             // Not quitting when the pass starts; quitting from then on.
@@ -356,7 +434,6 @@ async fn stopping_the_session_removes_its_wake_up() {
     for (status, reason) in [
         (SessionStatus::Cancelled, CompletionReason::Interrupted),
         (SessionStatus::Error, CompletionReason::Crashed),
-        (SessionStatus::Completed, CompletionReason::HoldStopped),
     ] {
         let f = fixture();
         let (child, target) = f.note_child();
@@ -374,6 +451,26 @@ async fn stopping_the_session_removes_its_wake_up() {
         assert!(resumes.sessions().is_empty());
         assert_eq!(f.status(&f.parent.id), status);
     }
+}
+
+/// `completed`/`hold_stopped` is also how a turn ends when the agent process
+/// exits under its wait on background work, which nobody asked for and the
+/// runner treats as a healthy end. A pass keeps the wake-up for that row and
+/// delivers it; a Stop is the runner's to report (`run_ended`).
+#[tokio::test]
+async fn an_agent_that_exited_under_its_hold_keeps_its_wake_up() {
+    let f = fixture();
+    let (child, target) = f.note_child();
+    f.arm(WakeupMode::All, &[&target]);
+    let resumes = Resumes::default();
+
+    run_parent_turn(&f, SessionStatus::Completed, CompletionReason::HoldStopped);
+    assert_eq!(f.pass(&resumes).await, PassReport::default());
+    assert!(f.armed().is_some());
+
+    f.complete(&child.id);
+    assert_eq!(f.pass(&resumes).await, delivered_to(&f));
+    assert_eq!(resumes.sessions(), vec![f.parent.id.clone()]);
 }
 
 #[tokio::test]
@@ -441,6 +538,103 @@ async fn a_lost_claim_leaves_the_wake_up_armed() {
     // After the turn that won, the wake-up is delivered.
     f.complete(&f.parent.id);
     assert_eq!(f.pass(&resumes).await, delivered_to(&f));
+}
+
+/// The waiting session's run ended stopped or failed between the decision
+/// and the claim. A plain resume claim takes any row that is not running,
+/// and would wake a session whose wake-up is about to be removed. This claim
+/// is refused, and the next pass removes the wake-up.
+#[tokio::test]
+async fn a_session_that_stopped_or_failed_since_the_decision_is_not_woken() {
+    for (status, reason) in [
+        (SessionStatus::Cancelled, CompletionReason::Interrupted),
+        (SessionStatus::Error, CompletionReason::Crashed),
+    ] {
+        let f = fixture();
+        let (child, target) = f.note_child();
+        let wakeup = f.arm(WakeupMode::All, &[&target]);
+        f.complete(&child.id);
+        let decided_on = f.store.get_session(&f.parent.id).unwrap().unwrap();
+        assert_eq!(decided_on.status, SessionStatus::Completed);
+        let resumes = Resumes::default();
+
+        // Another Staged process ran the session and it was stopped there.
+        run_parent_turn(&f, status.clone(), reason);
+        let delivery = deliver(
+            &f.store,
+            &f.registry,
+            &wakeup,
+            decided_on,
+            "wake up".to_string(),
+            resumes.recorder(),
+        )
+        .await;
+
+        assert!(matches!(delivery, Delivery::Deferred(_)), "{delivery:?}");
+        assert!(resumes.sessions().is_empty(), "{status:?}");
+        assert_eq!(f.status(&f.parent.id), status);
+        assert!(!f.registry.is_live(&f.parent.id));
+
+        assert_eq!(f.pass(&resumes).await, dropped_for(&f), "{status:?}");
+        assert!(resumes.sessions().is_empty());
+    }
+}
+
+/// "Stop waiting" landed between the decision and the claim. The user asked
+/// for no turn; the claim is conditional on the wake-up still being armed,
+/// so none is started.
+#[tokio::test]
+async fn stop_waiting_after_the_decision_wins_over_the_delivery() {
+    let f = fixture();
+    let (child, target) = f.note_child();
+    let wakeup = f.arm(WakeupMode::All, &[&target]);
+    f.complete(&child.id);
+    let decided_on = f.store.get_session(&f.parent.id).unwrap().unwrap();
+    let resumes = Resumes::default();
+
+    assert!(f.store.delete_session_wakeup(&f.parent.id).unwrap());
+    let delivery = deliver(
+        &f.store,
+        &f.registry,
+        &wakeup,
+        decided_on.clone(),
+        "wake up".to_string(),
+        resumes.recorder(),
+    )
+    .await;
+
+    assert!(matches!(delivery, Delivery::Deferred(_)), "{delivery:?}");
+    assert!(resumes.sessions().is_empty());
+    assert_eq!(f.status(&f.parent.id), SessionStatus::Completed);
+    assert_eq!(f.armed(), None);
+
+    // Nor does a wake-up the session armed since get claimed on the strength
+    // of the old decision; it is delivered when its own turn comes.
+    let (_next, next_target) = f.note_child();
+    let rearmed = arm(
+        &f.store,
+        &AnswerGate::all_answered(),
+        super::WakeupRequest {
+            session_id: f.parent.id.clone(),
+            mode: WakeupMode::All,
+            targets: vec![next_target],
+            check_in_after_minutes: None,
+        },
+        wakeup.created_at + 1,
+    );
+    assert!(matches!(rearmed, Ok(ArmOutcome::Armed { .. })));
+    let delivery = deliver(
+        &f.store,
+        &f.registry,
+        &wakeup,
+        decided_on,
+        "wake up".to_string(),
+        resumes.recorder(),
+    )
+    .await;
+    assert!(matches!(delivery, Delivery::Deferred(_)), "{delivery:?}");
+    assert!(resumes.sessions().is_empty());
+    assert!(f.armed().is_some());
 }
 
 #[tokio::test]

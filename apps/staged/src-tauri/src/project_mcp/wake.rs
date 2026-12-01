@@ -34,7 +34,9 @@ with a message saying how each session ended. If the sessions have already ended
 they have not ended by the check-in time, Staged wakes this session anyway with their current \
 states so you can decide what to do. One wake-up is kept per session: calling this again replaces \
 the previous one, and an empty list cancels it. A wake-up is used up when it fires; call this \
-again to wait on sessions that are still running. Only sessions this project session started can \
+again to wait on sessions that are still running. If the user stops this session or one of its \
+turns fails, the wake-up is removed; call this again when you are resumed if you still need it. \
+Calling it again is always safe. Only sessions this project session started can \
 be waited on.";
 
 /// Which of the listed sessions the wake-up waits for.
@@ -369,6 +371,9 @@ mod tests {
             "carry on in this turn",
             "calling this again replaces the previous one, and an empty list cancels it",
             "A wake-up is used up when it fires",
+            "If the user stops this session or one of its turns fails, the wake-up is removed",
+            "call this again when you are resumed if you still need it",
+            "Calling it again is always safe",
             "Only sessions this project session started can be waited on",
         ] {
             assert!(

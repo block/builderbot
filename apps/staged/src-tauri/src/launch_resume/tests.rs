@@ -5,9 +5,10 @@ use std::time::Duration;
 use tauri::Manager;
 
 use super::plan::{
-    action_for, classify_candidate, plan_launch_resume, CandidateKind, LaunchAction,
-    LaunchCandidate, PROJECT_NEVER_STARTED_REASON, PROJECT_SESSION_RESUME_PROMPT,
-    PR_NOT_CREATED_REASON, REBASE_CUT_OFF_REASON, REBASE_NOT_STARTED_REASON, SQUASH_CUT_OFF_REASON,
+    action_for, classify_candidate, plan_launch_resume, project_session_resume_prompt,
+    CandidateKind, LaunchAction, LaunchCandidate, PROJECT_NEVER_STARTED_REASON,
+    PROJECT_SESSION_RESUME_PROMPT, PROJECT_SESSION_WAITING_RESUME_PROMPT, PR_NOT_CREATED_REASON,
+    REBASE_CUT_OFF_REASON, REBASE_NOT_STARTED_REASON, SQUASH_CUT_OFF_REASON,
     SQUASH_NOT_STARTED_REASON,
 };
 use super::run::{run_project_phase, run_repo_phase, wait_until_settled, PhaseOutcome};
@@ -401,27 +402,91 @@ fn the_drain_never_starts_a_requeued_pipeline_row_it_cannot_schedule() {
     );
 }
 
+/// Both texts a resumed project session can get.
+const PROJECT_RESUME_PROMPTS: [&str; 2] = [
+    PROJECT_SESSION_RESUME_PROMPT,
+    PROJECT_SESSION_WAITING_RESUME_PROMPT,
+];
+
 /// A resumed project session may continue an `app_quit` repo session only
 /// toward that session's own goal, never to hand it the next piece of work.
 #[test]
 fn project_resume_prompt_scopes_continue_to_the_sessions_own_goal() {
-    assert!(PROJECT_SESSION_RESUME_PROMPT
-        .contains("with `continue_repo_session` to finish its own goal, or started again"));
+    for prompt in PROJECT_RESUME_PROMPTS {
+        assert!(prompt
+            .contains("with `continue_repo_session` to finish its own goal, or started again"));
+    }
 }
 
 /// A resumed project session is pointed at the wake-up for sessions that
-/// will not end soon, and told that one it had asked for is still armed.
+/// will not end soon.
 #[test]
 fn project_resume_prompt_sends_long_waits_to_the_wake_up_tool() {
-    assert!(PROJECT_SESSION_RESUME_PROMPT
-        .contains("check any handle you were waiting on with `wait_for_repo_session`"));
-    assert!(PROJECT_SESSION_RESUME_PROMPT.contains(
-        "call `wake_when_repo_sessions_end` with their handles and end your turn instead of \
-         waiting in a loop"
-    ));
-    assert!(PROJECT_SESSION_RESUME_PROMPT
-        .contains("a wake-up you had already asked for is still in place"));
-    assert!(!PROJECT_SESSION_RESUME_PROMPT.contains("call `wait_for_repo_session` again"));
+    for prompt in PROJECT_RESUME_PROMPTS {
+        assert!(
+            prompt.contains("check any handle you were waiting on with `wait_for_repo_session`")
+        );
+        assert!(prompt.contains(
+            "call `wake_when_repo_sessions_end` with their handles and end your turn instead of \
+             waiting in a loop"
+        ));
+        assert!(!prompt.contains("call `wait_for_repo_session` again"));
+    }
+}
+
+/// What a resumed project session is told about a wake-up it asked for
+/// earlier is what the store says, not an assumption. The turn the quit
+/// interrupted may be the one a wake-up started, and that wake-up was removed
+/// when it was delivered: told that it "is still in place", the session
+/// could end its turn with nothing armed.
+#[test]
+fn project_resume_prompt_says_whether_a_wake_up_is_still_armed() {
+    let (store, _project, branch) = store_with_branch();
+    let parent = Session::new_running("Coordinate the work", Path::new("/tmp"));
+    store.create_session(&parent).unwrap();
+    let child = Session::new_running("Do the work", Path::new("/tmp"))
+        .with_branch(&branch.id)
+        .with_parent_session(&parent.id);
+    store.create_session(&child).unwrap();
+
+    // Nothing armed: the woken turn itself was interrupted, or the session
+    // never asked.
+    let unarmed = project_session_resume_prompt(&store, &parent.id);
+    assert_eq!(unarmed, PROJECT_SESSION_RESUME_PROMPT);
+    assert!(unarmed.contains("No wake-up is in place for this session now"));
+    assert!(unarmed.contains("ask again before you end your turn"));
+    assert!(!unarmed.contains("is still in place"));
+
+    // Armed in the interrupted turn: it survived the quit.
+    let wakeup = store::SessionWakeup {
+        session_id: parent.id.clone(),
+        mode: store::WakeupMode::All,
+        targets: vec![store::WakeupTarget {
+            session_id: child.id.clone(),
+            artifact_kind: store::WakeupArtifactKind::Note,
+            artifact_id: "note".to_string(),
+        }],
+        check_in_at: None,
+        created_at: 1_000,
+    };
+    assert!(
+        store
+            .arm_session_wakeup_unless(&wakeup, |_| Ok(false))
+            .unwrap()
+            .armed
+    );
+    let armed = project_session_resume_prompt(&store, &parent.id);
+    assert_eq!(armed, PROJECT_SESSION_WAITING_RESUME_PROMPT);
+    assert!(armed.contains("The wake-up you asked for before Staged was closed is still in place"));
+    assert!(armed.contains("calling the tool again replaces it"));
+    assert!(!armed.contains("No wake-up is in place"));
+
+    // Delivered or removed since: back to the first text.
+    assert!(store.delete_session_wakeup(&parent.id).unwrap());
+    assert_eq!(
+        project_session_resume_prompt(&store, &parent.id),
+        PROJECT_SESSION_RESUME_PROMPT
+    );
 }
 
 /// Repo sessions come first, grouped by branch in `created_at` order; project

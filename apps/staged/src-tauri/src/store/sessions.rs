@@ -61,6 +61,28 @@ pub fn session_actor_id(actor: &str) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
+/// The write a resume claims a stopped session with, up to its `WHERE`: the
+/// row becomes `running` under this process, with what the last turn left
+/// on it cleared. `?1` is now, `?2` this process, `?3` the temporary
+/// `agent_id` marker to clear (or NULL) and `?4` the session. Shared so that
+/// every claim writes the same row and only what it is conditional on
+/// differs ([`Store::transition_to_running_clearing_agent_id`],
+/// `Store::transition_to_running_for_wakeup`).
+pub(super) const RESUME_CLAIM_UPDATE: &str = "UPDATE sessions
+     SET status = 'running',
+         error_message = NULL,
+         completion_reason = NULL,
+         provider_metadata = NULL,
+         rate_limit_resets_at = NULL,
+         rate_limit_kind = NULL,
+         updated_at = ?1,
+         owner_pid = ?2,
+         agent_id = CASE
+             WHEN ?3 IS NOT NULL AND agent_id = ?3 THEN NULL
+             ELSE agent_id
+         END,
+         blox_command_id = NULL";
+
 impl Store {
     /// The session at the top of the chain of sessions that started
     /// `session_id`. Each step goes from a session to the one that started
@@ -643,21 +665,10 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let conn = self.conn.lock().unwrap();
         let rows = conn.execute(
-            "UPDATE sessions
-             SET status = 'running',
-                 error_message = NULL,
-                 completion_reason = NULL,
-                 provider_metadata = NULL,
-                 rate_limit_resets_at = NULL,
-                 rate_limit_kind = NULL,
-                 updated_at = ?1,
-                 owner_pid = ?2,
-                 agent_id = CASE
-                     WHEN ?3 IS NOT NULL AND agent_id = ?3 THEN NULL
-                     ELSE agent_id
-                 END,
-                 blox_command_id = NULL
-             WHERE id = ?4 AND status NOT IN ('running', 'disconnected')",
+            &format!(
+                "{RESUME_CLAIM_UPDATE}
+                 WHERE id = ?4 AND status NOT IN ('running', 'disconnected')"
+            ),
             params![now_timestamp(), std::process::id(), agent_id_to_clear, id],
         )?;
         Ok(self.mark_session_status_written(id, rows))

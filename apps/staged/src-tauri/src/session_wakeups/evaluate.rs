@@ -92,9 +92,13 @@ pub(crate) enum WaitingSession {
 
 /// Classify the waiting session's row.
 ///
-/// `completed` is idle, except with reason `hold_stopped`: that is a turn
-/// whose wait on background work was cut short by a Stop or by the agent
-/// process exiting, and either way the user has to decide what happens next.
+/// `completed` is idle whatever its reason, `hold_stopped` included. That
+/// reason is recorded for a Stop during a turn's wait on background work and
+/// also for the agent process exiting under that wait, which the runner
+/// treats as a healthy end; and a Stop that lands while a finished turn is
+/// being recorded leaves `turn_complete`. So a `completed` row cannot say
+/// whether the user stopped the session. The runner can, and tells
+/// [`drop_reason`].
 ///
 /// `cancelled` and `error` are stopped, except with reason `app_quit`: a
 /// quit is not the user stopping the session, and the wake-up fires after
@@ -103,10 +107,7 @@ pub(crate) enum WaitingSession {
 pub(crate) fn waiting_session_state(session: &Session) -> WaitingSession {
     let reason = session.completion_reason.as_ref();
     match session.status {
-        SessionStatus::Completed => match reason {
-            Some(CompletionReason::HoldStopped) => WaitingSession::Stopped,
-            _ => WaitingSession::Idle,
-        },
+        SessionStatus::Completed => WaitingSession::Idle,
         SessionStatus::Queued
         | SessionStatus::Running
         | SessionStatus::Disconnected
@@ -145,30 +146,67 @@ pub(crate) enum Decision {
 /// Why an armed wake-up should be removed without waking its session, when
 /// it should be.
 ///
-/// The one statement of that rule. A pass applies it to every armed row
-/// ([`decide`]), which covers every way a session can end: its own run, a
-/// Stop with no run to hear it, a sweep, another Staged process. The runner
-/// applies it to the session whose run it has just ended
-/// (`super::run_ended`), so the row is gone by the time that run's end is
-/// announced rather than a pass later.
-pub(crate) fn drop_reason(snapshot: &WakeupSnapshot) -> Option<&'static str> {
+/// The one statement of that rule: the wake-up goes when its session is
+/// gone, when it names nothing to wait on, when the user stopped the run
+/// that has just ended, and when the session's row says it was stopped or
+/// it failed.
+///
+/// A pass applies it to every armed row ([`decide`]), which covers every way
+/// a session can end: its own run, a Stop with no run to hear it, a sweep,
+/// another Staged process. A pass has rows alone to go by, so it passes
+/// `stop_requested: false`.
+///
+/// The runner applies it to the session whose run it has just ended
+/// (`super::run_ended`), with `stop_requested` saying whether the user asked
+/// for that run to stop. It is the only caller that knows. A Stop that lands
+/// after the turn's work is done is recorded as `completed`, so that the
+/// turn keeps what it earned, and the row then reads like any finished turn
+/// ([`waiting_session_state`]). The runner's call also means the wake-up is
+/// gone by the time the run's end is announced, not a pass later.
+pub(crate) fn drop_reason(snapshot: &WakeupSnapshot, stop_requested: bool) -> Option<&'static str> {
     let Some(session) = snapshot.session.as_ref() else {
         return Some("its session no longer exists");
     };
     if snapshot.wakeup.targets.is_empty() {
         return Some("it names no sessions to wait on");
     }
+    if stop_requested {
+        return Some("its session was stopped");
+    }
     (waiting_session_state(session) == WaitingSession::Stopped)
         .then_some("its session was stopped or failed")
 }
 
+/// Whether the wake-up's check-in is held back by the launch offer: one of
+/// its targets is a session the quit ended whose answer is still to come in
+/// this process ([`AnswerGate::holds_check_in`]). The answer raises the
+/// status signal, so the check-in is looked at again as soon as it is given.
+fn check_in_held(snapshot: &WakeupSnapshot, gate: &AnswerGate) -> bool {
+    snapshot
+        .targets
+        .iter()
+        .flatten()
+        .any(|target| gate.holds_check_in(target))
+}
+
 /// Decide for one wake-up, from its snapshot.
+///
+/// Nothing is ever steered into a live turn: a wake-up waits while its
+/// session is anything but idle.
 ///
 /// A queued follow-up goes first: the user's message is delivered when the
 /// session's turn ends, that turn's end is a status write, and the wake-up
-/// is decided again then. Nothing is ever steered into a live turn.
+/// is decided again then. That holds until the check-in time and no longer.
+/// A follow-up can be left queued with nothing to send it (its drain failed,
+/// or a late Stop skipped it, and a project session has no branch queue to
+/// kick it later), and a wake-up waiting behind it would wait for good. From
+/// the check-in time on the wake-up is delivered anyway, and the end of the
+/// turn it starts drains the follow-up.
+///
+/// A check-in reports sessions that have not ended, so it is held while the
+/// launch offer may still restart one of them ([`check_in_held`]).
 pub(crate) fn decide(snapshot: &WakeupSnapshot, gate: &AnswerGate, now: i64) -> Decision {
-    if let Some(why) = drop_reason(snapshot) {
+    if let Some(why) = drop_reason(snapshot, false) {
         return Decision::Drop(why);
     }
     // `drop_reason` answers for a missing session; what is left is idle or
@@ -177,14 +215,23 @@ pub(crate) fn decide(snapshot: &WakeupSnapshot, gate: &AnswerGate, now: i64) -> 
         .session
         .as_ref()
         .is_some_and(|session| waiting_session_state(session) == WaitingSession::Idle);
-    if !idle || snapshot.has_queued_message {
+    if !idle {
         return Decision::Wait;
     }
+    let check_in_due = snapshot
+        .wakeup
+        .check_in_at
+        .is_some_and(|check_in_at| now >= check_in_at);
     if condition_met(snapshot.wakeup.mode, &snapshot.targets, gate) {
-        return Decision::Fire(WakeReason::TargetsEnded);
+        return if snapshot.has_queued_message && !check_in_due {
+            Decision::Wait
+        } else {
+            Decision::Fire(WakeReason::TargetsEnded)
+        };
     }
-    match snapshot.wakeup.check_in_at {
-        Some(check_in_at) if now >= check_in_at => Decision::Fire(WakeReason::CheckIn),
-        _ => Decision::Wait,
+    if check_in_due && !check_in_held(snapshot, gate) {
+        Decision::Fire(WakeReason::CheckIn)
+    } else {
+        Decision::Wait
     }
 }

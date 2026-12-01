@@ -62,7 +62,7 @@ import { pushStateStore } from '../stores/pushState.svelte';
 import { sessionRegistry, type SessionType } from '../stores/sessionRegistry.svelte';
 import { disconnectedSessionsStore } from '../stores/disconnectedSessions.svelte';
 import { sessionWakeupsStore } from '../stores/sessionWakeups.svelte';
-import { signalRehydrate } from './rehydrateSignal';
+import { onRehydrate, signalRehydrate } from './rehydrateSignal';
 import type {
   ActiveSessionInfo,
   PrCreatedPayload,
@@ -126,6 +126,13 @@ export function listenForSessionStatus(): UnlistenFn {
       onEstablished: () => sessionWakeupsStore.refreshKnown(),
     }
   );
+  // In a desktop window the listener is established once, before any wake-up
+  // is known, and events come from this Staged process alone. A wake-up
+  // delivered or removed by another instance on the same database, or one
+  // whose event the backend could not build, would read as waiting until
+  // restart. Each rehydration re-reads the session statuses for the same
+  // reason, so the armed wake-ups are asked about again then.
+  const unlistenWakeupRehydrate = onRehydrate(() => sessionWakeupsStore.refreshArmed());
   const unlistenReconcile = listenToEvent<SessionReconcileEvent>(
     'session-reconcile-changed',
     handleReconcileChanged,
@@ -160,6 +167,7 @@ export function listenForSessionStatus(): UnlistenFn {
     unlistenPushCompleted();
     unlistenBackgroundHold();
     unlistenWakeup();
+    unlistenWakeupRehydrate();
     unlistenReconcile();
   };
 }

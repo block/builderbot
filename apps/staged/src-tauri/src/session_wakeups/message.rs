@@ -25,6 +25,16 @@ use super::evaluate::{target_ended, WakeReason};
 /// subtitle.
 pub(crate) const WAKE_UP_TAG: &str = "wake-up";
 
+/// Whether `prompt` is a wake-up message: the prompt of a run Staged started
+/// to deliver a wake-up ([`build_wake_up_message`]).
+pub(crate) fn is_wake_up_message(prompt: &str) -> bool {
+    prompt
+        .trim_start()
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_prefix(WAKE_UP_TAG))
+        .is_some_and(|rest| rest.starts_with('>'))
+}
+
 /// The state reported for a target whose session row no longer exists.
 pub(crate) const DELETED_STATE: &str = "deleted";
 
@@ -137,25 +147,36 @@ fn repo_label(store: &Store, session: &Session) -> Option<String> {
     })
 }
 
+/// The reference to the artifact a target's handle names, when it has
+/// something to show and is the target session's own.
+///
+/// The kind and the id come from the handle, which the agent supplies, and
+/// only the handle's session is checked when a wake-up is armed
+/// (`arm::arm`). A handle that pairs the caller's own session with some
+/// other artifact's id would otherwise have this confirm that the artifact
+/// exists and has content. An artifact that is not the session's gets no
+/// reference, as if it had nothing to show.
 fn artifact_reference(store: &Store, target: &WakeupTarget) -> Option<String> {
+    let owned = |session_id: Option<&str>| session_id == Some(target.session_id.as_str());
     match target.artifact_kind {
         WakeupArtifactKind::Note => store
             .get_note(&target.artifact_id)
             .ok()
             .flatten()
-            .filter(|note| !note.content.is_empty())
+            .filter(|note| owned(note.session_id.as_deref()) && !note.content.is_empty())
             .map(|note| format!("#note:{}", note.id)),
         WakeupArtifactKind::Commit => store
             .get_commit(&target.artifact_id)
             .ok()
             .flatten()
+            .filter(|commit| owned(commit.session_id.as_deref()))
             .and_then(|commit| commit.sha)
             .map(|sha| format!("#commit:{sha}")),
         WakeupArtifactKind::Review => store
             .get_review(&target.artifact_id)
             .ok()
             .flatten()
-            .filter(|review| review.completed_at.is_some())
+            .filter(|review| owned(review.session_id.as_deref()) && review.completed_at.is_some())
             .map(|review| format!("#review:{}", review.id)),
     }
 }
@@ -261,10 +282,12 @@ pub(crate) fn build_wake_up_message(
     let any_unfinished = summaries.iter().any(|summary| !summary.ended);
     let next = match (reason, any_unfinished) {
         (WakeReason::CheckIn, _) => {
-            "Decide what to do about the sessions that have not ended: keep waiting by calling \
-             `wake_when_repo_sessions_end` again, stop one with `cancel_repo_session`, or tell \
-             the user what is holding things up. A session that is `paused`, `queued` or \
-             `disconnected` may be waiting on something only the user can fix."
+            "This wake-up is used up. Decide what to do about the sessions that have not ended: \
+             to keep waiting, call `wake_when_repo_sessions_end` again with their handles before \
+             you end this turn, or Staged will not start another turn for them; or stop one with \
+             `cancel_repo_session`, or tell the user what is holding things up. A session that \
+             is `paused`, `queued` or `disconnected` may be waiting on something only the user \
+             can fix."
         }
         (WakeReason::TargetsEnded, true) => {
             "This wake-up is used up. Some of the sessions above have not ended: if you need \

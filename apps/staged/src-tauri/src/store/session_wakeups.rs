@@ -23,7 +23,8 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use super::models::Session;
-use super::{Store, StoreError};
+use super::sessions::RESUME_CLAIM_UPDATE;
+use super::{now_timestamp, Store, StoreError};
 
 /// Which of its targets a wake-up waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +248,45 @@ impl Store {
             targets,
             has_queued_message,
         }))
+    }
+
+    /// Claim the session for the resume that delivers its wake-up: the
+    /// `running` write of [`Self::transition_to_running_clearing_agent_id`],
+    /// made only if the row is still `completed` and the wake-up armed at
+    /// `armed_at` is still there. Returns whether the row was claimed.
+    ///
+    /// A delivery decides from a snapshot and claims afterwards. The plain
+    /// claim takes any row that is not running, so what happened in between
+    /// would be lost on it: a run that ended `cancelled` or `error` since
+    /// would be woken although its wake-up is to be removed, and a "Stop
+    /// waiting" that removed the wake-up would be answered with the turn it
+    /// was meant to prevent. Here both are part of the one statement that
+    /// claims.
+    pub fn transition_to_running_for_wakeup(
+        &self,
+        id: &str,
+        agent_id_to_clear: Option<&str>,
+        armed_at: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            &format!(
+                "{RESUME_CLAIM_UPDATE}
+                 WHERE id = ?4 AND status = 'completed'
+                   AND EXISTS (
+                       SELECT 1 FROM session_wakeups
+                       WHERE session_id = ?4 AND created_at = ?5
+                   )"
+            ),
+            params![
+                now_timestamp(),
+                std::process::id(),
+                agent_id_to_clear,
+                id,
+                armed_at
+            ],
+        )?;
+        Ok(self.mark_session_status_written(id, rows))
     }
 
     /// Remove the session's armed wake-up, whichever arming it is. Returns

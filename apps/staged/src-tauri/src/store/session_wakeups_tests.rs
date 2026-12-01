@@ -468,3 +468,93 @@ fn arming_and_clearing_raise_the_status_signal() {
     assert!(!store.delete_session_wakeup(&waiting.id).unwrap());
     assert_eq!(raises(), before, "clearing nothing");
 }
+
+/// A queued follow-up holds a wake-up back, so taking it away is something
+/// the wake-up service has to hear about at once, not on its next tick.
+#[test]
+fn removing_a_queued_follow_up_raises_the_status_signal() {
+    let store = Store::in_memory().unwrap();
+    let waiting = running_session(&store, "project");
+    let queued = store
+        .add_queued_session_message(&waiting.id, "and another thing", &[], None)
+        .unwrap();
+    let raises = || store.session_status_signal().raises();
+
+    let before = raises();
+    assert!(store.delete_queued_session_message(&queued.id).unwrap());
+    assert!(raises() > before, "removing the follow-up");
+
+    let before = raises();
+    assert!(!store.delete_queued_session_message(&queued.id).unwrap());
+    assert_eq!(raises(), before, "removing nothing");
+}
+
+// =============================================================================
+// The delivery claim
+// =============================================================================
+
+/// The claim a delivery makes takes the row only as the delivery was decided:
+/// still `completed`, with the same arming still armed.
+#[test]
+fn the_wakeup_claim_takes_a_completed_row_with_that_arming_and_nothing_else() {
+    let store = Store::in_memory().unwrap();
+    let child = running_session(&store, "one");
+    let status = |id: &str| store.get_session(id).unwrap().unwrap().status;
+
+    // Still running: nothing to claim.
+    let waiting = running_session(&store, "project");
+    arm(&store, &wakeup(&waiting, &[&child], 1_000));
+    assert!(!store
+        .transition_to_running_for_wakeup(&waiting.id, None, 1_000)
+        .unwrap());
+
+    // Ended stopped or failed since the decision was read: the plain claim
+    // would take these rows, this one leaves them for the wake-up's removal.
+    for (ended, reason) in [
+        (SessionStatus::Cancelled, CompletionReason::Interrupted),
+        (SessionStatus::Error, CompletionReason::Crashed),
+    ] {
+        let waiting = running_session(&store, "project");
+        arm(&store, &wakeup(&waiting, &[&child], 1_000));
+        assert!(store
+            .transition_from_running(&waiting.id, ended.clone(), None, Some(&reason))
+            .unwrap());
+        assert!(
+            !store
+                .transition_to_running_for_wakeup(&waiting.id, None, 1_000)
+                .unwrap(),
+            "{ended:?}"
+        );
+        assert_eq!(status(&waiting.id), ended);
+    }
+
+    // Completed, but the wake-up was cleared ("Stop waiting"), or the
+    // session has armed another since.
+    let waiting = running_session(&store, "project");
+    complete(&store, &waiting.id);
+    arm(&store, &wakeup(&waiting, &[&child], 1_000));
+    assert!(store.delete_session_wakeup(&waiting.id).unwrap());
+    assert!(!store
+        .transition_to_running_for_wakeup(&waiting.id, None, 1_000)
+        .unwrap());
+    arm(&store, &wakeup(&waiting, &[&child], 2_000));
+    assert!(!store
+        .transition_to_running_for_wakeup(&waiting.id, None, 1_000)
+        .unwrap());
+    assert_eq!(status(&waiting.id), SessionStatus::Completed);
+
+    // As decided: claimed, with the row written as any resume writes it and
+    // the write announced.
+    let before = store.session_status_signal().raises();
+    assert!(store
+        .transition_to_running_for_wakeup(&waiting.id, None, 2_000)
+        .unwrap());
+    assert!(store.session_status_signal().raises() > before);
+    let claimed = store.get_session(&waiting.id).unwrap().unwrap();
+    assert_eq!(claimed.status, SessionStatus::Running);
+    assert_eq!(claimed.completion_reason, None);
+    assert_eq!(claimed.agent_id.as_deref(), Some("acp-1"));
+    // Claiming does not remove the wake-up; the delivery does, once the
+    // resume is launched.
+    assert!(store.get_session_wakeup(&waiting.id).unwrap().is_some());
+}

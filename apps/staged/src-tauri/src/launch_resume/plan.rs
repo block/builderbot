@@ -9,32 +9,68 @@ use crate::store::{PipelineKind, Session, Store};
 /// (`load_session` restores the conversation), so this only has to say what
 /// happened and what to check first.
 ///
-/// Both resume prompts here are repeated in the app's
+/// The resume prompts here are repeated in the app's
 /// `stagedResumePrompts.ts`, which keeps them out of a session's live
 /// subtitle; see `AUTO_RETRY_RESUME_PROMPT` in `rate_limit_scheduler.rs`.
 pub(crate) const REPO_SESSION_RESUME_PROMPT: &str = "Staged was closed and relaunched while you \
      were working, so your previous turn was interrupted. Check the working tree (for example \
      `git status` and `git log -1`) before continuing, then continue where you left off.";
 
-/// The next user turn a resumed project session gets. Its children were
-/// restarted (or re-queued) in the phase before it, so the handles it already
-/// holds are worth checking again; the ones that could not be restarted still
-/// read as ended by `app_quit`.
+/// The next user turn a resumed project session gets when it has no wake-up
+/// armed. Its children were restarted (or re-queued) in the phase before it,
+/// so the handles it already holds are worth checking again; the ones that
+/// could not be restarted still read as ended by `app_quit`.
 ///
 /// A project session that was waiting for a wake-up is not one of these: it
 /// had ended its turn, so the quit did not interrupt it, and its wake-up is
 /// still armed (`session_wakeups`). The one resumed here was mid-turn, most
 /// often waiting on its children, so the prompt points it at the wake-up for
-/// whatever will not end soon. A wake-up it armed earlier in the interrupted
-/// turn survived the quit too, which is why it is told so.
+/// whatever will not end soon.
+///
+/// What the prompt says about a wake-up the session asked for earlier is
+/// read from the store, not assumed ([`project_session_resume_prompt`]). The
+/// interrupted turn may be the very one a wake-up started, whose message
+/// told it that wake-up was used up; or the wake-up may have been removed
+/// with a Stop. Told then that one "is still in place", the session could
+/// end its turn with nothing armed and never be started again. This is the
+/// text for that case; [`PROJECT_SESSION_WAITING_RESUME_PROMPT`] is the
+/// other.
 pub(crate) const PROJECT_SESSION_RESUME_PROMPT: &str = "Staged was closed and relaunched while \
      you were working. The repo sessions you started were restarted where possible; check any \
      handle you were waiting on with `wait_for_repo_session`. For sessions that will take more \
      than a few minutes, call `wake_when_repo_sessions_end` with their handles and end your turn \
-     instead of waiting in a loop; a wake-up you had already asked for is still in place. A \
-     handle that reports `cancelled` or `failed` with reason `app_quit` could not be restarted \
-     and may be continued with `continue_repo_session` to finish its own goal, or started again. \
-     Then continue where you left off.";
+     instead of waiting in a loop. No wake-up is in place for this session now, even if you \
+     asked for one earlier, so ask again before you end your turn if sessions are still \
+     running. A handle that reports `cancelled` or `failed` with reason `app_quit` could not be \
+     restarted and may be continued with `continue_repo_session` to finish its own goal, or \
+     started again. Then continue where you left off.";
+
+/// [`PROJECT_SESSION_RESUME_PROMPT`] for a project session whose wake-up is
+/// still armed: one it asked for in the interrupted turn, or in an earlier
+/// one that a message from the user then overtook. The quit did not remove
+/// it, and the session is told so.
+pub(crate) const PROJECT_SESSION_WAITING_RESUME_PROMPT: &str = "Staged was closed and \
+     relaunched while you were working. The repo sessions you started were restarted where \
+     possible; check any handle you were waiting on with `wait_for_repo_session`. For sessions \
+     that will take more than a few minutes, call `wake_when_repo_sessions_end` with their \
+     handles and end your turn instead of waiting in a loop. The wake-up you asked for before \
+     Staged was closed is still in place; calling the tool again replaces it. A handle that \
+     reports `cancelled` or `failed` with reason `app_quit` could not be restarted and may be \
+     continued with `continue_repo_session` to finish its own goal, or started again. Then \
+     continue where you left off.";
+
+/// The prompt a project session is resumed on after a quit: which of the two
+/// texts is true for it now, by whether it has a wake-up armed
+/// (`session_wakeups::is_armed`). Read once the session has been claimed for
+/// the resume, when its row is `running` and no wake-up can be delivered to
+/// it in between.
+pub(crate) fn project_session_resume_prompt(store: &Store, session_id: &str) -> &'static str {
+    if crate::session_wakeups::is_armed(store, session_id) {
+        PROJECT_SESSION_WAITING_RESUME_PROMPT
+    } else {
+        PROJECT_SESSION_RESUME_PROMPT
+    }
+}
 
 /// Why a session is listed but not restarted automatically.
 pub(crate) const PROJECT_NEVER_STARTED_REASON: &str =

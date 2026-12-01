@@ -7,6 +7,13 @@
 //! on the same terms as everything else that can start it: the status CAS in
 //! the gate has one winner, and a wake-up that loses simply stays armed.
 //!
+//! One thing differs. A user's message claims any row that is not running;
+//! a wake-up was decided on a snapshot, and claims only if that decision
+//! still stands: the row still `completed`, and this arming still armed
+//! (`session_commands::wakeup_resume_gate`). A run that ended stopped or
+//! failed after the snapshot is then left for the next pass, which removes
+//! the wake-up, and a "Stop waiting" that landed after the snapshot wins.
+//!
 //! The row is removed after the resume has been launched, not before. If the
 //! process dies in between, the row is still armed and the wake-up is
 //! delivered again after the turn it started; a second, redundant turn is
@@ -15,7 +22,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use crate::session_commands::{continue_resume_gate, ClaimedResume, ContinueOutcome};
+use crate::session_commands::{wakeup_resume_gate, ClaimedResume, ContinueOutcome};
 use crate::session_runner::SessionRegistry;
 use crate::store::{Session, SessionWakeup, Store};
 
@@ -25,8 +32,9 @@ pub(crate) enum Delivery {
     /// The session is running a turn on the wake-up message; the row is
     /// gone.
     Delivered,
-    /// Something else has the session, or its branch is busy. The row stays
-    /// armed and is looked at again when the session's row next moves.
+    /// Something else has the session, its branch is busy, or it is no
+    /// longer idle with this wake-up armed. Whatever row is left is looked
+    /// at again when the session's row next moves.
     Deferred(String),
     /// The session cannot be resumed at all (no agent conversation to load,
     /// or its working directory is gone). The row is removed: no later
@@ -60,7 +68,7 @@ where
     R: FnOnce(ClaimedResume, String) -> Fut,
     Fut: Future<Output = Result<(), String>>,
 {
-    let claim = match continue_resume_gate(store, registry, session) {
+    let claim = match wakeup_resume_gate(store, registry, session, wakeup.created_at) {
         Ok(Ok(claim)) => claim,
         Ok(Err(ContinueOutcome::NotResumable { reason })) => {
             remove(store, wakeup);

@@ -943,6 +943,33 @@ describe('sessionStatusListener busy-state hydration', () => {
       await vi.waitFor(() => expect(store.get('project-session-1')).toBeNull());
       expect(getSessionWakeup.mock.calls).toEqual([['project-session-1']]);
     });
+
+    // A desktop window establishes its listener once, before any wake-up is
+    // known, and hears this Staged process only. A wake-up another instance
+    // on the same database delivered would read as waiting until restart.
+    it('asks again about the armed wake-ups on every rehydration', async () => {
+      const { listenForSessionStatus, store } = await load();
+      const { hydrateActiveSessions } = await import('./sessionStatusListener');
+      const stop = listenForSessionStatus();
+      const emit = eventCallbacks.get('session-wakeup-changed')!;
+      emit({ sessionId: 'waiting', projectId: 'project-1', ...armed });
+      emit({ sessionId: 'not-waiting', projectId: 'project-1', ...none });
+      expect(getSessionWakeup).not.toHaveBeenCalled();
+
+      // Delivered by another instance: no event reaches this one.
+      getSessionWakeup.mockResolvedValue(none);
+      await hydrateActiveSessions();
+      await vi.waitFor(() => expect(store.get('waiting')).toBeNull());
+      // Only the session that was waiting is asked about.
+      expect(getSessionWakeup.mock.calls).toEqual([['waiting']]);
+
+      // Nothing armed, nothing asked; and nothing after the listener is gone.
+      await hydrateActiveSessions();
+      emit({ sessionId: 'waiting', projectId: 'project-1', ...armed });
+      stop();
+      await hydrateActiveSessions();
+      expect(getSessionWakeup).toHaveBeenCalledTimes(1);
+    });
   });
 
   // -------------------------------------------------------------------------

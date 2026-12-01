@@ -77,6 +77,88 @@ async fn a_wake_up_waits_while_the_launch_offer_is_open() {
     }
 }
 
+/// The wake-up's check-in passed while Staged was closed. It is not
+/// delivered while the offer is open: the turn would start before the user
+/// has said whether the sessions run again, and an agent that started
+/// replacements would double the work an accepted offer restarts.
+#[tokio::test]
+async fn an_overdue_check_in_waits_for_the_launch_offer_to_be_answered() {
+    let (f, app, children) = relaunched(WakeupMode::All);
+    let resumes = Resumes::default();
+    let state = app.state::<LaunchResumeState>();
+    let ids: Vec<String> = children.iter().map(|(id, _)| id.clone()).collect();
+    let overdue = f.armed().unwrap().check_in_at.expect("a default check-in") + 3_600_000;
+    let pass_at = |now: i64| {
+        let gate = launch_resume::answer_gate(app.handle());
+        f.pass_with(&resumes, now, gate)
+    };
+
+    assert_eq!(pass_at(overdue).await, PassReport::default());
+    assert!(resumes.sessions().is_empty());
+    assert!(f.armed().is_some());
+
+    // Accepted: still held while the sessions are being restarted.
+    state.begin_restart(&ids);
+    assert!(state.take_handled().is_some());
+    assert_eq!(pass_at(overdue).await, PassReport::default());
+    assert!(resumes.sessions().is_empty());
+
+    // Restarted. The check-in is as overdue as it was, and is delivered now
+    // with states that mean something.
+    for id in &ids {
+        assert!(f.store.transition_app_quit_to_queued(id).unwrap());
+    }
+    state.finish_restart(&ids);
+    let report = pass_at(overdue).await;
+    assert_eq!(report.delivered, vec![f.parent.id.clone()]);
+    let message = &resumes.messages()[0];
+    assert!(message.contains("to check in"));
+    assert_eq!(message.matches("): queued").count(), 2);
+}
+
+/// A session ended `app_quit` after this launch built its offer (the
+/// dead-owner sweep, another Staged process's quit) is newer than the marker
+/// and in no offer here. Nothing answers for it before the next launch, so
+/// the check-in is what releases a wake-up waiting on it.
+#[tokio::test]
+async fn a_check_in_is_delivered_for_a_quit_ended_session_no_offer_covers() {
+    let f = fixture();
+    let (child, target) = f.note_child();
+    let wakeup = f.arm(WakeupMode::All, &[&target]);
+    let app = mock_app();
+    app.manage(LaunchResumeState::default());
+    // Nothing to offer at launch; the session is ended afterwards.
+    launch_resume::detect_at_launch(app.handle(), &f.store);
+    assert!(app.state::<LaunchResumeState>().offer().is_none());
+    end(
+        &f.store,
+        &child.id,
+        SessionStatus::Error,
+        CompletionReason::AppQuit,
+    );
+    let resumes = Resumes::default();
+    let check_in_at = wakeup.check_in_at.expect("a default check-in");
+
+    let waiting = f
+        .pass_with(
+            &resumes,
+            check_in_at - 1,
+            launch_resume::answer_gate(app.handle()),
+        )
+        .await;
+    assert_eq!(waiting, PassReport::default());
+
+    let report = f
+        .pass_with(
+            &resumes,
+            check_in_at,
+            launch_resume::answer_gate(app.handle()),
+        )
+        .await;
+    assert_eq!(report.delivered, vec![f.parent.id.clone()]);
+    assert!(resumes.messages()[0].contains("to check in"));
+}
+
 /// The user declines the offer: the sessions stay as the quit left them,
 /// and that is now their end.
 #[tokio::test]

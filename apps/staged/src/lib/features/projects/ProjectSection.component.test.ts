@@ -12,47 +12,61 @@ interface NoteModalProps {
   chatOpen?: boolean;
 }
 
-const { writer, loadDraftMock, commandMocks, eventHandlers, toastError, toastDismiss, noteModal } =
-  vi.hoisted(() => ({
-    writer: {
-      scheduleSave: vi.fn(),
-      saveNow: vi.fn(async () => {}),
-      clearNow: vi.fn(async () => {}),
-      flush: vi.fn(async () => {}),
-    },
-    loadDraftMock: vi.fn(async (_key: string): Promise<string | null> => null),
-    commandMocks: {
-      listProjectNotes: vi.fn(async (_projectId: string): Promise<ProjectNote[]> => []),
-      getProjectNoteBySession: vi.fn(
-        async (_sessionId: string): Promise<ProjectNote | null> => null
-      ),
-      resumeSession: vi.fn(
-        async (
-          _sessionId: string,
-          _prompt: string,
-          _imageIds?: string[],
-          _branchId?: string | null
-        ): Promise<ResumeSessionOutcome> => ({ outcome: 'started' })
-      ),
-      deleteProjectNote: vi.fn(async (_noteId: string): Promise<void> => {}),
-      cancelSession: vi.fn(async (_sessionId: string): Promise<void> => {}),
-      listChildSessions: vi.fn(async (_sessionId: string): Promise<ChildSessionInfo[]> => []),
-      // What the note dialog's `#note:` references are built from once it opens.
-      listChildNotes: vi.fn(async (_projectNoteId: string) => []),
-      getSessionWakeup: vi.fn(async (_sessionId: string): Promise<SessionWakeup> => ({
-        armed: false,
-        mode: null,
-        targetSessionIds: [],
-        checkInAt: null,
-        armedAt: null,
-      })),
-    },
-    noteModal: { props: null as NoteModalProps | null },
-    /** The section's transport listeners, keyed by event name. */
-    eventHandlers: new Map<string, (payload: unknown) => unknown>(),
-    toastError: vi.fn(),
-    toastDismiss: vi.fn(),
-  }));
+/** The workspace layer the section finds itself in; none means outside any layer. */
+interface TestLayer {
+  active: boolean;
+  visible: boolean;
+  activations: number;
+}
+
+const {
+  writer,
+  loadDraftMock,
+  commandMocks,
+  eventHandlers,
+  toastError,
+  toastDismiss,
+  noteModal,
+  layerHolder,
+} = vi.hoisted(() => ({
+  layerHolder: { layer: null as TestLayer | null },
+  writer: {
+    scheduleSave: vi.fn(),
+    saveNow: vi.fn(async () => {}),
+    clearNow: vi.fn(async () => {}),
+    flush: vi.fn(async () => {}),
+  },
+  loadDraftMock: vi.fn(async (_key: string): Promise<string | null> => null),
+  commandMocks: {
+    listProjectNotes: vi.fn(async (_projectId: string): Promise<ProjectNote[]> => []),
+    getProjectNoteBySession: vi.fn(async (_sessionId: string): Promise<ProjectNote | null> => null),
+    resumeSession: vi.fn(
+      async (
+        _sessionId: string,
+        _prompt: string,
+        _imageIds?: string[],
+        _branchId?: string | null
+      ): Promise<ResumeSessionOutcome> => ({ outcome: 'started' })
+    ),
+    deleteProjectNote: vi.fn(async (_noteId: string): Promise<void> => {}),
+    cancelSession: vi.fn(async (_sessionId: string): Promise<void> => {}),
+    listChildSessions: vi.fn(async (_sessionId: string): Promise<ChildSessionInfo[]> => []),
+    // What the note dialog's `#note:` references are built from once it opens.
+    listChildNotes: vi.fn(async (_projectNoteId: string) => []),
+    getSessionWakeup: vi.fn(async (_sessionId: string): Promise<SessionWakeup> => ({
+      armed: false,
+      mode: null,
+      targetSessionIds: [],
+      checkInAt: null,
+      armedAt: null,
+    })),
+  },
+  noteModal: { props: null as NoteModalProps | null },
+  /** The section's transport listeners, keyed by event name. */
+  eventHandlers: new Map<string, (payload: unknown) => unknown>(),
+  toastError: vi.fn(),
+  toastDismiss: vi.fn(),
+}));
 
 // Heavy leaf components are stubbed out: the tests exercise the section's
 // project-session draft wiring and the state it hands its note rows, not the
@@ -95,6 +109,12 @@ vi.mock('../agents/AcpConfigPicker.svelte', () => import('../sessions/testStubs/
 vi.mock('../branches/dragDrop', () => ({ subscribeDragDrop: () => () => {} }));
 vi.mock('../agents/agent.svelte', () => ({ agentState: { providers: [] } }));
 vi.mock('../settings/preferences.svelte', () => ({ getPreferredAgent: () => undefined }));
+// The section's workspace layer, for the tests that take it off screen and
+// bring it back. Unset, a view is outside any layer, as the real module says.
+vi.mock('../layout/workspaceLayer', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../layout/workspaceLayer')>()),
+  useWorkspaceLayer: () => layerHolder.layer ?? { active: true, visible: true, activations: 0 },
+}));
 vi.mock('../timeline/liveSessionHints', () => ({
   createLiveSessionRows: () => ({
     sync: () => {},
@@ -327,6 +347,7 @@ beforeEach(() => {
   commandMocks.listChildNotes.mockImplementation(async () => []);
   commandMocks.getSessionWakeup.mockImplementation(async () => NO_WAKEUP);
   sessionWakeupsStore.reset();
+  layerHolder.layer = null;
 });
 
 describe('ProjectSection referring open', () => {
@@ -992,6 +1013,47 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
     expect(row.dataset.title).toBe('A finished note');
     expect(row.dataset.secondaryMeta).toBe('Waiting on 1 repo session');
     expect(row.dataset.childBadges).toBe('child-1:running child-2:running');
+
+    unmount(section);
+  });
+
+  // `ensure` asks once per session, and events come from this Staged process
+  // alone. A wake-up another instance armed or delivered while this project
+  // was off screen is asked about when the project comes back.
+  it('asks finished sessions about their wake-up again when the project comes back on screen', async () => {
+    listNotes(
+      unwritten,
+      completedNote,
+      failedNote('crashed', 'crashed'),
+      failedNote('cancelled', 'cancelled', 'cancelled')
+    );
+    commandMocks.getSessionWakeup.mockImplementation(async (sessionId) =>
+      sessionId === 'session-waiting' ? armedWakeup('child-1') : NO_WAKEUP
+    );
+    listChildren({ 'session-waiting': [childSession('child-1')] });
+    layerHolder.layer = reactiveProps({ active: true, visible: true, activations: 0 });
+    const section = mountSection();
+    await settle();
+    expect(rowFor('session-waiting').dataset.type).toBe('waiting-note');
+    expect(rowFor('session-1').dataset.type).toBe('note');
+    commandMocks.getSessionWakeup.mockClear();
+
+    // Home covers the project. Another Staged instance delivers the first
+    // session's wake-up and the second arms one; neither is announced here.
+    commandMocks.getSessionWakeup.mockImplementation(async (sessionId) =>
+      sessionId === 'session-1' ? armedWakeup('child-2') : NO_WAKEUP
+    );
+    listChildren({ 'session-1': [childSession('child-2')] });
+    layerHolder.layer.activations++;
+    await settle();
+
+    // The sessions that completed are asked; the ones that did not cannot wait.
+    expect(commandMocks.getSessionWakeup.mock.calls.map(([id]) => id).sort()).toEqual([
+      'session-1',
+      'session-waiting',
+    ]);
+    expect(rowFor('session-waiting').dataset.type).toBe('failed-note');
+    expect(rowFor('session-1').dataset.secondaryMeta).toBe('Waiting on 1 repo session');
 
     unmount(section);
   });

@@ -9,7 +9,7 @@ use crate::session_runner::SessionRegistry;
 use crate::store::{Session, Store, WakeupSnapshot};
 
 use super::deliver::{self, Delivery};
-use super::evaluate::{decide, drop_reason, Decision};
+use super::evaluate::{decide, drop_reason, Decision, WakeReason};
 use super::message::{build_wake_up_message, summarize_targets};
 
 /// What a pass needs from the app, apart from the store and the registry.
@@ -18,6 +18,9 @@ use super::message::{build_wake_up_message, summarize_targets};
 pub(crate) struct PassEnv<G, N, Q> {
     /// The current time (ms).
     pub(crate) now: i64,
+    /// The time (ms) before which no check-in is delivered: the end of the
+    /// service's launch grace (`super::LAUNCH_CHECK_IN_GRACE`).
+    pub(crate) check_ins_from: i64,
     /// The launch-resume state (`launch_resume::answer_gate`).
     pub(crate) gate: G,
     /// The note-revision guidance for a session about to be woken
@@ -94,7 +97,13 @@ where
                 continue;
             }
         };
-        match decide(&snapshot, &gate, env.now) {
+        let decision = match decide(&snapshot, &gate, env.now) {
+            // Too soon after launch to report sessions as they stand (see
+            // `super::LAUNCH_CHECK_IN_GRACE`). The tick comes back to it.
+            Decision::Fire(WakeReason::CheckIn) if env.now < env.check_ins_from => Decision::Wait,
+            decision => decision,
+        };
+        match decision {
             Decision::Wait => {}
             Decision::Drop(why) => {
                 if remove(store, &snapshot, why) {
@@ -134,7 +143,9 @@ where
                         report.delivered.push(session_id);
                     }
                     Delivery::Deferred(why) => {
-                        log::info!("[session_wakeups] wake-up for {session_id} stays armed: {why}");
+                        log::info!(
+                            "[session_wakeups] wake-up for {session_id} was not delivered: {why}"
+                        );
                     }
                     Delivery::NotResumable(why) => {
                         log::warn!(
@@ -191,8 +202,10 @@ pub(crate) enum EndedRun {
 
 /// Apply the removal rule to one session's wake-up, for the runner when a
 /// run of that session has ended. The same rule a pass applies
-/// ([`drop_reason`]), read from the same snapshot; only sooner.
-pub(crate) fn settle_ended_run(store: &Store, session_id: &str) -> EndedRun {
+/// ([`drop_reason`]), read from the same snapshot, with the one fact a pass
+/// does not have: `stop_requested`, whether the user asked for the run to
+/// stop.
+pub(crate) fn settle_ended_run(store: &Store, session_id: &str, stop_requested: bool) -> EndedRun {
     let snapshot = match store.session_wakeup_snapshot(session_id) {
         Ok(Some(snapshot)) => snapshot,
         Ok(None) => return EndedRun::NotArmed,
@@ -202,7 +215,7 @@ pub(crate) fn settle_ended_run(store: &Store, session_id: &str) -> EndedRun {
             return EndedRun::Armed;
         }
     };
-    match drop_reason(&snapshot) {
+    match drop_reason(&snapshot, stop_requested) {
         Some(why) if remove(store, &snapshot, why) => EndedRun::Removed,
         _ => EndedRun::Armed,
     }

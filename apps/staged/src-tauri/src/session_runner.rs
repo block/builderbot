@@ -48,6 +48,7 @@ mod startup_restart;
 pub(crate) use disconnect::may_still_run_on_workstation;
 pub(crate) mod remote_note_watchdog;
 pub(crate) mod taken_over_note;
+mod woken_note;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -2330,8 +2331,10 @@ pub fn start_session(
             let mut repair_attempts = 0;
             let mut note_followup_attempts = 0;
             // A run Staged started to deliver a wake-up owes its note a
-            // revision (`note_write_followup_due`).
-            let woken_run = crate::session_wakeups::message::is_wake_up_message(&config.prompt);
+            // revision, and so does one that carries such a turn on after it
+            // was cut short (`woken_note::run_owes_woken_note`).
+            let woken_run =
+                woken_note::run_owes_woken_note(&store, &config.session_id, &config.prompt);
             let mut include_images = true;
             let mut startup_restarts = startup_restart::StartupRestarts::default();
 
@@ -2705,22 +2708,25 @@ pub fn start_session(
                         // ended its turn to wait, and writes its note when
                         // it is woken. The run that wakes it is asked even
                         // with a body stored: that body is the note from
-                        // before the wait (`note_write_followup_due`).
-                        let note_has_body = stored_note_has_body(&store, &config.session_id);
-                        if is_note_session
-                            && note_write_followup_due(
+                        // before the wait (`woken_note::turn_followup`).
+                        let followup = if is_note_session {
+                            woken_note::turn_followup(
+                                &store,
+                                &config.session_id,
                                 note_turn_delivered(
                                     &store,
                                     &config.session_id,
                                     turn_start_message_id,
                                     &note_slot,
                                 ),
-                                note_has_body,
-                                crate::session_wakeups::is_armed(&store, &config.session_id),
                                 woken_run,
                                 note_followup_attempts,
+                                note_draft_path().as_deref(),
                             )
-                        {
+                        } else {
+                            None
+                        };
+                        if let Some(followup) = followup {
                             note_followup_attempts += 1;
                             let Some(stored_id) =
                                 stored_agent_session_id(&store, &config.session_id)?
@@ -2738,12 +2744,6 @@ pub fn start_session(
                                  agent to call it now",
                                 config.session_id
                             );
-                            // Due with a body stored only in a woken run.
-                            let followup = if note_has_body {
-                                woken_note_followup_prompt(note_draft_path().as_deref())
-                            } else {
-                                note_write_followup_prompt(note_draft_path().as_deref())
-                            };
                             store
                                 .add_session_message(
                                     &config.session_id,
@@ -3598,44 +3598,44 @@ fn finish_session_run(
     //
     // A terminal row has nothing left to stop, but the deregister still
     // reads out whether the user asked for the run to stop, for the wake-up
-    // below (see `late_stop::deregister_finished_run`).
-    let stop_requested = if transitioned && rate_limit_recovery.is_some() {
-        if late_stop::deregister_paused_run(
+    // (see `late_stop::end_finished_run`).
+    //
+    // Either way the run is over and the registry no longer holds the
+    // session: a wake-up it armed is settled against how the run ended. A
+    // Stop or a failure removes it, by the wake-up service's own rule; one
+    // that stays armed is evaluated now that a resume can be claimed. The
+    // Stop is passed along because the row does not always record it: a
+    // turn that was already over when the Stop arrived stays `completed`.
+    // Before the terminal status event, so a client that hears the session
+    // stopped has already heard that it is no longer waiting.
+    if transitioned && rate_limit_recovery.is_some() {
+        let stopped = late_stop::deregister_paused_run(
             &store_for_status,
             &registry,
             &app_handle,
             &session_id_for_status,
             registration,
-        ) {
-            crate::session_wakeups::run_ended(
-                &store_for_status,
-                &app_handle,
-                &session_id_for_status,
-                true,
-            );
+        );
+        // When it stays paused, whatever cancel the entry held was a quit's,
+        // or was aimed at a turn a Resume has since replaced.
+        crate::session_wakeups::run_ended(
+            &store_for_status,
+            &app_handle,
+            &session_id_for_status,
+            stopped,
+        );
+        if stopped {
             return;
         }
-        // Still paused: whatever cancel the entry held was a quit's, or was
-        // aimed at a turn a Resume has since replaced.
-        false
     } else {
-        late_stop::deregister_finished_run(&registry, &session_id_for_status, registration)
-    };
-
-    // The run is over and the registry no longer holds the session: a
-    // wake-up it armed is settled against how the run ended. A Stop or a
-    // failure removes it, by the wake-up service's own rule; one that stays
-    // armed is evaluated now that a resume can be claimed. The Stop is
-    // passed along because the row does not always record it: a turn that
-    // was already over when the Stop arrived stays `completed`. Before the
-    // terminal status event, so a client that hears the session stopped has
-    // already heard that it is no longer waiting.
-    crate::session_wakeups::run_ended(
-        &store_for_status,
-        &app_handle,
-        &session_id_for_status,
-        stop_requested,
-    );
+        late_stop::end_finished_run(
+            &store_for_status,
+            &registry,
+            &app_handle,
+            &session_id_for_status,
+            registration,
+        );
+    }
 
     // Parse and persist pr/push outcomes and emit the pr-created /
     // push-completed domain events. Gated on winning the transition so
@@ -10335,6 +10335,7 @@ mod tests {
     mod taken_over_note;
     mod unread_run_end;
     mod usage_limit_details;
+    mod woken_note;
     use super::*;
     use crate::git::strip_git_env;
     use std::cell::RefCell;

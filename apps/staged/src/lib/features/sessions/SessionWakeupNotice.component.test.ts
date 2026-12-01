@@ -18,7 +18,7 @@ vi.mock('../../transport', () => ({
 
 import SessionWakeupNotice from './SessionWakeupNotice.svelte';
 import { formatPauseTime } from '../timeline/sessionFailureCopy';
-import { STOP_WAITING_TITLE } from './sessionWakeup';
+import { CHECK_IN_DUE_NOTICE, STOP_WAITING_TITLE } from './sessionWakeup';
 import { reactiveProps } from './testStubs/reactiveProps.svelte';
 
 function wakeup(overrides: Partial<SessionWakeup> = {}): SessionWakeup {
@@ -136,6 +136,16 @@ describe('SessionWakeupNotice', () => {
     expect(checkIn()).toBe(
       `If that has not happened, Staged checks in around ${formatPauseTime(checkInAt)}.`
     );
+  });
+
+  it('says a check-in is due, with no time, once the time has passed', async () => {
+    // Held behind the launch dialog, say. "Checks in around" a time an hour
+    // back read as a wait that was stuck.
+    const checkInAt = Date.now() - 60 * 60_000;
+    render({ wakeup: wakeup({ targetSessionIds: ['child-1'], checkInAt }) });
+    await settle();
+    expect(checkIn()).toBe(CHECK_IN_DUE_NOTICE);
+    expect(checkIn()).not.toContain(formatPauseTime(checkInAt));
   });
 
   it('recounts when a session it waits on changes status, and ignores other sessions', async () => {

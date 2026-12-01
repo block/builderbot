@@ -315,6 +315,52 @@ async fn a_message_stuck_in_the_queue_does_not_hold_a_wake_up_past_its_check_in(
     assert!(!message.contains("to check in"));
 }
 
+/// Past the check-in a queued message no longer holds the wake-up, but one
+/// that is being sent does: the drain has claimed it and its resume is
+/// about to claim the session. A wake-up delivered in that moment used to
+/// race the resume for the row, and when it won, the user's message failed
+/// with "already running" and went a turn late. The pass leaves the session
+/// to the send, and delivers once the send has settled.
+#[tokio::test]
+async fn an_overdue_wake_up_does_not_overtake_a_message_that_is_being_sent() {
+    let f = fixture();
+    let (child, target) = f.note_child();
+    // Armed five hours ago: the check-in fell due an hour ago.
+    let wakeup = f.arm_at(
+        WakeupMode::All,
+        &[&target],
+        store::now_timestamp() - 5 * 3_600_000,
+    );
+    assert!(wakeup.check_in_at.unwrap() < store::now_timestamp());
+    let resumes = Resumes::default();
+    assert!(f.store.transition_to_running(&f.parent.id).unwrap());
+    let queued = f
+        .store
+        .add_queued_session_message(&f.parent.id, "one more thing", &[], None)
+        .unwrap();
+    f.complete(&f.parent.id);
+    f.complete(&child.id);
+
+    // The drain claims the message; its resume has not claimed the row yet.
+    assert!(f
+        .store
+        .claim_queued_session_message(&queued.id)
+        .unwrap()
+        .is_some());
+    assert_eq!(f.pass(&resumes).await, PassReport::default());
+    assert!(resumes.sessions().is_empty());
+    assert_eq!(f.status(&f.parent.id), SessionStatus::Completed);
+    assert!(f.armed().is_some());
+
+    // The send fails and the message goes back to the queue, where nothing
+    // will send it: it holds the overdue wake-up no longer.
+    assert!(f
+        .store
+        .release_queued_session_message(&queued.id, Some("could not start"))
+        .unwrap());
+    assert_eq!(f.pass(&resumes).await, delivered_to(&f));
+}
+
 /// The row reads `completed` a moment before the runner lets go of the
 /// session. A pass in that window does not claim it; it asks to be run
 /// again.

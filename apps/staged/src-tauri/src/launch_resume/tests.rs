@@ -1317,7 +1317,10 @@ async fn project_phase_resumes_only_sessions_with_a_conversation() {
     );
     assert!(plan.repo.is_empty());
 
-    let outcome = run_project_phase(&store, &registry, &plan.project, no_op_resume).await;
+    let outcome = run_project_phase(&store, &registry, &plan.project, |_claim, _prompt| {
+        std::future::ready(Ok(()))
+    })
+    .await;
     assert_eq!(outcome.resumed, vec![resumable.id.clone()]);
     assert_eq!(
         outcome.skipped,
@@ -1330,6 +1333,73 @@ async fn project_phase_resumes_only_sessions_with_a_conversation() {
     assert_eq!(
         status_of(&store, &never_started.id),
         SessionStatus::Cancelled
+    );
+}
+
+/// The phase resumes each project session on the text that is true for it:
+/// one with a wake-up armed is told it is still in place, one with none that
+/// none is. `project_session_resume_prompt` is tested on its own above; this
+/// is the phase using it, for the session it has just claimed. With the
+/// plain prompt for every session, the first one here would be told to ask
+/// again for a wake-up it still has, and the reverse mistake would let a
+/// session end its turn with nothing armed.
+#[tokio::test]
+async fn project_phase_resumes_each_session_on_the_prompt_that_is_true_for_it() {
+    let (store, project, branch) = store_with_branch();
+    let registry = Arc::new(SessionRegistry::new());
+
+    let waiting = interrupted_project_session(&store, &project.id, 100, Some("acp-1"));
+    let plain = interrupted_project_session(&store, &project.id, 200, Some("acp-2"));
+    let child = Session::new_running("Do the work", Path::new("/tmp"))
+        .with_branch(&branch.id)
+        .with_parent_session(&waiting.id);
+    store.create_session(&child).unwrap();
+    let wakeup = store::SessionWakeup {
+        session_id: waiting.id.clone(),
+        mode: store::WakeupMode::All,
+        targets: vec![store::WakeupTarget {
+            session_id: child.id.clone(),
+            artifact_kind: store::WakeupArtifactKind::Note,
+            artifact_id: "note".to_string(),
+        }],
+        check_in_at: None,
+        created_at: 1_000,
+    };
+    assert!(
+        store
+            .arm_session_wakeup_unless(&wakeup, |_| Ok(false))
+            .unwrap()
+            .armed
+    );
+
+    let plan = plan_launch_resume(
+        [&waiting, &plain]
+            .iter()
+            .map(|s| {
+                super::plan::classify_candidate(
+                    &store,
+                    store.get_session(&s.id).unwrap().as_ref().unwrap(),
+                )
+            })
+            .collect(),
+    );
+    let resumed_on = std::sync::Mutex::new(Vec::new());
+    let outcome = run_project_phase(&store, &registry, &plan.project, |claim, prompt| {
+        // Claimed by the time the prompt is chosen: no wake-up can be
+        // delivered to the session between the two.
+        assert_eq!(status_of(&store, &claim.session.id), SessionStatus::Running);
+        resumed_on.lock().unwrap().push((claim.session.id, prompt));
+        std::future::ready(Ok(()))
+    })
+    .await;
+
+    assert_eq!(outcome.resumed, vec![waiting.id.clone(), plain.id.clone()]);
+    assert_eq!(
+        resumed_on.into_inner().unwrap(),
+        vec![
+            (waiting.id, PROJECT_SESSION_WAITING_RESUME_PROMPT),
+            (plain.id, PROJECT_SESSION_RESUME_PROMPT),
+        ]
     );
 }
 

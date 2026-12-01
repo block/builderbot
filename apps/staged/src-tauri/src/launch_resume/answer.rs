@@ -34,26 +34,55 @@
 //! undecided until the next launch. A wake-up's check-in exists to cover a
 //! target that will not move by itself, so it is held back only for a row
 //! whose answer is on its way here ([`AnswerGate::holds_check_in`]).
+//!
+//! And only for so long ([`CHECK_IN_HOLD_CAP_MS`] from the launch). The offer
+//! can be answered from the desktop window alone, so on a Staged that was
+//! relaunched unattended and is used from a browser the answer may not come,
+//! and a restart run that stalls never reports that it is over. Past the cap
+//! the check-in goes out and tells the session what the rows say.
 
 use std::collections::HashSet;
 
 use crate::store::{CompletionReason, Session, SessionStatus};
 
+/// How long after a launch its offer, and the restarts an answer to it
+/// starts, can hold a wake-up's check-in back
+/// ([`AnswerGate::holds_check_in`]).
+///
+/// Long enough for someone at the desktop to read the dialog and answer it,
+/// with the restart run that follows; short next to a check-in interval, so
+/// a wake-up nobody is going to answer for is not silent for much longer
+/// than its session asked.
+pub(crate) const CHECK_IN_HOLD_CAP_MS: i64 = 60 * 60_000;
+
 /// The launch-resume facts as of one moment; see the module docs.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AnswerGate {
     handled_through: i64,
     restarting: HashSet<String>,
     offer_pending: bool,
+    /// The time (ms) from which no check-in is held back any more.
+    check_ins_held_until: i64,
 }
 
 impl AnswerGate {
+    /// A gate with no offer open and no bound on how long a restart holds a
+    /// check-in back; the process's own gate sets both
+    /// (`LaunchResumeState::answer_gate`).
     pub(crate) fn new(handled_through: i64, restarting: impl IntoIterator<Item = String>) -> Self {
         Self {
             handled_through,
             restarting: restarting.into_iter().collect(),
             offer_pending: false,
+            check_ins_held_until: i64::MAX,
         }
+    }
+
+    /// The gate of a process whose holds on check-ins end at `until` (ms):
+    /// [`CHECK_IN_HOLD_CAP_MS`] after its launch.
+    pub(crate) fn holding_check_ins_until(mut self, until: i64) -> Self {
+        self.check_ins_held_until = until;
+        self
     }
 
     /// The gate of a process whose launch offer is still open (`true`):
@@ -106,7 +135,14 @@ impl AnswerGate {
     /// A row that awaits an answer with no offer open here is not held. No
     /// answer is coming before the next launch, and the check-in is the one
     /// thing that releases a wake-up waiting on it.
-    pub(crate) fn holds_check_in(&self, session: &Session) -> bool {
-        self.awaits_answer(session) && (self.offer_pending || self.restarting.contains(&session.id))
+    ///
+    /// Nor is any row held from [`Self::holding_check_ins_until`]'s time on
+    /// (`now`, ms, is compared with it): an offer nobody answers and a
+    /// restart run that never ends would otherwise hold the check-in for
+    /// good, and with it a wake-up whose condition waits on the same answer.
+    pub(crate) fn holds_check_in(&self, session: &Session, now: i64) -> bool {
+        now < self.check_ins_held_until
+            && self.awaits_answer(session)
+            && (self.offer_pending || self.restarting.contains(&session.id))
     }
 }

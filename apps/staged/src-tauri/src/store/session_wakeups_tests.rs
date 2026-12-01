@@ -367,25 +367,18 @@ fn a_snapshot_carries_the_session_its_targets_and_its_queue() {
     let queued = store
         .add_queued_session_message(&waiting.id, "and another thing", &[], None)
         .unwrap();
-    assert!(
-        store
-            .session_wakeup_snapshot(&waiting.id)
-            .unwrap()
-            .unwrap()
-            .has_queued_message
-    );
+    let snapshot = store.session_wakeup_snapshot(&waiting.id).unwrap().unwrap();
+    assert!(snapshot.has_queued_message);
+    assert_eq!(snapshot.message_claimed_at, None, "queued, not being sent");
     complete(&store, &waiting.id);
-    assert!(store
+    let claimed = store
         .claim_queued_session_message(&queued.id)
         .unwrap()
-        .is_some());
-    assert!(
-        store
-            .session_wakeup_snapshot(&waiting.id)
-            .unwrap()
-            .unwrap()
-            .has_queued_message
-    );
+        .expect("the follow-up is claimed");
+    let snapshot = store.session_wakeup_snapshot(&waiting.id).unwrap().unwrap();
+    assert!(snapshot.has_queued_message);
+    assert!(claimed.claimed_at.is_some());
+    assert_eq!(snapshot.message_claimed_at, claimed.claimed_at);
     // Sent: the turn it started is the session's business from here on.
     let message_id = store
         .add_session_message(&waiting.id, MessageRole::User, "and another thing")
@@ -395,6 +388,7 @@ fn a_snapshot_carries_the_session_its_targets_and_its_queue() {
         .unwrap());
     let snapshot = store.session_wakeup_snapshot(&waiting.id).unwrap().unwrap();
     assert!(!snapshot.has_queued_message);
+    assert_eq!(snapshot.message_claimed_at, None);
     assert_eq!(
         snapshot.session.map(|session| session.status),
         Some(SessionStatus::Completed)
@@ -403,6 +397,58 @@ fn a_snapshot_carries_the_session_its_targets_and_its_queue() {
 
 /// A row this build cannot read does not take the list down with it: it
 /// reads as a wake-up with nothing to wait on, which the service drops.
+/// Deferring only ever moves a check-in later: one due sooner is moved to
+/// the time given, one due later and one that is not set are left alone.
+#[test]
+fn a_check_in_is_deferred_only_when_it_is_due_sooner() {
+    let store = Store::in_memory().unwrap();
+    let waiting = running_session(&store, "project");
+    let busy = running_session(&store, "one");
+    // Checks in at 61 000.
+    arm(&store, &wakeup(&waiting, &[&busy], 1_000));
+    let check_in_at = |store: &Store| {
+        store
+            .get_session_wakeup(&waiting.id)
+            .unwrap()
+            .unwrap()
+            .check_in_at
+    };
+
+    assert!(!store
+        .defer_session_wakeup_check_in(&waiting.id, 61_000)
+        .unwrap());
+    assert!(!store
+        .defer_session_wakeup_check_in(&waiting.id, 50_000)
+        .unwrap());
+    assert_eq!(check_in_at(&store), Some(61_000));
+
+    assert!(store
+        .defer_session_wakeup_check_in(&waiting.id, 90_000)
+        .unwrap());
+    assert_eq!(check_in_at(&store), Some(90_000));
+    // The arming is the same one: only its check-in moved.
+    assert_eq!(
+        store
+            .get_session_wakeup(&waiting.id)
+            .unwrap()
+            .unwrap()
+            .created_at,
+        1_000
+    );
+
+    let mut unset = wakeup(&waiting, &[&busy], 2_000);
+    unset.check_in_at = None;
+    arm(&store, &unset);
+    assert!(!store
+        .defer_session_wakeup_check_in(&waiting.id, 90_000)
+        .unwrap());
+    assert_eq!(check_in_at(&store), None);
+    // A session with no wake-up has nothing to move.
+    assert!(!store
+        .defer_session_wakeup_check_in(&busy.id, 90_000)
+        .unwrap());
+}
+
 #[test]
 fn an_unreadable_row_reads_as_waiting_on_nothing() {
     let store = Store::in_memory().unwrap();

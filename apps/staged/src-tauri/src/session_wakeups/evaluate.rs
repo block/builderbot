@@ -179,14 +179,35 @@ pub(crate) fn drop_reason(snapshot: &WakeupSnapshot, stop_requested: bool) -> Op
 
 /// Whether the wake-up's check-in is held back by the launch offer: one of
 /// its targets is a session the quit ended whose answer is still to come in
-/// this process ([`AnswerGate::holds_check_in`]). The answer raises the
-/// status signal, so the check-in is looked at again as soon as it is given.
-fn check_in_held(snapshot: &WakeupSnapshot, gate: &AnswerGate) -> bool {
+/// this process, and the launch is recent enough for that to be waited for
+/// ([`AnswerGate::holds_check_in`]). The answer raises the status signal, so
+/// the check-in is looked at again as soon as it is given.
+fn check_in_held(snapshot: &WakeupSnapshot, gate: &AnswerGate, now: i64) -> bool {
     snapshot
         .targets
         .iter()
         .flatten()
-        .any(|target| gate.holds_check_in(target))
+        .any(|target| gate.holds_check_in(target, now))
+}
+
+/// How long a follow-up counts as being sent after it was claimed for
+/// sending.
+///
+/// A claim is held for the preparation of the resume that carries the
+/// message, which for a session that can arm a wake-up is a few store reads,
+/// and it ends by itself: the message is sent and the session is `running`,
+/// or the send fails and the message goes back to `queued`. A claim older
+/// than this is not a send in flight. Its owner hung, or was another Staged
+/// process that died, and nothing releases it before the next launch
+/// (`session_runner::recover_stale_queued_session_messages`).
+pub(crate) const SEND_IN_FLIGHT_MS: i64 = 2 * 60_000;
+
+/// Whether a follow-up of the waiting session is being sent right now: it
+/// was claimed for sending within [`SEND_IN_FLIGHT_MS`].
+fn message_being_sent(snapshot: &WakeupSnapshot, now: i64) -> bool {
+    snapshot
+        .message_claimed_at
+        .is_some_and(|claimed_at| now - claimed_at < SEND_IN_FLIGHT_MS)
 }
 
 /// Decide for one wake-up, from its snapshot.
@@ -203,6 +224,15 @@ fn check_in_held(snapshot: &WakeupSnapshot, gate: &AnswerGate) -> bool {
 /// the check-in time on the wake-up is delivered anyway, and the end of the
 /// turn it starts drains the follow-up.
 ///
+/// A follow-up that is being sent holds the wake-up whatever the time
+/// ([`message_being_sent`]). Its resume is about to claim the session, and a
+/// wake-up delivered then would race it for the row: one of the two loses,
+/// and when it is the message, the user sees it fail and it goes a turn
+/// late. The send settles within moments, into a running session or a
+/// queued message, and the wake-up is decided on that. Only a recent claim
+/// counts, so a message left `sending` by a send that never finished is a
+/// queued one here, and holds nothing past the check-in.
+///
 /// A check-in reports sessions that have not ended, so it is held while the
 /// launch offer may still restart one of them ([`check_in_held`]).
 pub(crate) fn decide(snapshot: &WakeupSnapshot, gate: &AnswerGate, now: i64) -> Decision {
@@ -215,7 +245,7 @@ pub(crate) fn decide(snapshot: &WakeupSnapshot, gate: &AnswerGate, now: i64) -> 
         .session
         .as_ref()
         .is_some_and(|session| waiting_session_state(session) == WaitingSession::Idle);
-    if !idle {
+    if !idle || message_being_sent(snapshot, now) {
         return Decision::Wait;
     }
     let check_in_due = snapshot
@@ -229,7 +259,7 @@ pub(crate) fn decide(snapshot: &WakeupSnapshot, gate: &AnswerGate, now: i64) -> 
             Decision::Fire(WakeReason::TargetsEnded)
         };
     }
-    if check_in_due && !check_in_held(snapshot, gate) {
+    if check_in_due && !check_in_held(snapshot, gate, now) {
         Decision::Fire(WakeReason::CheckIn)
     } else {
         Decision::Wait

@@ -3,8 +3,10 @@
 
 use tauri::Manager;
 
+use super::super::evaluate::MIN_CHECK_IN_MINUTES;
 use super::super::pass::PassReport;
 use super::{end, fixture, Fixture, Resumes};
+use crate::launch_resume::answer::CHECK_IN_HOLD_CAP_MS;
 use crate::launch_resume::{self, LaunchResumeState};
 use crate::store::{CompletionReason, SessionStatus, WakeupMode, WakeupTarget};
 
@@ -14,19 +16,32 @@ fn mock_app() -> tauri::App<tauri::test::MockRuntime> {
         .expect("failed to build mock app")
 }
 
-/// The parent armed for two children, both cut off by a quit, and the next
-/// launch's offer detected.
-fn relaunched(
-    mode: WakeupMode,
-) -> (
+const HOUR: i64 = 3_600_000;
+
+type Relaunched = (
     Fixture,
     tauri::App<tauri::test::MockRuntime>,
     [(String, WakeupTarget); 2],
-) {
+);
+
+/// The parent armed for two children, both cut off by a quit, and the next
+/// launch's offer detected.
+fn relaunched(mode: WakeupMode) -> Relaunched {
+    relaunched_after(mode, 0)
+}
+
+/// [`relaunched`] with the wake-up armed `armed_ago` ms before now. Five
+/// hours ago, its four-hour check-in fell due an hour ago, while Staged was
+/// closed.
+fn relaunched_after(mode: WakeupMode, armed_ago: i64) -> Relaunched {
     let f = fixture();
     let (first, first_target) = f.note_child();
     let (second, second_target) = f.note_child();
-    f.arm(mode, &[&first_target, &second_target]);
+    f.arm_at(
+        mode,
+        &[&first_target, &second_target],
+        crate::store::now_timestamp() - armed_ago,
+    );
     for child in [&first, &second] {
         end(
             &f.store,
@@ -81,39 +96,89 @@ async fn a_wake_up_waits_while_the_launch_offer_is_open() {
 /// delivered while the offer is open: the turn would start before the user
 /// has said whether the sessions run again, and an agent that started
 /// replacements would double the work an accepted offer restarts.
+///
+/// Nor is it delivered the moment the sessions are restarted. It used to
+/// be: the check-in was as overdue as before, the hold ended with the
+/// restart, and the session was woken to be told its sessions were `queued`
+/// with activity under a minute ago. The answer now moves the check-in on,
+/// so the restarted sessions get the shortest wait a session can ask for
+/// before anyone is told how they stand.
 #[tokio::test]
-async fn an_overdue_check_in_waits_for_the_launch_offer_to_be_answered() {
-    let (f, app, children) = relaunched(WakeupMode::All);
+async fn an_overdue_check_in_waits_for_the_offer_and_then_for_the_restarted_sessions() {
+    let (f, app, children) = relaunched_after(WakeupMode::All, 5 * HOUR);
     let resumes = Resumes::default();
     let state = app.state::<LaunchResumeState>();
     let ids: Vec<String> = children.iter().map(|(id, _)| id.clone()).collect();
-    let overdue = f.armed().unwrap().check_in_at.expect("a default check-in") + 3_600_000;
+    let launched = crate::store::now_timestamp();
+    let overdue = f.armed().unwrap().check_in_at.expect("a default check-in");
+    assert!(
+        overdue < launched,
+        "the check-in fell due before the launch"
+    );
     let pass_at = |now: i64| {
         let gate = launch_resume::answer_gate(app.handle());
         f.pass_with(&resumes, now, gate)
     };
 
-    assert_eq!(pass_at(overdue).await, PassReport::default());
+    assert_eq!(pass_at(launched).await, PassReport::default());
     assert!(resumes.sessions().is_empty());
     assert!(f.armed().is_some());
 
-    // Accepted: still held while the sessions are being restarted.
-    state.begin_restart(&ids);
-    assert!(state.take_handled().is_some());
-    assert_eq!(pass_at(overdue).await, PassReport::default());
-    assert!(resumes.sessions().is_empty());
+    // Accepted: the check-in moves on before the offer is cleared, and is
+    // not delivered while the sessions are being restarted.
+    assert!(launch_resume::begin_answer(app.handle(), Some(&f.store), &ids).is_some());
+    let deferred = f.armed().unwrap().check_in_at.unwrap();
+    assert!(deferred >= launched + i64::from(MIN_CHECK_IN_MINUTES) * 60_000);
+    assert_eq!(pass_at(launched).await, PassReport::default());
 
-    // Restarted. The check-in is as overdue as it was, and is delivered now
-    // with states that mean something.
+    // Restarted. Nothing is delivered on the strength of the old check-in.
     for id in &ids {
         assert!(f.store.transition_app_quit_to_queued(id).unwrap());
     }
     state.finish_restart(&ids);
-    let report = pass_at(overdue).await;
+    assert_eq!(
+        pass_at(crate::store::now_timestamp()).await,
+        PassReport::default()
+    );
+    assert_eq!(pass_at(deferred - 1).await, PassReport::default());
+    assert!(resumes.sessions().is_empty());
+
+    // The check-in itself is not lost: it comes when the new time does.
+    let report = pass_at(deferred).await;
     assert_eq!(report.delivered, vec![f.parent.id.clone()]);
     let message = &resumes.messages()[0];
     assert!(message.contains("to check in"));
     assert_eq!(message.matches("): queued").count(), 2);
+}
+
+/// Nobody answers the offer: Staged was relaunched unattended and is used
+/// from a browser, where the offer cannot be answered. The hold on the
+/// check-in ends an hour after the launch. Without that end the wake-up
+/// waited for as long as the offer stayed open, its condition and its
+/// check-in both waiting on an answer that was not coming.
+#[tokio::test]
+async fn an_offer_nobody_answers_holds_a_check_in_for_an_hour_and_no_longer() {
+    let before_launch = crate::store::now_timestamp();
+    let (f, app, _children) = relaunched_after(WakeupMode::All, 5 * HOUR);
+    let after_launch = crate::store::now_timestamp();
+    let resumes = Resumes::default();
+    let pass_at = |now: i64| {
+        let gate = launch_resume::answer_gate(app.handle());
+        f.pass_with(&resumes, now, gate)
+    };
+
+    assert_eq!(
+        pass_at(before_launch + CHECK_IN_HOLD_CAP_MS - 1).await,
+        PassReport::default()
+    );
+    assert!(resumes.sessions().is_empty());
+
+    let report = pass_at(after_launch + CHECK_IN_HOLD_CAP_MS).await;
+    assert_eq!(report.delivered, vec![f.parent.id.clone()]);
+    let message = &resumes.messages()[0];
+    assert!(message.contains("to check in"));
+    // The sessions are reported for what they are: not ended, and why.
+    assert_eq!(message.matches("it may be restarted").count(), 2);
 }
 
 /// A session ended `app_quit` after this launch built its offer (the
@@ -165,9 +230,8 @@ async fn a_check_in_is_delivered_for_a_quit_ended_session_no_offer_covers() {
 async fn declining_the_offer_delivers_the_wake_up() {
     let (f, app, _children) = relaunched(WakeupMode::All);
     let resumes = Resumes::default();
-    let state = app.state::<LaunchResumeState>();
 
-    assert!(state.take_handled().is_some());
+    assert!(launch_resume::begin_answer(app.handle(), Some(&f.store), &[]).is_some());
 
     let report = pass(&f, &app, &resumes).await;
     assert_eq!(report.delivered, vec![f.parent.id.clone()]);
@@ -191,8 +255,7 @@ async fn accepting_the_offer_keeps_the_wake_up_waiting_for_the_restarted_session
 
     // The answer, as `resume_interrupted_sessions` gives it: the sessions
     // being restarted are announced before the marker moves.
-    state.begin_restart(&ids);
-    assert!(state.take_handled().is_some());
+    assert!(launch_resume::begin_answer(app.handle(), Some(&f.store), &ids).is_some());
     assert_eq!(pass(&f, &app, &resumes).await, PassReport::default());
 
     // The run puts the first back on its branch queue and leaves the second
@@ -223,8 +286,7 @@ async fn an_any_wake_up_fires_for_the_session_the_restart_left_behind() {
     let state = app.state::<LaunchResumeState>();
     let ids: Vec<String> = children.iter().map(|(id, _)| id.clone()).collect();
 
-    state.begin_restart(&ids);
-    assert!(state.take_handled().is_some());
+    assert!(launch_resume::begin_answer(app.handle(), Some(&f.store), &ids).is_some());
     assert!(f.store.transition_app_quit_to_queued(&ids[0]).unwrap());
     assert_eq!(pass(&f, &app, &resumes).await, PassReport::default());
 

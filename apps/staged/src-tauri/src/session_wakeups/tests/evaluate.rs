@@ -4,7 +4,7 @@
 use super::super::evaluate::{
     check_in_at, condition_met, decide, drop_reason, target_ended, waiting_session_state, Decision,
     WaitingSession, WakeReason, DEFAULT_CHECK_IN_MINUTES, MAX_CHECK_IN_MINUTES,
-    MIN_CHECK_IN_MINUTES,
+    MIN_CHECK_IN_MINUTES, SEND_IN_FLIGHT_MS,
 };
 use super::{quit_ended_row, row};
 use crate::launch_resume::AnswerGate;
@@ -50,6 +50,7 @@ fn snapshot(mode: WakeupMode, targets: Vec<Option<Session>>) -> WakeupSnapshot {
         session: completed(),
         targets,
         has_queued_message: false,
+        message_claimed_at: None,
     }
 }
 
@@ -348,6 +349,55 @@ fn a_queued_message_holds_a_wakeup_back_until_its_check_in_and_no_longer() {
     );
 }
 
+/// A follow-up that is being sent holds the wake-up whatever the time: its
+/// resume is about to claim the session, and a wake-up delivered then would
+/// race it for the row and could send the user's message a turn late with
+/// an error on it. Before this a claimed message was a queued one, and from
+/// the check-in time on the wake-up fired beside the send.
+///
+/// Only a recent claim is a send in flight. One left behind by a send that
+/// never finished is released at the next launch and by nothing sooner, so
+/// it holds like a queued message: until the check-in.
+#[test]
+fn a_message_being_sent_holds_a_wakeup_past_its_check_in_while_the_claim_is_fresh() {
+    let gate = answered();
+    let check_in = 10_000;
+    let sending = |claimed_at: i64, targets: Vec<Option<Session>>| {
+        let mut snapshot = snapshot(WakeupMode::All, targets);
+        snapshot.has_queued_message = true;
+        snapshot.message_claimed_at = Some(claimed_at);
+        snapshot
+    };
+
+    // Claimed a moment ago, check-in overdue: neither kind of delivery
+    // overtakes the send.
+    let now = check_in + 5_000;
+    let met = sending(now - 1_000, vec![completed()]);
+    assert_eq!(decide(&met, &gate, now), Decision::Wait);
+    let unmet = sending(now - 1_000, vec![running()]);
+    assert_eq!(decide(&unmet, &gate, now), Decision::Wait);
+    // Up to the bound and not at it.
+    let claimed_at = now - SEND_IN_FLIGHT_MS;
+    assert_eq!(
+        decide(&sending(claimed_at + 1, vec![completed()]), &gate, now),
+        Decision::Wait
+    );
+
+    // A claim that old is a message nobody is sending. It is past the
+    // check-in, so the wake-up goes.
+    assert_eq!(
+        decide(&sending(claimed_at, vec![completed()]), &gate, now),
+        Decision::Fire(WakeReason::TargetsEnded)
+    );
+    assert_eq!(
+        decide(&sending(claimed_at, vec![running()]), &gate, now),
+        Decision::Fire(WakeReason::CheckIn)
+    );
+    // Before the check-in it still goes first, as any unsent message does.
+    let stale = sending(1_000 - SEND_IN_FLIGHT_MS, vec![completed()]);
+    assert_eq!(decide(&stale, &gate, check_in - 1), Decision::Wait);
+}
+
 /// An overdue check-in does not start a turn while the launch offer that
 /// covers one of its sessions is still open: the user has not said whether
 /// that session runs again, and the turn could only guess.
@@ -389,6 +439,40 @@ fn a_check_in_is_held_while_the_launch_offer_is_open() {
         decide(&snapshot, &declined, now),
         Decision::Fire(WakeReason::CheckIn)
     );
+}
+
+/// The hold has an end. The offer can only be answered at the desktop, and a
+/// restart run that stalls never says it is over, so an offer nobody answers
+/// used to hold the check-in for good, and with it a wake-up whose condition
+/// waits on the same answer. From the gate's bound on, the check-in goes out
+/// and reports the sessions as the quit left them.
+#[test]
+fn a_launch_offer_holds_a_check_in_only_until_its_bound() {
+    let held_until = 50_000;
+    let waiting = snapshot(
+        WakeupMode::All,
+        vec![
+            Some(quit_ended_row(SessionStatus::Cancelled, 500)),
+            completed(),
+        ],
+    );
+    let restarted = waiting.targets[0].as_ref().unwrap().id.clone();
+    let offered = AnswerGate::new(499, [])
+        .with_offer_pending(true)
+        .holding_check_ins_until(held_until);
+    let stalled = AnswerGate::new(500, [restarted]).holding_check_ins_until(held_until);
+
+    for gate in [&offered, &stalled] {
+        // The check-in (at 10 000) is long overdue and held.
+        assert_eq!(decide(&waiting, gate, held_until - 1), Decision::Wait);
+        assert_eq!(
+            decide(&waiting, gate, held_until),
+            Decision::Fire(WakeReason::CheckIn)
+        );
+        // The bound releases the check-in, not the condition: the session
+        // still awaits its answer.
+        assert!(!condition_met(WakeupMode::All, &waiting.targets, gate));
+    }
 }
 
 /// A quit-ended row newer than the marker with no offer open in this process

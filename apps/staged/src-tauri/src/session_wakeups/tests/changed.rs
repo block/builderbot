@@ -10,10 +10,13 @@ use tauri::Listener;
 
 use super::super::changed::{emit_changed, wakeup_state, SessionWakeupState, WAKEUP_CHANGED_EVENT};
 use super::super::commands::cancel_session_wakeup_impl;
-use super::super::run_ended;
+use super::super::evaluate::MIN_CHECK_IN_MINUTES;
+use super::super::{run_ended, sessions_restarting};
 use super::pass::run_parent_turn;
 use super::{fixture, Fixture};
-use crate::store::{self, CompletionReason, SessionStatus, WakeupMode};
+use crate::store::{self, CompletionReason, SessionStatus, WakeupMode, WakeupTarget};
+
+const HOUR: i64 = 3_600_000;
 
 fn mock_app() -> tauri::App<MockRuntime> {
     tauri::test::mock_builder()
@@ -283,4 +286,108 @@ fn the_end_of_a_run_with_no_wake_up_changes_nothing() {
 
     assert!(taken(&events).is_empty());
     assert_eq!(f.store.session_status_signal().raises(), raises);
+}
+
+// =============================================================================
+// An answer to the launch offer
+// =============================================================================
+
+/// A second waiting session with a wake-up armed at `armed_at` for `target`.
+fn another_waiting_session(f: &Fixture, target: &WakeupTarget, armed_at: i64) -> String {
+    let session = store::Session::new_running("Coordinate elsewhere", std::path::Path::new("/tmp"))
+        .with_agent("acp-other");
+    f.store.create_session(&session).unwrap();
+    let armed = f
+        .store
+        .arm_session_wakeup_unless(
+            &store::SessionWakeup {
+                session_id: session.id.clone(),
+                mode: WakeupMode::All,
+                targets: vec![target.clone()],
+                check_in_at: Some(armed_at + 4 * HOUR),
+                created_at: armed_at,
+            },
+            |_| Ok(false),
+        )
+        .unwrap();
+    assert!(armed.armed);
+    session.id
+}
+
+fn check_in_of(f: &Fixture, session_id: &str) -> Option<i64> {
+    f.store
+        .get_session_wakeup(session_id)
+        .unwrap()
+        .and_then(|wakeup| wakeup.check_in_at)
+}
+
+/// Sessions about to be restarted move the check-in of the wake-ups that
+/// wait on them, and of a wake-up whose own session is one of them, and
+/// clients hear the new time. Time Staged was closed is not counted against
+/// the sessions: left where it was, an overdue check-in fires the moment
+/// they are queued again. A wake-up the answer does not touch keeps its
+/// check-in, overdue or not.
+#[test]
+fn restarting_sessions_moves_the_check_in_of_the_wake_ups_that_involve_them() {
+    let f = fixture();
+    let (restarted, restarted_target) = f.note_child();
+    let (_untouched, untouched_target) = f.note_child();
+    let now = store::now_timestamp();
+    let long_ago = now - 5 * HOUR;
+    // Waits on the session being restarted; its check-in fell due an hour
+    // ago.
+    let waiting = f.arm_at(WakeupMode::All, &[&restarted_target], long_ago);
+    // Waits on another session, and is itself about to be restarted.
+    let resumed = another_waiting_session(&f, &untouched_target, long_ago);
+    // Waits on another session and is not restarted.
+    let bystander = another_waiting_session(&f, &untouched_target, long_ago);
+    let app = mock_app();
+    let events = wakeup_events(&app);
+
+    sessions_restarting(
+        &f.store,
+        app.handle(),
+        &[restarted.id.clone(), resumed.clone()],
+    );
+
+    let soonest = now + i64::from(MIN_CHECK_IN_MINUTES) * 60_000;
+    let moved = check_in_of(&f, &f.parent.id).unwrap();
+    assert!(moved >= soonest, "{moved} < {soonest}");
+    assert_eq!(check_in_of(&f, &resumed), Some(moved));
+    assert_eq!(check_in_of(&f, &bystander), Some(long_ago + 4 * HOUR));
+    // The same arming, with a later check-in.
+    assert_eq!(f.armed().unwrap().created_at, waiting.created_at);
+    assert_eq!(f.armed().unwrap().targets, waiting.targets);
+
+    let mut heard = taken(&events);
+    heard.sort_by_key(|event| event["sessionId"] != json!(f.parent.id));
+    assert_eq!(heard.len(), 2, "{heard:?}");
+    assert_eq!(heard[0]["sessionId"], json!(f.parent.id));
+    assert_eq!(heard[0]["armed"], json!(true));
+    assert_eq!(heard[0]["checkInAt"], json!(moved));
+    assert_eq!(heard[1]["sessionId"], json!(resumed));
+    assert_eq!(heard[1]["checkInAt"], json!(moved));
+}
+
+/// A check-in that is not due within the shortest wait is left alone, and a
+/// dismissal, which restarts nothing, moves none.
+#[test]
+fn restarting_sessions_never_brings_a_check_in_forward_and_a_dismissal_moves_none() {
+    let f = fixture();
+    let (child, target) = f.note_child();
+    let recent = f.arm(WakeupMode::All, &[&target]);
+    let app = mock_app();
+    let events = wakeup_events(&app);
+
+    sessions_restarting(&f.store, app.handle(), std::slice::from_ref(&child.id));
+    assert_eq!(f.armed().unwrap().check_in_at, recent.check_in_at);
+
+    let overdue = f.arm_at(
+        WakeupMode::All,
+        &[&target],
+        store::now_timestamp() - 5 * HOUR,
+    );
+    sessions_restarting(&f.store, app.handle(), &[]);
+    assert_eq!(f.armed().unwrap().check_in_at, overdue.check_in_at);
+    assert!(taken(&events).is_empty());
 }

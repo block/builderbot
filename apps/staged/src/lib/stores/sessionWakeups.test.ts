@@ -297,6 +297,74 @@ describe('sessionWakeupsStore', () => {
     expect(getSessionWakeup.mock.calls).toEqual([['also-waiting']]);
   });
 
+  // `refreshArmed` runs on every rehydration: focus, visibility, and each
+  // minute the window is visible. An answer that says what is already known
+  // used to count as a change, and re-ran everything that reads `get()`
+  // (ProjectSection's child-session effect sends a request per parent).
+  it('tells readers nothing when asking again finds the wake-up unchanged', async () => {
+    const store = await freshStore();
+    /** The counter readers subscribe to. Each bump re-runs them. */
+    const version = () => (store as unknown as { version: number }).version;
+    store.applyEvent(event('s1', armed()));
+    const known = store.get('s1');
+    const before = version();
+
+    getSessionWakeup.mockImplementation(async () => armed());
+    for (let round = 1; round <= 3; round++) {
+      store.refreshArmed();
+      // Sent by `refreshArmed` itself, before anything else asks.
+      expect(getSessionWakeup).toHaveBeenCalledTimes(round);
+      await store.refresh('s1');
+      expect(getSessionWakeup).toHaveBeenCalledTimes(round);
+    }
+    expect(version()).toBe(before);
+    expect(store.get('s1')).toBe(known);
+
+    // The same from an event.
+    store.applyEvent(event('s1', armed()));
+    expect(version()).toBe(before);
+
+    // Each field that can differ is a change.
+    const changes: Partial<SessionWakeup>[] = [
+      { checkInAt: 9_000 },
+      { mode: 'any' },
+      { targetSessionIds: ['child-1'] },
+      { targetSessionIds: ['child-2', 'child-1'] },
+      { armedAt: 2_000 },
+    ];
+    for (const change of changes) {
+      const seen = version();
+      getSessionWakeup.mockImplementation(async () => armed(change));
+      store.refreshArmed();
+      await store.refresh('s1');
+      expect(version(), JSON.stringify(change)).toBeGreaterThan(seen);
+      expect(store.get('s1')).toEqual(armed(change));
+    }
+  });
+
+  // The order the `inFlight` guard in `ask` is for: a replaced request that
+  // settles first must not take the newer one's place in flight with it.
+  it('keeps the newer request in flight when the one it replaced settles first', async () => {
+    const before = deferred();
+    const after = deferred();
+    getSessionWakeup.mockReturnValueOnce(before.promise).mockReturnValueOnce(after.promise);
+    const store = await freshStore();
+
+    const stale = store.refresh('s1');
+    store.refreshKnown();
+    before.resolve(armed());
+    await stale;
+    // Replaced, so its answer is not applied.
+    expect(store.get('s1')).toBeNull();
+
+    // Still in flight: a refresh joins it and sends nothing.
+    const joined = store.refresh('s1');
+    expect(getSessionWakeup).toHaveBeenCalledTimes(2);
+    after.resolve(armed({ mode: 'any' }));
+    await joined;
+    expect(store.get('s1')).toEqual(armed({ mode: 'any' }));
+  });
+
   it('joins a request in flight when asking again about the armed sessions', async () => {
     const request = deferred();
     const store = await freshStore();

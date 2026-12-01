@@ -272,6 +272,42 @@ describe('SessionChatPane for a session waiting on repo sessions', () => {
     expect(notice()).toBeNull();
   });
 
+  // The in-flight flag is the session's, and so is the error. It used to be
+  // written to the pane whichever session it showed by then.
+  it('does not report a failed Stop waiting on the session the pane moved on to', async () => {
+    const OTHER_ID = 'other-waiting-session';
+    commandMocks.getSessionWakeup.mockImplementation(async () => ARMED);
+    let failStop!: (error: Error) => void;
+    commandMocks.cancelSessionWakeup.mockImplementationOnce(
+      () => new Promise<boolean>((_resolve, reject) => (failStop = reject))
+    );
+    const props = await mountPane();
+
+    stopButton().click();
+    await settle();
+    props.sessionId = OTHER_ID;
+    await settle();
+
+    failStop(new Error('backend unavailable'));
+    await settle();
+    expect(document.body.textContent).not.toContain('Failed to stop waiting');
+    expect(console.error).toHaveBeenCalledWith(
+      `Failed to stop waiting for session ${SESSION_ID}:`,
+      expect.any(Error)
+    );
+    // The other session is as it was: still waiting, its button usable.
+    expect(notice()).not.toBeNull();
+    expect(stopButton().disabled).toBe(false);
+
+    // The session it failed for still waits and can be asked again.
+    props.sessionId = SESSION_ID;
+    await settle();
+    expect(sessionWakeupsStore.get(SESSION_ID)).toEqual(ARMED);
+    expect(notice()).not.toBeNull();
+    expect(stopButton().disabled).toBe(false);
+    expect(document.body.textContent).not.toContain('Failed to stop waiting');
+  });
+
   it('renders the wake-up message as a card with no user bubble under it', async () => {
     state.transcript = [
       ...state.transcript,

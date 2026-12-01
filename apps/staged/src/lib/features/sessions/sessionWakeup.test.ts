@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { SessionWakeup } from '../../types';
 import { formatPauseTime } from '../timeline/sessionFailureCopy';
 import {
+  CHECK_IN_DUE_NOTICE,
   isWaitingOnWakeup,
   liveWakeupTargetCount,
   stillRunningLabel,
@@ -118,5 +119,22 @@ describe('wakeupNotice', () => {
       `If that has not happened, Staged checks in around ${formatPauseTime(checkInAt, now)}.`
     );
     expect(wakeupNotice(wakeup(), undefined, now).checkIn).toBeNull();
+  });
+
+  it('names no time once the check-in is due', () => {
+    // A check-in can be due and held (the launch dialog is open, the
+    // sessions it offered are being restarted). The notice used to go on
+    // saying "checks in around" a time that had passed.
+    for (const ago of [0, 60_000, 5 * 60 * 60_000]) {
+      const checkInAt = now.getTime() - ago;
+      const { checkIn } = wakeupNotice(wakeup({ checkInAt }), undefined, now);
+      expect(checkIn, `${ago} ms ago`).toBe(CHECK_IN_DUE_NOTICE);
+      expect(checkIn).not.toContain(formatPauseTime(checkInAt, now));
+    }
+    // A minute ahead is still ahead.
+    const ahead = now.getTime() + 60_000;
+    expect(wakeupNotice(wakeup({ checkInAt: ahead }), undefined, now).checkIn).toBe(
+      `If that has not happened, Staged checks in around ${formatPauseTime(ahead, now)}.`
+    );
   });
 });

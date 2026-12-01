@@ -126,6 +126,10 @@ pub struct LaunchResumeState {
     /// recorded until the run is over, counted because two answers can name
     /// the same session. See [`answer`].
     restarting: Mutex<HashMap<String, usize>>,
+    /// The time (ms) until which the offer and its restarts hold a wake-up's
+    /// check-in back: [`answer::CHECK_IN_HOLD_CAP_MS`] after detection. Zero
+    /// before detection, when there is nothing to hold one back for.
+    check_ins_held_until: Mutex<i64>,
 }
 
 impl LaunchResumeState {
@@ -200,7 +204,9 @@ impl LaunchResumeState {
             .keys()
             .cloned()
             .collect::<Vec<_>>();
-        AnswerGate::new(handled_through, restarting).with_offer_pending(offer_pending)
+        AnswerGate::new(handled_through, restarting)
+            .with_offer_pending(offer_pending)
+            .holding_check_ins_until(*self.check_ins_held_until.lock().unwrap())
     }
 
     /// The branches whose deferred push waits on the offer, taken once.
@@ -248,6 +254,30 @@ pub(crate) fn answer_gate<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) -
         Some(state) => state.answer_gate(on_disk),
         None => AnswerGate::new(on_disk, []),
     }
+}
+
+/// The first step of an answer to the offer, before anything is restarted:
+/// list `session_ids` as restarting, tell the wake-up service they are about
+/// to run again, then clear the offer. Returns the marker to record, as
+/// [`LaunchResumeState::take_handled`] does. The caller owes a
+/// [`LaunchResumeState::finish_restart`] for the same ids.
+///
+/// In that order. The restarting set comes first so that a chosen row is
+/// never neither newer than the marker nor listed (see [`answer`]). The
+/// wake-up service is told while the offer is still open: an overdue
+/// check-in is held for exactly as long as the offer is, and one that was
+/// let go before its time had been moved would be delivered in between.
+pub(crate) fn begin_answer<R: tauri::Runtime>(
+    app_handle: &tauri::AppHandle<R>,
+    store: Option<&Store>,
+    session_ids: &[String],
+) -> Option<i64> {
+    let state = app_handle.state::<LaunchResumeState>();
+    state.begin_restart(session_ids);
+    if let Some(store) = store {
+        crate::session_wakeups::sessions_restarting(store, app_handle, session_ids);
+    }
+    state.take_handled()
 }
 
 /// Clears an answer's restarting set when its run is over, however it ends.
@@ -347,6 +377,8 @@ pub(crate) fn detect_at_launch<R: tauri::Runtime>(app_handle: &tauri::AppHandle<
     let state = app_handle.state::<LaunchResumeState>();
     let handled_through = read_handled_through();
     state.note_handled_through(handled_through);
+    *state.check_ins_held_until.lock().unwrap() =
+        crate::store::now_timestamp() + answer::CHECK_IN_HOLD_CAP_MS;
     match build_recovery(store, handled_through) {
         Ok(Some((recovery, newest))) => {
             log::info!(
@@ -449,7 +481,7 @@ pub fn get_interrupted_sessions(
 /// quit's reason.
 ///
 /// The chosen sessions are listed as restarting from before the marker is
-/// recorded until the run is over (see [`answer`]), and the store's session
+/// recorded until the run is over ([`begin_answer`]), and the store's session
 /// status signal is raised once the answer has been carried out: a dismissal,
 /// or a session the run left as it was, writes no status, and a wake-up
 /// waiting on one of those rows would otherwise only notice at its next
@@ -474,12 +506,12 @@ pub async fn resume_interrupted_sessions(
     let action_registry = Arc::clone(&action_registry);
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_handle.state::<LaunchResumeState>();
-        state.begin_restart(&session_ids);
+        let handled = begin_answer(&app_handle, store.as_deref().ok(), &session_ids);
         let restarting = RestartingGuard {
             app_handle: app_handle.clone(),
             session_ids: session_ids.clone(),
         };
-        if let Some(through) = state.take_handled() {
+        if let Some(through) = handled {
             if let Err(e) = write_handled_through(&app_handle, through) {
                 log::warn!("[launch_resume] could not record the handled marker: {e}");
             }

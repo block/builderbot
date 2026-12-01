@@ -22,7 +22,7 @@
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
-use super::models::Session;
+use super::models::{QueuedSessionMessageStatus, Session};
 use super::sessions::RESUME_CLAIM_UPDATE;
 use super::{now_timestamp, Store, StoreError};
 
@@ -125,6 +125,10 @@ pub struct WakeupSnapshot {
     /// Whether the waiting session has a follow-up message that has not been
     /// sent yet (queued, or claimed and on its way).
     pub has_queued_message: bool,
+    /// When (ms) the follow-up that is on its way was claimed for sending:
+    /// the latest claim among the session's `sending` messages. `None` when
+    /// none is being sent.
+    pub message_claimed_at: Option<i64>,
 }
 
 const WAKEUP_COLUMNS: &str = "session_id, mode, targets, check_in_at, created_at";
@@ -240,14 +244,37 @@ impl Store {
         };
         let session = Self::get_session_with_conn(&conn, session_id)?;
         let targets = read_targets(&conn, &wakeup.targets)?;
-        let has_queued_message =
-            !Self::list_queued_session_messages_with_conn(&conn, session_id)?.is_empty();
+        let unsent = Self::list_queued_session_messages_with_conn(&conn, session_id)?;
+        let message_claimed_at = unsent
+            .iter()
+            .filter(|message| message.status == QueuedSessionMessageStatus::Sending)
+            .filter_map(|message| message.claimed_at)
+            .max();
         Ok(Some(WakeupSnapshot {
             wakeup,
             session,
             targets,
-            has_queued_message,
+            has_queued_message: !unsent.is_empty(),
+            message_claimed_at,
         }))
+    }
+
+    /// Move the session's check-in to `not_before` (ms) if it is due sooner.
+    /// Returns whether it was moved. A wake-up with no check-in keeps none,
+    /// and one that is due later is left alone, so this never brings a
+    /// check-in forward.
+    pub fn defer_session_wakeup_check_in(
+        &self,
+        session_id: &str,
+        not_before: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE session_wakeups SET check_in_at = ?2
+             WHERE session_id = ?1 AND check_in_at < ?2",
+            params![session_id, not_before],
+        )?;
+        Ok(rows > 0)
     }
 
     /// Claim the session for the resume that delivers its wake-up: the

@@ -2710,6 +2710,10 @@
    * The request in flight is the session's, kept in the store, not this
    * pane's: the pane is reused across sessions, and a flag of its own would
    * leave the next session's button disabled until this request settled.
+   * The error is the session's too: when the pane has moved on by the time
+   * the request fails, it is logged and not shown, since the composer it
+   * would appear on belongs to another session. The session it failed for
+   * still shows its notice, with Stop waiting enabled again.
    */
   async function handleStopWaiting() {
     const id = sessionId;
@@ -2718,6 +2722,10 @@
     try {
       await sessionWakeupsStore.stop(id);
     } catch (e) {
+      if (sessionId !== id) {
+        console.error(`Failed to stop waiting for session ${id}:`, e);
+        return;
+      }
       sendError = `Failed to stop waiting: ${e instanceof Error ? e.message : String(e)}`;
     }
   }

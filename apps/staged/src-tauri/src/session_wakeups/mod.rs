@@ -31,8 +31,9 @@
 //!
 //! A wake-up is never delivered into a live turn. It waits while its session
 //! is running, paused, or has a follow-up message queued (that last one
-//! until its check-in time), and fires after the turn that follows. It is
-//! removed without firing when its session is stopped or fails: from then on
+//! until its check-in time, unless the message is being sent right then),
+//! and fires after the turn that follows. It is removed without firing when
+//! its session is stopped or fails: from then on
 //! the user decides what the session does. That rule has one statement
 //! (`evaluate::drop_reason`) and two callers: a pass, for every way a
 //! session can end that its row records, and the runner at the end of a run
@@ -84,9 +85,11 @@ const MAX_RETRIES: u32 = 10;
 /// launch. Right then the rows are not yet what they are about to be: the
 /// launch offer for the sessions the quit ended may not have been built
 /// (once it is, `AnswerGate::holds_check_in` holds the check-in until it is
-/// answered), and a session a lost connection left `disconnected` is being
-/// settled against its workstation. A turn started on that picture learns
-/// nothing it would not learn a moment later, and may act on it.
+/// answered, within a bound, and the answer moves it on, see
+/// [`sessions_restarting`]), and a session a lost connection left
+/// `disconnected` is being settled against its workstation. A turn started
+/// on that picture learns nothing it would not learn a moment later, and may
+/// act on it.
 ///
 /// Only check-ins wait. A wake-up whose sessions have ended is delivered as
 /// soon as the rows say so.
@@ -221,6 +224,80 @@ pub(crate) fn run_ended<R: tauri::Runtime>(
         EndedRun::Removed => changed::emit_changed(app_handle, store, session_id),
         EndedRun::Armed => store.session_status_signal().raise(),
     }
+}
+
+/// An answer to the launch offer is about to restart `session_ids`
+/// (`launch_resume::begin_answer`). A wake-up that waits on one of them, or
+/// whose own session is one of them, gets its check-in moved to no sooner
+/// than the shortest check-in a session can ask for
+/// ([`evaluate::MIN_CHECK_IN_MINUTES`]) from now, and clients are told.
+///
+/// A check-in is a time on the clock, and the clock ran while Staged was
+/// closed. One that fell due then is held while the offer is open; left
+/// where it was, it would be delivered the moment the offer is answered and
+/// report sessions restarted seconds ago as `queued`, next to advice about
+/// sessions that are stuck. Its turn would learn nothing, and the same turn
+/// would follow a waiting session's own resumed turn at once. The time
+/// Staged was closed is not time the sessions had to get anywhere, so the
+/// wait starts over at its shortest.
+///
+/// A check-in that is due later than that is left alone, and so is every
+/// wake-up the answer does not touch: a dismissal restarts nothing, and the
+/// sessions it leaves as the quit ended them are the end of their wait.
+pub(crate) fn sessions_restarting<R: tauri::Runtime>(
+    store: &Store,
+    app_handle: &tauri::AppHandle<R>,
+    session_ids: &[String],
+) {
+    let not_before = evaluate::check_in_at(
+        crate::store::now_timestamp(),
+        Some(evaluate::MIN_CHECK_IN_MINUTES),
+    );
+    for session_id in defer_check_ins(store, session_ids, not_before) {
+        changed::emit_changed(app_handle, store, &session_id);
+    }
+}
+
+/// Move to `not_before` (ms) the check-in of every wake-up that names one of
+/// `restarting` or belongs to one of them, where it is due sooner. Returns
+/// the sessions whose wake-up was changed.
+fn defer_check_ins(store: &Store, restarting: &[String], not_before: i64) -> Vec<String> {
+    if restarting.is_empty() {
+        return Vec::new();
+    }
+    let wakeups = match store.list_session_wakeups() {
+        Ok(wakeups) => wakeups,
+        Err(e) => {
+            log::warn!("[session_wakeups] could not list wake-ups: {e}");
+            return Vec::new();
+        }
+    };
+    let mut deferred = Vec::new();
+    for wakeup in wakeups {
+        let touched = restarting.contains(&wakeup.session_id)
+            || wakeup
+                .targets
+                .iter()
+                .any(|target| restarting.contains(&target.session_id));
+        if !touched {
+            continue;
+        }
+        match store.defer_session_wakeup_check_in(&wakeup.session_id, not_before) {
+            Ok(true) => {
+                log::info!(
+                    "[session_wakeups] the check-in for {} waits for the sessions being restarted",
+                    wakeup.session_id
+                );
+                deferred.push(wakeup.session_id);
+            }
+            Ok(false) => {}
+            Err(e) => log::warn!(
+                "[session_wakeups] could not move the check-in for {}: {e}",
+                wakeup.session_id
+            ),
+        }
+    }
+    deferred
 }
 
 /// Whether the session has a wake-up armed. A failed read counts as none.

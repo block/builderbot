@@ -130,6 +130,12 @@ impl Fixture {
     /// Arm a wake-up for the parent through the service's own API, as the
     /// MCP tool does, with every launch offer answered.
     fn arm(&self, mode: WakeupMode, targets: &[&WakeupTarget]) -> SessionWakeup {
+        self.arm_at(mode, targets, store::now_timestamp())
+    }
+
+    /// [`Self::arm`] at `now` (ms): in the past, for a wake-up whose default
+    /// check-in (four hours on) has fallen due by the real clock.
+    fn arm_at(&self, mode: WakeupMode, targets: &[&WakeupTarget], now: i64) -> SessionWakeup {
         let outcome = super::arm::arm(
             &self.store,
             &AnswerGate::all_answered(),
@@ -139,7 +145,7 @@ impl Fixture {
                 targets: targets.iter().map(|target| (*target).clone()).collect(),
                 check_in_after_minutes: None,
             },
-            store::now_timestamp(),
+            now,
         )
         .unwrap();
         match outcome {

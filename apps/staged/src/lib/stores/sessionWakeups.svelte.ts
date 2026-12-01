@@ -32,6 +32,17 @@
 import { cancelSessionWakeup, getSessionWakeup } from '../commands';
 import type { SessionWakeup, SessionWakeupPayload } from '../types';
 
+/** Whether two armed wake-ups say the same thing. */
+function sameWakeup(a: SessionWakeup, b: SessionWakeup): boolean {
+  return (
+    a.mode === b.mode &&
+    a.checkInAt === b.checkInAt &&
+    a.armedAt === b.armedAt &&
+    a.targetSessionIds.length === b.targetSessionIds.length &&
+    a.targetSessionIds.every((id, index) => id === b.targetSessionIds[index])
+  );
+}
+
 class SessionWakeupsStore {
   private armed = new Map<string, SessionWakeup>();
   private version = $state(0);
@@ -176,11 +187,20 @@ class SessionWakeupsStore {
     return request;
   }
 
+  /**
+   * Record the session's wake-up as reported. Readers are told only when it
+   * differs from what was known: the armed ones are asked about again on
+   * every rehydration (`refreshArmed`), and an answer that changes nothing
+   * would otherwise re-run everything that reads `get()`, some of which
+   * sends requests of its own.
+   */
   private set(sessionId: string, wakeup: SessionWakeup | null): void {
     if (!wakeup?.armed) {
       if (this.armed.delete(sessionId)) this.version++;
       return;
     }
+    const stored = this.armed.get(sessionId);
+    if (stored && sameWakeup(stored, wakeup)) return;
     this.armed.set(sessionId, {
       armed: true,
       mode: wakeup.mode,

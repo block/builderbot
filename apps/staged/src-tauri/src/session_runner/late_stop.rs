@@ -17,7 +17,7 @@
 //! A terminal row keeps what its turn earned, but the Stop still means that
 //! nothing further should start in the session. [`deregister_finished_run`]
 //! reads it out for the one thing that would otherwise start by itself: a
-//! wake-up the session armed.
+//! wake-up the session armed, which [`end_finished_run`] then settles.
 
 use super::{RateLimitRecovery, RegistrationEpoch, SessionRegistry};
 use crate::store::{CompletionReason, SessionStatus, Store};
@@ -133,6 +133,25 @@ pub(super) fn deregister_finished_run(
     registry
         .deregister_reporting_cancellation_of(session_id, epoch)
         .is_some_and(|reason| reason != CompletionReason::AppQuit)
+}
+
+/// End a run whose terminal write is done: deregister it, and settle the
+/// session's wake-up against how the run ended, with the Stop its entry
+/// accepted ([`deregister_finished_run`], `session_wakeups::run_ended`).
+///
+/// One step, so the Stop that is read out is the Stop the wake-up service is
+/// told about. A Stop that arrives once the turn's work is done leaves the
+/// row `completed`, and nothing but this hand-over keeps a wake-up the
+/// session armed from starting a turn after it.
+pub(super) fn end_finished_run<R: tauri::Runtime>(
+    store: &Store,
+    registry: &SessionRegistry,
+    app_handle: &tauri::AppHandle<R>,
+    session_id: &str,
+    epoch: RegistrationEpoch,
+) {
+    let stop_requested = deregister_finished_run(registry, session_id, epoch);
+    crate::session_wakeups::run_ended(store, app_handle, session_id, stop_requested);
 }
 
 #[cfg(test)]
@@ -528,27 +547,37 @@ mod tests {
         // The pause branch has no other way out of the registry: the other
         // branch's deregister there would leave a stopped row `paused`.
         let pause_branch = &body[position("if transitioned && rate_limit_recovery.is_some() {")..];
-        let finished_deregister = pause_branch
-            .find("late_stop::deregister_finished_run(")
-            .expect("the non-pause branch deregisters through `deregister_finished_run`");
+        let finished = pause_branch
+            .find("late_stop::end_finished_run(")
+            .expect("the non-pause branch ends the run through `end_finished_run`");
         assert!(
-            pause_branch[..finished_deregister].contains("late_stop::deregister_paused_run("),
+            pause_branch[..finished].contains("late_stop::deregister_paused_run("),
             "the pause branch must deregister through `deregister_paused_run`"
         );
-        // Neither branch drops the Stop its entry accepted: a plain
-        // `deregister` would, and the Stop is what removes a wake-up the row
-        // does not show as stopped.
-        assert!(
-            !body.contains("registry.deregister("),
-            "`finish_session_run` must read the accepted Stop out when it deregisters"
-        );
-        let wakeup_settled = pause_branch[finished_deregister..]
+        // Neither branch drops the Stop its entry accepted. A plain
+        // `deregister` would, and so would a deregister here that left the
+        // wake-up service to be told separately: the Stop is what removes a
+        // wake-up the row does not show as stopped, and `end_finished_run`
+        // (tested below) is the one place it is read out and handed over.
+        for dropped in [
+            "registry.deregister(",
+            "late_stop::deregister_finished_run(",
+        ] {
+            assert!(
+                !body.contains(dropped),
+                "`finish_session_run` must end a finished run through `end_finished_run`, not \
+                 `{dropped}`"
+            );
+        }
+        // The pause branch tells the wake-up service what its own deregister
+        // found, before it returns for a row the Stop ended.
+        let pause_settled = pause_branch[..finished]
             .find("crate::session_wakeups::run_ended(")
-            .expect("the run's end is reported to the wake-up service after the deregister");
-        assert!(
-            pause_branch[finished_deregister + wakeup_settled..].contains("stop_requested,"),
-            "the wake-up service must be told whether the run was stopped"
-        );
+            .expect("the pause branch reports the run's end to the wake-up service");
+        let pause_return = pause_branch[..finished]
+            .find("return;")
+            .expect("the pause branch returns for a row the Stop ended");
+        assert!(pause_settled < pause_return);
     }
 
     /// A run at the point `finish_session_run` deregisters it after a
@@ -597,6 +626,127 @@ mod tests {
 
         assert!(!deregister_finished_run(&registry, "finished", epoch));
         assert!(!registry.is_live("finished"));
+    }
+
+    /// A project session whose turn has just been recorded as `completed`,
+    /// with the wake-up it armed during that turn and its run still
+    /// registered: where `finish_session_run` is when it ends the run.
+    struct FinishedWaitingRun {
+        store: Arc<Store>,
+        registry: SessionRegistry,
+        session_id: String,
+        epoch: RegistrationEpoch,
+    }
+
+    fn finished_waiting_run() -> FinishedWaitingRun {
+        use crate::store::{SessionWakeup, WakeupArtifactKind, WakeupMode, WakeupTarget};
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let session = Session::new_running("coordinate", Path::new("/tmp"));
+        store.create_session(&session).unwrap();
+        let child =
+            Session::new_running("work", Path::new("/tmp")).with_parent_session(&session.id);
+        store.create_session(&child).unwrap();
+        let armed = store
+            .arm_session_wakeup_unless(
+                &SessionWakeup {
+                    session_id: session.id.clone(),
+                    mode: WakeupMode::All,
+                    targets: vec![WakeupTarget {
+                        session_id: child.id,
+                        artifact_kind: WakeupArtifactKind::Commit,
+                        artifact_id: "commit-1".to_string(),
+                    }],
+                    check_in_at: None,
+                    created_at: crate::store::now_timestamp(),
+                },
+                |_| Ok(false),
+            )
+            .unwrap();
+        assert!(armed.armed);
+
+        let registry = SessionRegistry::new();
+        let (_token, epoch) = registry.register(&session.id);
+        registry.mark_finished(&session.id, epoch);
+        assert!(store
+            .transition_from_running(
+                &session.id,
+                SessionStatus::Completed,
+                None,
+                Some(&CompletionReason::TurnComplete),
+            )
+            .unwrap());
+        FinishedWaitingRun {
+            store,
+            registry,
+            session_id: session.id,
+            epoch,
+        }
+    }
+
+    impl FinishedWaitingRun {
+        fn end(&self) {
+            end_finished_run(
+                &self.store,
+                &self.registry,
+                mock_app().handle(),
+                &self.session_id,
+                self.epoch,
+            );
+            assert!(!self.registry.is_live(&self.session_id));
+        }
+
+        fn armed(&self) -> bool {
+            self.store
+                .get_session_wakeup(&self.session_id)
+                .unwrap()
+                .is_some()
+        }
+
+        fn row(&self) -> Session {
+            self.store.get_session(&self.session_id).unwrap().unwrap()
+        }
+    }
+
+    /// The Stop reaches the wake-up service. Pressed once the turn's work is
+    /// done, it changes no row: the turn stays `completed`, which is the one
+    /// status a wake-up is delivered in. Read out at the deregister and
+    /// passed on, it removes the wake-up; told `false` instead, the service
+    /// would have started a new turn in a session the user had just stopped.
+    #[test]
+    fn a_stop_after_the_terminal_write_takes_the_wake_up_with_the_run() {
+        for reason in [
+            CompletionReason::Interrupted,
+            CompletionReason::ProjectSessionInterrupted,
+        ] {
+            let run = finished_waiting_run();
+            assert!(run
+                .registry
+                .cancel_with_completion_reason(&run.session_id, reason));
+
+            run.end();
+
+            assert!(!run.armed(), "the Stop removes the wake-up");
+            let row = run.row();
+            assert_eq!(row.status, SessionStatus::Completed);
+            assert_eq!(row.completion_reason, Some(CompletionReason::TurnComplete));
+        }
+    }
+
+    /// The same run with no Stop, and with a quit's cancel: the wake-up is
+    /// what the session ended its turn for, and it stays.
+    #[test]
+    fn a_finished_run_nobody_stopped_keeps_its_wake_up() {
+        let run = finished_waiting_run();
+        run.end();
+        assert!(run.armed());
+
+        let quit = finished_waiting_run();
+        assert!(quit
+            .registry
+            .cancel_with_completion_reason(&quit.session_id, CompletionReason::AppQuit));
+        quit.end();
+        assert!(quit.armed());
     }
 
     /// A Resume that won the row since the terminal write registered a

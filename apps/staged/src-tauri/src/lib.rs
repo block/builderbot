@@ -2197,6 +2197,25 @@ pub fn run() {
                         Ok(n) => log::info!("Cleaned up {n} pending image(s) from previous run"),
                         Err(e) => log::warn!("Failed to clean up pending images: {e}"),
                     }
+                    // Remove tool image files nothing names any more: those a
+                    // crash left between writing a file and its row, or
+                    // between a delete and its cleanup. It lists a directory,
+                    // so it does not hold up launch.
+                    {
+                        let store = Arc::clone(&store_arc);
+                        let sweep = std::thread::Builder::new()
+                            .name("tool-image-sweep".to_string())
+                            .spawn(move || match store.remove_unreferenced_tool_images() {
+                                Ok(0) => {}
+                                Ok(n) => log::info!("Removed {n} unused tool image file(s)"),
+                                Err(e) => {
+                                    log::warn!("Failed to remove unused tool image files: {e}")
+                                }
+                            });
+                        if let Err(e) = sweep {
+                            log::warn!("Couldn't start the tool image sweep: {e}");
+                        }
+                    }
                     // Start the store-backed services only once the store is
                     // ready. The reset path calls the same helper after it
                     // creates a compatible replacement.

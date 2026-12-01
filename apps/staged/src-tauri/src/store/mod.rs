@@ -52,6 +52,8 @@ mod tag_import;
 mod tags;
 mod timed_lock;
 mod tool_bodies;
+mod tool_image_files;
+mod tool_image_settle;
 mod tool_images;
 mod workdirs;
 mod write_queue;
@@ -78,6 +80,8 @@ mod session_summary_tests;
 mod tags_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tool_image_settle_tests;
 
 // Re-export all model types for backwards compatibility.
 pub use blocking::{store_blocking, store_blocking_background};
@@ -297,7 +301,8 @@ pub fn check_db_compatibility(path: &Path) -> Result<DbCompatibility, String> {
     }
 }
 
-/// Remove a database file and its WAL/SHM companions.
+/// Remove a database file, its WAL/SHM companions, and the directory of
+/// tool image files its rows named (see `tool_image_files`).
 pub fn remove_db_files(path: &Path) -> Result<(), StoreError> {
     for suffix in &["", "-wal", "-shm"] {
         let p = PathBuf::from(format!("{}{}", path.display(), suffix));
@@ -305,6 +310,11 @@ pub fn remove_db_files(path: &Path) -> Result<(), StoreError> {
             std::fs::remove_file(&p)
                 .map_err(|e| StoreError(format!("Failed to remove {}: {e}", p.display())))?;
         }
+    }
+    let images = tool_image_files::dir_path(path);
+    if images.exists() {
+        std::fs::remove_dir_all(&images)
+            .map_err(|e| StoreError(format!("Failed to remove {}: {e}", images.display())))?;
     }
     Ok(())
 }
@@ -363,6 +373,9 @@ pub struct Store {
     /// This is the writer thread's own view of the store: queued writes run
     /// in place.
     is_writer_view: bool,
+    /// Where settled tool rows keep their images (see `tool_image_settle`):
+    /// a directory beside the database file, named after it.
+    tool_image_dir: Option<tool_image_files::ToolImageDir>,
     /// The directory a test store's database lives in, removed with it.
     /// Last, so it goes after the connections close.
     #[cfg(test)]
@@ -393,6 +406,7 @@ impl Store {
             session_feed: None,
             writes: OnceLock::new(),
             is_writer_view: false,
+            tool_image_dir: tool_image_files::ToolImageDir::beside(path),
             #[cfg(test)]
             temp_dir: None,
         };

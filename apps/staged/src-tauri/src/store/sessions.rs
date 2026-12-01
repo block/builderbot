@@ -1434,9 +1434,17 @@ impl Store {
         .map_err(Into::into)
     }
 
+    /// Delete a session and, by cascade, its messages. The image files only
+    /// its tool rows used are removed after it.
     pub fn delete_session(&self, id: &str) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap();
+        let tool_images = Self::tool_image_rows(&conn);
         conn.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
+        let dropped_tool_images = Self::tool_image_rows(&conn) != tool_images;
+        drop(conn);
+        if dropped_tool_images {
+            self.remove_tool_images_after_delete();
+        }
         Ok(())
     }
 

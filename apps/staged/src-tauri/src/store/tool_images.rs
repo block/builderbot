@@ -14,8 +14,17 @@
 //!
 //! and the bytes are fetched on demand through [`Store::get_tool_image`]
 //! (`GET /api/tool-images/{ref}` on the web, the `get_tool_image` command
-//! under Tauri). The table itself is untouched: `session_messages` keeps the
-//! base64, and the replay/archive readers still see it.
+//! under Tauri).
+//!
+//! Where the bytes are depends on when the row settled. A row that settled
+//! under migration 0053 or later has them in a file: the column holds
+//! `{"type":"image","ref":"sha256:<hex>","mimeType":…}` and the `tool_images`
+//! table maps the block to the file (see `tool_image_settle.rs`). An older
+//! row still has the base64 in the column. The projection gives both the
+//! same positional reference, and [`Store::get_tool_image`] resolves it
+//! through the table first and falls back to the column. The replay, archive
+//! and initialization readers see the column as it is stored, and none of
+//! them reads an image out of it.
 //!
 //! Only rows whose `acp_tool_status` is terminal are projected, the same gate
 //! `tool_bodies.rs` applies. A ref's identity is positional
@@ -30,12 +39,17 @@
 
 use std::fmt;
 
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde_json::{Map, Value};
 
 use super::models::SessionMessage;
 use super::tool_bodies::is_settled_tool_status;
 use super::{Store, StoreError};
+
+/// What the `ref` of a block whose bytes are in a file starts with; the
+/// file's hash follows. A projected reference starts with a message id, so
+/// the two cannot be confused.
+const STORED_REF_PREFIX: &str = "sha256:";
 
 /// Which column of the row a reference points into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,7 +76,7 @@ impl ToolImageField {
         }
     }
 
-    fn column(self) -> &'static str {
+    pub(super) fn column(self) -> &'static str {
         match self {
             Self::Output => "acp_raw_output",
             Self::Content => "acp_content",
@@ -107,31 +121,58 @@ pub(super) fn project_blocks(value: &mut Value, message_id: i64, field: ToolImag
         let Some(block) = image_block_mut(entry) else {
             continue;
         };
-        let Some((mime_type, _)) = base64_image(block) else {
+        let Some(mime_type) = base64_image(block)
+            .map(|(mime_type, _)| mime_type)
+            .or_else(|| stored_image(block).map(|(mime_type, _)| mime_type))
+        else {
             continue;
         };
-        let mut projected = Map::new();
-        if let Some(object) = block.as_object() {
-            for (key, value) in object {
-                // `source` only ever holds the payload and its media type.
-                if key != "source" && key != "data" && key != "mimeType" && key != "media_type" {
-                    projected.insert(key.clone(), value.clone());
-                }
+        let reference = format!("{message_id}/{field}/{index}");
+        *block = reference_block(block, reference, mime_type);
+    }
+}
+
+/// `block` with its payload replaced by `reference`: every other key is
+/// kept, so annotations and the like survive.
+fn reference_block(block: &Value, reference: String, mime_type: String) -> Value {
+    let mut projected = Map::new();
+    if let Some(object) = block.as_object() {
+        for (key, value) in object {
+            // `source` only ever holds the payload and its media type.
+            if !matches!(
+                key.as_str(),
+                "source" | "data" | "mimeType" | "media_type" | "ref"
+            ) {
+                projected.insert(key.clone(), value.clone());
             }
         }
-        projected.insert("type".into(), Value::String("image".into()));
-        projected.insert(
-            "ref".into(),
-            Value::String(format!("{message_id}/{field}/{index}")),
-        );
-        projected.insert("mimeType".into(), Value::String(mime_type));
-        *block = Value::Object(projected);
     }
+    projected.insert("type".into(), Value::String("image".into()));
+    projected.insert("ref".into(), Value::String(reference));
+    projected.insert("mimeType".into(), Value::String(mime_type));
+    Value::Object(projected)
+}
+
+/// The block stored in place of a base64 image block once its bytes are in
+/// the file named `hash`.
+pub(super) fn stored_block(block: &Value, hash: &str, mime_type: String) -> Value {
+    reference_block(block, format!("{STORED_REF_PREFIX}{hash}"), mime_type)
+}
+
+/// `(mime type, hash)` of an image block whose bytes are in a file.
+pub(super) fn stored_image(block: &Value) -> Option<(String, &str)> {
+    let hash = block
+        .get("ref")?
+        .as_str()?
+        .strip_prefix(STORED_REF_PREFIX)?;
+    let mime_type = block.get("mimeType")?.as_str()?;
+    (super::tool_image_files::is_hash(hash) && is_image_mime_type(mime_type))
+        .then(|| (mime_type.to_string(), hash))
 }
 
 /// The block list a tool result carries: either the value itself (ACP and
 /// Claude) or its `content` array (MCP results).
-fn blocks_mut(value: &mut Value) -> Option<&mut Vec<Value>> {
+pub(super) fn blocks_mut(value: &mut Value) -> Option<&mut Vec<Value>> {
     match value {
         Value::Array(blocks) => Some(blocks),
         Value::Object(object) => object.get_mut("content").and_then(Value::as_array_mut),
@@ -139,7 +180,7 @@ fn blocks_mut(value: &mut Value) -> Option<&mut Vec<Value>> {
     }
 }
 
-fn blocks(value: &Value) -> Option<&Vec<Value>> {
+pub(super) fn blocks(value: &Value) -> Option<&Vec<Value>> {
     match value {
         Value::Array(blocks) => Some(blocks),
         Value::Object(object) => object.get("content").and_then(Value::as_array),
@@ -149,7 +190,7 @@ fn blocks(value: &Value) -> Option<&Vec<Value>> {
 
 /// Unwrap ACP's `{"type":"content","content":{…}}` envelope, then accept the
 /// entry only if it is an image block.
-fn image_block_mut(entry: &mut Value) -> Option<&mut Value> {
+pub(super) fn image_block_mut(entry: &mut Value) -> Option<&mut Value> {
     let block = if entry.get("type").and_then(Value::as_str) == Some("content")
         && entry.get("content").is_some_and(Value::is_object)
     {
@@ -160,7 +201,7 @@ fn image_block_mut(entry: &mut Value) -> Option<&mut Value> {
     (block.get("type").and_then(Value::as_str) == Some("image")).then_some(block)
 }
 
-fn image_block(entry: &Value) -> Option<&Value> {
+pub(super) fn image_block(entry: &Value) -> Option<&Value> {
     let block = if entry.get("type").and_then(Value::as_str) == Some("content")
         && entry.get("content").is_some_and(Value::is_object)
     {
@@ -176,7 +217,7 @@ fn image_block(entry: &Value) -> Option<&Value> {
 /// with `media_type`. Mirrors `toolCallImageContent` in `toolCallImages.ts`,
 /// so the server projects exactly the blocks the client would have rendered
 /// inline.
-fn base64_image(block: &Value) -> Option<(String, &str)> {
+pub(super) fn base64_image(block: &Value) -> Option<(String, &str)> {
     let source = match block.get("source") {
         Some(source) if source.is_object() => source,
         _ => block,
@@ -209,37 +250,67 @@ pub fn is_image_mime_type(value: &str) -> bool {
 }
 
 impl Store {
-    /// Decode the image block a transcript reference points at. `None` when
-    /// the row, field or index does not resolve to a base64 image block, or
-    /// when the row has not settled: the transcript never emits a ref for an
-    /// in-flight row, and serving one would let the route's `immutable`
-    /// response cache bytes the row may still replace.
+    /// The image a transcript reference points at. `None` when the row,
+    /// field or index does not resolve to an image block, or when the row
+    /// has not settled: the transcript never emits a ref for an in-flight
+    /// row, and serving one would let the route's `immutable` response cache
+    /// bytes the row may still replace.
+    ///
+    /// A block the `tool_images` table knows is read from its file, with no
+    /// read of the row's bodies. Any other is a row from before the table,
+    /// and is decoded from the base64 in its column.
     pub fn get_tool_image(
         &self,
         message_id: i64,
         field: ToolImageField,
         index: usize,
     ) -> Result<Option<ToolImage>, StoreError> {
-        let raw: Option<String> = {
+        // status, then the file's hash and MIME type, or else the column
+        type Found = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let found: Option<Found> = {
             let conn = self.read_conn();
             let sql = format!(
-                "SELECT {}, acp_tool_status FROM session_messages WHERE id = ?1",
+                "SELECT m.acp_tool_status, t.hash, t.mime_type,
+                        CASE WHEN t.hash IS NULL THEN m.{} END
+                 FROM session_messages m
+                 LEFT JOIN tool_images t
+                   ON t.message_id = m.id AND t.field = ?2 AND t.block_index = ?3
+                 WHERE m.id = ?1",
                 field.column()
             );
-            let row: (Option<String>, Option<String>) =
-                match conn.query_row(&sql, params![message_id], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                }) {
-                    Ok(row) => row,
-                    Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
-                    Err(e) => return Err(e.into()),
-                };
-            let (raw, status) = row;
-            if !is_settled_tool_status(status.as_deref()) {
-                return Ok(None);
-            }
-            raw
+            conn.query_row(
+                &sql,
+                params![message_id, field.as_str(), index as i64],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?
         };
+        let Some((status, hash, mime_type, raw)) = found else {
+            return Ok(None);
+        };
+        if !is_settled_tool_status(status.as_deref()) {
+            return Ok(None);
+        }
+        if let (Some(hash), Some(mime_type)) = (hash, mime_type) {
+            let Some(dir) = self.tool_image_dir.as_ref() else {
+                return Err(StoreError(format!(
+                    "Tool image {message_id}/{field}/{index} is in a file, and this store has \
+                     no directory for them"
+                )));
+            };
+            let bytes = dir.read(&hash).map_err(|e| {
+                StoreError(format!(
+                    "Couldn't read the file of tool image {message_id}/{field}/{index} \
+                     ({hash}): {e}"
+                ))
+            })?;
+            return Ok(Some(ToolImage { mime_type, bytes }));
+        }
         let Some(value) = raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()) else {
             return Ok(None);
         };
@@ -250,12 +321,18 @@ impl Store {
         else {
             return Ok(None);
         };
-        use base64::Engine;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(data.trim())
-            .map_err(|e| {
+        Ok(Some(ToolImage {
+            mime_type,
+            bytes: decode_base64(data).map_err(|e| {
                 StoreError(format!("Invalid base64 image in message {message_id}: {e}"))
-            })?;
-        Ok(Some(ToolImage { mime_type, bytes }))
+            })?,
+        }))
     }
+}
+
+/// The bytes of a block's base64 payload, as [`Store::get_tool_image`] has
+/// always decoded one. A file holds exactly these bytes.
+pub(super) fn decode_base64(data: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(data.trim())
 }

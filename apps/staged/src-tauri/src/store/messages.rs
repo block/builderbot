@@ -1,9 +1,10 @@
 //! Session message CRUD operations.
 
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 
 use super::models::{AcpMessageMetadata, MessageRole, SessionMessage};
-use super::tool_bodies::project_tool_bodies;
+use super::tool_bodies::{is_settled_tool_status, project_tool_bodies};
+use super::tool_image_settle::SettlingBodies;
 use super::tool_images::project_tool_images;
 use super::{now_timestamp, Store, StoreError};
 
@@ -429,14 +430,25 @@ impl Store {
     /// unmarked, so an in-flight call's row is not sent twice for each of
     /// its updates. [`Self::add_tool_session_message`] writes the id with
     /// the row, and then this never has to.
+    ///
+    /// When the row is settled once this is written, its images are moved
+    /// out of `acp_raw_output` and `acp_content` into files (see
+    /// `tool_image_settle.rs`): those of the bodies given here, and, if this
+    /// is the update that settles the row, those of the bodies an earlier
+    /// update left in it. A row that was already settled keeps the bodies it
+    /// has.
     pub fn update_message_acp_metadata(
         &self,
         id: i64,
         metadata: &AcpMessageMetadata,
     ) -> Result<(), StoreError> {
+        let mut bodies = SettlingBodies::new(self.tool_image_dir.as_ref(), metadata);
+        if is_settled_tool_status(metadata.acp_tool_status.as_deref()) {
+            // The update says the row is settled, so the files are written
+            // here, before the write connection is taken.
+            bodies.move_supplied();
+        }
         let raw_input = json_column(metadata.acp_raw_input.as_ref());
-        let raw_output = json_column(metadata.acp_raw_output.as_ref());
-        let content = json_column(metadata.acp_content.as_ref());
         let locations = json_column(metadata.acp_locations.as_ref());
         let usage = json_column(metadata.acp_usage.as_ref());
         let agent_capabilities = json_column(metadata.acp_agent_capabilities.as_ref());
@@ -446,19 +458,40 @@ impl Store {
         let config_options = json_column(metadata.acp_config_options.as_ref());
         let session_mode_state = json_column(metadata.acp_session_mode_state.as_ref());
 
-        let conn = self.conn.lock().unwrap();
-        // `RETURNING` sees the row as written, so whether it had a tool call
-        // id is read first, under the same hold of the connection.
-        let gains_tool_call_id = metadata.acp_tool_call_id.is_some()
-            && conn
-                .query_row(
-                    "SELECT acp_tool_call_id IS NULL FROM session_messages WHERE id = ?1",
-                    params![id],
-                    |row| row.get::<_, bool>(0),
-                )
-                .optional()?
-                .unwrap_or(false);
-        let written: Option<(String, bool)> = conn
+        let mut conn = self.conn.lock().unwrap();
+        // Immediate, so the files are checked and the row written with no
+        // sweep of unused files in between (see `tool_image_settle.rs`).
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // `RETURNING` sees the row as written, so what it was is read first,
+        // under the same hold of the connection: whether it had a tool call
+        // id, and its status.
+        let before: Option<(bool, Option<String>)> = tx
+            .query_row(
+                "SELECT acp_tool_call_id IS NULL, acp_tool_status
+                 FROM session_messages WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let gains_tool_call_id =
+            metadata.acp_tool_call_id.is_some() && before.as_ref().is_some_and(|row| row.0);
+        if let Some((_, status_before)) = &before {
+            let was_settled = is_settled_tool_status(status_before.as_deref());
+            let settled = match metadata.acp_tool_status.as_deref() {
+                Some(status) => is_settled_tool_status(Some(status)),
+                None => was_settled,
+            };
+            if settled {
+                bodies.move_supplied();
+                if !was_settled {
+                    bodies.move_stored(&tx, id)?;
+                }
+                bodies.confirm_files();
+            }
+        }
+        let raw_output = bodies.output_json();
+        let content = bodies.content_json();
+        let written: Option<(String, bool)> = tx
             .query_row(
                 &format!(
                     "UPDATE session_messages
@@ -507,6 +540,10 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
+        if written.is_some() {
+            bodies.record_update(&tx, id)?;
+        }
+        tx.commit()?;
         if let Some((session_id, visible)) = written {
             self.mark_metadata_row(&session_id, id);
             if visible && gains_tool_call_id {
@@ -528,15 +565,21 @@ impl Store {
 
     /// Insert an ACP metadata-only row with an explicit role. This is used for
     /// hidden ACP events whose source role matters, such as user message chunks.
+    ///
+    /// A row inserted already settled has its images moved to files, as
+    /// [`Self::update_message_acp_metadata`] does for a row that settles
+    /// later. Any other insert is one statement, as before.
     pub fn add_acp_metadata_message_with_role(
         &self,
         session_id: &str,
         role: MessageRole,
         metadata: &AcpMessageMetadata,
     ) -> Result<i64, StoreError> {
+        let mut bodies = SettlingBodies::new(self.tool_image_dir.as_ref(), metadata);
+        if is_settled_tool_status(metadata.acp_tool_status.as_deref()) {
+            bodies.move_supplied();
+        }
         let raw_input = json_column(metadata.acp_raw_input.as_ref());
-        let raw_output = json_column(metadata.acp_raw_output.as_ref());
-        let content = json_column(metadata.acp_content.as_ref());
         let locations = json_column(metadata.acp_locations.as_ref());
         let usage = json_column(metadata.acp_usage.as_ref());
         let agent_capabilities = json_column(metadata.acp_agent_capabilities.as_ref());
@@ -547,6 +590,21 @@ impl Store {
         let session_mode_state = json_column(metadata.acp_session_mode_state.as_ref());
 
         let conn = self.conn.lock().unwrap();
+        // Only a row with images in files needs more than the one statement:
+        // the files are checked and the rows written together (see
+        // `tool_image_settle.rs`).
+        let tx = match bodies.has_images() {
+            true => Some(Transaction::new_unchecked(
+                &conn,
+                TransactionBehavior::Immediate,
+            )?),
+            false => None,
+        };
+        if tx.is_some() {
+            bodies.confirm_files();
+        }
+        let raw_output = bodies.output_json();
+        let content = bodies.content_json();
         conn.execute(
             "INSERT INTO session_messages (
                  session_id, role, content, created_at, image_ids,
@@ -583,6 +641,10 @@ impl Store {
             ],
         )?;
         let message_id = conn.last_insert_rowid();
+        if let Some(tx) = tx {
+            bodies.record_insert(&tx, message_id)?;
+            tx.commit()?;
+        }
         if metadata
             .acp_event_kind
             .as_deref()

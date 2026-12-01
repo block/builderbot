@@ -3399,7 +3399,7 @@ fn test_acp_metadata_messages_since_returns_new_and_refetched_rows() {
 }
 
 #[test]
-fn test_transcript_reads_project_tool_images_to_refs_and_keep_raw_bytes() {
+fn test_transcript_reads_project_tool_images_to_refs_and_resolve_their_bytes() {
     use super::ToolImageField;
     use base64::Engine;
 
@@ -3493,17 +3493,27 @@ fn test_transcript_reads_project_tool_images_to_refs_and_keep_raw_bytes() {
         assert_eq!(message.acp.acp_content, Some(expected_content.clone()));
     }
 
-    // Replay and archive readers still see the base64.
+    // The row no longer holds the base64: the replay and archive readers,
+    // which take the columns as stored, see a block naming each file.
+    let stored_ref = |bytes: &[u8]| format!("sha256:{}", super::tool_image_files::hash_of(bytes));
     let replay = store.get_session_replay_messages(&session.id).unwrap();
-    assert_eq!(replay[0].acp.acp_raw_output, Some(raw_output));
-    assert_eq!(replay[0].acp.acp_content, Some(content));
+    assert_eq!(
+        replay[0].acp.acp_raw_output,
+        Some(serde_json::json!([
+            {"type": "text", "text": "Read 1 image"},
+            {"type": "image", "ref": stored_ref(png), "mimeType": "image/png"},
+        ]))
+    );
     assert_eq!(
         store.get_session_acp_metadata_archive(&session.id).unwrap()[0]
             .acp
-            .acp_content
-            .as_ref()
-            .unwrap()[0]["content"]["data"],
-        encode(jpeg)
+            .acp_content,
+        Some(serde_json::json!([
+            {"type": "content", "content": {
+                "type": "image", "ref": stored_ref(jpeg), "mimeType": "image/jpeg",
+                "annotations": {"audience": ["user"]},
+            }},
+        ]))
     );
 
     // The refs resolve to the decoded bytes…

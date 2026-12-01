@@ -568,6 +568,7 @@ impl Store {
             session_feed: self.session_feed.clone(),
             writes: OnceLock::new(),
             is_writer_view: true,
+            tool_image_dir: self.tool_image_dir.clone(),
             #[cfg(test)]
             temp_dir: None,
         }

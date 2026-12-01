@@ -1,0 +1,240 @@
+//! Tests for the wake-up service: the rules ([`evaluate`]), the message
+//! ([`message`]), a pass with its deliveries ([`pass`]), the arming API
+//! ([`arm`]) and a launch after a quit ([`launch`]).
+//!
+//! No agent runs here. A delivery is everything up to the resume being
+//! claimed, with the resume itself a recorder: the claim is the real one
+//! (`session_commands::continue_resume_gate`), so the row is `running` when
+//! the recorder is called, as it is in the app.
+
+mod arm;
+mod evaluate;
+mod launch;
+mod message;
+mod pass;
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use crate::launch_resume::AnswerGate;
+use crate::session_commands::ClaimedResume;
+use crate::session_runner::SessionRegistry;
+use crate::store::{
+    self, CompletionReason, Session, SessionStatus, SessionWakeup, Store, WakeupArtifactKind,
+    WakeupMode, WakeupTarget,
+};
+
+use super::arm::{ArmOutcome, WakeupRequest};
+use super::pass::{run_pass, PassEnv, PassReport};
+
+/// What stands in for the note-revision guidance in a pass.
+const GUIDANCE: &str = "Revise the note and call write_note.";
+
+/// A project with one repo and one local branch whose worktree is `/tmp`,
+/// and a project session that has finished its turn: the session that
+/// waits.
+struct Fixture {
+    store: Arc<Store>,
+    registry: Arc<SessionRegistry>,
+    branch: store::Branch,
+    parent: Session,
+}
+
+fn fixture() -> Fixture {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let mut project = store::Project::new("owner/widgets");
+    project.name = "Widgets".to_string();
+    store.create_project(&project).unwrap();
+    let repo = store::ProjectRepo::new(&project.id, "owner/widgets", "fix-login", None).primary();
+    store.create_project_repo(&repo).unwrap();
+    let branch = store::Branch::new(&project.id, "fix-login", "main").with_project_repo(&repo.id);
+    store.create_branch(&branch).unwrap();
+    let workdir = store::Workdir::new(&project.id, "/tmp").with_branch(&branch.id);
+    store.create_workdir(&workdir).unwrap();
+
+    let parent =
+        Session::new_running("Coordinate the work", Path::new("/tmp")).with_agent("acp-parent");
+    store.create_session(&parent).unwrap();
+    end(
+        &store,
+        &parent.id,
+        SessionStatus::Completed,
+        CompletionReason::TurnComplete,
+    );
+
+    Fixture {
+        store,
+        registry: Arc::new(SessionRegistry::new()),
+        branch,
+        parent,
+    }
+}
+
+impl Fixture {
+    /// A running repo session the parent started, with the artifact its
+    /// handle names.
+    fn child(&self, kind: WakeupArtifactKind) -> (Session, WakeupTarget) {
+        self.child_of(&self.parent.id, kind)
+    }
+
+    fn child_of(&self, parent_id: &str, kind: WakeupArtifactKind) -> (Session, WakeupTarget) {
+        let session = Session::new_running("Do the work", Path::new("/tmp"))
+            .with_agent("acp-child")
+            .with_branch(&self.branch.id)
+            .with_parent_session(parent_id);
+        self.store.create_session(&session).unwrap();
+        let artifact_id = match kind {
+            WakeupArtifactKind::Note => {
+                let note =
+                    store::Note::new(&self.branch.id, "Findings", "").with_session(&session.id);
+                self.store.create_note(&note).unwrap();
+                note.id
+            }
+            WakeupArtifactKind::Commit => {
+                let commit = store::Commit::new_pending(&self.branch.id).with_session(&session.id);
+                self.store.create_commit(&commit).unwrap();
+                commit.id
+            }
+            WakeupArtifactKind::Review => {
+                let review =
+                    store::Review::new(&self.branch.id, "abc123", store::ReviewScope::Commit)
+                        .with_session(&session.id);
+                self.store.create_review(&review).unwrap();
+                review.id
+            }
+        };
+        let target = WakeupTarget {
+            session_id: session.id.clone(),
+            artifact_kind: kind,
+            artifact_id,
+        };
+        (session, target)
+    }
+
+    /// A running note session the parent started.
+    fn note_child(&self) -> (Session, WakeupTarget) {
+        self.child(WakeupArtifactKind::Note)
+    }
+
+    fn complete(&self, session_id: &str) {
+        end(
+            &self.store,
+            session_id,
+            SessionStatus::Completed,
+            CompletionReason::TurnComplete,
+        );
+    }
+
+    /// Arm a wake-up for the parent through the service's own API, as the
+    /// MCP tool will, with every launch offer answered.
+    fn arm(&self, mode: WakeupMode, targets: &[&WakeupTarget]) -> SessionWakeup {
+        let outcome = super::arm::arm(
+            &self.store,
+            &AnswerGate::all_answered(),
+            WakeupRequest {
+                session_id: self.parent.id.clone(),
+                mode,
+                targets: targets.iter().map(|target| (*target).clone()).collect(),
+                check_in_after_minutes: None,
+            },
+            store::now_timestamp(),
+        )
+        .unwrap();
+        match outcome {
+            ArmOutcome::Armed { wakeup, .. } => wakeup,
+            other => panic!("expected the wake-up to be armed, got {other:?}"),
+        }
+    }
+
+    fn armed(&self) -> Option<SessionWakeup> {
+        self.store.get_session_wakeup(&self.parent.id).unwrap()
+    }
+
+    fn status(&self, session_id: &str) -> SessionStatus {
+        self.store.get_session(session_id).unwrap().unwrap().status
+    }
+
+    /// A pass now, with every launch offer answered and the app not
+    /// quitting.
+    async fn pass(&self, resumes: &Resumes) -> PassReport {
+        self.pass_with(resumes, store::now_timestamp(), AnswerGate::all_answered())
+            .await
+    }
+
+    async fn pass_with(&self, resumes: &Resumes, now: i64, gate: AnswerGate) -> PassReport {
+        run_pass(
+            &self.store,
+            &self.registry,
+            PassEnv {
+                now,
+                gate: move || gate,
+                note_guidance: |_: &Session| GUIDANCE.to_string(),
+                quitting: || false,
+            },
+            resumes.recorder(),
+        )
+        .await
+    }
+}
+
+/// End a running session with `status` and `reason`.
+fn end(store: &Store, session_id: &str, status: SessionStatus, reason: CompletionReason) {
+    assert!(store
+        .transition_from_running(session_id, status, None, Some(&reason))
+        .unwrap());
+}
+
+/// The resumes a pass launched: each claimed session with the message it
+/// was resumed on.
+#[derive(Default)]
+struct Resumes {
+    launched: Mutex<Vec<(String, String)>>,
+}
+
+impl Resumes {
+    fn recorder(
+        &self,
+    ) -> impl Fn(ClaimedResume, String) -> std::future::Ready<Result<(), String>> + '_ {
+        move |claim, message| {
+            self.launched
+                .lock()
+                .unwrap()
+                .push((claim.session.id.clone(), message));
+            std::future::ready(Ok(()))
+        }
+    }
+
+    fn sessions(&self) -> Vec<String> {
+        self.launched
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(session_id, _)| session_id.clone())
+            .collect()
+    }
+
+    fn messages(&self) -> Vec<String> {
+        self.launched
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, message)| message.clone())
+            .collect()
+    }
+}
+
+/// A session row in `status`, for the rules that read rows alone.
+fn row(status: SessionStatus, reason: Option<CompletionReason>) -> Session {
+    let mut session = Session::new_running("work", Path::new("/tmp"));
+    session.status = status;
+    session.completion_reason = reason;
+    session
+}
+
+/// A repo session's row the quit ended, last written at `updated_at`.
+fn quit_ended_row(status: SessionStatus, updated_at: i64) -> Session {
+    let mut session = row(status, Some(CompletionReason::AppQuit));
+    session.branch_id = Some("branch".to_string());
+    session.updated_at = updated_at;
+    session
+}

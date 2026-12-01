@@ -622,10 +622,11 @@ pub(crate) fn build_note_followup_message_with_pikchr_reference(
     } else {
         "write the linked note"
     };
-    let pikchr_guidance = pikchr_note_guidance(pikchr_grammar_reference, pikchr_tools_available);
-    let media_guidance = note_media_guidance();
-    let standalone_guidance = NOTE_STANDALONE_OUTPUT_GUIDANCE.trim();
-    let delivery_guidance = note_delivery_guidance(note_draft_path);
+    let note_guidance = note_revision_guidance(
+        pikchr_grammar_reference,
+        pikchr_tools_available,
+        note_draft_path,
+    );
 
     format!(
         "<action>\n\
@@ -633,15 +634,28 @@ The user is asking you to {linked_note_action} from the latest chat history.\n\
 \n\
 Use the existing conversation context. Do not create commits.\n\
 \n\
-{pikchr_guidance}\n\n{media_guidance}\n\
-\n\
-{standalone_guidance}\n\
-\n\
-{delivery_guidance}\n\
+{note_guidance}\n\
 </action>\n\
 \n\
 {visible_request}"
     )
+}
+
+/// What a turn that revises (or first writes) its session's note needs to
+/// know to do it: diagrams, media, the standalone-output rule, and how the
+/// note is delivered. The body of a note follow-up, and of the wake-up
+/// message (`session_wakeups::message`), which starts such a turn without
+/// the user asking.
+pub(crate) fn note_revision_guidance(
+    pikchr_grammar_reference: &str,
+    pikchr_tools_available: bool,
+    note_draft_path: &str,
+) -> String {
+    let pikchr_guidance = pikchr_note_guidance(pikchr_grammar_reference, pikchr_tools_available);
+    let media_guidance = note_media_guidance();
+    let standalone_guidance = NOTE_STANDALONE_OUTPUT_GUIDANCE.trim();
+    let delivery_guidance = note_delivery_guidance(note_draft_path);
+    format!("{pikchr_guidance}\n\n{media_guidance}\n\n{standalone_guidance}\n\n{delivery_guidance}")
 }
 
 // =============================================================================

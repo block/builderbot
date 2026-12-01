@@ -10,7 +10,7 @@
 //! Tables: app_metadata, projects, project_repos, branches, workdirs, commits,
 //! sessions, session_messages, notes, project_notes, reviews, images,
 //! action_contexts, repo_actions, repo_affinities, queued_session_messages,
-//! tag_groups, tags, project_tags, note_versions.
+//! tag_groups, tags, project_tags, note_versions, session_wakeups.
 
 pub mod models;
 
@@ -44,9 +44,11 @@ mod reviews;
 mod session_feed;
 mod session_full;
 mod session_poll;
+mod session_signal;
 mod session_status_sql;
 mod session_summary;
 mod session_titles;
+mod session_wakeups;
 mod sessions;
 mod tag_import;
 mod tags;
@@ -79,6 +81,8 @@ mod session_status_sql_tests;
 #[cfg(test)]
 mod session_summary_tests;
 #[cfg(test)]
+mod session_wakeups_tests;
+#[cfg(test)]
 mod tags_tests;
 #[cfg(test)]
 mod tests;
@@ -103,10 +107,14 @@ pub use repo_badges::{fallback_short_name, next_hue};
 pub use session_feed::{SessionDirty, SessionFeed};
 pub use session_full::SessionFull;
 pub use session_poll::{SessionPoll, SessionPollRequest};
+pub use session_signal::SessionStatusSignal;
 pub use session_summary::{SessionSummary, SummaryRow, SummaryRowsQuery};
 pub use session_titles::{
     non_empty_acp_title, opens_with_staged_instructions, pending_commit_subject, review_title,
     title_echoes_input,
+};
+pub use session_wakeups::{
+    SessionWakeup, WakeupArming, WakeupArtifactKind, WakeupMode, WakeupSnapshot, WakeupTarget,
 };
 pub use sessions::{session_actor_id, ChildSessionInfo};
 pub use tag_import::{
@@ -373,6 +381,10 @@ pub struct Store {
     /// `None` (the default) makes every mark a no-op, and an attached feed
     /// records nothing until its consumer activates it.
     session_feed: Option<Arc<SessionFeed>>,
+    /// Raised when a session's status changes, for a backend consumer (see
+    /// [`session_signal`]). Always present: raising it with nobody waiting
+    /// costs an atomic add.
+    status_signal: Arc<SessionStatusSignal>,
     /// Session-thread writes queued for the writer thread (see
     /// [`write_queue`]); started on the first one. `None` inside if the
     /// thread could not be started.
@@ -416,6 +428,7 @@ impl Store {
             readers: Arc::new(ReadPool::empty()),
             change_tx: None,
             session_feed: None,
+            status_signal: Arc::new(SessionStatusSignal::default()),
             writes: OnceLock::new(),
             is_writer_view: false,
             tool_image_dir: tool_image_files::ToolImageDir::beside(path),

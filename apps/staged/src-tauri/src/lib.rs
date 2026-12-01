@@ -61,6 +61,7 @@ pub mod session_completion;
 pub mod session_queue;
 pub mod session_runner;
 pub mod session_stream;
+pub mod session_wakeups;
 pub mod shell_env;
 pub mod stagedctl_link;
 pub mod store;
@@ -375,6 +376,15 @@ fn start_store_services(
     // window until some instance sweeps them.
     session_runner::spawn_dead_session_sweep(Arc::clone(&store), app_handle.clone());
     pr_poll_scheduler::spawn(pr_scheduler, Arc::clone(&store), app_handle.clone());
+    // Resumes a session that asked to be woken when the sessions it waits on
+    // end. Guarded internally against double-spawn, like the scheduler below.
+    session_wakeups::spawn(
+        Arc::clone(&store),
+        Arc::clone(&session_registry),
+        Arc::clone(&action_executor),
+        Arc::clone(&action_registry),
+        app_handle.clone(),
+    );
     // Guarded internally against double-spawn; today each process reaches this
     // helper once (setup with a compatible store, or the confirmed-reset path).
     rate_limit_scheduler::spawn(
@@ -2368,6 +2378,10 @@ pub fn run() {
                 // the last run. After the offer is known, so a branch the
                 // offer may put work back on waits for the answer.
                 launch_resume::kick_deferred_pushes_at_launch(app.handle(), &store);
+                // Armed wake-ups are looked at now that the rows say how the
+                // last run ended and the offer is known (see
+                // `session_wakeups::spawn`).
+                store.session_status_signal().raise();
             }
             if let Some(path) = preferences_store_path_buf() {
                 preference_events::forward_to_web(app.handle(), path, event_tx.clone());

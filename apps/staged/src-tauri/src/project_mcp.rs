@@ -23,6 +23,7 @@ use crate::store::{
 use tokio_util::sync::CancellationToken;
 
 mod wait;
+pub(crate) mod wakeup_target;
 
 /// What outcome the caller expects from a `start_repo_session` call.
 #[derive(Debug, Clone, Copy, serde::Deserialize, schemars::JsonSchema)]

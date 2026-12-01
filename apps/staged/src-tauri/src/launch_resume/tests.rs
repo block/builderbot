@@ -11,7 +11,7 @@ use super::plan::{
     SQUASH_NOT_STARTED_REASON,
 };
 use super::run::{run_project_phase, run_repo_phase, wait_until_settled, PhaseOutcome};
-use super::{build_recovery, handled_through_from_preferences, LaunchResumeState};
+use super::{build_recovery, handled_through_from_preferences, AnswerGate, LaunchResumeState};
 use crate::session_commands::{
     claim_startable_queued_sessions, queued_start_kind, resume_pre_head_within, ClaimedResume,
     QueuedStartKind,
@@ -1251,4 +1251,97 @@ async fn project_phase_resumes_only_sessions_with_a_conversation() {
         status_of(&store, &never_started.id),
         SessionStatus::Cancelled
     );
+}
+
+// ---------------------------------------------------------------------------
+// The answer gate
+// ---------------------------------------------------------------------------
+
+/// Only a branch session the quit ended can be waiting for an answer.
+#[test]
+fn only_a_quit_ended_branch_session_awaits_an_answer() {
+    let (store, _project, branch) = store_with_branch();
+    let nothing_answered = AnswerGate::new(0, []);
+
+    let quit_ended = interrupted_commit(&store, &branch.id, 10, Some("acp-1"));
+    let row = store.get_session(&quit_ended.id).unwrap().unwrap();
+    assert!(nothing_answered.awaits_answer(&row));
+    assert!(!AnswerGate::all_answered().awaits_answer(&row));
+
+    // Ended by anything else, the row is what it says.
+    let stopped = Session::new_running("commit", Path::new("/tmp")).with_branch(&branch.id);
+    store.create_session(&stopped).unwrap();
+    assert!(store
+        .transition_from_running(
+            &stopped.id,
+            SessionStatus::Cancelled,
+            None,
+            Some(&CompletionReason::Interrupted),
+        )
+        .unwrap());
+    let row = store.get_session(&stopped.id).unwrap().unwrap();
+    assert!(!nothing_answered.awaits_answer(&row));
+
+    // A quit-ended row off any branch is never offered by its branch.
+    let project_session = Session::new_running("project", Path::new("/tmp"));
+    store.create_session(&project_session).unwrap();
+    end_with_app_quit(&store, &project_session.id, SessionStatus::Cancelled);
+    let row = store.get_session(&project_session.id).unwrap().unwrap();
+    assert!(!nothing_answered.awaits_answer(&row));
+}
+
+/// Answering moves this process's marker whether or not the preferences
+/// file could be saved, and the later of the two markers counts.
+#[test]
+fn answering_the_offer_moves_the_gate_s_marker() {
+    let app = mock_app();
+    app.manage(LaunchResumeState::default());
+    let (store, _project, branch) = store_with_branch();
+    let session = interrupted_commit(&store, &branch.id, 10, Some("acp-1"));
+    let row = store.get_session(&session.id).unwrap().unwrap();
+    let state = app.state::<LaunchResumeState>();
+
+    super::detect_at_launch(app.handle(), &store);
+    // The offer is open: the row is newer than anything handled.
+    assert!(state.answer_gate(0).awaits_answer(&row));
+    // Another Staged process answered an offer that covered the row, and
+    // the file says so.
+    assert!(!state.answer_gate(row.updated_at).awaits_answer(&row));
+
+    let marker = state.take_handled().expect("the marker");
+    assert_eq!(marker, row.updated_at);
+    assert!(!state.answer_gate(0).awaits_answer(&row));
+
+    // A row a later quit ends is in the next offer, not this one.
+    let mut later = row.clone();
+    later.updated_at = marker + 1;
+    assert!(state.answer_gate(0).awaits_answer(&later));
+}
+
+/// A session an answer is restarting awaits that restart from before the
+/// marker moves until the run is over, counted across overlapping answers.
+#[test]
+fn a_session_being_restarted_awaits_until_the_run_is_over() {
+    let (store, _project, branch) = store_with_branch();
+    let session = interrupted_commit(&store, &branch.id, 10, Some("acp-1"));
+    let row = store.get_session(&session.id).unwrap().unwrap();
+    let state = LaunchResumeState::default();
+    let ids = vec![session.id.clone()];
+    // The marker as an answered offer leaves it.
+    let handled = row.updated_at;
+    let awaits = || state.answer_gate(handled).awaits_answer(&row);
+
+    assert!(!awaits());
+    state.begin_restart(&ids);
+    assert!(awaits());
+    // A second answer (two windows) names the same session.
+    state.begin_restart(&ids);
+    state.finish_restart(&ids);
+    assert!(awaits());
+    state.finish_restart(&ids);
+    assert!(!awaits());
+    // A run that finishes without having been announced changes nothing.
+    state.finish_restart(&ids);
+    state.finish_restart(&["never-announced".to_string()]);
+    assert!(!awaits());
 }

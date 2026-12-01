@@ -4,13 +4,13 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use super::super::{
-    admit_for_resume, auto_recovery_from_metadata, is_due, metadata_for_state,
-    pause_for_rate_limit, RateLimitAutoRecovery, RateLimitScheduler, MAX_AUTO_RETRY_ATTEMPTS,
+    auto_recovery_from_metadata, is_due, metadata_for_state, pause_for_rate_limit,
+    RateLimitAutoRecovery, RateLimitScheduler, ResumeAdmission, MAX_AUTO_RETRY_ATTEMPTS,
     NETWORK_PAUSE_KIND,
 };
 use super::{auto_resume_blocker, PENDING_TOOL_CALL_REASON};
 use crate::agent::MessageWriter;
-use crate::store::{MessageRole, Session, Store};
+use crate::store::{MessageRole, Session, SessionMessage, Store};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 
@@ -32,13 +32,55 @@ pub(super) fn running_session_of(provider: Option<&str>) -> (Arc<Store>, Session
     (store, session, writer)
 }
 
+/// Wait until everything the writer has recorded so far is stored.
+///
+/// A [`MessageWriter`] does not write its rows itself: it puts each on the
+/// store's write queue, and the store's writer thread stores them (see
+/// `store::write_queue`). A test that reads the transcript, or writes to it
+/// directly, straight after the writer recorded something races that thread:
+/// it can read a transcript that is missing rows, or put a user row ahead of
+/// the rows that came before it.
+///
+/// The app does not have that race. A session's writes are flushed when its
+/// connection ends and again when its turn settles, before the runner reads
+/// the transcript, pauses the session or stores the next prompt. So every
+/// helper here that touches the store directly settles first.
+pub(super) fn settle(store: &Store) {
+    assert!(
+        store.flush_writes_blocking(std::time::Duration::from_secs(60)),
+        "the writer's rows were not stored in time"
+    );
+}
+
+/// The visible transcript, once the writer's rows are stored.
+pub(super) fn transcript(store: &Store, session: &Session) -> Vec<SessionMessage> {
+    settle(store);
+    store.get_session_messages(&session.id).unwrap()
+}
+
+/// What the scheduler's tick does with a paused row, once the writer's rows
+/// are stored.
+fn admit_for_resume(
+    scheduler: &RateLimitScheduler,
+    store: &Store,
+    session: &Session,
+    now: i64,
+) -> Option<ResumeAdmission> {
+    settle(store);
+    super::super::admit_for_resume(scheduler, store, session, now)
+}
+
+/// A message stored straight to the transcript, as a run's prompt is: after
+/// whatever the writer recorded before it.
 pub(super) fn user_message(store: &Store, session: &Session, text: &str) {
+    settle(store);
     store
         .add_session_message(&session.id, MessageRole::User, text)
         .unwrap();
 }
 
 pub(super) fn blocker(store: &Store, session: &Session) -> Option<&'static str> {
+    settle(store);
     auto_resume_blocker(store, session).unwrap()
 }
 
@@ -209,7 +251,7 @@ async fn an_announcement_refined_before_its_input_arrived_does_not_block() {
     )
     .await;
 
-    let rows = store.get_session_messages(&session.id).unwrap();
+    let rows = transcript(&store, &session);
     assert_eq!(
         rows[1].acp.acp_event_kind.as_deref(),
         Some("tool_call_update")
@@ -398,7 +440,7 @@ async fn a_goose_tool_call_blocks_from_its_first_announcement() {
     )
     .await;
 
-    let rows = store.get_session_messages(&session.id).unwrap();
+    let rows = transcript(&store, &session);
     assert_eq!(rows[1].acp.acp_event_kind.as_deref(), Some("tool_call"));
     assert_eq!(blocker(&store, &session), Some(PENDING_TOOL_CALL_REASON));
 
@@ -428,7 +470,7 @@ async fn a_goose_call_with_no_arguments_blocks_where_a_claude_announcement_does_
         )
         .await;
 
-        let rows = store.get_session_messages(&session.id).unwrap();
+        let rows = transcript(&store, &session);
         assert_eq!(rows[1].acp.acp_tool_status.as_deref(), Some("pending"));
         assert_eq!(rows[1].acp.acp_raw_input, None);
         assert_eq!(blocker(&store, &session), expected, "{provider}");
@@ -465,6 +507,7 @@ pub(super) fn stored_state(store: &Store, session_id: &str) -> RateLimitAutoReco
 }
 
 pub(super) fn pause(store: &Store, session_id: &str, kind: Option<&str>, now: i64) {
+    settle(store);
     assert!(pause_for_rate_limit(
         store,
         None,

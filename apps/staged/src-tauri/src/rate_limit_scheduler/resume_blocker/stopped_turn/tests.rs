@@ -1,7 +1,8 @@
 use serde_json::json;
 
 use super::super::tests::{
-    blocker, running_session, running_session_of, tool_call, tool_call_update, user_message,
+    blocker, running_session, running_session_of, tool_call, tool_call_update, transcript,
+    user_message,
 };
 use super::super::PENDING_TOOL_CALL_REASON;
 use super::stopped_turn;
@@ -56,7 +57,7 @@ async fn says(writer: &MessageWriter, text: &str) {
 
 /// The visible rows of the stopped turn, by content.
 fn stopped_turn_rows(store: &Store, session: &Session) -> Vec<(MessageRole, String)> {
-    let messages = store.get_session_messages(&session.id).unwrap();
+    let messages = transcript(store, session);
     let boundaries = store
         .get_session_turn_boundary_messages(&session.id)
         .unwrap();
@@ -76,7 +77,7 @@ async fn a_steered_message_is_stored_as_a_plain_user_row() {
     connection_starts(&writer).await;
     connection_delivers(&writer, "skip the tests").await;
 
-    let rows = store.get_session_messages(&session.id).unwrap();
+    let rows = transcript(&store, &session);
     assert_eq!(rows.len(), 2);
     for row in &rows {
         assert_eq!(row.role, MessageRole::User);

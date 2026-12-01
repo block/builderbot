@@ -407,7 +407,12 @@ impl Store {
                 event_kind
             ],
         )?;
-        Ok((inserted > 0).then(|| conn.last_insert_rowid()))
+        if inserted == 0 {
+            return Ok(None);
+        }
+        let message_id = conn.last_insert_rowid();
+        self.mark_message_row(session_id, message_id);
+        Ok(Some(message_id))
     }
 
     /// Insert a user message and atomically mark a claimed queued follow-up as sent.

@@ -274,6 +274,12 @@ impl IntegrationRun {
     fn end(self, status: SessionStatus, error: Option<String>, reason: CompletionReason) {
         let session_id = self.config.session_id.clone();
         self.registry.mark_finished(&session_id, self.registration);
+        // No agent ran, so this ending says nothing about the network. A
+        // session the rate-limit scheduler put back on the queue after a
+        // network pause may be its network gate's probe, and the gate reads
+        // a `completed` probe as a turn that got through. So it is told
+        // first, before the row is written.
+        abandon_network_probe(&self.app_handle, &session_id);
         let transitioned = self
             .store
             .transition_from_running(&session_id, status.clone(), error.as_deref(), Some(&reason))
@@ -322,6 +328,18 @@ impl IntegrationRun {
             drain_message,
             crate::session_queue::KickSource::TerminalState,
         );
+    }
+}
+
+/// Tell the rate-limit scheduler's network gate that `session_id`, if it is
+/// the gate's probe, will give it no answer (see
+/// `RateLimitScheduler::abandon_network_probe`).
+fn abandon_network_probe(app_handle: &AppHandle, session_id: &str) {
+    use tauri::Manager;
+    if let Some(scheduler) =
+        app_handle.try_state::<Arc<crate::rate_limit_scheduler::RateLimitScheduler>>()
+    {
+        scheduler.abandon_network_probe(session_id, crate::store::now_timestamp());
     }
 }
 

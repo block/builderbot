@@ -1382,7 +1382,7 @@ impl Store {
         &self,
         branch_id: &str,
     ) -> Result<bool, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn();
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM sessions
              WHERE status IN ('running', 'disconnected') AND branch_id = ?1
@@ -1403,7 +1403,7 @@ impl Store {
         &self,
         branch_id: &str,
     ) -> Result<usize, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn();
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM sessions
              WHERE status IN ('running', 'disconnected') AND branch_id = ?1
@@ -1426,7 +1426,7 @@ impl Store {
         &self,
         branch_id: &str,
     ) -> Result<Vec<Session>, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {SESSION_COLUMNS}
              FROM sessions
@@ -1455,15 +1455,9 @@ impl Store {
     pub fn get_independent_sessions_interrupted_integrating(
         &self,
     ) -> Result<Vec<Session>, StoreError> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {SESSION_COLUMNS}
-             FROM sessions
-             WHERE independent_phase = ?1
-               AND (status = 'queued'
-                    OR (status IN ('cancelled', 'error') AND completion_reason = ?2))
-             ORDER BY created_at ASC",
-        ))?;
+        let conn = self.read_conn();
+        let mut stmt =
+            conn.prepare(&session_status_sql::independent_sessions_interrupted_integrating_sql())?;
         let sessions = stmt
             .query_map(
                 params![

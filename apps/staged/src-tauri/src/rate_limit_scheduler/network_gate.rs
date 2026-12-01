@@ -583,6 +583,14 @@ fn probe_verdict(store: &Store, session_id: &str, since: i64) -> Result<ProbeVer
         // Stopped, deleted, ended on another error, or parked by something
         // other than this process's pause path (which reports a network
         // failure to the gate before it writes the pause).
+        //
+        // `queued` is here too. That is an independent commit session the
+        // tick put back on its branch's queue to land again
+        // (`AutoResumeClaim::Requeued`) and the queue has not reached: the
+        // branch is busy, and may be for hours. Nothing is being asked of
+        // the network, so another session probes instead of waiting for
+        // it. When its turn does come it runs like any session that was
+        // under way while the gate was closed.
         _ => ProbeVerdict::Abandoned,
     })
 }
@@ -678,9 +686,19 @@ impl RateLimitScheduler {
     }
 
     /// The probe `session_id` ended without saying anything about the
-    /// network: its resume failed to start. Another session may probe at
-    /// once, and the probe delay is left alone.
-    pub(super) fn abandon_network_probe(&self, session_id: &str, now: i64) {
+    /// network: its resume failed to start, or it was an independent commit
+    /// session back on its branch's queue that landed with no agent turn (a
+    /// fast-forward, or commits found on the branch already). Another
+    /// session may probe at once, and the probe delay is left alone.
+    ///
+    /// The landing has to say so itself, before it writes the row's end: a
+    /// `completed` probe is otherwise read as a turn that got its answer
+    /// (see [`probe_verdict`]), and the gate would open for every session
+    /// waiting behind it on a network nobody tried.
+    ///
+    /// A session that is not the probe is left alone, so a caller need not
+    /// know whether it is.
+    pub(crate) fn abandon_network_probe(&self, session_id: &str, now: i64) {
         self.network_gate
             .lock()
             .unwrap()

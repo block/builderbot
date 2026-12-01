@@ -360,6 +360,18 @@ fn tick(
                     state.attempt,
                     state.max_attempts
                 );
+                // The turn that lands it is this session's resume, so with
+                // the network gate closed it is the gate's probe, like a
+                // claimed row below. Without this the gate never hears of
+                // the retry: a landing that fails on the network again is
+                // neither charged to the session nor made to wait, and the
+                // row, due at once, is back on the queue every tick. The
+                // queue may not reach the row soon, or may land it without
+                // a turn; the gate gives such a probe up
+                // (`network_gate::probe_verdict`, `abandon_network_probe`).
+                if admission.probe {
+                    scheduler.network_probe_started(&session.id, now);
+                }
                 scheduler.clear_in_flight(&session.id);
                 crate::session_commands::announce_integration_requeued(
                     &store,
@@ -1796,6 +1808,13 @@ mod tests {
         assert!(arm.contains("crate::session_commands::announce_integration_requeued("));
         assert!(arm.contains("continue;"));
         assert!(!arm.contains("auto_resume_rate_limited_session"));
+        // Behind a closed network gate the landing is the probe, registered
+        // before the row leaves the tick's hands. The gate's side of this
+        // is in `network_gate/tests/independent.rs`.
+        let probe = arm
+            .find("if admission.probe {\n                    scheduler.network_probe_started(&session.id, now);")
+            .expect("the requeued row is registered as the probe");
+        assert!(probe < arm.find("scheduler.clear_in_flight(&session.id);").unwrap());
     }
 
     /// A queued push pipeline on `branch` gated on `depends_on`.

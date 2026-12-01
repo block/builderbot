@@ -11,6 +11,7 @@ use super::super::{
 use super::sleep_clock::{Reading, SleepClock};
 use super::*;
 
+mod independent;
 mod triggers;
 use crate::store::{
     AcpMessageMetadata, CompletionReason, MessageRole, Session, SessionStatus, Store,
@@ -118,11 +119,21 @@ fn admit_and_claim(scheduler: &RateLimitScheduler, store: &Arc<Store>, now: i64)
         let Some(admission) = admit_for_resume(scheduler, store, &session, now) else {
             continue;
         };
-        if let AutoResumeClaim::Claimed(_) = claim_for_auto_resume(store, &session.id).unwrap() {
-            if admission.probe {
-                scheduler.network_probe_started(&session.id, now);
+        match claim_for_auto_resume(store, &session.id).unwrap() {
+            AutoResumeClaim::Claimed(_) => {
+                if admission.probe {
+                    scheduler.network_probe_started(&session.id, now);
+                }
+                started.push(session.id);
             }
-            started.push(session.id);
+            // Back on its branch's queue to land again. The tick starts
+            // nothing for it, and its landing is the probe.
+            AutoResumeClaim::Requeued { .. } => {
+                if admission.probe {
+                    scheduler.network_probe_started(&session.id, now);
+                }
+            }
+            AutoResumeClaim::Deferred { .. } | AutoResumeClaim::Lost => {}
         }
     }
     started

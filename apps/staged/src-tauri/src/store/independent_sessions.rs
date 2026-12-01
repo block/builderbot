@@ -44,6 +44,10 @@
 //! touches `created_at`: the branch drain orders queued rows by it, and a
 //! session returning to the queue keeps the place it had when it was
 //! started.
+//!
+//! Every write that lands marks its session on the session feed
+//! ([`super::session_feed`]), the phase and the base commit included: the
+//! session stream sends the row, and a pane reads the phase from it.
 
 use rusqlite::params;
 
@@ -69,7 +73,7 @@ impl Store {
              WHERE id = ?2 AND independent_phase = ?3",
             params![base_sha, id, IndependentPhase::Implementing.as_str()],
         )?;
-        Ok(rows > 0)
+        Ok(self.mark_session_written(id, rows))
     }
 
     /// Turn a serial session that is waiting on its branch's queue into an
@@ -120,7 +124,7 @@ impl Store {
                 expected_agent_id,
             ],
         )?;
-        Ok(rows > 0)
+        Ok(self.mark_session_written(id, rows))
     }
 
     /// Park a session whose implementation turn ended with commits: move it
@@ -148,7 +152,7 @@ impl Store {
                 IndependentPhase::Implementing.as_str(),
             ],
         )?;
-        Ok(rows > 0)
+        Ok(self.mark_session_written(id, rows))
     }
 
     /// Claim a session that is waiting to integrate, for this process: move
@@ -178,7 +182,7 @@ impl Store {
                 IndependentPhase::AwaitingIntegration.as_str(),
             ],
         )?;
-        Ok(rows > 0)
+        Ok(self.mark_session_written(id, rows))
     }
 
     /// Mark a session's commits as landed on its branch: move a `running`
@@ -202,7 +206,7 @@ impl Store {
                 IndependentPhase::Integrating.as_str(),
             ],
         )?;
-        Ok(rows > 0)
+        Ok(self.mark_session_written(id, rows))
     }
 
     /// Give up an integration without ending the session's claim to a later
@@ -231,7 +235,7 @@ impl Store {
                 IndependentPhase::Integrating.as_str(),
             ],
         )?;
-        Ok(rows > 0)
+        Ok(self.mark_session_written(id, rows))
     }
 
     /// Put a session whose integration did not happen back on its branch's
@@ -267,7 +271,7 @@ impl Store {
                 IndependentPhase::Integrating.as_str(),
             ],
         )?;
-        Ok(rows > 0)
+        Ok(self.mark_session_written(id, rows))
     }
 
     /// Put a session whose integration a rate-limit or network pause cut
@@ -308,7 +312,7 @@ impl Store {
                 IndependentPhase::Integrating.as_str(),
             ],
         )?;
-        Ok(rows > 0)
+        Ok(self.mark_session_written(id, rows))
     }
 
     /// Claim a landed session to go round its life again, for this process:
@@ -349,7 +353,7 @@ impl Store {
                 IndependentPhase::Integrated.as_str(),
             ],
         )?;
-        Ok(rows > 0)
+        Ok(self.mark_session_written(id, rows))
     }
 
     /// Record the commit a restarted session's new side worktree was
@@ -379,7 +383,7 @@ impl Store {
                AND independent_base_sha IS NULL",
             params![base_sha, id, IndependentPhase::Implementing.as_str()],
         )?;
-        Ok(rows > 0)
+        Ok(self.mark_session_written(id, rows))
     }
 
     /// Give up a restart that did not get as far as its agent: move a row
@@ -408,7 +412,7 @@ impl Store {
             ),
             params![IndependentPhase::Integrated.as_str(), now_timestamp(), id],
         )?;
-        Ok(rows > 0)
+        Ok(self.mark_session_written(id, rows))
     }
 
     /// [`Self::abandon_independent_session_restart`] for every session: the
@@ -431,6 +435,7 @@ impl Store {
                 |row| row.get::<_, String>(0),
             )?
             .collect::<Result<Vec<_>, _>>()?;
+        self.mark_sessions_written(&ids);
         ids.sort();
         Ok(ids)
     }
@@ -467,7 +472,7 @@ impl Store {
                 IndependentPhase::Implementing.as_str(),
             ],
         )?;
-        Ok(rows > 0)
+        Ok(self.mark_session_written(id, rows))
     }
 }
 

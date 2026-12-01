@@ -68,6 +68,8 @@ mod write_queue;
 #[cfg(test)]
 mod images_tests;
 #[cfg(test)]
+mod independent_sessions_feed_tests;
+#[cfg(test)]
 mod independent_sessions_tests;
 #[cfg(test)]
 mod migration_tests;

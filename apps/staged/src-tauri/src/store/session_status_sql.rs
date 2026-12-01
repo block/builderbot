@@ -76,6 +76,23 @@ pub(super) fn rate_limited_paused_sessions_sql() -> String {
     )
 }
 
+/// [`super::Store::get_independent_sessions_interrupted_integrating`]. `?1`
+/// is the integrating phase and `?2` the app-quit completion reason.
+///
+/// Asked once, at launch, before any queue is kicked. Both halves of the
+/// `OR` name a status, so each is answered from the index and the phase is
+/// read only off the rows that come back.
+pub(super) fn independent_sessions_interrupted_integrating_sql() -> String {
+    format!(
+        "SELECT {SESSION_COLUMNS}
+         FROM sessions
+         WHERE independent_phase = ?1
+           AND (status = 'queued'
+                OR (status IN ('cancelled', 'error') AND completion_reason = ?2))
+         ORDER BY created_at ASC"
+    )
+}
+
 /// [`super::Store::get_completed_sessions_for_branch_since`]. `?1` is the
 /// branch id and `?2` the earliest `updated_at`.
 ///

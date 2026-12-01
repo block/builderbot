@@ -2674,6 +2674,31 @@ fn the_integration_owns_its_row_before_its_thread_starts() {
     assert_eq!(body.matches("run.end(").count(), 2);
 }
 
+/// An integration that ends without an agent turn tells the rate-limit
+/// scheduler's network gate so before it writes the row. A session the
+/// scheduler put back on the queue after a network pause may be the gate's
+/// probe, and a probe whose row reads `completed` is taken for a turn that
+/// got through: written first, a fast-forward would open the gate on a
+/// network nobody tried. The gate's side is tested in
+/// `rate_limit_scheduler/network_gate/tests/independent.rs`.
+#[test]
+fn an_ending_without_a_turn_gives_up_the_network_probe_before_the_row_is_written() {
+    let source = include_str!("../integration.rs");
+    let body = &source[source
+        .find("    fn end(self, status: SessionStatus,")
+        .expect("IntegrationRun::end")..];
+    let body = &body[..body.find("\n    }\n").expect("end of function")];
+    let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle}"));
+
+    assert!(
+        at("abandon_network_probe(&self.app_handle, &session_id);")
+            < at(".transition_from_running(&session_id, status.clone(),")
+    );
+
+    let told = function_body(source, "fn abandon_network_probe(");
+    assert!(told.contains("scheduler.abandon_network_probe(session_id,"));
+}
+
 /// A registered integration is not stranded, however long its mechanical
 /// steps take; one whose entry is gone without a terminal write is.
 #[test]

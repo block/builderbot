@@ -65,8 +65,11 @@
 //! when a delete triggers a sweep mid-walk.
 //!
 //! A file that cannot be written stops the walk without moving the cursor
-//! past the row, so the next launch tries again. A payload that is not valid
-//! base64 can never be moved; the row keeps it and the cursor passes.
+//! past the row, so the next launch tries again. That holds at the move,
+//! and at the write too: if a sweep took a step's file and the write cannot
+//! put it back (the disk filled in between, say), the step ends in front of
+//! that row. A payload that is not valid base64 can never be moved; the row
+//! keeps it and the cursor passes.
 //!
 //! Freed pages go to the database's freelist and are reused by later
 //! writes. Nothing here shrinks the file.
@@ -137,7 +140,8 @@ pub struct ToolImageBackfill {
     /// Bytes of the moved images as files, counting a shared file for each
     /// block that names it.
     pub image_bytes: u64,
-    /// Rows left alone because they changed between the read and the write.
+    /// Rows left alone because a session wrote to them between the read and
+    /// the write.
     pub changed: u64,
     /// Write transactions.
     pub writes: u64,
@@ -189,6 +193,17 @@ pub(super) struct StagedRow<'a> {
     output: Option<String>,
     content: Option<String>,
     bodies: SettlingBodies<'a>,
+}
+
+/// Where one step's write left the walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StepWritten {
+    /// The cursor the step's transaction asked for: the last message the
+    /// step walked, or the one in front of the row it stopped at.
+    pub(super) cursor: i64,
+    /// A file had gone and could not be put back. The rows before that one
+    /// were written.
+    pub(super) file_failed: bool,
 }
 
 /// One step's read: the rows to move, and how far it walked.
@@ -272,9 +287,16 @@ impl Store {
             };
             if !step.rows.is_empty() {
                 done.waited += self.wait_for_quiet_writes(pacing);
-                self.write_backfill_step(&mut step.rows, last_id, &mut done)?;
-                stored_cursor = last_id;
+                let written = self.write_backfill_step(&mut step.rows, last_id, &mut done)?;
+                stored_cursor = written.cursor;
                 cursor_written = Instant::now();
+                if written.file_failed {
+                    // The write stopped in front of a row whose file it
+                    // could not keep, short of what the step walked.
+                    cursor = written.cursor;
+                    file_failed = true;
+                    break;
+                }
             }
             cursor = last_id;
             if step.file_failed {
@@ -418,12 +440,17 @@ impl Store {
     /// The write of one step: one transaction that takes each staged row
     /// that has not changed since it was read, and moves the cursor to
     /// `cursor`.
+    ///
+    /// If a row's file has gone and cannot be put back, the step ends
+    /// there: the rows before it are written, and the cursor stops in front
+    /// of it and not at `cursor` (see [`StepWritten`]).
     pub(super) fn write_backfill_step(
         &self,
         rows: &mut [StagedRow<'_>],
-        cursor: i64,
+        mut cursor: i64,
         done: &mut ToolImageBackfill,
-    ) -> Result<(), StoreError> {
+    ) -> Result<StepWritten, StoreError> {
+        let mut file_failed = false;
         let mut written = ToolImageBackfill::default();
         let mut conn = self.conn.lock().unwrap();
         let held = Instant::now();
@@ -434,7 +461,7 @@ impl Store {
             // A row that fails is undone alone and passed over.
             let savepoint = tx.savepoint()?;
             match write_backfilled_row(&savepoint, row) {
-                Ok(Some((before, after))) => {
+                Ok(RowWritten::Moved { before, after }) => {
                     savepoint.commit()?;
                     let (images, image_bytes) = row.bodies.moved();
                     written.rows += 1;
@@ -443,7 +470,16 @@ impl Store {
                     written.column_bytes_before += before;
                     written.column_bytes_after += after;
                 }
-                Ok(None) => written.changed += 1,
+                Ok(RowWritten::Changed) => written.changed += 1,
+                Ok(RowWritten::FileLost) => {
+                    // Leave this row and everything after it for the next
+                    // run, as the read does when it cannot write a file.
+                    // The messages between the row before and this one were
+                    // walked and had nothing to move.
+                    file_failed = true;
+                    cursor = cursor.min(row.id - 1);
+                    break;
+                }
                 Err(e) => log::warn!(
                     "Couldn't move the images of message {} to files; it keeps them inline: {e}",
                     row.id
@@ -463,7 +499,10 @@ impl Store {
         done.writes += 1;
         done.write_hold += held;
         done.longest_write_hold = done.longest_write_hold.max(held);
-        Ok(())
+        Ok(StepWritten {
+            cursor,
+            file_failed,
+        })
     }
 
     fn write_backfill_cursor(&self, cursor: i64) -> Result<(), StoreError> {
@@ -481,19 +520,34 @@ fn set_backfill_cursor(conn: &Connection, cursor: i64) -> Result<(), StoreError>
     Ok(())
 }
 
+/// What became of one staged row at its write.
+enum RowWritten {
+    /// Its bodies were swapped. The bytes of the two columns before and
+    /// after.
+    Moved { before: u64, after: u64 },
+    /// It is no longer settled, or no longer holds the text that was
+    /// rewritten, and was left alone. Whatever wrote it went through the
+    /// settling path, so the walk is done with it.
+    Changed,
+    /// One of its files had gone and could not be put back. Nothing of the
+    /// row was written, and the walk is not done with it.
+    FileLost,
+}
+
 /// Swap one row's bodies for the rewritten ones and record its blocks, if
-/// the row is still settled and still holds the text that was rewritten.
-/// The bytes of the two columns before and after, or `None` if the row was
-/// left alone.
+/// its files are all there and the row is still settled and still holds the
+/// text that was rewritten.
 fn write_backfilled_row(
     conn: &Connection,
     row: &mut StagedRow<'_>,
-) -> Result<Option<(u64, u64)>, StoreError> {
-    row.bodies.confirm_files();
+) -> Result<RowWritten, StoreError> {
+    if !row.bodies.confirm_files() {
+        return Ok(RowWritten::FileLost);
+    }
     let output = row.bodies.output_json();
     let content = row.bodies.content_json();
     if output.is_none() && content.is_none() {
-        return Ok(None);
+        return Ok(RowWritten::Changed);
     }
     // A column is compared only if it is being replaced.
     let changed = conn.execute(
@@ -509,7 +563,7 @@ fn write_backfilled_row(
         params![row.id, output, content, row.output, row.content],
     )?;
     if changed == 0 {
-        return Ok(None);
+        return Ok(RowWritten::Changed);
     }
     row.bodies.record_insert(conn, row.id)?;
     let len = |text: &Option<String>| text.as_ref().map_or(0, String::len) as u64;
@@ -518,5 +572,8 @@ fn write_backfilled_row(
         .filter(|(new, _)| new.is_some())
         .map(|(_, old)| len(old))
         .sum();
-    Ok(Some((before, len(&output) + len(&content))))
+    Ok(RowWritten::Moved {
+        before,
+        after: len(&output) + len(&content),
+    })
 }

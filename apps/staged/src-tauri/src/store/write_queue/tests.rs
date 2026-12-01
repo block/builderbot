@@ -118,6 +118,52 @@ async fn the_writer_threads_reads_take_the_write_connection() {
     assert_eq!(read.unwrap().unwrap(), 1);
 }
 
+/// A job that uses the store while it holds a store connection panics on
+/// the writer thread, since there that is the same lock twice. The panic
+/// unwinds through the connection it held. The writer carries on, and so
+/// does the connection: the jobs queued after it write, as does every other
+/// thread, and a transaction the job left open as plain SQL is rolled back.
+#[tokio::test]
+async fn the_store_survives_a_job_that_takes_the_write_connection_twice() {
+    let (store, session_id) = store_with_session();
+    store.queue_write(|store| {
+        let conn = store.hold_connection();
+        conn.execute_batch("BEGIN IMMEDIATE; CREATE TABLE left_open (x);")
+            .unwrap();
+        // A read on the writer thread takes the write connection.
+        let _ = store.list_projects();
+        unreachable!("the second acquisition panics");
+    });
+    let sid = session_id.clone();
+    let after = store
+        .queued(move |store| {
+            store
+                .add_session_message(&sid, MessageRole::Assistant, "after the panic")
+                .map(|_| contents(store, &sid))
+        })
+        .await
+        .expect("the writer thread carried on");
+    assert_eq!(
+        after.expect("the write connection is not poisoned"),
+        vec![(MessageRole::Assistant, "after the panic".to_string())]
+    );
+
+    // And from another thread, which takes the lock itself.
+    store
+        .create_project(&Project::new("owner/another"))
+        .unwrap();
+    let conn = store.hold_connection();
+    assert!(conn.is_autocommit(), "the open transaction was rolled back");
+    let left_open: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'left_open'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(left_open, 0);
+}
+
 /// Writes land in the order they were queued, row writes and other jobs
 /// interleaved, and a request queued after them sees all of them.
 #[tokio::test]

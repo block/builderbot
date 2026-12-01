@@ -118,6 +118,23 @@ pub(super) fn configure_writer(conn: &mut Connection) -> Result<bool, StoreError
     Ok(mode.eq_ignore_ascii_case("wal"))
 }
 
+/// Put the write connection back in order after a thread panicked while it
+/// held it (see [`super::timed_lock::TimedMutex::recovering_from_poison`]).
+///
+/// A panic changes nothing a connection has committed. What it can leave is
+/// a transaction: one begun through rusqlite's guard is rolled back as the
+/// panic unwinds, and one begun as plain SQL is still open. That one is
+/// rolled back here, so the next caller starts in autocommit as every store
+/// method expects.
+pub(super) fn recover_writer(conn: &mut Connection) {
+    if conn.is_autocommit() {
+        return;
+    }
+    if let Err(e) = conn.execute_batch("ROLLBACK") {
+        log::error!("Couldn't roll back the transaction a panic left open: {e}");
+    }
+}
+
 /// How many pages `conn` has read into its page cache since it was opened
 /// (`SQLITE_DBSTATUS_CACHE_MISS`): each is a read from the database file or
 /// the WAL. A slow lock hold reports how far this moved.

@@ -279,9 +279,11 @@ fn a_sweep_between_the_files_and_the_rows_loses_nothing() {
     assert_eq!(files(&store), Vec::<String>::new());
 
     let mut done = ToolImageBackfill::default();
-    store
+    let written = store
         .write_backfill_step(&mut step.rows, step.last_id.unwrap(), &mut done)
         .unwrap();
+    assert!(!written.file_failed);
+    assert_eq!(written.cursor, row);
     assert_eq!(done.rows, 1);
     assert_eq!(files(&store), [hash_of(PNG)]);
     assert_eq!(
@@ -454,6 +456,52 @@ fn a_file_that_cannot_be_written_stops_the_walk_before_its_row() {
     assert_eq!(image_rows(&store, second).len(), 1);
 }
 
+/// A file can also be lost after the move: a sweep takes it, and the write
+/// cannot put it back. The write then ends in front of that row, with the
+/// rows before it written and the cursor short of the row, so a later walk
+/// moves it. It is not counted as a row a session changed.
+#[test]
+fn a_file_that_cannot_be_put_back_stops_the_write_before_its_row() {
+    let (store, session) = store_with_session();
+    let first = old_row(&store, &session, b"one");
+    let second = old_row(&store, &session, b"two");
+    let mut step = store
+        .read_backfill_step(dir(&store), 0, second, &AT_ONCE)
+        .unwrap();
+    assert_eq!(step.rows.len(), 2);
+    assert!(!step.file_failed);
+
+    // The sweep takes both files, and the second cannot be written again:
+    // a file is where its shard directory was.
+    assert_eq!(store.remove_unreferenced_tool_images().unwrap(), 2);
+    let shard = dir(&store).path(&hash_of(b"two"));
+    let shard = shard.parent().unwrap();
+    std::fs::remove_dir(shard).unwrap();
+    std::fs::write(shard, b"in the way").unwrap();
+
+    let mut done = ToolImageBackfill::default();
+    let written = store
+        .write_backfill_step(&mut step.rows, step.last_id.unwrap(), &mut done)
+        .unwrap();
+    assert!(written.file_failed);
+    assert_eq!(written.cursor, second - 1);
+    assert_eq!(cursor(&store), second - 1);
+    assert_eq!((done.rows, done.changed), (1, 0));
+    assert_eq!(image_rows(&store, first).len(), 1);
+    assert_eq!(image_rows(&store, second), []);
+    assert_eq!(
+        image(&store, second, ToolImageField::Output, 0),
+        ("image/png".to_string(), b"two".to_vec()),
+        "still read from its column"
+    );
+
+    std::fs::remove_file(shard).unwrap();
+    let done = backfill(&store).expect("a walk");
+    assert!(done.finished);
+    assert_eq!(done.rows, 1);
+    assert_eq!(image_rows(&store, second).len(), 1);
+}
+
 /// While a session's write is queued or running the walk waits, and it
 /// carries on once the queue has been quiet for long enough.
 #[test]
@@ -529,18 +577,32 @@ fn the_write_queue_says_how_long_it_has_been_quiet() {
 fn the_walk_reads_in_the_background_lane() {
     let (store, session) = store_with_session();
     old_row(&store, &session, PNG);
-    let lane: Vec<_> = super::background_reads(|| {
-        (0..super::connections::READERS - super::read_lane::RESERVED_FOR_FOREGROUND)
-            .map(|_| store.read_conn())
-            .collect()
-    });
+    let places = super::connections::READERS - super::read_lane::RESERVED_FOR_FOREGROUND;
+    let (holding, held) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    let (store, released) = (&store, &released);
     std::thread::scope(|scope| {
-        let walk = scope.spawn(|| backfill(&store));
+        // A thread to a place: one thread's background reads share one.
+        for _ in 0..places {
+            let holding = holding.clone();
+            scope.spawn(move || {
+                super::background_reads(|| {
+                    let _reader = store.read_conn();
+                    holding.send(()).unwrap();
+                    let _ = released.lock().unwrap().recv();
+                });
+            });
+        }
+        for _ in 0..places {
+            held.recv().unwrap();
+        }
+        let walk = scope.spawn(|| backfill(store));
         std::thread::sleep(Duration::from_millis(200));
         assert!(!walk.is_finished(), "the lane is full");
         // A foreground read is still served.
         drop(store.read_conn());
-        drop(lane);
+        drop(release);
         assert_eq!(walk.join().unwrap().expect("a walk").rows, 1);
     });
 }

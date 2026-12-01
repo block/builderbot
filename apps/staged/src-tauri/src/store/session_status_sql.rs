@@ -79,16 +79,21 @@ pub(super) fn rate_limited_paused_sessions_sql() -> String {
 /// [`super::Store::get_completed_sessions_for_branch_since`]. `?1` is the
 /// branch id and `?2` the earliest `updated_at`.
 ///
-/// `INDEXED BY` keeps this on the branch index. With no statistics table
+/// The `+` in front of `status` keeps this on the branch index: a term
+/// written `+column = …` is one no index can serve. With no statistics table
 /// SQLite scores `status = 'completed'` and `branch_id = ?1` the same and
 /// takes `idx_sessions_status`, which is the wrong one here: `completed` is
 /// nearly every row in the table, and each of them would be fetched, prompt
 /// and pipeline chains included, to look at its `branch_id`.
+///
+/// It is not `INDEXED BY idx_sessions_branch`, which says the same more
+/// plainly, because that fails to prepare if the index is ever renamed or
+/// dropped. This form would only be slower.
 pub(super) fn completed_sessions_for_branch_since_sql() -> String {
     format!(
         "SELECT {SESSION_COLUMNS}
-         FROM sessions INDEXED BY idx_sessions_branch
-         WHERE status = 'completed' AND branch_id = ?1 AND updated_at >= ?2
+         FROM sessions
+         WHERE +status = 'completed' AND branch_id = ?1 AND updated_at >= ?2
          ORDER BY created_at ASC"
     )
 }

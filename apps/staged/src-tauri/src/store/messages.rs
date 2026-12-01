@@ -447,6 +447,17 @@ impl Store {
             // The update says the row is settled, so the files are written
             // here, before the write connection is taken.
             bodies.move_supplied();
+            // And those of a body it does not bring, which the row may hold
+            // from an earlier update: read now, on a connection that is let
+            // go before any file is written. The write below checks that
+            // the row still holds what was read. A read that fails leaves
+            // the work to the write.
+            let wanted = bodies.wants_stored();
+            if wanted.0 || wanted.1 {
+                if let Ok(Some((output, content))) = self.unsettled_image_bodies(id, wanted) {
+                    bodies.prepare_stored(output, content);
+                }
+            }
         }
         let raw_input = json_column(metadata.acp_raw_input.as_ref());
         let locations = json_column(metadata.acp_locations.as_ref());
@@ -484,9 +495,12 @@ impl Store {
             if settled {
                 bodies.move_supplied();
                 if !was_settled {
+                    // Takes what was prepared above if the row is as it
+                    // was read, and writes no file then.
                     bodies.move_stored(&tx, id)?;
                 }
-                bodies.confirm_files();
+                // A body whose file cannot be kept goes in inline.
+                let _ = bodies.confirm_files();
             }
         }
         let raw_output = bodies.output_json();

@@ -56,9 +56,11 @@ impl ToolImageDir {
     /// content, and one is only ever put in place whole.
     ///
     /// A new file is written under a temporary name, synced, and renamed
-    /// into place, so a reader or a crash never finds part of one. The sync
-    /// comes before the row that names the file is written, since the row
-    /// no longer holds the bytes.
+    /// into place, so a reader or a crash never finds part of one. Then the
+    /// directory the rename changed is synced, and any directory this call
+    /// had to create: a file's sync keeps its bytes through a power loss,
+    /// not its name. All of that comes before the row that names the file
+    /// is written, since the row no longer holds the bytes.
     pub(super) fn ensure(&self, hash: &str, bytes: &[u8]) -> io::Result<()> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let path = self.path(hash);
@@ -67,6 +69,8 @@ impl ToolImageDir {
             return Ok(());
         }
         let parent = path.parent().unwrap_or(&self.root);
+        let new_parent = !parent.is_dir();
+        let new_root = new_parent && !self.root.is_dir();
         fs::create_dir_all(parent)?;
         let temp = parent.join(format!(
             "{hash}.{}-{}.tmp",
@@ -77,9 +81,26 @@ impl ToolImageDir {
             let mut file = fs::File::create(&temp)?;
             file.write_all(bytes)?;
             file.sync_all()?;
-            fs::rename(&temp, &path)
+            drop(file);
+            fs::rename(&temp, &path)?;
+            // Innermost first, so a name is durable only once what it names
+            // is. Another writer may have made a directory this one found
+            // missing, and that one syncs it too.
+            sync_dir(parent)?;
+            if new_parent && parent != self.root {
+                sync_dir(&self.root)?;
+            }
+            if new_root {
+                if let Some(above) = self.root.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+                    sync_dir(above)?;
+                }
+            }
+            Ok(())
         })();
         if written.is_err() {
+            // Only ever the temporary file. If the rename landed and a
+            // directory could not be synced, the file stays: another write
+            // of the same image may have found it already and named it.
             let _ = fs::remove_file(&temp);
         }
         written
@@ -122,6 +143,18 @@ impl ToolImageDir {
         }
         hashes
     }
+}
+
+/// Sync a directory, so the names added to it survive a power loss. Only
+/// where a directory can be opened and synced like a file.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// Where the tool image files of the database at `database` live.

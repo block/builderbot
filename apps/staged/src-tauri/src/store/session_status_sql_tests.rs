@@ -99,7 +99,8 @@ fn test_status_polls_query_plans_use_the_status_index() {
 
 /// `completed` is nearly every row, so the branch's completed sessions must
 /// be found through the branch index. Left to itself SQLite takes
-/// `idx_sessions_status` here; the statement's `INDEXED BY` is what stops it.
+/// `idx_sessions_status` here; the `+` on the statement's `status` term is
+/// what stops it, and it names no index that could go missing.
 #[test]
 fn test_completed_sessions_for_branch_query_plan_stays_on_the_branch_index() {
     let store = Store::in_memory().unwrap();
@@ -114,4 +115,8 @@ fn test_completed_sessions_for_branch_query_plan_stays_on_the_branch_index() {
         "{plan}"
     );
     assert!(!plan.contains("idx_sessions_status"), "{plan}");
+    assert!(
+        !sql::completed_sessions_for_branch_since_sql().contains("INDEXED BY"),
+        "a named index makes the read fail outright if the index goes"
+    );
 }

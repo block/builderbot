@@ -2322,7 +2322,10 @@ fn test_session_status_index_migration_indexes_existing_sessions() {
     // Put the file back to what the previous build left: schema 51, no index.
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch(
-        "DROP INDEX idx_sessions_status; DROP TABLE tool_images; PRAGMA user_version = 51;",
+        "DROP INDEX idx_sessions_status;
+         DROP TABLE tool_images;
+         ALTER TABLE app_metadata DROP COLUMN tool_image_backfill_cursor;
+         PRAGMA user_version = 51;",
     )
     .unwrap();
     assert!(!index_exists(&conn, "idx_sessions_status"));

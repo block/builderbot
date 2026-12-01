@@ -20,9 +20,14 @@
 //! row names. [`Store::remove_unreferenced_tool_images`] removes those.
 //!
 //! The file is written without the write connection where the write can
-//! tell beforehand that the row will be settled, which is the usual case:
-//! the update that carries the result carries the terminal status. That
-//! leaves a window in which a sweep could remove a file whose row is not
+//! tell beforehand that the row will be settled. That is the usual case:
+//! the update that carries the result carries the terminal status. It is
+//! also the case when the terminal status comes alone and the result came
+//! earlier: the bodies the row holds are read and their images moved before
+//! the write connection is taken, and the write uses that work if the
+//! columns still hold what was read. Only if they do not (another write
+//! reached the row in between) are files written with the connection held.
+//! Either way that leaves a window in which a sweep could remove a file whose row is not
 //! written yet, or a file that was already there and is about to be shared.
 //! Both sides close it inside a `BEGIN IMMEDIATE` transaction, which one
 //! connection holds at a time, in this process or another on the same
@@ -39,6 +44,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 
 use super::models::AcpMessageMetadata;
+use super::tool_image_backfill::SETTLED_STATUSES;
 use super::tool_image_files::{hash_of, ToolImageDir};
 use super::tool_images::{
     base64_image, blocks, blocks_mut, decode_base64, image_block, image_block_mut, stored_block,
@@ -69,6 +75,18 @@ struct Body<'a> {
     /// write stores in place of `supplied`, or of the column's own value.
     rewritten: Option<Value>,
     images: Vec<MovedImage>,
+    /// The body the row held before the write connection was taken, with
+    /// its images already moved (see [`Body::prepare_stored`]). Not yet
+    /// what the write stores: [`Body::move_stored`] decides that.
+    prepared: Option<PreparedBody>,
+}
+
+/// A stored body read and moved ahead of the write that settles its row.
+struct PreparedBody {
+    /// The column's text as the read found it.
+    stored: String,
+    rewritten: Value,
+    images: Vec<MovedImage>,
 }
 
 impl<'a> Body<'a> {
@@ -78,6 +96,27 @@ impl<'a> Body<'a> {
             supplied,
             rewritten: None,
             images: Vec::new(),
+            prepared: None,
+        }
+    }
+
+    /// Move the images of `stored`, the text this body's column held just
+    /// now, to files, and keep the result for [`Self::move_stored`]. Called
+    /// with no connection held, since it writes and syncs files.
+    fn prepare_stored(&mut self, stored: String, dir: &ToolImageDir) {
+        if self.supplied.is_some() {
+            return;
+        }
+        let Ok(mut rewritten) = serde_json::from_str::<Value>(&stored) else {
+            return;
+        };
+        let images = move_images_to_files(&mut rewritten, dir);
+        if !images.is_empty() {
+            self.prepared = Some(PreparedBody {
+                stored,
+                rewritten,
+                images,
+            });
         }
     }
 
@@ -96,7 +135,14 @@ impl<'a> Body<'a> {
     }
 
     /// Move the images of the body the row already holds, for a write that
-    /// settles the row without supplying this body again.
+    /// settles the row without supplying this body again. Called with the
+    /// write transaction open.
+    ///
+    /// If the body was prepared and the column still holds the text that
+    /// was prepared from, the prepared result is taken and no file is
+    /// written here. Otherwise (nothing was prepared, or the row was
+    /// written in between) the column is read and its images moved now,
+    /// under the write connection, which is correct and slower.
     fn move_stored(
         &mut self,
         conn: &Connection,
@@ -105,6 +151,23 @@ impl<'a> Body<'a> {
     ) -> Result<(), StoreError> {
         if self.supplied.is_some() {
             return Ok(());
+        }
+        if let Some(prepared) = self.prepared.take() {
+            let unchanged: Option<bool> = conn
+                .query_row(
+                    &format!(
+                        "SELECT {} IS ?2 FROM session_messages WHERE id = ?1",
+                        self.field.column()
+                    ),
+                    params![message_id, prepared.stored],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if unchanged == Some(true) {
+                self.rewritten = Some(prepared.rewritten);
+                self.images = prepared.images;
+                return Ok(());
+            }
         }
         // The column is read only if it can hold an inline image. Both
         // strings are in every such block as `serde_json` writes it.
@@ -155,8 +218,8 @@ impl<'a> Body<'a> {
 
     /// Check, with the write transaction open, that every file is still
     /// there, and put back any that is not. If one cannot be put back the
-    /// body goes in as it was, base64 and all.
-    fn confirm_files(&mut self, dir: &ToolImageDir) {
+    /// body goes in as it was, base64 and all. Whether every file is there.
+    fn confirm_files(&mut self, dir: &ToolImageDir) -> bool {
         for image in &self.images {
             if let Err(e) = dir.ensure(&image.hash, &image.bytes) {
                 log::warn!(
@@ -165,9 +228,10 @@ impl<'a> Body<'a> {
                 );
                 self.rewritten = None;
                 self.images.clear();
-                return;
+                return false;
             }
         }
+        true
     }
 
     fn record(&self, conn: &Connection, message_id: i64, replace: bool) -> Result<(), StoreError> {
@@ -200,6 +264,10 @@ impl<'a> Body<'a> {
 
 /// The `acp_raw_output` and `acp_content` of one write to a tool row, and
 /// the images moved out of them.
+/// The text of a row's `acp_raw_output` and `acp_content`, each only if it
+/// was asked for and can hold an inline image.
+pub(super) type StoredBodies = (Option<String>, Option<String>);
+
 pub(super) struct SettlingBodies<'a> {
     dir: Option<&'a ToolImageDir>,
     output: Body<'a>,
@@ -260,9 +328,37 @@ impl<'a> SettlingBodies<'a> {
         }
     }
 
+    /// Which of the two bodies [`Self::prepare_stored`] could use the
+    /// stored text of, as (output, content): those this write does not
+    /// supply, when there is a directory to move images to.
+    pub(super) fn wants_stored(&self) -> (bool, bool) {
+        let unsupplied = |body: &Body<'_>| self.dir.is_some() && body.supplied.is_none();
+        (unsupplied(&self.output), unsupplied(&self.content))
+    }
+
+    /// Move the images of the bodies the row holds now to files, ahead of
+    /// the write that settles it: `output` and `content` are the columns'
+    /// text as [`Store::unsettled_image_bodies`] just read them. Call it
+    /// with no connection held. [`Self::move_stored`] then takes each
+    /// result if its column has not changed, and does the work itself if it
+    /// has.
+    pub(super) fn prepare_stored(&mut self, output: Option<String>, content: Option<String>) {
+        let Some(dir) = self.dir else {
+            return;
+        };
+        if let Some(text) = output {
+            self.output.prepare_stored(text, dir);
+        }
+        if let Some(text) = content {
+            self.content.prepare_stored(text, dir);
+        }
+    }
+
     /// Move the images of the bodies the row already holds and this write
     /// does not supply. For the write that settles a row whose result came
-    /// in an earlier update.
+    /// in an earlier update. The files were written by
+    /// [`Self::prepare_stored`] if it ran and the row has not changed
+    /// since, and are written here otherwise.
     pub(super) fn move_stored(
         &mut self,
         conn: &Connection,
@@ -276,11 +372,15 @@ impl<'a> SettlingBodies<'a> {
     }
 
     /// See [`Body::confirm_files`]. Call with the write transaction open.
-    pub(super) fn confirm_files(&mut self) {
-        if let Some(dir) = self.dir {
-            self.output.confirm_files(dir);
-            self.content.confirm_files(dir);
-        }
+    /// `false` if a file had gone and could not be put back: that body, or
+    /// both, will be written as it was.
+    pub(super) fn confirm_files(&mut self) -> bool {
+        let Some(dir) = self.dir else {
+            return true;
+        };
+        let output = self.output.confirm_files(dir);
+        let content = self.content.confirm_files(dir);
+        output && content
     }
 
     pub(super) fn has_images(&self) -> bool {
@@ -380,22 +480,54 @@ fn move_images_to_files(value: &mut Value, dir: &ToolImageDir) -> Vec<MovedImage
 }
 
 impl Store {
+    /// The bodies of message `id` that can hold an inline image, as
+    /// (`acp_raw_output`, `acp_content`), if the row is not settled yet:
+    /// what the update that settles it will have to move. Only the columns
+    /// asked for are read. `None` for a row that is settled or gone.
+    ///
+    /// A plain read, so what it returns can be stale by the time the row
+    /// is written. [`SettlingBodies::move_stored`] checks.
+    pub(super) fn unsettled_image_bodies(
+        &self,
+        id: i64,
+        (output, content): (bool, bool),
+    ) -> Result<Option<StoredBodies>, StoreError> {
+        // Both strings are in every inline image block as `serde_json`
+        // writes it.
+        let inline_image = |column: &str, wanted: bool| {
+            format!(
+                "CASE WHEN {wanted} AND instr({column}, '\"image\"') > 0
+                               AND instr({column}, '\"data\"') > 0
+                      THEN {column} END"
+            )
+        };
+        let conn = self.read_conn();
+        let bodies = conn
+            .query_row(
+                &format!(
+                    "SELECT {}, {}
+                     FROM session_messages
+                     WHERE id = ?1
+                       AND (acp_tool_status IS NULL
+                            OR acp_tool_status NOT IN ({SETTLED_STATUSES}))",
+                    inline_image("acp_raw_output", output),
+                    inline_image("acp_content", content),
+                ),
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(bodies)
+    }
+
     /// How many blocks the `tool_images` table holds. A delete compares this
     /// before and after to learn whether it took any with it, through
-    /// whichever cascade.
+    /// whichever cascade, and if so asks for a sweep (see
+    /// `tool_image_sweep.rs`). The count reads the table's smallest index
+    /// and nothing of `session_messages`.
     pub(super) fn tool_image_rows(conn: &Connection) -> Option<i64> {
         conn.query_row("SELECT COUNT(*) FROM tool_images", [], |row| row.get(0))
             .ok()
-    }
-
-    /// [`Self::remove_unreferenced_tool_images`] for a delete that took
-    /// `tool_images` rows with it. The delete has landed, so a failure here
-    /// is logged and the files wait for the next sweep. Call it without the
-    /// write connection held.
-    pub(super) fn remove_tool_images_after_delete(&self) {
-        if let Err(e) = self.remove_unreferenced_tool_images() {
-            log::warn!("Couldn't remove the tool image files a delete left unused: {e}");
-        }
     }
 
     /// Remove the tool image files no `tool_images` row names: those of

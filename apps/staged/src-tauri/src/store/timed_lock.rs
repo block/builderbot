@@ -29,6 +29,14 @@
 //! write connection (see [`super::Store::read_conn`]), so there a job that
 //! uses the store while it holds a connection is this mistake.
 //!
+//! That panic, like any other under a guard, unwinds through the guard and
+//! poisons the lock. Callers take the write connection with
+//! `lock().unwrap()`, so left poisoned it would fail every later write until
+//! the app restarted: one bad job would end the store. A lock built with
+//! [`TimedMutex::recovering_from_poison`] instead clears the poison at the
+//! next acquisition, puts what it guards back in order, logs it, and
+//! carries on. The panic has already been reported where it happened.
+//!
 //! In the load-test harness build the write connection's lock also records
 //! every wait and hold in the harness's metrics (see
 //! [`TimedMutex::recording_perf_metrics`]): its wait is the write path's
@@ -129,6 +137,10 @@ pub(crate) struct TimedMutex<T> {
     /// Reads how many pages the guarded connection has read so far, for
     /// locks that guard one (see [`Self::counting_pages_read`]).
     pages_read: Option<fn(&T) -> Option<u64>>,
+    /// Puts the guarded value back in order after a panic under the lock
+    /// (see [`Self::recovering_from_poison`]). `None` leaves the lock
+    /// poisoned, as a [`Mutex`] is.
+    recover: Option<fn(&mut T)>,
     /// Threads inside [`Self::lock`] that do not have the lock yet, so a
     /// test can tell that another thread has reached the lock and is
     /// waiting on it.
@@ -147,6 +159,7 @@ impl<T> TimedMutex<T> {
             holder_thread: AtomicUsize::new(0),
             name: name.into(),
             pages_read: None,
+            recover: None,
             #[cfg(test)]
             waiting: AtomicUsize::new(0),
             #[cfg(feature = "perf-harness")]
@@ -159,6 +172,16 @@ impl<T> TimedMutex<T> {
     /// every acquisition, so it must be cheap.
     pub(crate) fn counting_pages_read(mut self, pages_read: fn(&T) -> Option<u64>) -> Self {
         self.pages_read = Some(pages_read);
+        self
+    }
+
+    /// Do not stay poisoned. When a holder panicked, the next
+    /// [`Self::lock`] clears the poison, calls `recover` on the guarded
+    /// value with the lock held, and returns `Ok`. `recover` undoes
+    /// whatever a holder can leave half-done; for a connection that is an
+    /// open transaction.
+    pub(crate) fn recovering_from_poison(mut self, recover: fn(&mut T)) -> Self {
+        self.recover = Some(recover);
         self
     }
 
@@ -213,6 +236,9 @@ impl<T> TimedMutex<T> {
     ///
     /// Panics if the calling thread already holds the lock, which would
     /// otherwise never return.
+    ///
+    /// `Err` only for a poisoned lock that does not recover (see
+    /// [`Self::recovering_from_poison`]).
     // The error is the guard itself, as with `Mutex::lock`: it is returned
     // by value either way, and boxing it would allocate on every lock.
     #[allow(clippy::result_large_err)]
@@ -235,7 +261,22 @@ impl<T> TimedMutex<T> {
         self.waiting.fetch_add(1, Ordering::SeqCst);
         let (guard, poisoned) = match self.inner.lock() {
             Ok(guard) => (guard, false),
-            Err(poison) => (poison.into_inner(), true),
+            Err(poison) => {
+                let mut guard = poison.into_inner();
+                match self.recover {
+                    Some(recover) => {
+                        self.inner.clear_poison();
+                        recover(&mut guard);
+                        log::error!(
+                            "A thread panicked while it held {}; the lock was recovered for \
+                             {caller} and stays in use",
+                            self.name
+                        );
+                        (guard, false)
+                    }
+                    None => (guard, true),
+                }
+            }
         };
         #[cfg(test)]
         self.waiting.fetch_sub(1, Ordering::SeqCst);
@@ -668,6 +709,41 @@ mod tests {
             assert_eq!(waiter.join().unwrap(), 7);
         });
         assert_eq!(*mutex.lock().unwrap_or_else(PoisonError::into_inner), 7);
+    }
+
+    /// One panic under a recovering lock is not the end of it: the next
+    /// caller gets `Ok`, after `recover` has run once on the value, and the
+    /// lock is not poisoned for the callers after that. This is the write
+    /// connection after a relock on the writer thread.
+    #[test]
+    fn a_recovering_lock_is_usable_after_a_holder_panics() {
+        let mutex = std::sync::Arc::new(
+            TimedMutex::new(7, "the test lock").recovering_from_poison(|value| *value += 100),
+        );
+        let twice = std::sync::Arc::clone(&mutex);
+        std::thread::spawn(move || {
+            let _held = twice.lock().unwrap();
+            let _again = twice.lock();
+        })
+        .join()
+        .expect_err("the second lock must panic");
+
+        assert_eq!(*mutex.lock().expect("recovered, not poisoned"), 107);
+        assert_eq!(
+            *mutex.lock().expect("and not poisoned afterwards"),
+            107,
+            "recovery runs once per panic"
+        );
+        assert!(mutex.try_lock().is_some());
+
+        // A second panic is recovered from as well.
+        let again = std::sync::Arc::clone(&mutex);
+        let _ = std::thread::spawn(move || {
+            let _held = again.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        assert_eq!(*mutex.lock().unwrap(), 207);
     }
 
     #[test]

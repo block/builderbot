@@ -55,6 +55,7 @@ mod tool_bodies;
 mod tool_image_backfill;
 mod tool_image_files;
 mod tool_image_settle;
+mod tool_image_sweep;
 mod tool_images;
 mod workdirs;
 mod write_queue;
@@ -379,6 +380,10 @@ pub struct Store {
     /// Where settled tool rows keep their images (see `tool_image_settle`):
     /// a directory beside the database file, named after it.
     tool_image_dir: Option<tool_image_files::ToolImageDir>,
+    /// The sweep for image files a delete left unused, which runs on a
+    /// thread of its own (see `tool_image_sweep`). Shared with every view
+    /// of the store.
+    image_sweep: Arc<tool_image_sweep::ImageSweep>,
     /// The directory a test store's database lives in, removed with it.
     /// Last, so it goes after the connections close.
     #[cfg(test)]
@@ -399,7 +404,8 @@ impl Store {
         let mut conn = Connection::open(path)?;
         let wal = connections::configure_writer(&mut conn)?;
         let conn = TimedMutex::new(conn, "the write connection")
-            .counting_pages_read(connections::pages_read);
+            .counting_pages_read(connections::pages_read)
+            .recovering_from_poison(connections::recover_writer);
         #[cfg(feature = "perf-harness")]
         let conn = conn.recording_perf_metrics();
         let mut store = Self {
@@ -410,6 +416,7 @@ impl Store {
             writes: OnceLock::new(),
             is_writer_view: false,
             tool_image_dir: tool_image_files::ToolImageDir::beside(path),
+            image_sweep: Arc::default(),
             #[cfg(test)]
             temp_dir: None,
         };

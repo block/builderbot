@@ -579,14 +579,22 @@ impl Store {
     /// own: a job that queues another write runs it in place, which is
     /// already its turn.
     fn writer_view(&self) -> Store {
+        self.view(true)
+    }
+
+    /// A store sharing this one's connections, feeds and image files, for
+    /// another thread to own. It has no write queue of its own.
+    /// `is_writer_view` is for the writer thread's.
+    pub(super) fn view(&self, is_writer_view: bool) -> Store {
         Store {
             conn: Arc::clone(&self.conn),
             readers: Arc::clone(&self.readers),
             change_tx: self.change_tx.clone(),
             session_feed: self.session_feed.clone(),
             writes: OnceLock::new(),
-            is_writer_view: true,
+            is_writer_view,
             tool_image_dir: self.tool_image_dir.clone(),
+            image_sweep: Arc::clone(&self.image_sweep),
             #[cfg(test)]
             temp_dir: None,
         }

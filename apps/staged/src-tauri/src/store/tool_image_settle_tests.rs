@@ -387,6 +387,126 @@ fn a_status_only_update_moves_the_images_the_row_already_holds() {
     );
 }
 
+/// The update that settles a row with the status alone writes the files of
+/// what the row holds before it takes the write connection: they appear
+/// while another thread still holds it. A synced file write on a starved
+/// disk is then not a hold every other writer waits behind.
+#[test]
+fn a_status_only_update_writes_its_files_without_the_write_connection() {
+    let (store, session) = store_with_session();
+    let id = tool_row(&store, &session);
+    store
+        .update_message_acp_metadata(
+            id,
+            &tool_update(
+                Some("in_progress"),
+                Some(json!([claude_image(PNG, "image/png")])),
+                Some(json!([acp_image(JPEG, "image/jpeg")])),
+            ),
+        )
+        .unwrap();
+    assert_eq!(files(&store), Vec::<String>::new());
+
+    let held = store.hold_connection();
+    std::thread::scope(|scope| {
+        let settling = scope.spawn(|| {
+            store
+                .update_message_acp_metadata(id, &tool_update(Some("completed"), None, None))
+                .unwrap();
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let both = sorted(vec![hash_of(PNG), hash_of(JPEG)]);
+        while files(&store) != both || store.connection_waiters() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the files were not written while the write connection was held elsewhere"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            !settling.is_finished(),
+            "the row itself waits for the connection"
+        );
+        drop(held);
+        settling.join().unwrap();
+    });
+    assert_eq!(all_image_rows(&store), 2);
+    let (stored_output, stored_content) = stored_bodies(&store, id);
+    assert!(!stored_output.unwrap().contains("\"data\""));
+    assert!(!stored_content.unwrap().contains("\"data\""));
+    assert_eq!(
+        image(&store, id, ToolImageField::Output, 0),
+        ("image/png".to_string(), PNG.to_vec())
+    );
+    assert_eq!(
+        image(&store, id, ToolImageField::Content, 0),
+        ("image/jpeg".to_string(), JPEG.to_vec())
+    );
+}
+
+/// The bodies moved ahead of the write are used only if the row still holds
+/// them. If another write reached the row in between, the settling write
+/// moves what the row holds now, and never stores a body made from text
+/// that is no longer there.
+#[test]
+fn a_body_prepared_ahead_is_dropped_if_the_row_changed_since() {
+    let (store, session) = store_with_session();
+    let id = tool_row(&store, &session);
+    let in_flight = |output: Value| {
+        store
+            .update_message_acp_metadata(id, &tool_update(Some("in_progress"), Some(output), None))
+            .unwrap();
+    };
+    in_flight(json!([claude_image(PNG, "image/png")]));
+
+    let settle = tool_update(Some("completed"), None, None);
+    let mut bodies = SettlingBodies::new(store.tool_image_dir.as_ref(), &settle);
+    assert_eq!(bodies.wants_stored(), (true, true));
+    let (output, content) = store
+        .unsettled_image_bodies(id, bodies.wants_stored())
+        .unwrap()
+        .expect("the row is not settled");
+    assert_eq!(content, None, "a column with no image is not read");
+    bodies.prepare_stored(output, content);
+    assert_eq!(files(&store), [hash_of(PNG)]);
+    assert!(!bodies.has_images(), "prepared, and not yet the write's");
+
+    // Another write replaces the result before the settling write runs.
+    in_flight(json!([claude_image(JPEG, "image/jpeg")]));
+    {
+        let conn = store.hold_connection();
+        bodies.move_stored(&conn, id).unwrap();
+    }
+    assert_eq!(bodies.moved().0, 1);
+    let rewritten = bodies.output_json().unwrap();
+    assert!(rewritten.contains(&hash_of(JPEG)), "{rewritten}");
+    assert!(!rewritten.contains(&hash_of(PNG)), "{rewritten}");
+
+    // Unchanged, the prepared body is the one taken.
+    let mut bodies = SettlingBodies::new(store.tool_image_dir.as_ref(), &settle);
+    let (output, content) = store
+        .unsettled_image_bodies(id, bodies.wants_stored())
+        .unwrap()
+        .unwrap();
+    bodies.prepare_stored(output, content);
+    {
+        let conn = store.hold_connection();
+        bodies.move_stored(&conn, id).unwrap();
+    }
+    assert!(bodies.output_json().unwrap().contains(&hash_of(JPEG)));
+
+    // A settled row has nothing left to prepare, and a body the update
+    // brings is never read from the row.
+    store.update_message_acp_metadata(id, &settle).unwrap();
+    assert_eq!(
+        store.unsettled_image_bodies(id, (true, true)).unwrap(),
+        None
+    );
+    let brings_output = tool_update(Some("completed"), Some(json!([])), None);
+    let bodies = SettlingBodies::new(store.tool_image_dir.as_ref(), &brings_output);
+    assert_eq!(bodies.wants_stored(), (false, true));
+}
+
 /// A settled row can be written again, by a replayed update or a late one.
 /// A body it brings replaces the column and that column's rows, so no row
 /// points at a block that is no longer there; a body it does not bring keeps
@@ -596,7 +716,7 @@ fn a_file_removed_before_its_row_is_written_is_put_back() {
     assert_eq!(store.remove_unreferenced_tool_images().unwrap(), 1);
     assert_eq!(files(&store), Vec::<String>::new());
 
-    bodies.confirm_files();
+    assert!(bodies.confirm_files());
     assert!(bodies.has_images());
     assert_eq!(dir(&store).read(&hash_of(PNG)).unwrap(), PNG);
 }
@@ -626,7 +746,9 @@ fn deleting_a_session_removes_the_files_only_it_used() {
     let kept = settle(&second, json!([claude_image(PNG, "image/png")]));
     assert_eq!(files(&store), sorted(vec![hash_of(PNG), hash_of(JPEG)]));
 
+    // The files go on another thread, after the delete has returned.
     store.delete_session(&first.id).unwrap();
+    store.wait_for_tool_image_sweep();
     assert_eq!(files(&store), [hash_of(PNG)]);
     assert_eq!(all_image_rows(&store), 1);
     assert_eq!(
@@ -635,6 +757,7 @@ fn deleting_a_session_removes_the_files_only_it_used() {
     );
 
     store.delete_session(&second.id).unwrap();
+    store.wait_for_tool_image_sweep();
     assert_eq!(files(&store), Vec::<String>::new());
     assert_eq!(all_image_rows(&store), 0);
 }
@@ -670,9 +793,11 @@ fn deleting_a_branch_or_a_project_removes_their_sessions_files() {
     assert_eq!(files(&store), sorted(vec![hash_of(PNG), hash_of(JPEG)]));
 
     store.delete_branch(&first.id).unwrap();
+    store.wait_for_tool_image_sweep();
     assert_eq!(files(&store), [hash_of(JPEG)]);
 
     store.delete_project(&project.id).unwrap();
+    store.wait_for_tool_image_sweep();
     assert_eq!(files(&store), Vec::<String>::new());
     assert_eq!(all_image_rows(&store), 0);
 }

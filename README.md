@@ -72,7 +72,8 @@ skip the areas a change leaves alone, and print `(skip)` for them:
   run every test. The script prints what it picked and why (see
   `scripts/selected-tests.mjs`). Clippy, formatting and the frontend checks
   still run in full. `PRE_PUSH_ALL_TESTS=1 git push` runs every test, and CI
-  always does.
+  always does. `just app staged test-selection` checks what the script picks;
+  Staged's CI and the hook run it.
 
 On Blox workstations, lhm merges a global lefthook config into these hooks. Its
 pre-push used to run the full `just lint` (clippy and every app's lint, Penpal's

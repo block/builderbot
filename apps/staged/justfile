@@ -204,11 +204,15 @@ ci-frontend: fmt-check-frontend typecheck test-frontend
 ci-rust-lint: fmt-check-rust lint
 
 # Rust tests (CI "Rust test" job)
-ci-rust-test: test
+ci-rust-test: test-selection test
 
 # The Rust unit tests this branch's changes reach (pre-push hook); `test` runs them all
 test-selected: stage-sidecar
     node ../../scripts/selected-tests.mjs staged-rust
+
+# Check that `test-selected` and the hook's crate tests pick the right tests (dry runs; builds nothing)
+test-selection:
+    node --test ../../scripts/selected-tests.test.mjs
 
 # Verify everything without modifying files, one check at a time
 ci: ci-frontend ci-rust-lint ci-rust-test
@@ -219,6 +223,8 @@ ci-local:
     set -euo pipefail
 
     # Keep in sync with the `rust` paths filter in .github/workflows/staged-ci.yml.
+    # scripts/unchanged adds the hook's own files, scripts/selected-tests*.mjs
+    # among them.
     rust_paths='^(apps/staged/src-tauri/|apps/staged/src/lib/shared/prompts/|apps/staged/node-runtime\.lock\.json$|apps/staged/justfile$|crates/|Cargo\.[^/]*$|rust-toolchain\.toml$|bin/|\.github/workflows/staged-ci\.yml$)'
 
     # Skip Rust when this branch, as its PR shows it, changes none of those
@@ -247,8 +253,9 @@ ci-local:
     if [[ $run_rust == true ]]; then
         # Lint, then test: clippy and the test build share cargo's build
         # directory lock, so running them concurrently gains nothing. CI and
-        # `ci` run every test; the hook runs the ones the branch reaches.
-        run_group rust ci-rust-lint test-selected < /dev/null &
+        # `ci` run every test; the hook runs the ones the branch reaches, after
+        # checking the script that picks them.
+        run_group rust ci-rust-lint test-selection test-selected < /dev/null &
         pids+=("$!")
         labels+=(rust)
     fi

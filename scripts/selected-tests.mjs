@@ -27,8 +27,17 @@
 // merge-base, a manifest, lockfile, build script, toolchain or hook change,
 // lib.rs or main.rs, or a file under src-tauri that no module quotes. Set
 // PRE_PUSH_ALL_TESTS=1 to run every test.
+//
+// staged-rust picks tests by name, so every test of the app has to be named
+// from a top-level module. lib.rs's own tests are in src/lib_tests.rs for that
+// reason. If lib.rs or main.rs defines a test again, or the app gains
+// integration tests (src-tauri/tests/), every test runs until this script
+// learns to select them.
+//
+// scripts/selected-tests.test.mjs checks the selection (`just app staged
+// test-selection`).
 import { spawnSync } from 'node:child_process';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
 const USAGE = 'usage: node scripts/selected-tests.mjs crates|staged-rust [--dry-run] [-- PATH...]';
@@ -55,8 +64,8 @@ const STAGED_ALL = [
   new RegExp(
     `^${STAGED_DIR}/(Cargo\\.(toml|lock)|build\\.rs|tauri\\.conf\\.json)$|^${STAGED_DIR}/capabilities/`
   ),
-  // The crate root declares every module, and lib.rs's own tests are named
-  // `tests::…`, which no filter can pick out from the rest.
+  // The crate root declares every module, and any module can call what it
+  // defines.
   new RegExp(`^${STAGED_SRC}/(lib|main)\\.rs$`),
 ];
 
@@ -150,6 +159,14 @@ function planCrates(top, changes) {
   }
   const selected = withDependents(crates, changed);
   const dependents = [...selected].filter((name) => !changed.has(name));
+  // `-p` enables only the dependency features the selected crates ask for, so
+  // the first run of a selection compiles some dependencies again, beside the
+  // copies `cargo test --workspace` built. Measured with `--no-run -v` after a
+  // full build (181 s) in an empty target directory: 19 packages in 4 s for
+  // pm, 37 in 31 s for acp-client and builderbot-actions, 65 in 10 s for
+  // summarize, the selected crates included. Each selection is cached after
+  // that, and a full build afterwards compiled nothing. `--workspace
+  // --exclude` is no way around it: it compiled the same packages as `-p`.
   return {
     all: false,
     commands: [
@@ -171,6 +188,8 @@ function planStagedRust(top, changes) {
   if (changes.reason) return { ...all, summary: `${changes.reason}; running every test.` };
   const trigger = changes.paths.find((p) => STAGED_ALL.some((re) => re.test(p)));
   if (trigger) return { ...all, summary: `${trigger} changed; running every test.` };
+  const unnamed = testsOutsideModules(top);
+  if (unnamed) return { ...all, summary: `${unnamed}; running every test.` };
 
   const modules = stagedModules(top);
   const crates = workspaceCrates(top);
@@ -241,6 +260,12 @@ function planStagedRust(top, changes) {
     commands.push({ cwd, argv: [...testArgs, '--', ...selected.map((name) => `${name}::`)] });
   }
   if (stagedctlChanged) {
+    // The filters above are staged_lib's module names, so stagedctl's tests
+    // get a command of their own. Like `-p` in planCrates, it compiles some
+    // dependencies again with only the features stagedctl asks for: 50
+    // packages in 25 s, stagedctl included, after a full build (352 s) in an
+    // empty target directory, and nothing on later runs. `--workspace
+    // --exclude Staged` compiled the same 50.
     commands.push({
       cwd,
       argv: ['cargo', 'test', '-p', 'stagedctl', '--lib', '--bins', '--tests'],
@@ -260,8 +285,40 @@ function planStagedRust(top, changes) {
   return { all: false, commands, summary };
 }
 
+const TEST_ATTRIBUTE = /#\[(\w+::)*test\b/; // #[test], #[tokio::test]
+// `#[cfg(test)] mod tests {`. `#[cfg(test)] mod name;` is not one: that module
+// has a file, and a name, of its own.
+const INLINE_TEST_MODULE = /#\[cfg\(test\)\]\s*(pub(\([^)]*\))?\s+)?mod\s+\w+\s*\{/;
+
+// Why the module filters can't reach every test of the app, or null when they
+// can. A test defined in lib.rs or main.rs is named from the crate root
+// (`tests::…`), and an integration test from its own file, so no
+// `<module>::` filter matches either.
+function testsOutsideModules(top) {
+  for (const file of ['lib.rs', 'main.rs']) {
+    let source;
+    try {
+      source = readFileSync(path.join(top, STAGED_SRC, file), 'utf8');
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      continue;
+    }
+    if (TEST_ATTRIBUTE.test(source) || INLINE_TEST_MODULE.test(source)) {
+      return (
+        `${STAGED_SRC}/${file} defines tests, which no module filter selects ` +
+        `(move them to ${STAGED_SRC}/lib_tests.rs)`
+      );
+    }
+  }
+  if (existsSync(path.join(top, STAGED_DIR, 'tests'))) {
+    return `${STAGED_DIR}/tests holds integration tests, which no module filter selects`;
+  }
+  return null;
+}
+
 // Top-level modules of staged_lib, each with the text of all its .rs files.
-// lib.rs and main.rs are left out: a change to them runs every test.
+// lib.rs and main.rs are left out: a change to them runs every test. Their
+// tests are a module like any other, lib_tests.
 function stagedModules(top) {
   const src = path.join(top, STAGED_SRC);
   const modules = new Map();

@@ -36,6 +36,9 @@ case $# in
                     'rust-toolchain\.toml$'
                     'bin/'
                     '\.github/workflows/crates-ci\.yml$'
+                    # Files of the Staged app that the tests of a crate read.
+                    'apps/staged/src-tauri/src/note_done/rules\.rs$'
+                    'apps/staged/src-tauri/resources/remote/staged-mcp\.cjs$'
                 )
                 ;;
             staged)
@@ -78,8 +81,9 @@ case $# in
 esac
 
 # Each workflow lists its own file; locally, the hooks and this script play
-# that part, so editing them runs every check.
-pattern="^(lefthook\.yml|scripts/unchanged)$|$pattern"
+# that part, so editing them runs every check. The same goes for the script
+# that picks the hook's Rust tests, and for its own tests.
+pattern="^(lefthook\.yml|scripts/unchanged|scripts/selected-tests(\.test)?\.mjs)$|$pattern"
 
 default_ref=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD || echo origin/main)
 if ! base=$(git merge-base HEAD "$default_ref" 2> /dev/null); then
@@ -95,7 +99,10 @@ fi
 # path containing a newline is still split in two, but the first part keeps the
 # leading directories the area path sets match. LC_ALL=C makes tr work byte by
 # byte, so BSD tr doesn't reject a path that isn't valid UTF-8.
-top=$(git rev-parse --show-toplevel)
+# The repository is the one this script is in. A hook runs with GIT_DIR set,
+# and `git rev-parse --show-toplevel` then answers with the current directory,
+# which for `just app staged ci-local` is apps/staged.
+top=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 cd "$top"
 diffed=$(git diff --name-only -z --no-renames "$base" -- | LC_ALL=C tr '\0' '\n')
 untracked=$(git ls-files -z --others --exclude-standard | LC_ALL=C tr '\0' '\n')

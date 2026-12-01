@@ -264,7 +264,8 @@ just check-all  # Format, lint, typecheck — run before pushing
 
 # CI (non-modifying)
 just ci         # Verify formatting, lint, typecheck, tests — what CI runs
-just ci-local   # Pre-push hook when Staged changed: same checks, frontend and Rust in parallel; skips Rust if no Rust file changed
+just ci-local   # Pre-push hook when Staged changed: same checks, frontend and Rust in parallel; skips Rust if no Rust file changed, and runs only the Rust tests the changes reach
+just test-selection  # Check which Rust tests the pre-push hook picks for a change (dry runs of scripts/selected-tests.mjs)
 
 # Maintenance
 just clean      # Remove build artifacts

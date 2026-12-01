@@ -80,6 +80,20 @@ fn add_message_image_ids(conn: &Connection) {
     }
 }
 
+/// Give a minimal old schema the two `sessions` columns that migration 0052
+/// indexes, whether or not the test built the table. Every schema these tests
+/// start from is past 0006, which added `completion_reason`.
+fn add_session_status_columns(conn: &Connection) {
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY);")
+        .unwrap();
+    for column in ["status", "completion_reason"] {
+        if !column_exists(conn, "sessions", column) {
+            conn.execute_batch(&format!("ALTER TABLE sessions ADD COLUMN {column} TEXT;"))
+                .unwrap();
+        }
+    }
+}
+
 /// Give a minimal old schema the `projects` table that migration 0050 adds
 /// `created_by` to, when the test did not build one.
 fn add_projects_table(conn: &Connection) {
@@ -207,7 +221,7 @@ fn test_store_bootstraps_fresh_database_with_baseline_migration() {
         )
         .unwrap();
 
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     assert_eq!(app_version, super::APP_VERSION);
     assert!(table_exists(&conn, "projects"));
     assert!(table_exists(&conn, "project_notes"));
@@ -266,6 +280,9 @@ fn test_store_bootstraps_fresh_database_with_baseline_migration() {
     // 0049: the chat image-reference check reads this instead of the table.
     assert!(index_exists(&conn, "idx_session_messages_image_ids"));
     super::images_tests::assert_chat_reference_check_reads_the_index(&conn);
+    // 0052: the background session polls read this instead of the table.
+    assert!(index_exists(&conn, "idx_sessions_status"));
+    super::session_status_sql_tests::assert_status_reads_use_the_index(&conn);
 
     let trigger_count: i64 = conn
         .query_row(
@@ -359,6 +376,7 @@ fn test_store_repairs_github_comment_tracking_user_version() {
     )
     .unwrap();
     add_trigger_tables(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     let store = Store::new(&path).unwrap();
@@ -368,7 +386,7 @@ fn test_store_repairs_github_comment_tracking_user_version() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     assert!(column_exists(&conn, "sessions", "pipeline"));
     assert!(column_exists(&conn, "sessions", "acp_config_selection"));
     assert!(column_exists(&conn, "sessions", "acp_title"));
@@ -459,6 +477,7 @@ fn test_store_repairs_pipeline_user_version() {
     )
     .unwrap();
     add_trigger_tables(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     let store = Store::new(&path).unwrap();
@@ -468,7 +487,7 @@ fn test_store_repairs_pipeline_user_version() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     assert!(column_exists(&conn, "sessions", "provider_metadata"));
     assert!(column_exists(&conn, "sessions", "rate_limit_resets_at"));
     assert!(column_exists(&conn, "sessions", "rate_limit_kind"));
@@ -555,6 +574,7 @@ fn test_completion_effects_migration_backfills_finished_pipeline_sessions() {
     .unwrap();
     add_trigger_tables(&conn);
     add_message_image_ids(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     let store = Store::new(&path).unwrap();
@@ -564,7 +584,7 @@ fn test_completion_effects_migration_backfills_finished_pipeline_sessions() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     assert!(column_exists(&conn, "sessions", "completion_effects_at"));
 
     let marker = |id: &str| -> Option<i64> {
@@ -639,6 +659,7 @@ fn test_auto_review_removal_migration_deletes_auto_reviews_and_drops_flag() {
     .unwrap();
     add_trigger_tables(&conn);
     add_message_image_ids(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     let store = Store::new(&path).unwrap();
@@ -648,7 +669,7 @@ fn test_auto_review_removal_migration_deletes_auto_reviews_and_drops_flag() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     assert!(!column_exists(&conn, "reviews", "is_auto"));
 
     // Reviews the removed auto-review feature created in the background are
@@ -721,6 +742,7 @@ fn test_detecting_pid_migration_clears_orphaned_detection_flags() {
     .unwrap();
     add_trigger_tables(&conn);
     add_message_image_ids(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     let store = Store::new(&path).unwrap();
@@ -730,7 +752,7 @@ fn test_detecting_pid_migration_clears_orphaned_detection_flags() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     assert!(column_exists(&conn, "action_contexts", "detecting_pid"));
 
     // No shipped build ever cleared the flag from outside the process that set
@@ -807,6 +829,7 @@ fn test_note_migrations_backfill_subtype_and_completion_for_session_less_notes()
     .unwrap();
     add_trigger_tables(&conn);
     add_message_image_ids(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     let store = Store::new(&path).unwrap();
@@ -816,7 +839,7 @@ fn test_note_migrations_backfill_subtype_and_completion_for_session_less_notes()
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     assert!(column_exists(&conn, "notes", "subtype"));
 
     let subtype = |id: &str| -> Option<String> {
@@ -914,6 +937,7 @@ fn test_pinned_actions_migration_pins_each_contexts_first_run_action() {
     .unwrap();
     add_trigger_tables(&conn);
     add_message_image_ids(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     let store = Store::new(&path).unwrap();
@@ -923,7 +947,7 @@ fn test_pinned_actions_migration_pins_each_contexts_first_run_action() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     assert!(column_exists(&conn, "repo_actions", "pinned"));
     assert!(column_exists(&conn, "repo_actions", "icon"));
 
@@ -993,6 +1017,7 @@ fn test_auto_commit_removal_migration_drops_flag_and_keeps_actions() {
     .unwrap();
     add_trigger_tables(&conn);
     add_message_image_ids(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     let store = Store::new(&path).unwrap();
@@ -1002,7 +1027,7 @@ fn test_auto_commit_removal_migration_drops_flag_and_keeps_actions() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     assert!(!column_exists(&conn, "repo_actions", "auto_commit"));
 
     // Only the flag goes: an action that had auto-commit enabled keeps running
@@ -1059,6 +1084,7 @@ fn test_session_branch_id_backfill_links_artifact_backed_sessions() {
     add_trigger_tables(&conn);
     add_message_image_ids(&conn);
     add_projects_table(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     let store = Store::new(&path).unwrap();
@@ -1068,7 +1094,7 @@ fn test_session_branch_id_backfill_links_artifact_backed_sessions() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
 
     let branch_of = |id: &str| -> Option<String> {
         conn.query_row(
@@ -1117,6 +1143,7 @@ fn test_session_chat_read_at_migration_marks_existing_chats_read() {
     add_trigger_tables(&conn);
     add_message_image_ids(&conn);
     add_projects_table(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     let migrated_from = super::now_timestamp() / 1000 * 1000;
@@ -1128,7 +1155,7 @@ fn test_session_chat_read_at_migration_marks_existing_chats_read() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     assert!(column_exists(&conn, "sessions", "chat_read_at"));
 
     let read_at = |id: &str| -> Option<i64> {
@@ -1180,6 +1207,7 @@ fn test_pr_title_migration_adds_an_empty_title_to_existing_branches() {
     add_trigger_tables(&conn);
     add_message_image_ids(&conn);
     add_projects_table(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     let store = Store::new(&path).unwrap();
@@ -1189,7 +1217,7 @@ fn test_pr_title_migration_adds_an_empty_title_to_existing_branches() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     assert!(column_exists(&conn, "branches", "pr_title"));
 
     // No backfill: a linked PR's title arrives with the next status poll.
@@ -1232,6 +1260,7 @@ fn test_note_read_at_migration_marks_landed_notes_read() {
     add_trigger_tables(&conn);
     add_message_image_ids(&conn);
     add_projects_table(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     let store = Store::new(&path).unwrap();
@@ -1241,7 +1270,7 @@ fn test_note_read_at_migration_marks_landed_notes_read() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
 
     for (table, landed_at) in [("notes", 1000), ("project_notes", 2000)] {
         assert!(column_exists(&conn, table, "read_at"));
@@ -1299,6 +1328,7 @@ fn test_child_note_repair_detaches_only_cross_project_parents() {
     add_trigger_tables(&conn);
     add_message_image_ids(&conn);
     add_projects_table(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     let store = Store::new(&path).unwrap();
@@ -1308,7 +1338,7 @@ fn test_child_note_repair_detaches_only_cross_project_parents() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
 
     let parent_of = |id: &str| -> Option<String> {
         conn.query_row(
@@ -1356,6 +1386,7 @@ fn test_session_pre_head_and_blox_command_migration_leaves_existing_rows_null() 
     add_trigger_tables(&conn);
     add_message_image_ids(&conn);
     add_projects_table(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     let store = Store::new(&path).unwrap();
@@ -1365,7 +1396,7 @@ fn test_session_pre_head_and_blox_command_migration_leaves_existing_rows_null() 
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     let (pre_head, command): (Option<String>, Option<String>) = conn
         .query_row(
             "SELECT pre_head_sha, blox_command_id FROM sessions WHERE id = 'old'",
@@ -1401,6 +1432,7 @@ fn test_session_started_by_migration_leaves_existing_rows_null() {
     add_message_image_ids(&conn);
     add_projects_table(&conn);
     add_note_tables(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     let store = Store::new(&path).unwrap();
@@ -1410,7 +1442,7 @@ fn test_session_started_by_migration_leaves_existing_rows_null() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     let started_by: Option<String> = conn
         .query_row(
             "SELECT started_by FROM sessions WHERE id = 'old'",
@@ -1463,6 +1495,7 @@ fn test_artifact_delete_cleanup_migration_spares_disconnected_sessions() {
     .unwrap();
     add_message_image_ids(&conn);
     add_projects_table(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     let store = Store::new(&path).unwrap();
@@ -1472,7 +1505,7 @@ fn test_artifact_delete_cleanup_migration_spares_disconnected_sessions() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     for (table, prefix) in [
         ("commits", "c"),
         ("notes", "n"),
@@ -1528,6 +1561,7 @@ fn test_control_grants_migration_creates_the_table_and_cascades_on_project() {
     .unwrap();
     add_message_image_ids(&conn);
     add_note_tables(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     let store = Store::new(&path).unwrap();
@@ -1538,7 +1572,7 @@ fn test_control_grants_migration_creates_the_table_and_cascades_on_project() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     assert!(table_exists(&conn, "control_grants"));
     for column in [
         "id",
@@ -1604,6 +1638,7 @@ fn test_branch_deferred_push_migration_leaves_existing_branches_unarmed() {
     add_message_image_ids(&conn);
     add_projects_table(&conn);
     add_note_tables(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     let store = Store::new(&path).unwrap();
@@ -1613,7 +1648,7 @@ fn test_branch_deferred_push_migration_leaves_existing_branches_unarmed() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     assert!(column_exists(&conn, "branches", "deferred_push"));
     assert!(column_exists(
         &conn,
@@ -1697,6 +1732,7 @@ fn test_project_tags_migration_then_import_moves_status_overrides_into_tags() {
     .unwrap();
     add_message_image_ids(&conn);
     add_note_tables(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     let store = Store::new(&path).unwrap();
@@ -1732,7 +1768,7 @@ fn test_project_tags_migration_then_import_moves_status_overrides_into_tags() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     assert!(!table_exists(&conn, "legacy_project_status_import"));
 
     let group: (String, String, i64, i64) = conn
@@ -1898,6 +1934,7 @@ fn test_tag_group_sidebar_migration_adds_the_column_off_for_existing_groups() {
     .unwrap();
     add_message_image_ids(&conn);
     add_note_tables(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     let store = Store::new(&path).unwrap();
@@ -1914,7 +1951,7 @@ fn test_tag_group_sidebar_migration_adds_the_column_off_for_existing_groups() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     assert!(column_exists(&conn, "tag_groups", "show_in_sidebar"));
     let shown: i64 = conn
         .query_row(
@@ -1970,6 +2007,7 @@ fn test_message_image_ids_index_migration_indexes_existing_attachments() {
     )
     .unwrap();
     add_projects_table(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     // The messages written before the upgrade answer the check afterwards.
@@ -2001,7 +2039,7 @@ fn test_message_image_ids_index_migration_indexes_existing_attachments() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     assert!(index_exists(&conn, "idx_session_messages_image_ids"));
 
     // Partial: messages without attachments stay out of the index.
@@ -2066,6 +2104,7 @@ fn test_project_created_by_migration_leaves_existing_projects_without_a_creator(
     )
     .unwrap();
     add_note_tables(&conn);
+    add_session_status_columns(&conn);
     drop(conn);
 
     let store = Store::new(&path).unwrap();
@@ -2091,7 +2130,7 @@ fn test_project_created_by_migration_leaves_existing_projects_without_a_creator(
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     assert!(column_exists(&conn, "projects", "created_by"));
     let stored: Vec<(String, Option<String>)> = conn
         .prepare("SELECT id, created_by FROM projects ORDER BY created_at")
@@ -2163,6 +2202,7 @@ fn test_note_versions_migration_starts_existing_notes_with_no_versions() {
         ",
     )
     .unwrap();
+    add_session_status_columns(&conn);
     drop(conn);
 
     let store = Store::new(&path).unwrap();
@@ -2212,7 +2252,7 @@ fn test_note_versions_migration_starts_existing_notes_with_no_versions() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     assert!(table_exists(&conn, "note_versions"));
     assert!(index_exists(&conn, "idx_note_versions_note"));
     for column in ["id", "note_id", "title", "content", "saved_at"] {
@@ -2242,6 +2282,71 @@ fn test_note_versions_migration_starts_existing_notes_with_no_versions() {
     )
     .unwrap();
     assert_eq!(count(&conn), 0);
+    drop(conn);
+
+    cleanup_db(&path);
+}
+
+/// A store from the build before 0052 has every table 0052 touches and no
+/// status index. Opening it builds the index over the sessions already there,
+/// and the status reads then find those sessions through it.
+#[test]
+fn test_session_status_index_migration_indexes_existing_sessions() {
+    use super::models::{CompletionReason, Session, SessionStatus};
+
+    let path = temp_db_path("session-status-index");
+    let store = Store::new(&path).unwrap();
+    let running = Session::new_running("still going", std::path::Path::new("/tmp"));
+    store.create_session(&running).unwrap();
+    let detached = Session::new_running("lost remote turn", std::path::Path::new("/tmp"));
+    store.create_session(&detached).unwrap();
+    store
+        .transition_from_running(
+            &detached.id,
+            SessionStatus::Error,
+            Some("detached"),
+            Some(&CompletionReason::Detached),
+        )
+        .unwrap();
+    drop(store);
+
+    // Put the file back to what the previous build left: schema 51, no index.
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("DROP INDEX idx_sessions_status; PRAGMA user_version = 51;")
+        .unwrap();
+    assert!(!index_exists(&conn, "idx_sessions_status"));
+    drop(conn);
+
+    let store = Store::new(&path).unwrap();
+    let ids = |sessions: Vec<Session>| -> Vec<String> {
+        sessions.into_iter().map(|session| session.id).collect()
+    };
+    assert_eq!(
+        ids(store.get_running_sessions().unwrap()),
+        [running.id.clone()]
+    );
+    assert_eq!(
+        ids(store.get_detached_sessions().unwrap()),
+        [detached.id.clone()]
+    );
+    drop(store);
+
+    let conn = Connection::open(&path).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 52);
+    assert!(index_exists(&conn, "idx_sessions_status"));
+    super::session_status_sql_tests::assert_status_reads_use_the_index(&conn);
+    let indexed: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sessions INDEXED BY idx_sessions_status
+             WHERE status IN ('running', 'error')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexed, 2);
     drop(conn);
 
     cleanup_db(&path);

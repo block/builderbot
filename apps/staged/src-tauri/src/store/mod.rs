@@ -41,6 +41,7 @@ mod reviews;
 mod session_feed;
 mod session_full;
 mod session_poll;
+mod session_status_sql;
 mod session_summary;
 mod session_titles;
 mod sessions;
@@ -64,6 +65,8 @@ mod session_feed_tests;
 mod session_feed_writer_tests;
 #[cfg(test)]
 mod session_full_tests;
+#[cfg(test)]
+mod session_status_sql_tests;
 #[cfg(test)]
 mod session_summary_tests;
 #[cfg(test)]

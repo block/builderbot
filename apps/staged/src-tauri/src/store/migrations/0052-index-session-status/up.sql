@@ -1,0 +1,45 @@
+-- Staged's background services ask the store, on a timer, for the sessions in
+-- a given state: running, disconnected, paused on a rate limit, detached, or
+-- stopped on a hold with the note still to come. Between them that is about
+-- ten reads a minute (every 15 s for the rate-limit scan, every 60 s for the
+-- rest), each wanting a handful of rows out of thousands.
+--
+-- Nothing indexed `sessions.status`, so each read walked the whole table. The
+-- walk is far more expensive than the row count suggests: `status` is stored
+-- after `prompt` in the row, a prompt over about 4 KB spills into a chain of
+-- overflow pages, and SQLite has to follow the chain to reach `status`. On
+-- the 5.9 GB store this was measured on (a copy-on-write clone, 6,198
+-- sessions, 339 MB of `sessions`, nearly all of it overflow pages) one read
+-- touched about 21,600 pages. That takes 17 ms when the operating system has
+-- every page cached and seconds when it does not, and on a machine under
+-- heavy load the reads held store readers for 20 to 65 s each, which is what
+-- froze the window.
+--
+-- With this index the same reads touch 11 to 29 pages and take 0.3 to 0.4 ms
+-- on that clone. (The hold-stopped read still scans `notes` and
+-- `project_notes` for each session it finds; it finds one there, and reads
+-- about 1,250 pages in 1.4 ms.) The statements are in
+-- store/session_status_sql.rs and their plans are pinned by
+-- store/session_status_sql_tests.rs.
+--
+-- `completion_reason` is the second column because three of the reads name
+-- one (`error`/`detached`, `completed`/`hold_stopped`,
+-- `paused`/`rate_limited`), and `completed` alone is nearly every row.
+--
+-- The index is not partial. A partial index is used only when SQLite can
+-- prove the statement's WHERE implies the index's, and it does not prove that
+-- `status = 'running'` implies `status NOT IN ('completed', ...)`.
+--
+-- An index on `status` also changes which index SQLite takes for statements
+-- that name both a status and a branch, since with no statistics table it
+-- scores the two the same. For `queued` and `running` that is fine, those
+-- sets are small. `get_completed_sessions_for_branch_since` names
+-- `completed`, so it now says `INDEXED BY idx_sessions_branch`.
+--
+-- Building the index reads every row of `sessions` once, when the store is
+-- opened during launch, the first time a build with this migration runs. That
+-- is the cost of one of the old reads: 29 ms on the clone with the pages
+-- cached, and seconds with nothing cached, as after a reboot. The index is
+-- small: 188 KB there.
+
+CREATE INDEX idx_sessions_status ON sessions(status, completion_reason);

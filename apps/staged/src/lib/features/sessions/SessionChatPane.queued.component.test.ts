@@ -1,6 +1,6 @@
 import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Session, SessionMessage } from '../../types';
+import type { QueuedSessionMessage, Session, SessionMessage } from '../../types';
 
 /**
  * The chat pane on a `queued` session: one waiting on the branch queue, which
@@ -9,21 +9,39 @@ import type { Session, SessionMessage } from '../../types';
  * transfer label while the project is being transferred). A session an app
  * quit interrupted is re-queued with its conversation, which the pane shows.
  * Either way the composer takes no reply, because a reply to a session that
- * is not running resumes it, which would start it ahead of the queue.
+ * is not running resumes it, which would start it ahead of the queue. The
+ * same goes for every other control in the pane that resumes a session: the
+ * Send on a follow-up the re-queued session still holds, the Resume buttons,
+ * and the note dialog's "New note" / "New commit".
  */
 
-const { sessionRow, transcript, eventListeners, resumeSessionMock, queueSessionMessageMock } =
-  vi.hoisted(() => {
-    const sessionRow = { current: null as Session | null };
-    const transcript = { current: [] as SessionMessage[] };
-    return {
-      sessionRow,
-      transcript,
-      eventListeners: new Map<string, Set<(payload: unknown) => void>>(),
-      resumeSessionMock: vi.fn(async () => ({ outcome: 'started' })),
-      queueSessionMessageMock: vi.fn(async () => {}),
-    };
-  });
+const {
+  sessionRow,
+  transcript,
+  queuedReplies,
+  eventListeners,
+  resumeSessionMock,
+  queueSessionMessageMock,
+  sendQueuedSessionMessageMock,
+  deleteQueuedSessionMessageMock,
+} = vi.hoisted(() => {
+  const sessionRow = { current: null as Session | null };
+  const transcript = { current: [] as SessionMessage[] };
+  const queuedReplies = { current: [] as QueuedSessionMessage[] };
+  return {
+    sessionRow,
+    transcript,
+    queuedReplies,
+    eventListeners: new Map<string, Set<(payload: unknown) => void>>(),
+    resumeSessionMock: vi.fn(async () => ({ outcome: 'started' })),
+    queueSessionMessageMock: vi.fn(async () => {}),
+    sendQueuedSessionMessageMock: vi.fn(async () => {}),
+    // Removes the follow-up from what the pane's next read of the queue gets.
+    deleteQueuedSessionMessageMock: vi.fn(async (id: string) => {
+      queuedReplies.current = queuedReplies.current.filter((reply) => reply.id !== id);
+    }),
+  };
+});
 
 vi.mock('./ChatComposer.svelte', async () => {
   const { default: PromptInputStub } = await import('./testStubs/PromptInputStub.svelte');
@@ -72,12 +90,14 @@ vi.mock('../../commands', async (importOriginal) => ({
   getFreshSessionMessages: async () => [],
   getSessionAcpMetadataMessages: async () => [],
   getSessionAcpMetadataMessagesSince: async () => [],
-  listQueuedSessionMessages: async () => [],
+  listQueuedSessionMessages: async () => queuedReplies.current,
   resumeSession: resumeSessionMock,
   queueSessionMessage: queueSessionMessageMock,
+  sendQueuedSessionMessage: sendQueuedSessionMessageMock,
+  deleteQueuedSessionMessage: deleteQueuedSessionMessageMock,
   pollSession: async () => ({
     session: sessionRow.current,
-    queuedMessages: [],
+    queuedMessages: queuedReplies.current,
     messages: transcript.current,
     acpMetadataMessages: [],
   }),
@@ -116,14 +136,36 @@ function message(id: number, role: 'user' | 'assistant', content: string): Sessi
   return { id, sessionId: SESSION_ID, role, content, createdAt: id * 1_000 } as SessionMessage;
 }
 
+/** A follow-up queued on the session while it ran, still waiting to be sent. */
+function queuedReply(id: string, content: string): QueuedSessionMessage {
+  return {
+    id,
+    sessionId: SESSION_ID,
+    branchId: null,
+    content,
+    imageIds: [],
+    status: 'queued',
+    lastError: null,
+    createdAt: 5_000,
+    updatedAt: 5_000,
+    claimedAt: null,
+    ownerPid: null,
+    sentMessageId: null,
+  };
+}
+
 let pane: ReturnType<typeof mount> | null = null;
 
-async function mountPane(projectId: string | null = null) {
+async function mountPane(
+  projectId: string | null = null,
+  extra: { onStartNewSession?: () => Promise<boolean> } = {}
+) {
   const props = reactiveProps({
     active: true,
     sessionId: SESSION_ID,
     projectId,
     hashtagItems: [],
+    ...extra,
   });
   const target = document.createElement('div');
   document.body.appendChild(target);
@@ -159,19 +201,45 @@ async function send() {
 
 const centerState = () => document.querySelector('.center-state')?.textContent?.trim() ?? null;
 
+/** The queued-reply list's rows, as the text of each follow-up. */
+const queuedReplyTexts = () =>
+  [...document.querySelectorAll('.queue-item-text')].map((el) => el.textContent?.trim());
+
+const sendQueuedButton = () =>
+  document.querySelector<HTMLButtonElement>('button[aria-label="Send queued message"]');
+
+const removeQueuedButton = () =>
+  document.querySelector<HTMLButtonElement>('button[aria-label="Remove from queue"]');
+
+/** The end notice's Resume ("Resume now" on a rate-limited session), if shown. */
+const resumeButton = () =>
+  [...document.querySelectorAll<HTMLButtonElement>('button')].find((button) =>
+    /^Resume( now)?$/.test(button.textContent?.trim() ?? '')
+  ) ?? null;
+
 describe('SessionChatPane with a queued session', () => {
   beforeEach(() => {
     document.body.innerHTML = '';
     transcript.current = [];
+    queuedReplies.current = [];
     eventListeners.clear();
     resumeSessionMock.mockClear();
     queueSessionMessageMock.mockClear();
+    sendQueuedSessionMessageMock.mockClear();
+    deleteQueuedSessionMessageMock.mockClear();
     vi.spyOn(console, 'error').mockImplementation(() => {});
+    // jsdom has no Web Animations; a session that starts running slides its
+    // activity row in. The animation never finishes, which no test waits on.
+    Element.prototype.animate = (() => ({
+      cancel: () => {},
+      onfinish: null,
+    })) as unknown as Element['animate'];
   });
 
   afterEach(() => {
     if (pane) unmount(pane);
     pane = null;
+    delete (Element.prototype as Partial<Element>).animate;
     vi.restoreAllMocks();
   });
 
@@ -233,6 +301,103 @@ describe('SessionChatPane with a queued session', () => {
     // The draft stays in the box for when the session has started.
     expect(composer().dataset.value).toBe('Start now please');
   });
+
+  describe('holding a follow-up queued before an app quit re-queued it', () => {
+    // The follow-up was queued while the session ran. The quit interrupted
+    // the turn, and on relaunch the branch was busy, so the session went back
+    // on the branch queue with its follow-up still waiting.
+    beforeEach(() => {
+      transcript.current = [
+        message(1, 'user', 'Fix the flaky login test'),
+        message(2, 'assistant', 'Looking at the retry loop first.'),
+      ];
+      queuedReplies.current = [queuedReply('reply-1', 'Then run the whole suite')];
+    });
+
+    it('lists the follow-up with no Send, so it cannot start the session ahead of the queue', async () => {
+      sessionRow.current = row();
+      await mountPane();
+
+      expect(queuedReplyTexts()).toEqual(['Then run the whole suite']);
+      expect(sendQueuedButton()).toBeNull();
+      expect(sendQueuedSessionMessageMock).not.toHaveBeenCalled();
+      expect(resumeSessionMock).not.toHaveBeenCalled();
+    });
+
+    it('still removes the follow-up', async () => {
+      sessionRow.current = row();
+      await mountPane();
+
+      const remove = removeQueuedButton();
+      expect(remove).not.toBeNull();
+      expect(remove!.disabled).toBe(false);
+      remove!.click();
+      await settle();
+
+      expect(deleteQueuedSessionMessageMock).toHaveBeenCalledTimes(1);
+      expect(deleteQueuedSessionMessageMock).toHaveBeenCalledWith('reply-1');
+      expect(queuedReplyTexts()).toEqual([]);
+      expect(sendQueuedSessionMessageMock).not.toHaveBeenCalled();
+    });
+
+    it('offers the Send once the session is no longer queued', async () => {
+      // The same follow-up on a session that ran and stopped: the Send the
+      // queued session withholds is there, and sends that follow-up.
+      sessionRow.current = row({ status: 'cancelled' } as Partial<Session>);
+      await mountPane();
+
+      const sendQueued = sendQueuedButton();
+      expect(sendQueued).not.toBeNull();
+      sendQueued!.click();
+      await settle();
+
+      expect(sendQueuedSessionMessageMock).toHaveBeenCalledTimes(1);
+      expect(sendQueuedSessionMessageMock).toHaveBeenCalledWith('reply-1');
+    });
+  });
+
+  it.each(['app_quit', 'rate_limited', 'detached'])(
+    'offers no Resume on a queued session, even one still carrying the %s reason',
+    async (completionReason) => {
+      // The backend clears the reason when it re-queues a session; a row that
+      // kept one must still not be resumable from the pane.
+      transcript.current = [message(1, 'user', 'Fix the flaky login test')];
+      sessionRow.current = row({ completionReason } as Partial<Session>);
+      await mountPane();
+
+      expect(resumeButton()).toBeNull();
+    }
+  );
+
+  it('offers Resume once the same session has stopped', async () => {
+    transcript.current = [message(1, 'user', 'Fix the flaky login test')];
+    sessionRow.current = row({
+      status: 'cancelled',
+      completionReason: 'app_quit',
+    } as Partial<Session>);
+    await mountPane();
+
+    expect(resumeButton()).not.toBeNull();
+  });
+
+  it.each(['note', 'commit'] as const)(
+    'starts no new %s from the draft while the session is queued',
+    async (kind) => {
+      // The note dialog's "New note" / "New commit": the real composer shows
+      // them disabled with the rest of the submit control; the pane's own
+      // guard is what a click here reaches.
+      const onStartNewSession = vi.fn(async () => true);
+      sessionRow.current = row();
+      await mountPane(null, { onStartNewSession });
+
+      typeInComposer('Write this up');
+      document.querySelector<HTMLElement>(`[data-testid="composer-new-${kind}"]`)!.click();
+      await settle();
+
+      expect(onStartNewSession).not.toHaveBeenCalled();
+      expect(composer().dataset.value).toBe('Write this up');
+    }
+  );
 
   it.each(['completed', 'error', 'cancelled', 'paused'])(
     'leaves an empty %s session on "No messages" with the composer open',

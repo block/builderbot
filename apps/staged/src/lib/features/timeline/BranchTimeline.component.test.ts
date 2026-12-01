@@ -8,14 +8,15 @@ import type {
 } from '../../types';
 
 // What a click on a row's body reaches, through the real timeline and its
-// real rows: a queued or failed row opens its session (`onSessionClick`, the
-// handler its chat button calls), and a finished row still opens its artifact
-// and not the session. `itemClickTarget.test.ts` covers the decision alone;
+// real rows: a queued, running or failed row opens its session
+// (`onSessionClick`, the handler its chat button calls), and a finished row
+// still opens its artifact and not the session. `itemClickTarget.test.ts` covers the decision alone;
 // this covers the timeline building each row's phase from the timeline data
 // and handing the row the right handler.
 
-// The rows' live hints read the window's session stream; no row here is
-// running, and the test opens no stream.
+// The rows' live hints read the window's session stream. The test opens no
+// stream, so a running row has no hint or live title and shows its stored
+// title over the default "Generating …" line.
 vi.mock('../../stores/sessionStream.svelte', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../stores/sessionStream.svelte')>()),
   sessionStream: {
@@ -155,8 +156,8 @@ afterEach(() => {
 });
 
 describe('BranchTimeline row body click', () => {
-  // One timeline with a queued, a failed and a finished row of each kind, so
-  // every click has other rows' sessions to be confused with.
+  // One timeline with a queued, a running, a failed and a finished row of
+  // each kind, so every click has other rows' sessions to be confused with.
   const timeline = timelineOf({
     notes: [
       note({
@@ -164,6 +165,12 @@ describe('BranchTimeline row body click', () => {
         title: 'Queued note',
         sessionId: 'note-queued-session',
         sessionStatus: 'queued',
+      }),
+      note({
+        id: 'note-running',
+        title: 'Running note',
+        sessionId: 'note-running-session',
+        sessionStatus: 'running',
       }),
       // Its session ended without writing the note.
       note({
@@ -190,6 +197,12 @@ describe('BranchTimeline row body click', () => {
         sessionId: 'commit-queued-session',
         sessionStatus: 'queued',
       }),
+      commit({
+        id: 'commit-running',
+        subject: 'Running commit',
+        sessionId: 'commit-running-session',
+        sessionStatus: 'running',
+      }),
       // Its session ended without making the commit.
       commit({
         id: 'commit-failed',
@@ -214,6 +227,12 @@ describe('BranchTimeline row body click', () => {
         sessionStatus: 'queued',
       }),
       review({
+        id: 'review-running',
+        title: 'Running review',
+        sessionId: 'review-running-session',
+        sessionStatus: 'running',
+      }),
+      review({
         id: 'review-done',
         title: 'Finished review',
         commentCount: 2,
@@ -236,6 +255,27 @@ describe('BranchTimeline row body click', () => {
     const row = rowTitled(title);
     // The timeline read the row as queued or failed, not as a finished one.
     expect(row.classList.contains(look)).toBe(true);
+    expect(row.classList.contains('clickable')).toBe(true);
+
+    clickBody(row);
+
+    expect(handlers.onSessionClick).toHaveBeenCalledTimes(1);
+    expect(handlers.onSessionClick).toHaveBeenCalledWith(sessionId);
+    expectNoArtifactOpened();
+  });
+
+  it.each([
+    // What the row says it is doing: only a running row reads "Generating …"
+    // (a queued one reads "Queued"), so the timeline built the running type.
+    ['Running note', 'Generating note', 'note-running-session'],
+    ['Running commit', 'Generating commit', 'commit-running-session'],
+    ['Running review', 'Generating review', 'review-running-session'],
+  ] as const)('opens the session of the "%s" row', (title, activity, sessionId) => {
+    render({ timeline });
+    const row = rowTitled(title);
+    expect(row.textContent).toContain(activity);
+    expect(row.textContent).not.toContain('Queued');
+    expect(row.classList.contains('pending')).toBe(true);
     expect(row.classList.contains('clickable')).toBe(true);
 
     clickBody(row);
@@ -323,10 +363,17 @@ describe('BranchTimeline row body click', () => {
     expect(handlers.onSessionClick).toHaveBeenCalledWith('new-session');
   });
 
-  it('leaves a queued or failed row unclickable when the host opens no sessions', () => {
+  it('leaves a queued, running or failed row unclickable when the host opens no sessions', () => {
     render({ timeline, onSessionClick: undefined });
 
-    for (const title of ['Queued note', 'Failed note', 'Queued commit', 'Failed commit']) {
+    for (const title of [
+      'Queued note',
+      'Running note',
+      'Failed note',
+      'Queued commit',
+      'Running commit',
+      'Failed commit',
+    ]) {
       const row = rowTitled(title);
       expect(row.classList.contains('clickable')).toBe(false);
       clickBody(row);

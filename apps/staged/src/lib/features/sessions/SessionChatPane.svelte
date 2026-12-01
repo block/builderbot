@@ -2608,6 +2608,11 @@
     // The backend doesn't claim queued follow-ups while disconnected, and
     // holds them while the project transfers.
     if (isDisconnected || transferring) return;
+    // A session waiting on the branch queue can hold a follow-up too (one
+    // queued while it ran, before an app quit put the session back on the
+    // queue). The backend would take it, resuming the session ahead of the
+    // queue, so it is refused here as the composer refuses a reply.
+    if (isQueued) return;
     queueActionIds = new Set(queueActionIds).add(id);
     beginComposerAction();
     try {
@@ -4254,7 +4259,10 @@
                   <span class="queue-item-error">{msg.lastError}</span>
                 {/if}
               </div>
-              {#if !isLive && !isDisconnected && !transferring}
+              <!-- No manual Send on a queued session either: it would start
+                   the session ahead of the branch queue. The follow-up goes
+                   once the session has run its turn; Remove stays. -->
+              {#if !isLive && !isDisconnected && !transferring && !isQueued}
                 <Button
                   variant="accent"
                   size="xs"

@@ -125,7 +125,7 @@
   import DisconnectedSessionAlert from './DisconnectedSessionAlert.svelte';
   import { disconnectedSessionsStore } from '../../stores/disconnectedSessions.svelte';
   import { projectsDataStore } from '../../stores/projectsData.svelte';
-  import { QUEUED_FOR_TRANSFER_LABEL } from '../projects/projectTransfer';
+  import { queuedLabel } from '../projects/projectTransfer';
   import { isReconcileCancelNotice } from '../../shared/disconnectedSession';
   import {
     LIVE_DELIVERY_UNKNOWN,
@@ -751,6 +751,13 @@
 
   let isLive = $derived(session?.status === 'running');
   let isDisconnected = $derived(session?.status === 'disconnected');
+  /**
+   * Waiting on the branch queue, so a reply would resume the session ahead of
+   * the queue. Usually nothing has run and the transcript is empty, but not
+   * always: a session interrupted by an app quit is put back to `queued` with
+   * the conversation it had.
+   */
+  let isQueued = $derived(session?.status === 'queued');
   /**
    * The session's project is being transferred. A reply still goes: the
    * backend holds it as a queued follow-up and sends it once the project has
@@ -2155,15 +2162,17 @@
   }
 
   /**
-   * Why the composer has no session row to submit to (loading, or the load
-   * settled without one), or `null`. The submit control is disabled while
-   * set, with a title saying which.
+   * Why the composer cannot submit to the session (no row: loading, or the
+   * load settled without one; or a row that takes no reply: disconnected, or
+   * still queued), or `null`. The submit control is disabled while set, with
+   * a title saying which.
    */
   let composerBlock = $derived(
     composerSessionBlock({
       loading,
       hasSession: session !== null,
       disconnected: isDisconnected,
+      queued: isQueued,
     })
   );
 
@@ -2599,6 +2608,11 @@
     // The backend doesn't claim queued follow-ups while disconnected, and
     // holds them while the project transfers.
     if (isDisconnected || transferring) return;
+    // A session waiting on the branch queue can hold a follow-up too (one
+    // queued while it ran, before an app quit put the session back on the
+    // queue). The backend would take it, resuming the session ahead of the
+    // queue, so it is refused here as the composer refuses a reply.
+    if (isQueued) return;
     queueActionIds = new Set(queueActionIds).add(id);
     beginComposerAction();
     try {
@@ -3747,6 +3761,10 @@
         <Spinner size={20} />
         <span>Waiting for response…</span>
       </div>
+    {:else if grouped.length === 0 && isQueued && !session?.pipeline}
+      <div class="center-state">
+        <span>{queuedLabel(transferring)}</span>
+      </div>
     {:else if grouped.length === 0 && !session?.pipeline}
       <div class="center-state">
         <span>No messages</span>
@@ -4220,11 +4238,7 @@
           {#each queuedMessages as msg (msg.id)}
             <div class="queue-item">
               <span class="queue-item-label"
-                >{msg.status === 'sending'
-                  ? 'Sending'
-                  : transferring
-                    ? QUEUED_FOR_TRANSFER_LABEL
-                    : 'Queued'}</span
+                >{msg.status === 'sending' ? 'Sending' : queuedLabel(transferring)}</span
               >
               <div class="queue-item-body">
                 <span class="queue-item-text">{msg.content}</span>
@@ -4245,7 +4259,10 @@
                   <span class="queue-item-error">{msg.lastError}</span>
                 {/if}
               </div>
-              {#if !isLive && !isDisconnected && !transferring}
+              <!-- No manual Send on a queued session either: it would start
+                   the session ahead of the branch queue. The follow-up goes
+                   once the session has run its turn; Remove stays. -->
+              {#if !isLive && !isDisconnected && !transferring && !isQueued}
                 <Button
                   variant="accent"
                   size="xs"

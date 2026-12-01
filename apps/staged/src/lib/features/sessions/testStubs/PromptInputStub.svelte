@@ -4,8 +4,9 @@
   the hashtag editor's dependencies. Stands in for ChatComposer too, so it
   echoes the composer's `sendError` where tests can read it, renders a
   button per new-session action when the pane offers them, mirrors what
-  the pane put in the box (`data-value`) and whether the control it handed
-  down is split (`data-send-split`), takes its bindable `quotes`, whose
+  the pane put in the box (`data-value`), whether the control it handed
+  down is split (`data-send-split`) and why the pane says it cannot submit
+  (`data-session-block`, empty when it can), takes its bindable `quotes`, whose
   count it shows as `data-quote-count`, and offers a remove button per quote
   (`data-testid="remove-quote-<id>"`) that calls `onRemoveQuote` as the
   composer's X would, a Send button (`data-testid="composer-send"`) that
@@ -29,6 +30,7 @@
     textareaEl = $bindable(null),
     sendError = null,
     sendControl,
+    sessionBlock = null,
     onStartNewSession,
     newSessionDisabled = false,
     onRemoveQuote,
@@ -39,6 +41,7 @@
     textareaEl?: HTMLElement | null;
     sendError?: string | null;
     sendControl?: { split: boolean };
+    sessionBlock?: string | null;
     onStartNewSession?: (kind: 'note' | 'commit') => void;
     newSessionDisabled?: boolean;
     onRemoveQuote?: (id: string) => Removal | null | void;
@@ -87,6 +90,7 @@
   data-testid="prompt-input"
   data-value={value}
   data-send-split={sendControl?.split}
+  data-session-block={sessionBlock ?? ''}
   data-quote-count={quotes.length}
   data-undo-results={undoResults.join(' ')}
   data-restored-quotes={restoredQuotes.join(' ')}

@@ -3,8 +3,17 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Project, ProjectNote } from '../../types';
 import type { ResumeSessionOutcome } from '../../commands';
 
-const { writer, loadDraftMock, commandMocks, eventHandlers, toastError, toastDismiss } = vi.hoisted(
-  () => ({
+/** The props the section hands its note dialog, which is stubbed out. */
+interface NoteModalProps {
+  noteId?: string | null;
+  title: string;
+  content: string;
+  sessionId?: string;
+  chatOpen?: boolean;
+}
+
+const { writer, loadDraftMock, commandMocks, eventHandlers, toastError, toastDismiss, noteModal } =
+  vi.hoisted(() => ({
     writer: {
       scheduleSave: vi.fn(),
       saveNow: vi.fn(async () => {}),
@@ -28,13 +37,15 @@ const { writer, loadDraftMock, commandMocks, eventHandlers, toastError, toastDis
       deleteProjectNote: vi.fn(async (_noteId: string): Promise<void> => {}),
       cancelSession: vi.fn(async (_sessionId: string): Promise<void> => {}),
       listChildSessions: vi.fn(async (_sessionId: string) => []),
+      // What the note dialog's `#note:` references are built from once it opens.
+      listChildNotes: vi.fn(async (_projectNoteId: string) => []),
     },
+    noteModal: { props: null as NoteModalProps | null },
     /** The section's transport listeners, keyed by event name. */
     eventHandlers: new Map<string, (payload: unknown) => unknown>(),
     toastError: vi.fn(),
     toastDismiss: vi.fn(),
-  })
-);
+  }));
 
 // Heavy leaf components are stubbed out: the tests exercise the section's
 // project-session draft wiring and the state it hands its note rows, not the
@@ -54,7 +65,12 @@ vi.mock(
   '../timeline/TimelineContextMenu.svelte',
   () => import('../sessions/testStubs/TimelineContextMenuStub.svelte')
 );
-vi.mock('../notes/NoteModal.svelte', () => import('../sessions/testStubs/EmptyStub.svelte'));
+// The note dialog renders nothing and records the props the section gave it.
+vi.mock('../notes/NoteModal.svelte', () => ({
+  default: (_anchor: unknown, props: NoteModalProps) => {
+    noteModal.props = props;
+  },
+}));
 vi.mock('./SuggestedRepos.svelte', () => import('../sessions/testStubs/EmptyStub.svelte'));
 vi.mock('./ProjectTagPills.svelte', () => import('../sessions/testStubs/EmptyStub.svelte'));
 vi.mock('$lib/components/ui/dialog', () =>
@@ -221,6 +237,14 @@ function resumeButton(sessionId: string): HTMLButtonElement | null {
   return rowFor(sessionId).querySelector<HTMLButtonElement>('[data-testid="row-resume"]');
 }
 
+/** Clicks the row's body. Throws when the row was given nothing to open. */
+function clickRow(sessionId: string) {
+  const btn = rowFor(sessionId).querySelector<HTMLButtonElement>('[data-testid="row-open"]');
+  if (!btn) throw new Error(`row for ${sessionId} has nothing to open`);
+  btn.click();
+  flushSync();
+}
+
 function clickDelete(sessionId: string, opts: { altKey?: boolean } = {}) {
   const btn = rowFor(sessionId).querySelector<HTMLButtonElement>('[data-testid="row-delete"]');
   if (!btn) throw new Error(`no delete button for ${sessionId}`);
@@ -249,6 +273,7 @@ beforeEach(() => {
   eventHandlers.clear();
   toastError.mockReset();
   toastDismiss.mockReset();
+  noteModal.props = null;
   for (const mock of Object.values(commandMocks)) mock.mockReset();
   listNotes(completedNote);
   commandMocks.getProjectNoteBySession.mockImplementation(async () => null);
@@ -256,6 +281,7 @@ beforeEach(() => {
   commandMocks.deleteProjectNote.mockImplementation(async () => {});
   commandMocks.cancelSession.mockImplementation(async () => {});
   commandMocks.listChildSessions.mockImplementation(async () => []);
+  commandMocks.listChildNotes.mockImplementation(async () => []);
 });
 
 describe('ProjectSection referring open', () => {
@@ -655,6 +681,106 @@ describe('ProjectSection note rows', () => {
 });
 
 // ── Inline project rename ──
+
+describe('ProjectSection note row click', () => {
+  it('opens a finished note on the note, with the chat closed', async () => {
+    const section = mountSection();
+    await settle();
+
+    expect(rowFor('session-1').dataset.type).toBe('note');
+    clickRow('session-1');
+
+    expect(noteModal.props).toMatchObject({
+      noteId: 'note-1',
+      title: 'A finished note',
+      content: 'Note body',
+      sessionId: 'session-1',
+      chatOpen: false,
+    });
+
+    unmount(section);
+  });
+
+  it("opens a note's first run on its chat: there is no content to show yet", async () => {
+    listNotes(
+      noteWith({ id: 'note-new', sessionId: 'session-new', content: '', sessionStatus: 'running' })
+    );
+    const section = mountSection();
+    await settle();
+
+    expect(rowFor('session-new').dataset.type).toBe('generating-note');
+    clickRow('session-new');
+
+    expect(noteModal.props).toMatchObject({
+      noteId: 'note-new',
+      content: '',
+      sessionId: 'session-new',
+      chatOpen: true,
+    });
+
+    unmount(section);
+  });
+
+  it('opens a note being rewritten with its chat open and the content it already has', async () => {
+    listNotes(noteWith({ sessionStatus: 'running' }));
+    const section = mountSection();
+    await settle();
+
+    expect(rowFor('session-1').dataset.type).toBe('generating-note');
+    clickRow('session-1');
+
+    expect(noteModal.props).toMatchObject({
+      noteId: 'note-1',
+      content: 'Note body',
+      sessionId: 'session-1',
+      chatOpen: true,
+    });
+
+    unmount(section);
+  });
+
+  it.each([
+    ['crashed', 'error'],
+    ['interrupted', 'cancelled'],
+    ['rate_limited', 'paused'],
+  ])('opens a failed note (%s, %s) on its chat', async (reason, sessionStatus) => {
+    listNotes(failedNote('failed', reason, sessionStatus));
+    const section = mountSection();
+    await settle();
+
+    expect(rowFor('session-failed').dataset.type).toBe('failed-note');
+    clickRow('session-failed');
+
+    expect(noteModal.props).toMatchObject({
+      noteId: 'note-failed',
+      content: '',
+      sessionId: 'session-failed',
+      chatOpen: true,
+    });
+
+    unmount(section);
+  });
+
+  it('opens a note that has no session on the note', async () => {
+    listNotes(noteWith({ id: 'note-plain', sessionId: null, title: 'Plain', content: 'Body' }));
+    const section = mountSection();
+    await settle();
+
+    const row = document.querySelector<HTMLElement>('[data-testid="timeline-row"]')!;
+    expect(row.dataset.type).toBe('note');
+    row.querySelector<HTMLButtonElement>('[data-testid="row-open"]')!.click();
+    flushSync();
+
+    expect(noteModal.props).toMatchObject({
+      noteId: 'note-plain',
+      content: 'Body',
+      chatOpen: false,
+    });
+    expect(noteModal.props!.sessionId).toBeUndefined();
+
+    unmount(section);
+  });
+});
 
 function renameButton(): HTMLButtonElement | null {
   return document.querySelector<HTMLButtonElement>('[aria-label="Rename project"]');

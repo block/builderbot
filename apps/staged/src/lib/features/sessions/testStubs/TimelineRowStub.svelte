@@ -1,8 +1,9 @@
 <!--
   Test stub for TimelineRow: records the row state a parent hands it (type,
-  title, subtitle, session) as data attributes and exposes its Resume and
-  Delete callbacks as plain buttons, so component tests can assert on and
-  drive a list's rows without the real row's markup.
+  title, subtitle, session) as data attributes and exposes its body click,
+  Resume and Delete callbacks as plain buttons, so component tests can assert
+  on and drive a list's rows without the real row's markup. A row given no
+  `onItemClick` has no "Open" button: it has nothing to open.
 -->
 <script lang="ts">
   let {
@@ -11,6 +12,7 @@
     secondaryMeta,
     sessionId,
     deleting = false,
+    onItemClick,
     onResumeClick,
     onDeleteClick,
   }: {
@@ -19,6 +21,7 @@
     secondaryMeta?: string;
     sessionId?: string;
     deleting?: boolean;
+    onItemClick?: () => void;
     onResumeClick?: () => void;
     onDeleteClick?: (opts?: { altKey: boolean }) => void;
   } = $props();
@@ -32,6 +35,9 @@
   data-session-id={sessionId ?? ''}
   data-deleting={deleting}
 >
+  {#if onItemClick}
+    <button type="button" data-testid="row-open" onclick={() => onItemClick()}>Open</button>
+  {/if}
   {#if onResumeClick}
     <button type="button" data-testid="row-resume" onclick={() => onResumeClick()}>Resume</button>
   {/if}

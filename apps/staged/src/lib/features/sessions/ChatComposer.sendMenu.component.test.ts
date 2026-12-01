@@ -28,7 +28,11 @@ vi.mock('./HashtagInput.svelte', () => import('./testStubs/PromptInputStub.svelt
 vi.mock('./AttachmentThumb.svelte', () => import('./testStubs/EmptyStub.svelte'));
 
 import ChatComposer from './ChatComposer.svelte';
-import { composerSendControl, type ComposerNewSessionKind } from './composerSendControl';
+import {
+  COMPOSER_QUEUED_TITLE,
+  composerSendControl,
+  type ComposerNewSessionKind,
+} from './composerSendControl';
 
 let component: ReturnType<typeof mount> | null = null;
 
@@ -141,6 +145,24 @@ describe('ChatComposer send menu', () => {
 
   it('disables the actions while there is no session row to act on', () => {
     mountComposer({ sessionBlock: 'loading', onStartNewSession: vi.fn() });
+    expect(item('New note').disabled).toBe(true);
+    expect(item('New commit').disabled).toBe(true);
+  });
+
+  it('disables Send on a queued session with a draft, and says why', () => {
+    mountComposer({ sessionBlock: 'queued' });
+    const send = document.querySelector<HTMLButtonElement>('.composer-send button');
+    expect(send?.disabled).toBe(true);
+    expect(document.querySelector('.composer-send')?.getAttribute('title')).toBe(
+      COMPOSER_QUEUED_TITLE
+    );
+  });
+
+  it('disables the new-session actions on a queued session too', () => {
+    mountComposer({ sessionBlock: 'queued', onStartNewSession: vi.fn() });
+    expect(document.querySelector<HTMLButtonElement>('.composer-send-primary')?.disabled).toBe(
+      true
+    );
     expect(item('New note').disabled).toBe(true);
     expect(item('New commit').disabled).toBe(true);
   });

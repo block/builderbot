@@ -752,6 +752,11 @@
   let isLive = $derived(session?.status === 'running');
   let isDisconnected = $derived(session?.status === 'disconnected');
   /**
+   * Waiting on the branch queue: nothing has run, so the transcript is empty,
+   * and a reply would resume the session ahead of the queue.
+   */
+  let isQueued = $derived(session?.status === 'queued');
+  /**
    * The session's project is being transferred. A reply still goes: the
    * backend holds it as a queued follow-up and sends it once the project has
    * moved, so the queue shows it as waiting for the transfer and the manual
@@ -2155,15 +2160,17 @@
   }
 
   /**
-   * Why the composer has no session row to submit to (loading, or the load
-   * settled without one), or `null`. The submit control is disabled while
-   * set, with a title saying which.
+   * Why the composer cannot submit to the session (no row: loading, or the
+   * load settled without one; or a row that takes no reply: disconnected, or
+   * still queued), or `null`. The submit control is disabled while set, with
+   * a title saying which.
    */
   let composerBlock = $derived(
     composerSessionBlock({
       loading,
       hasSession: session !== null,
       disconnected: isDisconnected,
+      queued: isQueued,
     })
   );
 
@@ -3746,6 +3753,10 @@
       <div class="center-state">
         <Spinner size={20} />
         <span>Waiting for response…</span>
+      </div>
+    {:else if grouped.length === 0 && isQueued && !session?.pipeline}
+      <div class="center-state">
+        <span>Queued — starts when the branch is free</span>
       </div>
     {:else if grouped.length === 0 && !session?.pipeline}
       <div class="center-state">

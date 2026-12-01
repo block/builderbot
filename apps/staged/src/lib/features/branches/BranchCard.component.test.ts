@@ -1,6 +1,13 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { Branch, BranchGitState, BranchTimeline, WorkspaceStatus } from '../../types';
+import type {
+  Branch,
+  BranchGitState,
+  BranchTimeline,
+  CommitTimelineItem,
+  NoteTimelineItem,
+  WorkspaceStatus,
+} from '../../types';
 import type { ParentBranchCommit } from '../../commands';
 import type { DragDropSubscription } from './dragDrop';
 import { reactiveProps } from '../sessions/testStubs/reactiveProps.svelte';
@@ -8,6 +15,11 @@ import { reactiveProps } from '../sessions/testStubs/reactiveProps.svelte';
 /** The props the card hands its note dialog, which is stubbed out. */
 interface NoteModalProps {
   noteId?: string | null;
+  title: string;
+  content: string;
+  sessionId?: string;
+  sessionStatus?: string | null;
+  chatOpen?: boolean;
   onClose: () => void;
   onStartSessionFromChat?: (
     mode: 'note' | 'commit',
@@ -16,56 +28,63 @@ interface NoteModalProps {
   startSessionFromChatDisabled?: boolean;
 }
 
-const { subscribeDragDrop, toast, cmd, emptyTimeline, noteModal, headerInfo } = vi.hoisted(() => {
-  const emptyTimeline: BranchTimeline = {
-    commits: [],
-    notes: [],
-    reviews: [],
-    images: [],
-    gitState: null,
-  };
-  return {
-    emptyTimeline,
-    noteModal: { props: null as NoteModalProps | null },
-    headerInfo: { real: false },
-    subscribeDragDrop: vi.fn((_sub: DragDropSubscription) => () => {}),
-    toast: { success: vi.fn(), error: vi.fn() },
-    cmd: {
-      readTextFile: vi.fn(async (_filePath: string) => '# Dropped\n\nbody'),
-      createNote: vi.fn(async (_branchId: string, _title: string, _content: string) => ({})),
-      createImage: vi.fn(
-        async (_branchId: string | null, _projectId: string, _filePath: string) => ({
-          id: 'image-1',
-        })
-      ),
-      createImageFromData: vi.fn(
-        async (
-          _branchId: string | null,
-          _projectId: string,
-          _filename: string,
-          _mimeType: string,
-          _data: string
-        ) => ({ id: 'image-2' })
-      ),
-      getBranchTimeline: vi.fn(
-        async (_branchId: string, _options?: { force?: boolean }) => emptyTimeline
-      ),
-      startOrQueueBranchSession: vi.fn(
-        async (
-          _branchId: string,
-          _prompt: string,
-          _sessionType: string,
-          _provider?: string,
-          _imageIds?: string[]
-        ) => ({ sessionId: 'session-new', sessionStatus: 'running' })
-      ),
-      // What the header's upstream commits hover lists once it opens.
-      listParentBranchCommits: vi.fn(
-        async (_branchId: string): Promise<ParentBranchCommit[]> => []
-      ),
-    },
-  };
-});
+/** The props the card hands its session dialog, which is stubbed out. */
+interface SessionModalProps {
+  sessionId: string;
+}
+
+const { subscribeDragDrop, toast, cmd, emptyTimeline, noteModal, sessionModal, headerInfo } =
+  vi.hoisted(() => {
+    const emptyTimeline: BranchTimeline = {
+      commits: [],
+      notes: [],
+      reviews: [],
+      images: [],
+      gitState: null,
+    };
+    return {
+      emptyTimeline,
+      noteModal: { props: null as NoteModalProps | null },
+      sessionModal: { props: null as SessionModalProps | null },
+      headerInfo: { real: false },
+      subscribeDragDrop: vi.fn((_sub: DragDropSubscription) => () => {}),
+      toast: { success: vi.fn(), error: vi.fn() },
+      cmd: {
+        readTextFile: vi.fn(async (_filePath: string) => '# Dropped\n\nbody'),
+        createNote: vi.fn(async (_branchId: string, _title: string, _content: string) => ({})),
+        createImage: vi.fn(
+          async (_branchId: string | null, _projectId: string, _filePath: string) => ({
+            id: 'image-1',
+          })
+        ),
+        createImageFromData: vi.fn(
+          async (
+            _branchId: string | null,
+            _projectId: string,
+            _filename: string,
+            _mimeType: string,
+            _data: string
+          ) => ({ id: 'image-2' })
+        ),
+        getBranchTimeline: vi.fn(
+          async (_branchId: string, _options?: { force?: boolean }) => emptyTimeline
+        ),
+        startOrQueueBranchSession: vi.fn(
+          async (
+            _branchId: string,
+            _prompt: string,
+            _sessionType: string,
+            _provider?: string,
+            _imageIds?: string[]
+          ) => ({ sessionId: 'session-new', sessionStatus: 'running' })
+        ),
+        // What the header's upstream commits hover lists once it opens.
+        listParentBranchCommits: vi.fn(
+          async (_branchId: string): Promise<ParentBranchCommit[]> => []
+        ),
+      },
+    };
+  });
 
 vi.mock('./dragDrop', () => ({ subscribeDragDrop }));
 vi.mock('svelte-sonner', () => ({ toast }));
@@ -91,7 +110,12 @@ vi.mock(
   '../timeline/ImageViewerModal.svelte',
   () => import('../sessions/testStubs/EmptyStub.svelte')
 );
-vi.mock('../sessions/SessionModal.svelte', () => import('../sessions/testStubs/EmptyStub.svelte'));
+// The session dialog renders nothing and records the props the card gave it.
+vi.mock('../sessions/SessionModal.svelte', () => ({
+  default: (_anchor: unknown, props: SessionModalProps) => {
+    sessionModal.props = props;
+  },
+}));
 vi.mock(
   '../sessions/NewSessionModal.svelte',
   () => import('../sessions/testStubs/EmptyStub.svelte')
@@ -125,6 +149,7 @@ vi.mock(
 );
 
 import BranchCard from './BranchCard.svelte';
+import { addPendingSession, removePendingSession } from './branchSessionLaunch.svelte';
 
 const mounted: ReturnType<typeof mount>[] = [];
 
@@ -260,6 +285,7 @@ afterEach(() => {
   for (const card of mounted.splice(0)) unmount(card);
   document.body.innerHTML = '';
   noteModal.props = null;
+  sessionModal.props = null;
   headerInfo.real = false;
   subscribeDragDrop.mockClear();
   toast.success.mockClear();
@@ -792,4 +818,147 @@ describe("BranchCard new session from a note's chat composer", () => {
     flushSync();
     expect(modal.startSessionFromChatDisabled).toBe(false);
   });
+});
+
+describe('BranchCard opening the session behind a queued, running or failed row', () => {
+  function note(overrides: Partial<NoteTimelineItem>): NoteTimelineItem {
+    return {
+      id: 'note-1',
+      title: 'Plan',
+      content: '',
+      sessionId: 'note-session',
+      sessionStatus: 'running',
+      completionReason: null,
+      isPollingForNote: false,
+      createdAt: 1,
+      updatedAt: 2,
+      completedAt: null,
+      suggestedNextCommitStep: null,
+      suggestedNextNoteStep: null,
+      subtype: null,
+      lastChatMessageAt: null,
+      chatReadAt: null,
+      readAt: null,
+      ...overrides,
+    };
+  }
+
+  function pendingCommit(overrides: Partial<CommitTimelineItem>): CommitTimelineItem {
+    return {
+      id: 'commit-1',
+      sha: '',
+      shortSha: '',
+      subject: 'Fix the bug',
+      author: '',
+      authorEmail: '',
+      timestamp: 1,
+      sortTimestamp: 1,
+      order: 0,
+      sessionId: 'commit-session',
+      sessionStatus: 'running',
+      completionReason: null,
+      isOwnCommit: true,
+      ...overrides,
+    };
+  }
+
+  /** Mounts a card on `timeline` and clicks the row of `sessionId`. */
+  async function clickSessionRow(timeline: BranchTimeline, sessionId: string) {
+    cmd.getBranchTimeline.mockResolvedValue(timeline);
+    mountCard(localBranch('/work/tree'));
+    await vi.waitFor(() => {
+      flushSync();
+      expect(sessionRow(sessionId)).not.toBeNull();
+    });
+    sessionRow(sessionId)!.click();
+    flushSync();
+  }
+
+  function sessionRow(sessionId: string) {
+    return document.querySelector<HTMLButtonElement>(
+      `[data-testid="open-session"][data-session-id="${sessionId}"]`
+    );
+  }
+
+  it('opens a note being rewritten on its content, with the chat open', async () => {
+    await clickSessionRow(
+      { ...emptyTimeline, notes: [note({ content: 'Previous body', sessionStatus: 'running' })] },
+      'note-session'
+    );
+
+    expect(noteModal.props).toMatchObject({
+      noteId: 'note-1',
+      title: 'Plan',
+      content: 'Previous body',
+      sessionId: 'note-session',
+      sessionStatus: 'running',
+      chatOpen: true,
+    });
+    expect(sessionModal.props).toBeNull();
+  });
+
+  it("opens a note's first run on the chat alone: the stub has no content yet", async () => {
+    await clickSessionRow(
+      { ...emptyTimeline, notes: [note({ content: '', sessionStatus: 'queued' })] },
+      'note-session'
+    );
+
+    expect(noteModal.props).toMatchObject({
+      noteId: 'note-1',
+      content: '',
+      sessionStatus: 'queued',
+      chatOpen: true,
+    });
+    expect(sessionModal.props).toBeNull();
+  });
+
+  it('opens a failed note on its chat, where the end notice and Resume are', async () => {
+    await clickSessionRow(
+      {
+        ...emptyTimeline,
+        notes: [note({ content: '', sessionStatus: 'error', completionReason: 'crashed' })],
+      },
+      'note-session'
+    );
+
+    expect(noteModal.props).toMatchObject({ noteId: 'note-1', content: '', chatOpen: true });
+    expect(sessionModal.props).toBeNull();
+  });
+
+  it('opens a placeholder note, which the timeline does not list yet, with empty content', async () => {
+    addPendingSession('branch-1', {
+      key: 'pending-note',
+      type: 'generating-note',
+      title: 'Write the plan',
+      sessionId: 'placeholder-session',
+    });
+    try {
+      await clickSessionRow(emptyTimeline, 'placeholder-session');
+
+      expect(noteModal.props).toMatchObject({
+        title: 'Write the plan',
+        content: '',
+        sessionId: 'placeholder-session',
+        sessionStatus: 'running',
+        chatOpen: true,
+      });
+      expect(noteModal.props!.noteId).toBeUndefined();
+      expect(sessionModal.props).toBeNull();
+    } finally {
+      removePendingSession('branch-1', 'pending-note');
+    }
+  });
+
+  it.each(['queued', 'running', 'error'])(
+    'opens the session dialog for a commit session that is %s',
+    async (sessionStatus) => {
+      await clickSessionRow(
+        { ...emptyTimeline, commits: [pendingCommit({ sessionStatus })] },
+        'commit-session'
+      );
+
+      expect(sessionModal.props?.sessionId).toBe('commit-session');
+      expect(noteModal.props).toBeNull();
+    }
+  );
 });

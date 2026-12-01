@@ -75,7 +75,7 @@
      * on a finished artifact.
      */
     childSessionBadges?: ChildSessionBadgeProps[];
-    /** Opens a running child's chat; receives the child's session id. */
+    /** Opens a child's chat; receives the child's session id. */
     onChildSessionClick?: (sessionId: string) => void;
     deleting?: boolean;
     /**
@@ -222,7 +222,10 @@
         type === 'failed-review' ||
         type === 'load-error')
   );
-  let isClickable = $derived(!!onItemClick && !isPending && !isFailed);
+  // The parent decides what a click opens by passing `onItemClick` or not: a
+  // queued, running or failed row opens its session's chat. Only a row on its
+  // way out ignores the handler.
+  let isClickable = $derived(!!onItemClick && !deleting);
   let hasSession = $derived(!!sessionId && !deleting);
   let sessionTitle = $derived(
     chatState === 'unread'
@@ -717,7 +720,9 @@
     cursor: pointer;
   }
 
-  .timeline-row.pending {
+  /* A pending or failed row with nothing to open. One that opens its
+     session's chat keeps the pointer from `.clickable`. */
+  .timeline-row.pending:not(.clickable) {
     cursor: default;
   }
 
@@ -725,7 +730,7 @@
     padding: 6px var(--timeline-row-padding-inline, 12px);
   }
 
-  .timeline-row.failed {
+  .timeline-row.failed:not(.clickable) {
     cursor: default;
   }
 

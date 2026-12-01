@@ -70,6 +70,7 @@
   import { disconnectedLabel } from '../../shared/disconnectedSession';
   import { stripXmlTags } from '../sessions/sessionModalHelpers';
   import { sessionRowTitle } from './sessionRowTitle';
+  import { itemClickTarget } from './itemClickTarget';
   import { replyDraftPresence } from '../sessions/replyDrafts';
   import { useWorkspaceLayer } from '../layout/workspaceLayer';
 
@@ -1114,22 +1115,38 @@
 
   // ── Handlers ──────────────────────────────────────────────────────────
 
-  function handleItemClick(item: DisplayItem) {
-    if (item.type === 'commit' && item.commitSha && onCommitClick) {
-      onCommitClick(item.commitSha);
-    } else if (item.type === 'note' && item.noteId && onNoteClick) {
-      onNoteClick({
-        noteId: item.noteId,
-        title: item.noteTitle ?? '',
-        content: item.noteContent ?? '',
-        sessionId: item.sessionId,
-        updatedAt: item.noteUpdatedAt,
-        subtype: item.noteSubtype,
-      });
-    } else if (item.type === 'review' && item.reviewId && onReviewClick) {
-      onReviewClick(item.reviewId);
-    } else if (item.type === 'image' && item.imageId && onImageClick) {
-      onImageClick(item.imageId);
+  /**
+   * The row's click handler, or `undefined` when a click has nothing to open
+   * (see `itemClickTarget`) or the host passed no handler for what it would
+   * open. The row reads as clickable only when it gets one.
+   */
+  function itemClickHandler(item: DisplayItem): (() => void) | undefined {
+    const target = itemClickTarget(item);
+    if (!target) return undefined;
+    switch (target.kind) {
+      case 'commit':
+        return onCommitClick && (() => onCommitClick(target.commitSha));
+      case 'note':
+        return (
+          onNoteClick &&
+          (() =>
+            onNoteClick({
+              noteId: target.noteId,
+              title: item.noteTitle ?? '',
+              content: item.noteContent ?? '',
+              sessionId: item.sessionId,
+              updatedAt: item.noteUpdatedAt,
+              subtype: item.noteSubtype,
+            }))
+        );
+      case 'review':
+        return onReviewClick && (() => onReviewClick(target.reviewId));
+      case 'image':
+        return onImageClick && (() => onImageClick(target.imageId));
+      // A queued, running or failed row opens its session, as its chat
+      // button does.
+      case 'session':
+        return onSessionClick && (() => onSessionClick(target.sessionId));
     }
   }
 
@@ -1327,7 +1344,7 @@
             contextMenuKey={hasContextMenuAction(item) ? item.key : undefined}
             showConnector={item.showConnector}
             {onSessionClick}
-            onItemClick={() => handleItemClick(item)}
+            onItemClick={itemClickHandler(item)}
             onDeleteClick={!isDeletable(item) || item.deleteDisabledReason
               ? undefined
               : (opts) => handleDeleteClick(item, opts)}
@@ -1365,6 +1382,11 @@
                 item.secondaryMeta ??
                 fallbackHintForPendingType(item.type))
               : item.secondaryMeta}
+            sessionId={item.sessionId}
+            {onSessionClick}
+            onItemClick={item.sessionId && onSessionClick
+              ? () => onSessionClick(item.sessionId!)
+              : undefined}
             isLast={index === pendingItems.length - 1 &&
               gitFooterItems.length === 0 &&
               !error &&
@@ -1411,7 +1433,7 @@
             contextMenuKey={hasContextMenuAction(item) ? item.key : undefined}
             showConnector={item.showConnector}
             {onSessionClick}
-            onItemClick={() => handleItemClick(item)}
+            onItemClick={itemClickHandler(item)}
             onDeleteClick={!isDeletable(item) || item.deleteDisabledReason
               ? undefined
               : (opts) => handleDeleteClick(item, opts)}

@@ -126,7 +126,12 @@ export type ComposerSessionBlock =
    * A Blox session that lost its connection mid-turn and may still be running
    * on its workstation. The backend refuses follow-ups until it is stopped.
    */
-  | 'disconnected';
+  | 'disconnected'
+  /**
+   * The session is waiting on the branch queue and has not started. A reply
+   * would take the idle path and resume it, starting it ahead of the queue.
+   */
+  | 'queued';
 
 export interface ComposerSessionBlockInput {
   /** The pane's load is in flight. */
@@ -135,6 +140,8 @@ export interface ComposerSessionBlockInput {
   hasSession: boolean;
   /** The session row's status is `disconnected`. */
   disconnected?: boolean;
+  /** The session row's status is `queued`. */
+  queued?: boolean;
 }
 
 /**
@@ -146,10 +153,12 @@ export function composerSessionBlock({
   loading,
   hasSession,
   disconnected = false,
+  queued = false,
 }: ComposerSessionBlockInput): ComposerSessionBlock | null {
   if (loading) return 'loading';
   if (!hasSession) return 'unavailable';
   if (disconnected) return 'disconnected';
+  if (queued) return 'queued';
   return null;
 }
 
@@ -195,6 +204,9 @@ export const COMPOSER_UNAVAILABLE_TITLE = 'Session unavailable';
 export const COMPOSER_DISCONNECTED_TITLE =
   'This Blox session lost its connection and may still be running on its workstation. Stop it to send a follow-up.';
 
+/** Hover title for the submit control while the session waits on the branch queue. */
+export const COMPOSER_QUEUED_TITLE = "This session hasn't started yet";
+
 /**
  * The hover title a submit block earns on its own, or `null` when the
  * control's regular title (Send / Queue) should stand.
@@ -207,6 +219,8 @@ export function composerSubmitBlockTitle(block: ComposerSubmitBlock | null): str
       return COMPOSER_UNAVAILABLE_TITLE;
     case 'disconnected':
       return COMPOSER_DISCONNECTED_TITLE;
+    case 'queued':
+      return COMPOSER_QUEUED_TITLE;
     default:
       return null;
   }

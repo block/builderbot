@@ -3,6 +3,7 @@ import {
   COMPOSER_DISCONNECTED_TITLE,
   COMPOSER_LOADING_TITLE,
   COMPOSER_NEW_SESSION_OPTIONS,
+  COMPOSER_QUEUED_TITLE,
   COMPOSER_SEND_MODE_OPTIONS,
   COMPOSER_UNAVAILABLE_TITLE,
   composerSendControl,
@@ -171,6 +172,15 @@ describe('composerSessionBlock', () => {
       'unavailable'
     );
   });
+
+  it('blocks a queued session, behind loading and a missing row', () => {
+    expect(composerSessionBlock({ loading: false, hasSession: true, queued: true })).toBe('queued');
+    expect(composerSessionBlock({ loading: true, hasSession: true, queued: true })).toBe('loading');
+    expect(composerSessionBlock({ loading: false, hasSession: false, queued: true })).toBe(
+      'unavailable'
+    );
+    expect(composerSessionBlock({ loading: false, hasSession: true, queued: false })).toBeNull();
+  });
 });
 
 describe('composerSubmitBlock', () => {
@@ -190,6 +200,12 @@ describe('composerSubmitBlock', () => {
     expect(composerSubmitBlock({ sessionBlock, sending: true, hasText: false })).toBe(
       'unavailable'
     );
+  });
+
+  it('disables submit while the session is queued, whatever the draft holds', () => {
+    const sessionBlock = 'queued';
+    expect(composerSubmitBlock({ sessionBlock, sending: false, hasText: true })).toBe('queued');
+    expect(composerSubmitBlock({ sessionBlock, sending: false, hasText: false })).toBe('queued');
   });
 
   it('disables submit while a send is in flight', () => {
@@ -215,6 +231,8 @@ describe('composerSubmitBlockTitle', () => {
     expect(composerSubmitBlockTitle('unavailable')).toBe(COMPOSER_UNAVAILABLE_TITLE);
     expect(composerSubmitBlockTitle('disconnected')).toBe(COMPOSER_DISCONNECTED_TITLE);
     expect(COMPOSER_DISCONNECTED_TITLE).toContain('Stop it to send a follow-up');
+    expect(composerSubmitBlockTitle('queued')).toBe(COMPOSER_QUEUED_TITLE);
+    expect(COMPOSER_QUEUED_TITLE).toBe("This session hasn't started yet");
     expect(COMPOSER_LOADING_TITLE).not.toBe(COMPOSER_UNAVAILABLE_TITLE);
   });
 

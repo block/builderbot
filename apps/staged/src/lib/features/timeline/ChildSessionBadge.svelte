@@ -9,10 +9,12 @@
   cloud-off icon while a Blox child is disconnected (its agent may still be
   working on the workstation, but nothing is streaming).
 
-  A running child's badge is a button that opens the child's chat, and stops
-  the click so the parent row's own click action doesn't fire too. Queued
-  children have no chat yet (the branch card hides their chat button), so the
-  badge is a plain span.
+  With an `onclick` the badge is a button that opens the child's chat, and
+  stops the click so the parent row's own click action doesn't fire too. That
+  covers queued children as well: their chat is empty until the branch queue
+  reaches them, but a plain span would let the click through to the parent row
+  and open the parent's dialog instead. Without an `onclick` the badge is a
+  plain span.
 -->
 <script lang="ts">
   import Clock from '@lucide/svelte/icons/clock';
@@ -46,7 +48,7 @@
   };
 
   let tooltip = $derived(`${KIND_LABEL[sessionType]}${STATUS_SUFFIX[status]}: ${title}`);
-  let clickable = $derived(status !== 'queued' && !!onclick);
+  let clickable = $derived(!!onclick);
 
   function handleClick(e: MouseEvent) {
     e.stopPropagation();
@@ -69,6 +71,7 @@
   <button
     type="button"
     class="child-session-badge type-{sessionType} stable-raster"
+    class:queued={status === 'queued'}
     title={tooltip}
     aria-label={`Open chat — ${tooltip}`}
     onclick={handleClick}
@@ -76,7 +79,11 @@
     {@render body()}
   </button>
 {:else}
-  <span class="child-session-badge type-{sessionType} queued stable-raster" title={tooltip}>
+  <span
+    class="child-session-badge type-{sessionType} stable-raster"
+    class:queued={status === 'queued'}
+    title={tooltip}
+  >
     {@render body()}
   </span>
 {/if}

@@ -1164,7 +1164,12 @@
               chatState={row.type === 'note' ? noteChatState(note) : 'none'}
               unread={projectNoteReadState(note) === 'unread'}
               hasDraft={row.type === 'note' && replyDraftPresence.has(note.sessionId)}
-              onItemClick={row.type === 'note' ? () => openProjectNote(note) : undefined}
+              onItemClick={row.type === 'note' || note.sessionId
+                ? // A finished note opens on the note. A running or failed one
+                  // opens with its chat: beside the note when it has content
+                  // (a rewrite), on its own otherwise.
+                  () => openProjectNote(note, row.type !== 'note')
+                : undefined}
               onSessionClick={(sid) => {
                 openProjectNote({ ...note, sessionId: sid }, true);
               }}

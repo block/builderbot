@@ -402,6 +402,37 @@ describe('ProjectSection note rows', () => {
     unmount(section);
   });
 
+  it('labels Resume "Resume now" only on a paused note that will resume by itself', async () => {
+    const paused = (key: string, willAutoResume: boolean | undefined) => ({
+      ...failedNote(key, 'rate_limited', 'paused'),
+      rateLimitKind: 'network',
+      willAutoResume,
+    });
+    listNotes(
+      paused('waiting', true),
+      // Marked manual-only when it paused, or given up on.
+      paused('manual', false),
+      // A backend that does not send the answer promises nothing.
+      paused('unknown', undefined),
+      failedNote('crashed', 'crashed')
+    );
+    const section = mountSection();
+    await settle();
+
+    const label = (sessionId: string) => resumeButton(sessionId)?.textContent?.trim();
+    expect(label('session-waiting')).toBe('Resume now');
+    expect(label('session-manual')).toBe('Resume');
+    expect(label('session-unknown')).toBe('Resume');
+    expect(label('session-crashed')).toBe('Resume');
+    // The paused rows read the same either way: the button carries the
+    // difference.
+    for (const sessionId of ['session-waiting', 'session-manual', 'session-unknown']) {
+      expect(rowFor(sessionId).dataset.title, sessionId).toBe('Paused: network unavailable.');
+    }
+
+    unmount(section);
+  });
+
   it('withholds Resume while a resume is in flight, so a double click resumes once', async () => {
     const crashed = failedNote('crashed', 'crashed');
     listNotes(crashed);

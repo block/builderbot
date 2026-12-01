@@ -68,6 +68,7 @@
   import { canResumeRow, noteRowPhase, type SessionRowPhase } from './sessionRowState';
   import { disconnectedSessionsStore } from '../../stores/disconnectedSessions.svelte';
   import { disconnectedLabel } from '../../shared/disconnectedSession';
+  import { resumeButtonLabel } from '../../shared/resumeLabel';
   import { stripXmlTags } from '../sessions/sessionModalHelpers';
   import { sessionRowTitle } from './sessionRowTitle';
   import { itemClickTarget } from './itemClickTarget';
@@ -368,6 +369,8 @@
     disconnected?: boolean;
     rateLimitResetsAt?: string | null;
     rateLimitKind?: string | null;
+    /** The session will resume by itself (`Session.willAutoResume`). */
+    willAutoResume?: boolean;
     /** Hashtag reference token for context menu (e.g. "#commit:abc123"). */
     hashtagRef?: string;
     showConnector?: boolean;
@@ -819,6 +822,7 @@
         disconnected: type === 'pending-commit' && isDisconnected,
         rateLimitResetsAt: commit.rateLimitResetsAt,
         rateLimitKind: commit.rateLimitKind,
+        willAutoResume: commit.willAutoResume,
         hashtagRef: type === 'commit' ? `#commit:${commit.sha}` : undefined,
       });
 
@@ -885,6 +889,7 @@
         disconnected: type === 'generating-note' && isDisconnected,
         rateLimitResetsAt: note.rateLimitResetsAt,
         rateLimitKind: note.rateLimitKind,
+        willAutoResume: note.willAutoResume,
         hashtagRef: type === 'note' ? `#note:${note.id}` : undefined,
       });
     }
@@ -953,6 +958,7 @@
         disconnected: type === 'generating-review' && isDisconnected,
         rateLimitResetsAt: review.rateLimitResetsAt,
         rateLimitKind: review.rateLimitKind,
+        willAutoResume: review.willAutoResume,
         hashtagRef: type === 'review' ? `#review:${review.id}` : undefined,
       });
     }
@@ -1351,7 +1357,7 @@
             onResumeClick={isResumable(item) && onResumeClick && item.sessionId && !hasActiveSession
               ? () => onResumeClick!(item.sessionId!)
               : undefined}
-            resumeLabel={item.completionReason === 'rate_limited' ? 'Resume now' : undefined}
+            resumeLabel={resumeButtonLabel(item.willAutoResume)}
           />
         </div>
       {/each}
@@ -1440,7 +1446,7 @@
             onResumeClick={isResumable(item) && onResumeClick && item.sessionId && !hasActiveSession
               ? () => onResumeClick!(item.sessionId!)
               : undefined}
-            resumeLabel={item.completionReason === 'rate_limited' ? 'Resume now' : undefined}
+            resumeLabel={resumeButtonLabel(item.willAutoResume)}
           />
         </div>
       {/each}

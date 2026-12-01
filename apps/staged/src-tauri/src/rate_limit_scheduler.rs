@@ -9,7 +9,8 @@
 //! Retry bookkeeping is stored under `provider_metadata.staged` so it survives
 //! restarts without widening the stable session schema. The scheduler only
 //! resumes ACP sessions that can be replayed safely via `load_session`; sessions
-//! that stopped with an unmatched tool call stay paused for manual review.
+//! that stopped with a tool call that may have been running stay paused for
+//! manual review ([`resume_blocker`]).
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,12 +22,15 @@ use serde_json::json;
 use tauri::AppHandle;
 
 use crate::actions::{ActionExecutor, ActionRegistry};
-use crate::store::{MessageRole, Session, Store};
+use crate::store::{Session, Store};
 
 mod network_gate;
+mod resume_blocker;
 mod retry_schedule;
+mod will_resume;
 
 use network_gate::{InterfaceAddresses, NetworkFingerprint, NetworkGate, NetworkTurn};
+use resume_blocker::auto_resume_blocker;
 pub(crate) use retry_schedule::{
     reset_exceeds_allowance, MAX_USAGE_LIMIT_RESET_LEAD_MS, USAGE_LIMIT_KIND,
 };
@@ -34,6 +38,7 @@ use retry_schedule::{
     retry_schedule, RetrySchedule, USAGE_LIMIT_BACKOFF_REASON, USAGE_LIMIT_RETRY_INTERVAL_MS,
     USAGE_LIMIT_RETRY_JITTER_MS,
 };
+pub(crate) use will_resume::{manual_resume_reason, will_auto_resume};
 
 /// The resume prompt for a session paused by a provider limit.
 ///
@@ -126,6 +131,9 @@ pub struct RateLimitScheduler {
     network_gate: Mutex<NetworkGate>,
     /// Where the gate reads the machine's interface addresses from.
     network_fingerprint: Box<dyn NetworkFingerprint>,
+    /// Sessions whose stored tool-call blocker was judged again since launch
+    /// (see [`Self::recheck_stored_tool_call_block`]).
+    rechecked_tool_call_blocks: Mutex<HashSet<String>>,
 }
 
 impl Default for RateLimitScheduler {
@@ -147,6 +155,7 @@ impl RateLimitScheduler {
             tick_loop_spawned: AtomicBool::default(),
             network_gate: Mutex::default(),
             network_fingerprint,
+            rechecked_tool_call_blocks: Mutex::default(),
         }
     }
 
@@ -444,7 +453,12 @@ fn admit_for_resume(
     session: &Session,
     now: i64,
 ) -> Option<ResumeAdmission> {
-    let state = match ensure_auto_recovery_state(store, session, now) {
+    let state = ensure_auto_recovery_state(store, session, now).and_then(|state| {
+        state
+            .map(|state| scheduler.recheck_stored_tool_call_block(store, session, state, now))
+            .transpose()
+    });
+    let state = match state {
         Ok(state) => state?,
         Err(e) => {
             log::warn!(
@@ -483,13 +497,10 @@ fn is_network_pause(rate_limit_kind: Option<&str>) -> bool {
 }
 
 fn is_due(state: &RateLimitAutoRecovery, now: i64) -> bool {
-    if state.unsafe_to_auto_resume || state.gave_up_at.is_some() {
-        return false;
-    }
-    state
-        .next_retry_at
-        .map(|next_retry_at| next_retry_at <= now)
-        .unwrap_or(false)
+    state.resume_is_coming()
+        && state
+            .next_retry_at
+            .is_some_and(|next_retry_at| next_retry_at <= now)
 }
 
 fn ensure_auto_recovery_state(
@@ -638,7 +649,7 @@ fn plan_recovery_state(
         accounting,
         schedule,
         now,
-        blocker.as_deref(),
+        blocker,
         jitter_ms,
     ))
 }
@@ -753,9 +764,13 @@ fn reschedule_after_start_failure(
 /// Sessions that gave up or need a manual resume stay paused indefinitely;
 /// counting them in the backlog metric would report (and log) a permanent
 /// nonzero backlog long after the scheduler has nothing left to do.
+///
+/// A listed row with no bookkeeping yet counts: this tick writes it. That is
+/// the one way this differs from [`will_auto_resume`], which promises
+/// nothing for such a row.
 fn is_actionable_for_auto_resume(session: &Session) -> bool {
     auto_recovery_from_metadata(session.provider_metadata.as_ref())
-        .map(|state| state.gave_up_at.is_none() && !state.unsafe_to_auto_resume)
+        .map(|state| state.resume_is_coming())
         .unwrap_or(true)
 }
 
@@ -1114,41 +1129,6 @@ fn queued_rows_all_depend_on(queued: &[Session], session_id: &str) -> bool {
         .all(|row| dependents.contains(row.id.as_str()))
 }
 
-fn auto_resume_blocker(store: &Store, session: &Session) -> Result<Option<String>, String> {
-    if session.agent_id.is_none() {
-        return Ok(Some("missing_agent_session_id".to_string()));
-    }
-
-    let messages = store
-        .get_session_messages(&session.id)
-        .map_err(|e| e.to_string())?;
-    // Count outstanding calls rather than tracking a single boolean: agents
-    // routinely issue parallel tool calls, and ToolCall(A), ToolCall(B),
-    // ToolResult(A) still leaves B without a result.
-    //
-    // Only the turn that hit the limit matters, so each User message resets
-    // the count. A ToolCall left unanswered by some past turn — an app quit,
-    // a crash, a cancel mid-call — never gets a ToolResult row, and counting
-    // it would permanently downgrade every future pause of a long-lived
-    // session to manual resume over one messy turn in its history.
-    let mut outstanding_tool_calls: usize = 0;
-    for message in messages {
-        match message.role {
-            MessageRole::User => outstanding_tool_calls = 0,
-            MessageRole::ToolCall => outstanding_tool_calls += 1,
-            MessageRole::ToolResult => {
-                outstanding_tool_calls = outstanding_tool_calls.saturating_sub(1)
-            }
-            MessageRole::Assistant => {}
-        }
-    }
-    if outstanding_tool_calls > 0 {
-        Ok(Some("pending_tool_call".to_string()))
-    } else {
-        Ok(None)
-    }
-}
-
 fn preserved_auto_recovery_metadata(
     metadata: Option<&serde_json::Value>,
 ) -> Option<serde_json::Value> {
@@ -1266,7 +1246,7 @@ mod reset_wait_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{MessageRole, Session};
+    use crate::store::Session;
     use std::path::Path;
 
     #[test]
@@ -1353,90 +1333,6 @@ mod tests {
         assert!(state.unsafe_to_auto_resume);
         assert_eq!(state.reason.as_deref(), Some("missing_agent_session_id"));
         assert!(state.next_retry_at.is_none());
-    }
-
-    #[test]
-    fn detects_unmatched_tool_call_as_auto_resume_blocker() {
-        let store = Store::in_memory().unwrap();
-        let session = Session::new_running("test", Path::new("/tmp")).with_agent("agent-session");
-        store.create_session(&session).unwrap();
-        store
-            .add_session_message(&session.id, MessageRole::ToolCall, "{}")
-            .unwrap();
-
-        assert_eq!(
-            auto_resume_blocker(&store, &session).unwrap(),
-            Some("pending_tool_call".to_string())
-        );
-
-        store
-            .add_session_message(&session.id, MessageRole::ToolResult, "{}")
-            .unwrap();
-        assert_eq!(auto_resume_blocker(&store, &session).unwrap(), None);
-    }
-
-    #[test]
-    fn detects_unmatched_parallel_tool_calls_as_auto_resume_blocker() {
-        let store = Store::in_memory().unwrap();
-        let session = Session::new_running("test", Path::new("/tmp")).with_agent("agent-session");
-        store.create_session(&session).unwrap();
-
-        // Two parallel calls, one result: call B still has no result even
-        // though the most recent message is a ToolResult.
-        store
-            .add_session_message(&session.id, MessageRole::ToolCall, "A")
-            .unwrap();
-        store
-            .add_session_message(&session.id, MessageRole::ToolCall, "B")
-            .unwrap();
-        store
-            .add_session_message(&session.id, MessageRole::ToolResult, "A")
-            .unwrap();
-        assert_eq!(
-            auto_resume_blocker(&store, &session).unwrap(),
-            Some("pending_tool_call".to_string())
-        );
-
-        store
-            .add_session_message(&session.id, MessageRole::ToolResult, "B")
-            .unwrap();
-        assert_eq!(auto_resume_blocker(&store, &session).unwrap(), None);
-    }
-
-    #[test]
-    fn ignores_unmatched_tool_calls_from_earlier_turns() {
-        let store = Store::in_memory().unwrap();
-        let session = Session::new_running("test", Path::new("/tmp")).with_agent("agent-session");
-        store.create_session(&session).unwrap();
-
-        // A past turn died mid-tool-call (an app quit, a crash): its ToolCall
-        // row never gets a ToolResult, permanently.
-        store
-            .add_session_message(&session.id, MessageRole::User, "do the thing")
-            .unwrap();
-        store
-            .add_session_message(&session.id, MessageRole::ToolCall, "A")
-            .unwrap();
-
-        // The turn that hit the limit starts at the next User message and
-        // stopped outside any tool call, so the stale call above must not
-        // downgrade this pause to manual resume.
-        store
-            .add_session_message(&session.id, MessageRole::User, "continue")
-            .unwrap();
-        store
-            .add_session_message(&session.id, MessageRole::Assistant, "working on it")
-            .unwrap();
-        assert_eq!(auto_resume_blocker(&store, &session).unwrap(), None);
-
-        // An unmatched call inside the limited turn itself still blocks.
-        store
-            .add_session_message(&session.id, MessageRole::ToolCall, "B")
-            .unwrap();
-        assert_eq!(
-            auto_resume_blocker(&store, &session).unwrap(),
-            Some("pending_tool_call".to_string())
-        );
     }
 
     /// A branch whose only session is running, linked to a commit.

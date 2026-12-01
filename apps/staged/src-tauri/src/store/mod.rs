@@ -115,7 +115,8 @@ pub use tag_import::{
 };
 pub use tags::{DeleteTagGroupMode, NewTag, ProjectTag, Tag, TagColor, TagGroup, TagState};
 pub use tool_bodies::{
-    in_flight_tool_row_len, ToolBodyField, ToolCallBody, DEFERRED_TOOL_BODY_MIN_BYTES,
+    in_flight_tool_row_len, is_settled_tool_status, ToolBodyField, ToolCallBody,
+    DEFERRED_TOOL_BODY_MIN_BYTES,
 };
 pub use tool_images::{is_image_mime_type, ToolImage, ToolImageField};
 pub use write_queue::{Requester, RowSlot, RowWrite};
@@ -342,6 +343,8 @@ pub struct ResolvedSession {
     pub error_message: Option<String>,
     pub rate_limit_resets_at: Option<String>,
     pub rate_limit_kind: Option<String>,
+    /// The session's [`Session::will_auto_resume`]. False with no session.
+    pub will_auto_resume: bool,
     pub provider: Option<String>,
     /// Latest ACP-provided session title, if the agent pushed one.
     pub acp_title: Option<String>,
@@ -585,6 +588,7 @@ impl Store {
                         .as_ref()
                         .and_then(|s| s.rate_limit_resets_at.clone()),
                     rate_limit_kind: session.as_ref().and_then(|s| s.rate_limit_kind.clone()),
+                    will_auto_resume: session.as_ref().is_some_and(|s| s.will_auto_resume),
                     provider: session.as_ref().and_then(|s| s.provider.clone()),
                     acp_title: session.as_ref().and_then(|s| s.acp_title.clone()),
                 }

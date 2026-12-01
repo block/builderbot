@@ -1807,6 +1807,7 @@ pub(crate) async fn dispatch(
                             pipeline_kind: None,
                             rate_limit_resets_at: None,
                             rate_limit_kind: None,
+                            will_auto_resume: false,
                             is_own_commit: false,
                         })
                     })

@@ -1621,18 +1621,26 @@ impl Store {
                 .map_err(|e| log::warn!("Failed to deserialize ACP config selection JSON: {e}"))
                 .ok()
         });
+        let status = SessionStatus::parse(&status_str).unwrap_or(SessionStatus::Error);
+        let completion_reason = reason_str.as_deref().and_then(CompletionReason::parse);
+        let will_auto_resume = crate::rate_limit_scheduler::will_auto_resume(
+            &status,
+            completion_reason.as_ref(),
+            provider_metadata.as_ref(),
+        );
         Ok(Session {
             id: row.get(0)?,
             prompt: row.get(1)?,
-            status: SessionStatus::parse(&status_str).unwrap_or(SessionStatus::Error),
+            status,
             working_dir: row.get(3)?,
             provider: row.get(4)?,
             agent_id: row.get(5)?,
             error_message: row.get(6)?,
-            completion_reason: reason_str.as_deref().and_then(CompletionReason::parse),
+            completion_reason,
             provider_metadata,
             rate_limit_resets_at: row.get(9)?,
             rate_limit_kind: row.get(10)?,
+            will_auto_resume,
             created_at: row.get(11)?,
             updated_at: row.get(12)?,
             owner_pid: row.get(13)?,

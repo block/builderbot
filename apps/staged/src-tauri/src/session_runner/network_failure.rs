@@ -172,8 +172,9 @@ const CLAUDE_NETWORK_ERRNO_TOKENS: &[&str] = &[
 /// The prefix the Claude bridge puts on every failed provider request.
 const CLAUDE_INTERNAL_ERROR_PREFIX: &str = "Internal error: ";
 
-/// Claude row 2: the whole message after [`CLAUDE_INTERNAL_ERROR_PREFIX`].
-/// A fixed English constant in the CLI, which emits no token for a timeout.
+/// Claude row 2: the first sentence of the message after
+/// [`CLAUDE_INTERNAL_ERROR_PREFIX`]. A fixed English constant in the CLI,
+/// which emits no token for a timeout. See [`is_claude_request_timeout`].
 const CLAUDE_REQUEST_TIMED_OUT: &str = "Request timed out";
 
 /// Claude row 3: both must appear. A gateway or captive-portal page answered
@@ -194,8 +195,7 @@ fn matched_fallback_signal(agent: NetworkAgent, message: &str) -> Option<Network
             {
                 return Some(NetworkFailure::ClaudeErrno(token));
             }
-            if message.strip_prefix(CLAUDE_INTERNAL_ERROR_PREFIX) == Some(CLAUDE_REQUEST_TIMED_OUT)
-            {
+            if is_claude_request_timeout(message) {
                 return Some(NetworkFailure::ClaudeRequestTimeout);
             }
             if CLAUDE_GATEWAY_PAGE_MARKERS
@@ -210,6 +210,27 @@ fn matched_fallback_signal(agent: NetworkAgent, message: &str) -> Option<Network
             .starts_with(GOOSE_NETWORK_ERROR_PREFIX)
             .then_some(NetworkFailure::GooseNetworkError),
     }
+}
+
+/// Claude row 2. The CLI's timeout message is [`CLAUDE_REQUEST_TIMED_OUT`]
+/// directly after the bridge's prefix, as a sentence of its own: alone
+/// (older CLIs), closed by a period, or closed by a period and followed by
+/// advice about `API_TIMEOUT_MS` (newer ones). The sentence ends at the end
+/// of the message or at a period that whitespace or nothing follows, so the
+/// advice may start on the same line or the next. The advice is not
+/// matched, so a reworded hint still classifies.
+///
+/// Anything that continues the sentence ("Request timed out while ...",
+/// "Request timed out: ...", "Request timed out.retry") is a different
+/// error, and so is the phrase behind any other prefix.
+fn is_claude_request_timeout(message: &str) -> bool {
+    message
+        .strip_prefix(CLAUDE_INTERNAL_ERROR_PREFIX)
+        .and_then(|rest| rest.strip_prefix(CLAUDE_REQUEST_TIMED_OUT))
+        .is_some_and(|after| match after.strip_prefix('.') {
+            Some(advice) => advice.is_empty() || advice.starts_with(char::is_whitespace),
+            None => after.is_empty(),
+        })
 }
 
 /// The text inside a `(...)` that ends the message, if the message ends
@@ -228,6 +249,9 @@ mod tests {
     const DNS_MESSAGE: &str = "Internal error: API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)";
     const REFUSED_MESSAGE: &str = "Internal error: API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)";
     const TIMEOUT_MESSAGE: &str = "Internal error: Request timed out";
+    /// The timeout as the CLI words it now, copied from the sessions that
+    /// failed with it on 2026-11-25.
+    const TIMEOUT_WITH_ADVICE_MESSAGE: &str = "Internal error: Request timed out. If the API is slow to answer, or a proxy or gateway holds responses, set API_TIMEOUT_MS above the limit in force (600000 by default).";
     const GATEWAY_MESSAGE: &str = "Internal error: API Error: API returned an empty or malformed response (HTTP 200) — check for a proxy or gateway intercepting the request. Response: content-type html, body is an HTML page, 62825 bytes, request-id absent, server cloudflare, intermediary headers cf-ray content-encoding transfer-encoding. This was the non-streaming retry of streaming request (no Anthropic request-id), which failed with: no_events, StreamNoEventsError; 0 stream events received.";
 
     fn metadata(prompt_error: serde_json::Value) -> serde_json::Value {
@@ -247,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn the_four_stored_claude_network_payloads_classify_as_network() {
+    fn the_five_stored_claude_network_payloads_classify_as_network() {
         assert_eq!(
             classify("claude", &claude_error("server_error", DNS_MESSAGE)),
             Some(NetworkFailure::ClaudeErrno("ENOTFOUND"))
@@ -265,10 +289,40 @@ mod tests {
                 "{kind}"
             );
         }
+        // The same timeout with the advice newer CLIs append. Three of the
+        // four stored rows carry `server_error`; the fourth has no `data`
+        // and is covered with the other missing kinds.
+        let failure = classify(
+            "claude",
+            &claude_error("server_error", TIMEOUT_WITH_ADVICE_MESSAGE),
+        );
+        assert_eq!(failure, Some(NetworkFailure::ClaudeRequestTimeout));
+        assert_eq!(failure.unwrap().signal(), "request_timed_out");
         assert_eq!(
             classify("claude", &claude_error("unknown", GATEWAY_MESSAGE)),
             Some(NetworkFailure::ClaudeGatewayPage)
         );
+    }
+
+    /// The timeout sentence closed by a period with no advice after it, or
+    /// with the advice starting on another line: neither was seen in a
+    /// stored row, and both are the same timeout.
+    #[test]
+    fn a_timeout_sentence_ends_at_a_period_followed_by_nothing_or_whitespace() {
+        for message in [
+            "Internal error: Request timed out.",
+            "Internal error: Request timed out.\n",
+            "Internal error: Request timed out.\nIf the API is slow to answer, set API_TIMEOUT_MS.",
+            "Internal error: Request timed out.\r\nIf the API is slow to answer, set API_TIMEOUT_MS.",
+            "Internal error: Request timed out.\tSet API_TIMEOUT_MS.",
+            "Internal error: Request timed out.  Set API_TIMEOUT_MS.",
+        ] {
+            assert_eq!(
+                classify("claude", &claude_error("server_error", message)),
+                Some(NetworkFailure::ClaudeRequestTimeout),
+                "{message:?}"
+            );
+        }
     }
 
     #[test]
@@ -290,9 +344,17 @@ mod tests {
             // A token that is not at the end, or not in parentheses, is prose.
             "Internal error: API Error: upstream said ECONNRESET while proxying",
             "Internal error: API Error: (ECONNRESET) reported by upstream, HTTP 502",
-            // Not the whole message.
+            // The timeout phrase continued into another sentence, or behind
+            // another prefix.
             "Internal error: Request timed out while waiting for tool output",
             "Internal error: API Error: Request timed out",
+            "Internal error: API Error: Request timed out. If the API is slow to answer, set API_TIMEOUT_MS.",
+            "Internal error: Request timed out: upstream answered 504",
+            "Internal error: Request timed out.retry",
+            "Internal error: Request timed out.. retry",
+            "Internal error: Request timed out.5 seconds elapsed",
+            "Internal error: Request timed out\nwhile waiting for tool output",
+            "Request timed out. If the API is slow to answer, set API_TIMEOUT_MS.",
             // One gateway marker without the other.
             "Internal error: API Error: unexpected body (HTTP 200)",
         ] {
@@ -363,8 +425,11 @@ mod tests {
             }));
             assert_eq!(classify("claude", &metadata), None, "{data}");
         }
-        let no_data = metadata(json!({ "code": -32603, "message": TIMEOUT_MESSAGE }));
-        assert_eq!(classify("claude", &no_data), None);
+        // One of the stored timeouts was written with no `data` at all.
+        for message in [TIMEOUT_MESSAGE, TIMEOUT_WITH_ADVICE_MESSAGE] {
+            let no_data = metadata(json!({ "code": -32603, "message": message }));
+            assert_eq!(classify("claude", &no_data), None, "{message}");
+        }
     }
 
     #[test]
@@ -488,7 +553,12 @@ mod tests {
             ),
             None
         );
-        for message in [DNS_MESSAGE, TIMEOUT_MESSAGE, GATEWAY_MESSAGE] {
+        for message in [
+            DNS_MESSAGE,
+            TIMEOUT_MESSAGE,
+            TIMEOUT_WITH_ADVICE_MESSAGE,
+            GATEWAY_MESSAGE,
+        ] {
             assert_eq!(classify("goose", &goose_error(message)), None, "{message}");
         }
     }

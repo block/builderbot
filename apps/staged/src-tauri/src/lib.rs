@@ -207,6 +207,9 @@ pub struct CommitTimelineItem {
     pub pipeline_kind: Option<store::PipelineKind>,
     pub rate_limit_resets_at: Option<String>,
     pub rate_limit_kind: Option<String>,
+    /// The session's `Session::will_auto_resume`: the row's Resume button
+    /// reads "Resume now" only when a resume is coming anyway.
+    pub will_auto_resume: bool,
     /// Whether this commit was authored by the current git user.
     pub is_own_commit: bool,
 }
@@ -226,6 +229,9 @@ pub struct NoteTimelineItem {
     pub session_error_message: Option<String>,
     pub rate_limit_resets_at: Option<String>,
     pub rate_limit_kind: Option<String>,
+    /// The session's `Session::will_auto_resume`: the row's Resume button
+    /// reads "Resume now" only when a resume is coming anyway.
+    pub will_auto_resume: bool,
     /// The session is a `detached` remote note session Staged is still
     /// working on — the dead-session sweep is polling the workstation for
     /// its note, or an instance is storing the note it found — so the row
@@ -263,6 +269,9 @@ pub struct ReviewTimelineItem {
     pub session_error_message: Option<String>,
     pub rate_limit_resets_at: Option<String>,
     pub rate_limit_kind: Option<String>,
+    /// The session's `Session::will_auto_resume`: the row's Resume button
+    /// reads "Resume now" only when a resume is coming anyway.
+    pub will_auto_resume: bool,
     pub title: Option<String>,
     /// Active non-`information` comments (what the detail view lists as comments).
     pub comment_count: usize,
@@ -1144,6 +1153,7 @@ async fn get_repo_default_branch_timeline(
                     pipeline_kind: None,
                     rate_limit_resets_at: None,
                     rate_limit_kind: None,
+                    will_auto_resume: false,
                     is_own_commit: false,
                 })
             })

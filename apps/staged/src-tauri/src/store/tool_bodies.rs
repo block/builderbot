@@ -88,7 +88,7 @@ pub struct ToolCallBody {
 
 /// The terminal statuses, as `TRANSCRIPT_METADATA_FILTER` in `messages.rs`
 /// and `isToolMetadataSettled` in `acpTranscript.ts` spell them.
-pub(super) fn is_settled_tool_status(status: Option<&str>) -> bool {
+pub fn is_settled_tool_status(status: Option<&str>) -> bool {
     matches!(
         status,
         Some("completed" | "succeeded" | "success" | "failed" | "error" | "cancelled" | "canceled")

@@ -44,6 +44,7 @@
   import { agentState } from '../agents/agent.svelte';
   import { getPreferredAgent } from '../settings/preferences.svelte';
   import { minuteNow } from '../../shared/relativeTime.svelte';
+  import { resumeButtonLabel } from '../../shared/resumeLabel';
   import { noteLastWrittenAt, noteReadState } from '../notes/noteTimestamps';
   import { forgetDeletedNote, setNoteReadState } from '../notes/noteReadActions';
   import { noteChatState } from '../sessions/noteFreshness';
@@ -1192,7 +1193,7 @@
               }) && !resumingNoteIds.has(note.id)
                 ? () => handleResumeNote(note)
                 : undefined}
-              resumeLabel={note.completionReason === 'rate_limited' ? 'Resume now' : undefined}
+              resumeLabel={resumeButtonLabel(note.willAutoResume)}
               contextMenuKey={projectNoteContextMenuKey(note)}
             />
           {/each}

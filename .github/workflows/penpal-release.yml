@@ -30,7 +30,7 @@ jobs:
           fi
 
       # Install hermit (manages node, pnpm, rust, just, go)
-      - uses: $/.github/actions/activate-hermit
+      - uses: ./.github/actions/activate-hermit
 
       # Cache Cargo dependencies
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2

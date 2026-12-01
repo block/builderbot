@@ -10,7 +10,10 @@ description: Bootstrap Hermit, retrying a failed download, then activate the env
 # succeeded the binary is in place, so `bin/hermit` in the upstream action
 # below finds it and downloads nothing.
 #
-# The repository must be checked out before this action is used.
+# The repository must be checked out before this action is used. Workflows
+# refer to it as `./.github/actions/activate-hermit`. The self-repository form
+# (`$/...`) makes the runner download the whole repository as an action, which
+# fails on the symlink at `apps/penpal/frontend/src-tauri/icons/dev`.
 
 runs:
   using: composite

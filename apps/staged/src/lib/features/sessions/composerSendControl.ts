@@ -141,7 +141,11 @@ export interface ComposerSessionBlockInput {
   hasSession: boolean;
   /** The session row's status is `disconnected`. */
   disconnected?: boolean;
-  /** The session row's status is `queued`. */
+  /**
+   * The session row's status is `queued` and a reply would start it. Not set
+   * for an independent commit session queued to land its commits, whose reply
+   * is kept for the landing.
+   */
   queued?: boolean;
 }
 

@@ -8,6 +8,10 @@ import type { QueuedSessionMessage, Session, SessionMessage } from '../../types'
  * stopped: it goes back on its branch's queue to land. The pane offers that
  * as "Retry integration" for every ending, and a queued follow-up sent from
  * here leaves the session queued, not running.
+ *
+ * While it waits on that queue the session still takes a reply, which other
+ * queued sessions do not: the backend keeps it for the landing and the row
+ * keeps its place, so nothing starts ahead of the queue.
  */
 
 const { sessionRow, queued, resumeSessionMock, sendQueuedSessionMessageMock, pollSessionMock } =
@@ -155,6 +159,30 @@ function button(label: string): HTMLButtonElement | null {
 const sendQueuedButton = () =>
   document.querySelector<HTMLButtonElement>('button[aria-label="Send queued message"]');
 
+const removeQueuedButton = () =>
+  document.querySelector<HTMLButtonElement>('button[aria-label="Remove from queue"]');
+
+function composer(): HTMLElement {
+  const input = document.querySelector<HTMLElement>('[data-testid="prompt-input"]');
+  if (!input) throw new Error('composer input not rendered');
+  return input;
+}
+
+function typeInComposer(text: string) {
+  const input = composer();
+  input.textContent = text;
+  input.dispatchEvent(new InputEvent('input', { bubbles: true }));
+  flushSync();
+}
+
+/** Cmd+Enter, or a click the disabled control would not take: the pane's own guard. */
+async function send() {
+  document.querySelector<HTMLElement>('[data-testid="composer-send"]')!.click();
+  await settle();
+}
+
+const centerState = () => document.querySelector('.center-state')?.textContent?.trim() ?? null;
+
 describe('SessionChatPane with an independent commit session that has yet to land', () => {
   beforeEach(() => {
     document.body.innerHTML = '';
@@ -248,9 +276,11 @@ describe('SessionChatPane with an independent commit session that has yet to lan
 
     expect(sendQueuedSessionMessageMock).toHaveBeenCalledWith('queued-1');
     // The backend kept the message for the landing and queued the session.
-    // No turn started, so the pane is not live: the message can still be
-    // sent from the queue, and no thinking row appears.
-    expect(sendQueuedButton()).not.toBeNull();
+    // No turn started, so no thinking row appears. The message stays on the
+    // list, to be removed but not sent: a queued session's follow-up has no
+    // Send, and this one goes with the landing.
+    expect(sendQueuedButton()).toBeNull();
+    expect(removeQueuedButton()).not.toBeNull();
     expect(document.querySelector('.thinking')).toBeNull();
     // Queued, so the ended-session notice and its action are gone.
     expect(button('Retry integration')).toBeNull();
@@ -289,5 +319,76 @@ describe('SessionChatPane with an independent commit session that has yet to lan
     expect(pollSessionMock).toHaveBeenCalled();
     expect(sendQueuedButton()).toBeNull();
     expect(document.body.textContent).toContain('carry on');
+  });
+
+  describe('while it is queued', () => {
+    /** On the branch's queue to land: it has run its implementation turn. */
+    function queuedToLand(): Session {
+      return row({
+        status: 'queued',
+        errorMessage: null,
+        completionReason: null,
+        independentPhase: 'awaiting_integration',
+      });
+    }
+
+    it('takes a reply while it waits to land, and keeps it for the landing', async () => {
+      sessionRow.current = queuedToLand();
+      // The backend queues the message to go with the landing.
+      resumeSessionMock.mockImplementationOnce(async () => {
+        queued.current = [queuedMessage('queued-1', 'also update the changelog')];
+        return { outcome: 'queuedForIntegration' as const, message: null };
+      });
+      await mountPane();
+
+      expect(composer().dataset.sessionBlock).toBe('');
+
+      typeInComposer('also update the changelog');
+      await send();
+
+      expect(resumeSessionMock).toHaveBeenCalledTimes(1);
+      expect(resumeSessionMock.mock.calls[0].slice(0, 2)).toEqual([
+        SESSION_ID,
+        'also update the changelog',
+      ]);
+      // Still queued: no turn started, and the reply is listed for the
+      // landing with nothing to send it to before then.
+      expect(document.querySelector('.thinking')).toBeNull();
+      expect(document.querySelector('.queue-item-text')?.textContent?.trim()).toBe(
+        'also update the changelog'
+      );
+      expect(sendQueuedButton()).toBeNull();
+      expect(removeQueuedButton()).not.toBeNull();
+      expect(composer().dataset.sessionBlock).toBe('');
+    });
+
+    it('offers no Send on a follow-up it already holds for the landing', async () => {
+      sessionRow.current = queuedToLand();
+      queued.current = [queuedMessage('queued-1', 'also update the changelog')];
+      await mountPane();
+
+      expect(document.body.textContent).toContain('also update the changelog');
+      expect(sendQueuedButton()).toBeNull();
+      expect(removeQueuedButton()).not.toBeNull();
+    });
+
+    it('takes no reply while it waits for a parallel slot, and says what it waits for', async () => {
+      sessionRow.current = row({
+        status: 'queued',
+        errorMessage: null,
+        completionReason: null,
+        independentPhase: 'implementing',
+      });
+      await mountPane();
+
+      // As its timeline row reads.
+      expect(centerState()).toBe('Queued — waiting for a parallel slot');
+      expect(composer().dataset.sessionBlock).toBe('queued');
+
+      typeInComposer('Start now please');
+      await send();
+
+      expect(resumeSessionMock).not.toHaveBeenCalled();
+    });
   });
 });

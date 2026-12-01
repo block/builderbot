@@ -235,6 +235,7 @@
   import { awaitsLanding, canRetryIntegration } from '../../shared/independentPhase';
   import {
     COMMITS_NOT_LANDED_NOTICE,
+    queuedCommitMeta,
     RETRY_INTEGRATION_LABEL,
   } from '../timeline/independentSessionCopy';
   import {
@@ -769,6 +770,13 @@
    * the conversation it had.
    */
   let isQueued = $derived(session?.status === 'queued');
+  /**
+   * Queued to land the commits of an independent commit session. Unlike the
+   * other queued rows it takes a reply: the backend keeps the message for the
+   * landing and leaves the row where it is on the queue (see
+   * `queuedForIntegration` in sendMessage), so nothing starts ahead of it.
+   */
+  let isQueuedToLand = $derived(isQueued && awaitsLanding(session?.independentPhase));
   /**
    * The session's project is being transferred. A reply still goes: the
    * backend holds it as a queued follow-up and sends it once the project has
@@ -2200,14 +2208,15 @@
    * Why the composer cannot submit to the session (no row: loading, or the
    * load settled without one; or a row that takes no reply: disconnected, or
    * still queued), or `null`. The submit control is disabled while set, with
-   * a title saying which.
+   * a title saying which. A session queued to land is not blocked: its reply
+   * goes with the landing.
    */
   let composerBlock = $derived(
     composerSessionBlock({
       loading,
       hasSession: session !== null,
       disconnected: isDisconnected,
-      queued: isQueued,
+      queued: isQueued && !isQueuedToLand,
     })
   );
 
@@ -2662,7 +2671,9 @@
     // A session waiting on the branch queue can hold a follow-up too (one
     // queued while it ran, before an app quit put the session back on the
     // queue). The backend would take it, resuming the session ahead of the
-    // queue, so it is refused here as the composer refuses a reply.
+    // queue, so it is refused here as the composer refuses a reply. A session
+    // queued to land holds its follow-up for the landing, and has no Send
+    // either: there is nothing to send it to before then.
     if (isQueued) return;
     // Read before the send, which moves the session out of the state this
     // describes.
@@ -3835,8 +3846,14 @@
         <span>Waiting for response…</span>
       </div>
     {:else if grouped.length === 0 && isQueued && !session?.pipeline}
+      <!-- What the session's timeline row says: an independent commit
+           session names what it is queued for, unless a transfer holds it. -->
       <div class="center-state">
-        <span>{queuedLabel(transferring)}</span>
+        <span
+          >{transferring
+            ? queuedLabel(true)
+            : queuedCommitMeta(session?.independentPhase, queuedLabel(false))}</span
+        >
       </div>
     {:else if grouped.length === 0 && !session?.pipeline}
       <div class="center-state">
@@ -4353,7 +4370,8 @@
               </div>
               <!-- No manual Send on a queued session either: it would start
                    the session ahead of the branch queue. The follow-up goes
-                   once the session has run its turn; Remove stays. -->
+                   once the session has run its turn (with the landing, for a
+                   session queued to land); Remove stays. -->
               {#if !isLive && !isDisconnected && !transferring && !isQueued}
                 <Button
                   variant="accent"

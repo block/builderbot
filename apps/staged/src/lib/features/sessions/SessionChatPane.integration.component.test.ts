@@ -265,13 +265,28 @@ describe('SessionChatPane with an independent commit session that has yet to lan
       independentPhase: null,
     });
     queued.current = [queuedMessage('queued-1', 'carry on')];
+    // The backend has written `running` on the row by the time the send
+    // returns, and the pane reads the session back at once where the
+    // fallback poll is what feeds it, as it is here.
+    sendQueuedSessionMessageMock.mockImplementationOnce(async () => {
+      sessionRow.current = row({
+        status: 'running',
+        completionReason: null,
+        errorMessage: null,
+        independentPhase: null,
+      });
+    });
     await mountPane();
+    pollSessionMock.mockClear();
 
     sendQueuedButton()!.click();
     await settle();
 
     expect(sendQueuedSessionMessageMock).toHaveBeenCalledWith('queued-1');
-    // A turn started: the pane is live, so the queue offers no Send.
+    // A turn started: the pane is live, so the queue offers no Send, and it
+    // read the session back, which a session put on the queue to land does
+    // not.
+    expect(pollSessionMock).toHaveBeenCalled();
     expect(sendQueuedButton()).toBeNull();
     expect(document.body.textContent).toContain('carry on');
   });

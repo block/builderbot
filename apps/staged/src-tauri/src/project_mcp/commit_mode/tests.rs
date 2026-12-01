@@ -170,33 +170,100 @@ fn independent_is_rejected_for_notes_and_reviews() {
 
 /// The refusal comes before the repository is looked up or any row is
 /// written, and the mode is resolved before the session stub is built.
+///
+/// The tool writes its rows through `create_repo_session_rows`, on the
+/// blocking pool, so the order is read across the two functions: the tool
+/// calls the helper after the mode is resolved and writes no row itself,
+/// and the helper is where the stub is built and stored. Whitespace is taken
+/// out of both sides of every search, so it does not matter where rustfmt
+/// breaks a call chain.
 #[test]
 fn the_tool_checks_the_mode_before_it_creates_anything() {
     let source = include_str!("../../project_mcp.rs");
-    let body = &source[source
-        .find("async fn start_repo_session(")
-        .expect("start_repo_session")..];
-    let body = &body[..body
-        .find("async fn wait_for_repo_session(")
-        .expect("wait_for_repo_session")];
-    let position = |needle: &str| {
-        body.find(needle)
-            .unwrap_or_else(|| panic!("start_repo_session should contain {needle}"))
+    let squeeze = |text: &str| text.split_whitespace().collect::<String>();
+    let between = |from: &str, to: &str| {
+        let rest = &source[source.find(from).unwrap_or_else(|| panic!("no {from}"))..];
+        squeeze(&rest[..rest.find(to).unwrap_or_else(|| panic!("no {to}"))])
     };
+    let tool = between(
+        "async fn start_repo_session(",
+        "async fn wait_for_repo_session(",
+    );
+    let rows = between(
+        "fn create_repo_session_rows(",
+        "fn cancel_repo_session_now(",
+    );
+    let position_in = |body: &str, name: &str, needle: &str| {
+        body.find(&squeeze(needle))
+            .unwrap_or_else(|| panic!("{name} should contain {needle}"))
+    };
+    let position = |needle: &str| position_in(&tool, "start_repo_session", needle);
 
+    // The refusal is the first thing the tool does that can wait or reach
+    // the store.
     let validated = position("commit_mode::requested_commit_mode(");
+    assert!(validated < position(".await"));
+    assert!(validated < position("self.blocking("));
+    assert!(validated < position("handler.resolve_repo_target("));
+
+    // The rows are written once, after the mode is resolved, and only by the
+    // helper: no row is built or stored in the tool's own body.
     let resolved = position("commit_mode::resolve(");
-    let stub = position("build_repo_session_stub(");
-    let created = position("self.store.create_session(&session)");
-    assert!(validated < position("self.resolve_repo_target("));
-    assert!(validated < resolved && resolved < stub && stub < created);
+    let created = position("handler.create_repo_session_rows(");
+    assert!(validated < resolved && resolved < created);
+    assert_eq!(tool.matches("create_repo_session_rows(").count(), 1);
+    for write in [
+        "build_repo_session_stub(",
+        "build_repo_note_stub(",
+        "Commit::new_pending(",
+        "Review::new(",
+        ".create_session(",
+        ".create_note(",
+        ".create_commit(",
+        ".create_review(",
+    ] {
+        assert!(
+            !tool.contains(write),
+            "start_repo_session should leave {write} to create_repo_session_rows"
+        );
+        // The names are the ones the helper writes with, so the check above
+        // is not passing on a spelling that is used nowhere.
+        assert!(
+            rows.contains(write),
+            "create_repo_session_rows should contain {write}"
+        );
+    }
+    let stub = position_in(
+        &rows,
+        "create_repo_session_rows",
+        "build_repo_session_stub(",
+    );
+    let stored = position_in(
+        &rows,
+        "create_repo_session_rows",
+        "self.store.create_session(&session)",
+    );
+    assert!(stub < stored);
+    for later in [".create_note(", ".create_commit(", ".create_review("] {
+        assert!(stored < position_in(&rows, "create_repo_session_rows", later));
+    }
+
     // The row carries the mode that was resolved and the provider checked
     // for it, and the result is told about both what was asked and what ran.
-    assert!(body.contains("commit_mode.provider.as_deref()"));
-    assert!(body.contains("commit_mode.mode,"));
-    assert!(body.contains(
+    let handed_over = position("(commit_mode.provider.clone(), commit_mode.mode)");
+    assert!(resolved < handed_over && handed_over < created);
+    assert!(tool.contains(&squeeze(
+        "let (row_provider, row_commit_mode) = (commit_mode.provider.clone(), commit_mode.mode);"
+    )));
+    assert!(tool[created..].contains("row_provider.as_deref(),"));
+    assert!(tool[created..].contains("row_commit_mode,"));
+    assert!(rows.contains("session_provider:Option<&str>,"));
+    assert!(rows.contains("commit_mode:CommitMode,"));
+    assert!(rows[stub..stored].contains("session_provider,"));
+    assert!(rows[stub..stored].contains("commit_mode,"));
+    assert!(tool.contains(&squeeze(
         "commit_mode::describe_in_start_result(&mut result, requested_commit_mode, &commit_mode)"
-    ));
+    )));
 }
 
 // ---------------------------------------------------------------------------

@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import type { ChildSessionInfo } from '../../types';
+import type { ChildSessionInfo, SessionWakeup } from '../../types';
 import {
   buildChildSessionBadges,
   CHILD_BADGE_TITLE_MAX_CHARS,
+  finishedSecondaryMeta,
   runningChildSessionIds,
   runningSecondaryMeta,
 } from './childSessionBadges';
@@ -124,6 +125,16 @@ describe('buildChildSessionBadges status', () => {
     const [badge] = buildChildSessionBadges([child({ status: 'disconnected' })]);
     expect(badge.status).toBe('disconnected');
   });
+
+  it('passes a paused child through: it has not ended, and a parent may be waiting on it', () => {
+    const [badge] = buildChildSessionBadges(
+      [child({ status: 'paused', title: 'make the change' })],
+      () => 'Live title'
+    );
+    expect(badge.status).toBe('paused');
+    // No agent is attached to retitle it.
+    expect(badge.title).toBe('make the change');
+  });
 });
 
 describe('runningChildSessionIds', () => {
@@ -143,6 +154,14 @@ describe('runningChildSessionIds', () => {
       })
     ).toEqual([]);
   });
+
+  it('skips paused children for the same reason', () => {
+    expect(
+      runningChildSessionIds({
+        'parent-1': [child({ sessionId: 'a', status: 'paused' })],
+      })
+    ).toEqual([]);
+  });
 });
 
 describe('runningSecondaryMeta', () => {
@@ -157,5 +176,62 @@ describe('runningSecondaryMeta', () => {
   it('yields the meta line to child badges', () => {
     const badges = buildChildSessionBadges([child()]);
     expect(runningSecondaryMeta(badges, 'Reading the migration')).toBeUndefined();
+  });
+});
+
+describe('finishedSecondaryMeta', () => {
+  const armed: SessionWakeup = {
+    armed: true,
+    mode: 'all',
+    targetSessionIds: ['a', 'b', 'c'],
+    checkInAt: null,
+    armedAt: 1,
+  };
+  const badges = (...ids: string[]) =>
+    buildChildSessionBadges(ids.map((sessionId) => child({ sessionId })));
+
+  it('says nothing for a finished session with no children going and no wake-up', () => {
+    expect(finishedSecondaryMeta('completed', null, [])).toBeUndefined();
+    expect(finishedSecondaryMeta('error', undefined, [])).toBeUndefined();
+  });
+
+  it('counts the children a session left running when it did not ask to be woken', () => {
+    expect(finishedSecondaryMeta('completed', null, badges('a'))).toBe(
+      '1 repo session still running'
+    );
+    expect(finishedSecondaryMeta('completed', null, badges('a', 'b'))).toBe(
+      '2 repo sessions still running'
+    );
+    // Whatever way the session ended: the children are going all the same.
+    expect(finishedSecondaryMeta('cancelled', null, badges('a'))).toBe(
+      '1 repo session still running'
+    );
+  });
+
+  it('says what a waiting session waits on, counting the named sessions still in flight', () => {
+    expect(finishedSecondaryMeta('completed', armed, badges('a', 'b', 'c'))).toBe(
+      'Waiting on 3 repo sessions'
+    );
+    // One of the three has ended.
+    expect(finishedSecondaryMeta('completed', armed, badges('a', 'c'))).toBe(
+      'Waiting on 2 repo sessions'
+    );
+    // A child it did not name is badged but not waited on.
+    expect(finishedSecondaryMeta('completed', armed, badges('a', 'x'))).toBe(
+      'Waiting on 1 repo session'
+    );
+  });
+
+  it('says a waiting session waits even when none of its children is known in flight', () => {
+    expect(finishedSecondaryMeta('completed', armed, [])).toBe('Waiting on 3 repo sessions');
+  });
+
+  it('reads an armed wake-up on a session that is not completed as no wait', () => {
+    // Kept across a rate-limit pause: the row is the pause's, and the
+    // children are simply still running.
+    expect(finishedSecondaryMeta('paused', armed, badges('a'))).toBe(
+      '1 repo session still running'
+    );
+    expect(finishedSecondaryMeta('paused', armed, [])).toBeUndefined();
   });
 });

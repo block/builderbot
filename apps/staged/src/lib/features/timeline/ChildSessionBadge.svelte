@@ -5,9 +5,10 @@
   Shaped like a hashtag badge and coloured the way the branch timeline colours
   that kind of session (note / commit / review), with a spinner where the
   hashtag badge puts its type icon — or a clock while the child is still
-  waiting on the branch queue, as the branch timeline's queued rows do, or a
+  waiting on the branch queue, as the branch timeline's queued rows do, a
   cloud-off icon while a Blox child is disconnected (its agent may still be
-  working on the workstation, but nothing is streaming).
+  working on the workstation, but nothing is streaming), or a pause icon
+  while the child is paused by a rate limit or a lost network.
 
   With an `onclick` the badge is a button that opens the child's chat, and
   stops the click so the parent row's own click action doesn't fire too. That
@@ -17,15 +18,17 @@
   plain span.
 -->
 <script lang="ts">
+  import CirclePause from '@lucide/svelte/icons/circle-pause';
   import Clock from '@lucide/svelte/icons/clock';
   import CloudOff from '@lucide/svelte/icons/cloud-off';
   import { disconnectedActivity } from '../../shared/disconnectedSession';
   import Spinner from '../../shared/Spinner.svelte';
+  import type { ChildSessionBadgeProps } from './childSessionBadges';
   import type { SessionRowKind } from './sessionRowTitle';
 
   interface Props {
     sessionType: SessionRowKind;
-    status: 'queued' | 'running' | 'disconnected';
+    status: ChildSessionBadgeProps['status'];
     /** The clipped label. */
     label: string;
     /** The whole title, shown in the tooltip. */
@@ -45,6 +48,7 @@
     queued: ' (queued)',
     running: '',
     disconnected: ` (${disconnectedActivity(null)})`,
+    paused: ' (paused)',
   };
 
   let tooltip = $derived(`${KIND_LABEL[sessionType]}${STATUS_SUFFIX[status]}: ${title}`);
@@ -61,6 +65,8 @@
     <Clock size={12} />
   {:else if status === 'disconnected'}
     <CloudOff size={12} />
+  {:else if status === 'paused'}
+    <CirclePause size={12} />
   {:else}
     <Spinner size={12} />
   {/if}

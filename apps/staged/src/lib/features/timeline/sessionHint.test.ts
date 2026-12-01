@@ -13,6 +13,11 @@ const OPENING_PROMPT = row(
   '<action>\nThe user is requesting a note.\n</action>\n\nSummarise the cache layer'
 );
 const TURN_END = row(2, 'assistant', 'Done');
+/** Shaped as `session_wakeups/message.rs` builds it: one block, nothing outside it. */
+const WAKE_UP_MESSAGE =
+  '<wake-up>\nStaged started this turn because every repo session you asked to be woken for has ' +
+  'ended. Nobody typed this message.\n\nThe repo sessions, as they are now:\n' +
+  '- `rs_1` (commit in block/builderbot): completed, result: #commit:0a1b2c3\n</wake-up>';
 const REPLY = row(3, 'user', 'Also cover the eviction policy');
 
 type Fixture = {
@@ -161,6 +166,31 @@ const FIXTURES: Fixture[] = [
     ],
     hint: 'Done',
   },
+  {
+    // The message Staged starts a woken session's turn with is a user row
+    // that is one `<wake-up>` block: nobody typed it.
+    name: 'skips the wake-up message Staged started a turn with',
+    transcript: [OPENING_PROMPT, TURN_END, row(3, 'user', WAKE_UP_MESSAGE)],
+    hint: 'Done',
+  },
+
+  {
+    name: 'skips the wake-up message and keeps an earlier reply showing',
+    transcript: [OPENING_PROMPT, TURN_END, REPLY, row(4, 'user', WAKE_UP_MESSAGE)],
+    hint: 'Also cover the eviction policy',
+  },
+
+  {
+    name: 'gives way to what the agent writes after a wake-up',
+    transcript: [
+      OPENING_PROMPT,
+      TURN_END,
+      row(3, 'user', WAKE_UP_MESSAGE),
+      row(4, 'assistant', 'Both repo sessions ended; updating the note'),
+    ],
+    hint: 'Both repo sessions ended; updating the note',
+  },
+
   // The backend stores a resume prompt as a plain user row, with no action
   // block around it: nobody typed it, so it must not read as a reply.
   ...Object.entries(STAGED_RESUME_PROMPTS).flatMap(([name, prompt]): Fixture[] => [

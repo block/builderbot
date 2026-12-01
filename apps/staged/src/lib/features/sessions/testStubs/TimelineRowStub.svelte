@@ -1,11 +1,11 @@
 <!--
   Test stub for TimelineRow: records the row state a parent hands it (type,
-  title, subtitle, session) as data attributes and exposes its body click,
-  Resume and Delete callbacks as plain buttons, so component tests can assert
-  on and drive a list's rows without the real row's markup. A row given no
-  `onItemClick` has no "Open" button: it has nothing to open. The Resume
-  button is labelled as the real row labels it: `resumeLabel`, "Resume" by
-  default.
+  title, subtitle, session, child session badges) as data attributes and
+  exposes its body click, Resume and Delete callbacks as plain buttons, so
+  component tests can assert on and drive a list's rows without the real row's
+  markup. A row given no `onItemClick` has no "Open" button: it has nothing to
+  open. The Resume button is labelled as the real row labels it: `resumeLabel`,
+  "Resume" by default.
 -->
 <script lang="ts">
   let {
@@ -13,6 +13,7 @@
     title,
     secondaryMeta,
     sessionId,
+    childSessionBadges = [],
     deleting = false,
     onItemClick,
     onResumeClick,
@@ -23,6 +24,8 @@
     title: string;
     secondaryMeta?: string;
     sessionId?: string;
+    /** Recorded as `key:status` pairs, in order. */
+    childSessionBadges?: { key: string; status: string }[];
     deleting?: boolean;
     onItemClick?: () => void;
     onResumeClick?: () => void;
@@ -37,6 +40,7 @@
   data-title={title}
   data-secondary-meta={secondaryMeta ?? ''}
   data-session-id={sessionId ?? ''}
+  data-child-badges={childSessionBadges.map((badge) => `${badge.key}:${badge.status}`).join(' ')}
   data-deleting={deleting}
 >
   {#if onItemClick}

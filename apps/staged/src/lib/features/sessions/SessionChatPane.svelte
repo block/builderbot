@@ -53,6 +53,7 @@
   import Zap from '@lucide/svelte/icons/zap';
   import GitBranch from '@lucide/svelte/icons/git-branch';
   import BookOpen from '@lucide/svelte/icons/book-open';
+  import AlarmClock from '@lucide/svelte/icons/alarm-clock';
   import FileText from '@lucide/svelte/icons/file-text';
   import Spinner from '../../shared/Spinner.svelte';
   import { isResumableReason } from '../../types';
@@ -73,6 +74,7 @@
   import {
     buildNoteFollowupMessage,
     cancelSession,
+    cancelSessionWakeup,
     createImage,
     createImageFromData,
     deleteImage,
@@ -123,7 +125,10 @@
     type ComposerNewSessionKind,
   } from './composerSendControl';
   import DisconnectedSessionAlert from './DisconnectedSessionAlert.svelte';
+  import SessionWakeupNotice from './SessionWakeupNotice.svelte';
+  import { isWaitingOnWakeup } from './sessionWakeup';
   import { disconnectedSessionsStore } from '../../stores/disconnectedSessions.svelte';
+  import { sessionWakeupsStore } from '../../stores/sessionWakeups.svelte';
   import { projectsDataStore } from '../../stores/projectsData.svelte';
   import { queuedLabel } from '../projects/projectTransfer';
   import { isReconcileCancelNotice } from '../../shared/disconnectedSession';
@@ -185,7 +190,8 @@
     sessionEndMessage,
     sessionErrorMessage,
     sessionEndNoticeKind,
-    XML_BLOCK_TAGS,
+    parseXmlBlockSegments,
+    type XmlBlockTag,
   } from './sessionModalHelpers';
   import AttachmentThumb from './AttachmentThumb.svelte';
   import { localPreview, type AttachmentPreview } from './attachmentPreview';
@@ -391,6 +397,8 @@
   let loading = $state(true);
   let error = $state<string | null>(null);
   let cancelling = $state(false);
+  /** A Stop waiting request is in flight. */
+  let stoppingWakeup = $state(false);
   /**
    * A "Check now" the backend hasn't answered yet: pending while the
    * session's reconcile state is still the one it was clicked against (every
@@ -816,6 +824,15 @@
   // One row per named live task (typed asyncTasks only — raw mode names
   // nothing and keeps the bare count), each stoppable on its own.
   let holdTaskRows = $derived(backgroundHoldTaskRows(isLive ? backgroundHold : null));
+  // Waiting on repo sessions is a presentation of a `completed` session, as
+  // holding is of a running one: the wake-up is reported beside the status
+  // and kept in a store the project's note row reads too. Judged against the
+  // loaded session only when it is the one this pane shows.
+  let waitingWakeup = $derived.by(() => {
+    if (!session || session.id !== sessionId) return null;
+    const wakeup = sessionWakeupsStore.get(sessionId);
+    return isWaitingOnWakeup(session.status, wakeup) ? wakeup : null;
+  });
   let hasQueuedMessages = $derived(queuedMessages.length > 0);
   let noteFollowupLabel = $derived(getNoteFollowupLabel(session, messages, noteInfo));
   let assistantMarkdownContent = $derived(
@@ -1530,6 +1547,15 @@
       unlistenBackgroundHold?.();
       unlistenBackgroundHold = null;
     };
+  });
+
+  // A wake-up is announced when it changes, so a pane opening on a session
+  // that is already waiting asks for it. A session shown with a branch is a
+  // repo session, which has no way to arm one.
+  $effect(() => {
+    const id = sessionId;
+    if (!active || !id || branchId) return;
+    void sessionWakeupsStore.refresh(id);
   });
 
   /**
@@ -2679,6 +2705,27 @@
   }
 
   /**
+   * Stop waiting on repo sessions: remove the session's wake-up. Nothing else
+   * changes; the repo sessions keep running and this session stays as its
+   * last turn left it. The backend announces the removal to every client, and
+   * this pane records it at once so the notice goes with the click.
+   */
+  async function handleStopWaiting() {
+    const id = sessionId;
+    if (!id || stoppingWakeup) return;
+    stoppingWakeup = true;
+    beginComposerAction();
+    try {
+      await cancelSessionWakeup(id);
+      sessionWakeupsStore.markCleared(id);
+    } catch (e) {
+      sendError = `Failed to stop waiting: ${e instanceof Error ? e.message : String(e)}`;
+    } finally {
+      stoppingWakeup = false;
+    }
+  }
+
+  /**
    * Stop one background task; the session keeps waiting on the rest. The row
    * disappears via the hold report once the agent publishes the task's
    * terminal state, and the button stays in-flight until then — clearing the
@@ -3133,50 +3180,21 @@
     return result;
   }
 
+  const XML_BLOCK_ICONS: Record<XmlBlockTag, typeof Zap> = {
+    action: Zap,
+    'branch-history': GitBranch,
+    'launch-context': GitBranch,
+    'pikchr-grammar': BookOpen,
+    'wake-up': AlarmClock,
+  };
+
   /** Parse content into segments, extracting XML-style tagged blocks. */
   function parseContentSegments(content: string): ContentSegment[] {
     const cached = segmentsCache.get(content);
     if (cached !== undefined) return cached;
-    const segments: ContentSegment[] = [];
-    let remaining = content;
-
-    const tagPattern = new RegExp(`<(${XML_BLOCK_TAGS.join('|')})>([\\s\\S]*?)</\\1>`, 'g');
-    let lastIndex = 0;
-    let match: RegExpExecArray | null;
-
-    while ((match = tagPattern.exec(remaining)) !== null) {
-      // Text before this tag
-      if (match.index > lastIndex) {
-        const text = remaining.slice(lastIndex, match.index).trim();
-        if (text) segments.push({ type: 'text', text });
-      }
-
-      const tag = match[1];
-      const label =
-        tag === 'action'
-          ? 'Action instructions'
-          : tag === 'branch-history'
-            ? 'Branch history'
-            : tag === 'pikchr-grammar'
-              ? 'Pikchr grammar'
-              : 'Launch context';
-      const icon = tag === 'action' ? Zap : tag === 'pikchr-grammar' ? BookOpen : GitBranch;
-      segments.push({ type: 'xml-block', tag, label, content: match[2].trim(), icon });
-
-      lastIndex = match.index + match[0].length;
-    }
-
-    // Remaining text after last tag
-    if (lastIndex < remaining.length) {
-      const text = remaining.slice(lastIndex).trim();
-      if (text) segments.push({ type: 'text', text });
-    }
-
-    // If no tags found, return single text segment
-    if (segments.length === 0 && content.trim()) {
-      segments.push({ type: 'text', text: content });
-    }
-
+    const segments = parseXmlBlockSegments(content).map((segment): ContentSegment =>
+      segment.type === 'xml-block' ? { ...segment, icon: XML_BLOCK_ICONS[segment.tag] } : segment
+    );
     segmentsCache.set(content, segments);
     return segments;
   }
@@ -4121,6 +4139,14 @@
          appears when the run was killed from outside with a recorded reason
          (e.g. a Pikchr child session whose generate_pikchr call timed out) and
          reads as an error. -->
+    {#if waitingWakeup}
+      <SessionWakeupNotice
+        {sessionId}
+        wakeup={waitingWakeup}
+        stopping={stoppingWakeup}
+        onStopWaiting={handleStopWaiting}
+      />
+    {/if}
     {#if session && endNotice === 'detached'}
       <Alert.Root class="mt-3">
         <Info class="text-[var(--ui-warning)]" />

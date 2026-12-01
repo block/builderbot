@@ -10,7 +10,8 @@
  */
 
 import { isSessionInFlight } from '../../shared/sessionStatus';
-import { isResumableReason } from '../../types';
+import { isResumableReason, type SessionWakeup } from '../../types';
+import { isWaitingOnWakeup } from '../sessions/sessionWakeup';
 
 /**
  * The prompt a row's Resume button sends to the session it resumes: the one
@@ -19,10 +20,11 @@ import { isResumableReason } from '../../types';
 export { RESUME_PROMPT as RESUME_ROW_PROMPT } from '../../shared/resumePrompt';
 
 /**
- * What a session row shows: waiting in the branch queue, running, finished
- * without writing its artifact, or done.
+ * What a session row shows: waiting in the branch queue, running, waiting on
+ * repo sessions with nothing written yet, finished without writing its
+ * artifact, or done.
  */
-export type SessionRowPhase = 'queued' | 'running' | 'failed' | 'done';
+export type SessionRowPhase = 'queued' | 'running' | 'waiting' | 'failed' | 'done';
 
 /**
  * The phase of a note row. A disconnected session is still in flight on its
@@ -30,22 +32,34 @@ export type SessionRowPhase = 'queued' | 'running' | 'failed' | 'done';
  * whose content is still empty failed: the session ended without writing the
  * note.
  * A note with no session is a note the user wrote, so it is always done.
+ *
+ * `wakeup` is the session's wake-up, for a project session; a branch note's
+ * session has none. An empty note whose session is waiting on one
+ * (`isWaitingOnWakeup`) has not failed: its agent ended the turn to wait for
+ * repo sessions and writes the note in the turn that wakes it. A written note
+ * whose session is waiting is done, like any other written note; what it
+ * waits on is the row's subtitle, not its phase.
  */
-export function noteRowPhase(note: {
-  sessionId?: string | null;
-  sessionStatus?: string | null;
-  content?: string | null;
-}): SessionRowPhase {
+export function noteRowPhase(
+  note: {
+    sessionId?: string | null;
+    sessionStatus?: string | null;
+    content?: string | null;
+  },
+  wakeup?: SessionWakeup | null
+): SessionRowPhase {
   if (note.sessionStatus === 'queued') return 'queued';
   if (isSessionInFlight(note.sessionStatus)) return 'running';
-  if (note.sessionId && !note.content?.trim()) return 'failed';
+  if (note.sessionId && !note.content?.trim()) {
+    return isWaitingOnWakeup(note.sessionStatus, wakeup) ? 'waiting' : 'failed';
+  }
   return 'done';
 }
 
 /**
  * Whether a row offers Resume: it has a session, the session ended for a
- * resumable reason, the row isn't being deleted, and the session isn't queued
- * or running already.
+ * resumable reason, the row isn't being deleted, and the session isn't
+ * queued, running or waiting to be woken already.
  *
  * Completed rows count too. A note written by a turn whose background hold was
  * stopped (`hold_stopped`, `held_until_cap`) is done and still worth nudging.
@@ -57,6 +71,6 @@ export function canResumeRow(row: {
   phase: SessionRowPhase;
 }): boolean {
   if (!row.sessionId || row.deleting) return false;
-  if (row.phase === 'queued' || row.phase === 'running') return false;
+  if (row.phase === 'queued' || row.phase === 'running' || row.phase === 'waiting') return false;
   return isResumableReason(row.completionReason);
 }

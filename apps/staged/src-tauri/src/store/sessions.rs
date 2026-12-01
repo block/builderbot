@@ -28,15 +28,16 @@ pub(super) fn qualified_session_columns(alias: &str) -> String {
 }
 
 /// An in-flight session spawned by another session: the branch it works on
-/// and the title the branch timeline would give it. `status` is `"queued"` or
-/// `"running"`.
+/// and the title the branch timeline would give it. `status` is `"queued"`,
+/// `"running"`, `"disconnected"` or `"paused"`.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChildSessionInfo {
     pub session_id: String,
     /// One of `"commit"`, `"note"`, `"review"`.
     pub session_type: String,
-    /// `"queued"` or `"running"` — the only two statuses the query returns.
+    /// `"queued"`, `"running"`, `"disconnected"` or `"paused"`: the statuses
+    /// the query returns, which are the ones a session has not ended in.
     pub status: String,
     /// The child's title as the branch timeline would show it, resolved by
     /// the same rules ([`super::pending_commit_subject`],
@@ -944,8 +945,8 @@ impl Store {
     }
 
     /// List the in-flight sessions spawned by `parent_session_id` — queued,
-    /// running, or disconnected with a remote turn possibly still going —
-    /// oldest first, projected to the repo they are working in.
+    /// running, disconnected with a remote turn possibly still going, or
+    /// paused — oldest first, projected to the repo they are working in.
     ///
     /// Children are found through their artifact (commit / note / review)
     /// rather than `sessions.branch_id`. Both are stamped on the queued row
@@ -962,6 +963,12 @@ impl Store {
     /// calls at one repo has all but one of them waiting — a queued child is
     /// still work the parent depends on, and dropping it made those
     /// dependencies invisible. `status` tells the caller which is which.
+    ///
+    /// Paused children are included for the same reason. A session parked by
+    /// a rate limit or a lost network has not ended: it resumes by itself or
+    /// waits for a manual resume, and a wake-up armed on it does not fire
+    /// until it does (`session_wakeups::evaluate::target_ended`). Without it
+    /// a parent waiting on one paused child would show nothing in flight.
     ///
     /// Each child yields exactly one row even if it somehow acquires several
     /// artifacts: callers key UI elements by `session_id`, so a duplicate
@@ -992,7 +999,8 @@ impl Store {
              LEFT JOIN notes n ON n.session_id = s.id
              LEFT JOIN reviews r ON r.session_id = s.id
              JOIN branches b ON b.id = COALESCE(c.branch_id, n.branch_id, r.branch_id)
-             WHERE s.parent_session_id = ?1 AND s.status IN ('queued', 'running', 'disconnected')
+             WHERE s.parent_session_id = ?1
+               AND s.status IN ('queued', 'running', 'disconnected', 'paused')
              GROUP BY s.id
              ORDER BY s.created_at ASC, s.rowid ASC",
         )?;

@@ -43,6 +43,11 @@
  * on the `get_active_sessions` snapshot as `holding`, applied in the snapshot
  * loop for each running session hydration keeps, so a hold event missed while
  * this client was away is picked up by the next hydration.
+ *
+ * `session-wakeup-changed` lands in `sessionWakeupsStore`: a project session
+ * that ended its turn to wait on repo sessions is `completed`, and the wait
+ * is reported beside the status. It has no place in the `get_active_sessions`
+ * snapshot (the session is not active), so the store asks per session.
  */
 
 import { toast } from 'svelte-sonner';
@@ -56,6 +61,7 @@ import { pullStateStore } from '../stores/pullState.svelte';
 import { pushStateStore } from '../stores/pushState.svelte';
 import { sessionRegistry, type SessionType } from '../stores/sessionRegistry.svelte';
 import { disconnectedSessionsStore } from '../stores/disconnectedSessions.svelte';
+import { sessionWakeupsStore } from '../stores/sessionWakeups.svelte';
 import { signalRehydrate } from './rehydrateSignal';
 import type {
   ActiveSessionInfo,
@@ -66,6 +72,7 @@ import type {
   SessionReconcileEvent,
   SessionStatus,
   SessionStatusPayload,
+  SessionWakeupPayload,
 } from '../types';
 
 // Tauri windows re-hydrate on their own schedule (see listenForSessionStatus).
@@ -109,6 +116,16 @@ export function listenForSessionStatus(): UnlistenFn {
     'session-background-hold',
     handleBackgroundHold
   );
+  const unlistenWakeup = listenToEvent<SessionWakeupPayload>(
+    'session-wakeup-changed',
+    (payload) => sessionWakeupsStore.applyEvent(payload),
+    {
+      // Emitted on change only. A listener that has just come up (a
+      // reconnected socket) asks again about the sessions it already knows;
+      // one it has not met yet is asked about by the surface that shows it.
+      onEstablished: () => sessionWakeupsStore.refreshKnown(),
+    }
+  );
   const unlistenReconcile = listenToEvent<SessionReconcileEvent>(
     'session-reconcile-changed',
     handleReconcileChanged,
@@ -142,6 +159,7 @@ export function listenForSessionStatus(): UnlistenFn {
     unlistenPrCreated();
     unlistenPushCompleted();
     unlistenBackgroundHold();
+    unlistenWakeup();
     unlistenReconcile();
   };
 }

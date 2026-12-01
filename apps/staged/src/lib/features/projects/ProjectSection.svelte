@@ -26,6 +26,7 @@
   import { branchTimelineReadyKey } from '../branches/branchTimelineReady';
   import { sessionRegistry } from '../../stores/sessionRegistry.svelte';
   import { projectStateStore } from '../../stores/projectState.svelte';
+  import { sessionWakeupsStore } from '../../stores/sessionWakeups.svelte';
   import BranchCard from '../branches/BranchCard.svelte';
   import { isSessionActive } from '../../shared/sessionStatus';
   import { deleteSessionLinkedItem } from '../../shared/deleteSessionLinkedItem';
@@ -54,6 +55,7 @@
   import { resumeSessionFromRow } from '../timeline/resumeSessionFromRow';
   import { buildChildSessionBadges, runningChildSessionIds } from '../timeline/childSessionBadges';
   import { nextActiveSessionIds } from './activeSessionIds';
+  import { childSessionParents, recordChildlessParents } from './childSessionParents';
   import { projectNoteRow } from './projectNoteRow';
   import { projectDisplayName } from '../../shared/utils';
   import ProjectTagPills from './ProjectTagPills.svelte';
@@ -319,19 +321,52 @@
     void projectDraftWriter.flush();
   });
 
-  // ── In-flight repo sessions spawned by running project sessions ────────
-  /** Queued and running children keyed by the project session that started them. */
+  // ── In-flight repo sessions spawned by project sessions ────────────────
+  /** In-flight children keyed by the project session that started them. */
   let childSessionsBySession = $state<Record<string, ChildSessionInfo[]>>({});
   let childSessionsGeneration = 0;
+  /**
+   * Finished project sessions that last answered with no in-flight children,
+   * and so are not asked again (see `childSessionParents`). Not reactive: it
+   * is read when a refresh is decided and written when one lands.
+   */
+  const childlessParents = new Set<string>();
+  /** How many sessions the last refresh asked; none means nothing to re-ask. */
+  let childParentsAsked = 0;
+
+  /**
+   * Sessions of the notes whose session is not running: the ones that may
+   * have left repo sessions going, or be waiting on them.
+   */
+  let finishedNoteSessionIds = $derived.by(() => {
+    const running = new Set(runningNoteSessionIds);
+    const ids: string[] = [];
+    for (const note of projectNotes) {
+      if (note.sessionId && !running.has(note.sessionId)) ids.push(note.sessionId);
+    }
+    return ids;
+  });
+
+  // A wake-up is announced when it changes, so one armed before this section
+  // was listening is asked for: once per session, when the session is first
+  // seen `completed`, which is the status it waits in.
+  $effect(() => {
+    for (const note of projectNotes) {
+      if (note.sessionId && note.sessionStatus === 'completed') {
+        sessionWakeupsStore.ensure(note.sessionId);
+      }
+    }
+  });
 
   /**
    * Rebuild the child map for the given project sessions.
    *
-   * Rebuilt wholesale rather than patched, so a session that stopped running
-   * drops out without a separate pruning pass.
+   * Rebuilt wholesale rather than patched, so a session that is no longer
+   * asked drops out without a separate pruning pass.
    */
-  async function refreshChildSessions(parentIds: string[]) {
+  async function refreshChildSessions(parentIds: string[], finishedIds: string[]) {
     const generation = ++childSessionsGeneration;
+    childParentsAsked = parentIds.length;
     try {
       const entries = await Promise.all(
         parentIds.map(
@@ -345,6 +380,7 @@
       for (const [id, children] of entries) {
         if (children.length > 0) next[id] = children;
       }
+      recordChildlessParents(childlessParents, finishedIds, next);
       childSessionsBySession = next;
     } catch (e) {
       console.error('[ProjectSection] Failed to load child sessions:', e);
@@ -357,8 +393,21 @@
   // is unchanged — which is what drops the badge of a child whose start this
   // window never saw. Covers hydration too: a window opening onto an
   // in-progress project session sees its in-flight children on the first pass.
+  //
+  // A finished session is asked too, while it may have children going: its
+  // row keeps their badges, as what it waits on or what it left running. A
+  // wake-up being armed or removed re-runs this as well, through the store.
   $effect(() => {
-    void refreshChildSessions(runningNoteSessionIds);
+    const running = runningNoteSessionIds;
+    // A session that runs again may start repo sessions again.
+    for (const id of running) childlessParents.delete(id);
+    const parents = childSessionParents({
+      running,
+      finished: finishedNoteSessionIds,
+      isArmed: (id) => sessionWakeupsStore.get(id) !== null,
+      childless: childlessParents,
+    });
+    void refreshChildSessions(parents.all, parents.finished);
   });
 
   /**
@@ -615,6 +664,10 @@
   // that isn't store- or event-backed while mounted.
   onLayerActivated(() => {
     void loadProjectNotes();
+    // Ask every finished session about its children again: one known to have
+    // none may have had a child resumed while this project was off screen.
+    childlessParents.clear();
+    activeSessionIds = new Set(activeSessionIds);
   });
 
   /** Alt-click deletes straight away; otherwise the user confirms first. */
@@ -1003,8 +1056,9 @@
       // every window as this event. Re-run the child query so the queued
       // child badges at once rather than when the branch queue gets to it.
       // The fresh Set is the trigger (see the badge `$effect`); its contents
-      // are unchanged.
-      if (runningNoteSessionIds.length === 0) return;
+      // are unchanged. With no session being asked about its children there
+      // is no parent a new child could belong to.
+      if (childParentsAsked === 0) return;
       const branchIds = (event as CustomEvent<{ branchIds: string[] | null }>).detail?.branchIds;
       if (branchIds !== null && !branchIds?.some((id) => branches.some((b) => b.id === id))) {
         return;
@@ -1151,9 +1205,9 @@
               isRunning && note.sessionId ? liveSessionRows.hint(note.sessionId) : undefined}
             {@const liveTitle =
               isRunning && note.sessionId ? liveSessionRows.title(note.sessionId) : undefined}
+            {@const wakeup = sessionWakeupsStore.get(note.sessionId)}
             {@const childBadges = buildChildSessionBadges(
-              (isRunning && note.sessionId ? childSessionsBySession[note.sessionId] : undefined) ??
-                [],
+              (note.sessionId ? childSessionsBySession[note.sessionId] : undefined) ?? [],
               liveSessionRows.title
             )}
             {@const row = projectNoteRow(note, {
@@ -1162,7 +1216,13 @@
               liveTitle,
               liveHint,
               childBadges,
+              wakeup,
             })}
+            <!-- Badges are not gated on the session running: a finished one
+                 keeps those of children still going, and the map holds only
+                 the sessions that were asked. A row still waiting to write
+                 its note has no note to open, so a click opens its chat,
+                 which says what it waits on. -->
             <TimelineRow
               type={row.type}
               title={row.title}
@@ -1189,7 +1249,7 @@
                 sessionId: note.sessionId,
                 completionReason: note.completionReason,
                 deleting: isDeleting,
-                phase: noteRowPhase(note),
+                phase: noteRowPhase(note, wakeup),
               }) && !resumingNoteIds.has(note.id)
                 ? () => handleResumeNote(note)
                 : undefined}

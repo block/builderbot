@@ -72,6 +72,7 @@ function createFakeWorkflowStore(
 describe('sessionStatusListener busy-state hydration', () => {
   let getActiveSessions: ReturnType<typeof vi.fn>;
   let getSessionReconcileStates: ReturnType<typeof vi.fn>;
+  let getSessionWakeup: ReturnType<typeof vi.fn>;
   let getSession: ReturnType<typeof vi.fn>;
   let invalidateBranchTimeline: ReturnType<typeof vi.fn>;
   let getFreshSessionMessages: ReturnType<typeof vi.fn>;
@@ -114,6 +115,13 @@ describe('sessionStatusListener busy-state hydration', () => {
     vi.stubGlobal('$state', (value: unknown) => value);
     getActiveSessions = vi.fn().mockResolvedValue([]);
     getSessionReconcileStates = vi.fn().mockResolvedValue([]);
+    getSessionWakeup = vi.fn().mockResolvedValue({
+      armed: false,
+      mode: null,
+      targetSessionIds: [],
+      checkInAt: null,
+      armedAt: null,
+    });
     getSession = vi.fn().mockResolvedValue(null);
     invalidateBranchTimeline = vi.fn();
     getFreshSessionMessages = vi.fn().mockResolvedValue([]);
@@ -168,6 +176,7 @@ describe('sessionStatusListener busy-state hydration', () => {
     vi.doMock('../commands', () => ({
       getActiveSessions,
       getSessionReconcileStates,
+      getSessionWakeup,
       invalidateBranchTimeline,
       getSession,
       getFreshSessionMessages,
@@ -795,8 +804,8 @@ describe('sessionStatusListener busy-state hydration', () => {
     await vi.waitFor(() => expect(getActiveSessions).toHaveBeenCalledTimes(2));
 
     unlisten();
-    // status, pr-created, push-completed, background-hold, reconcile.
-    expect(unlistenEvents).toHaveBeenCalledTimes(5);
+    // status, pr-created, push-completed, background-hold, reconcile, wake-up.
+    expect(unlistenEvents).toHaveBeenCalledTimes(6);
     window.dispatchEvent(new CustomEvent('cache-stale'));
     expect(getActiveSessions).toHaveBeenCalledTimes(2);
   });
@@ -879,6 +888,60 @@ describe('sessionStatusListener busy-state hydration', () => {
       vi.advanceTimersByTime(65_000);
       window.dispatchEvent(new Event('focus'));
       expect(getActiveSessions).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Wake-ups: reported beside the status of a session that waits on repo
+  // sessions. The event carries the wake-up as it is now; the store keeps it.
+  // -------------------------------------------------------------------------
+
+  describe('session wake-ups', () => {
+    const armed = {
+      armed: true,
+      mode: 'all',
+      targetSessionIds: ['child-1', 'child-2'],
+      checkInAt: 9_000,
+      armedAt: 1_000,
+    };
+    const none = { armed: false, mode: null, targetSessionIds: [], checkInAt: null, armedAt: null };
+
+    async function load() {
+      const { listenForSessionStatus } = await import('./sessionStatusListener');
+      const { sessionWakeupsStore } = await import('../stores/sessionWakeups.svelte');
+      return { listenForSessionStatus, store: sessionWakeupsStore };
+    }
+
+    it('keeps the wake-up an event reports and drops it when one says it is gone', async () => {
+      const { listenForSessionStatus, store } = await load();
+      listenForSessionStatus();
+      const emit = eventCallbacks.get('session-wakeup-changed')!;
+
+      emit({ sessionId: 'project-session-1', projectId: 'project-1', ...armed });
+      expect(store.get('project-session-1')).toEqual(armed);
+
+      // Delivered, stopped by the user, or its session removed.
+      emit({ sessionId: 'project-session-1', projectId: 'project-1', ...none });
+      expect(store.get('project-session-1')).toBeNull();
+      // The events were enough: nothing was asked for.
+      expect(getSessionWakeup).not.toHaveBeenCalled();
+    });
+
+    it('asks again about the sessions it knows each time the listener is established', async () => {
+      const { listenForSessionStatus, store } = await load();
+      listenForSessionStatus();
+      eventCallbacks.get('session-wakeup-changed')!({
+        sessionId: 'project-session-1',
+        projectId: 'project-1',
+        ...armed,
+      });
+
+      // The stream dropped, and the wake-up was delivered while it was down.
+      getSessionWakeup.mockResolvedValue(none);
+      const call = listenToEvent.mock.calls.find(([event]) => event === 'session-wakeup-changed');
+      call?.[2]?.onEstablished?.();
+      await vi.waitFor(() => expect(store.get('project-session-1')).toBeNull());
+      expect(getSessionWakeup.mock.calls).toEqual([['project-session-1']]);
     });
   });
 

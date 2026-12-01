@@ -148,7 +148,8 @@ function attachmentPlaceholder(count: number): string {
  *
  * Left out of the text, because they are not the user's own words:
  * - the tagged blocks Staged wraps around a prompt (`XML_BLOCK_TAGS`: action
- *   instructions, branch history, launch context, Pikchr grammar);
+ *   instructions, branch history, launch context, Pikchr grammar, the
+ *   wake-up message);
  * - the quoted passage of a reply to a note selection.
  *
  * Rows that yield nothing, so the hint stays on whatever is older:

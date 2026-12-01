@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { SessionWakeup } from '../../types';
 import type { ChildSessionBadgeProps } from '../timeline/childSessionBadges';
 import { formatRateLimitResetTime } from '../timeline/sessionFailureCopy';
 import { projectNoteRow, type ProjectNoteRowSource } from './projectNoteRow';
@@ -25,6 +26,14 @@ const badge: ChildSessionBadgeProps = {
   status: 'running',
   label: 'Fix login',
   title: 'Fix login',
+};
+
+const armed: SessionWakeup = {
+  armed: true,
+  mode: 'all',
+  targetSessionIds: ['child-1', 'child-9'],
+  checkInAt: null,
+  armedAt: 1,
 };
 
 describe('projectNoteRow', () => {
@@ -119,6 +128,67 @@ describe('projectNoteRow', () => {
     expect(paused({ rateLimitResetsAt: resetsAt }).title).toBe(
       `Paused by API limit — resets around ${resetTime}`
     );
+  });
+
+  it('reads an empty note whose session is waiting on repo sessions as waiting, not failed', () => {
+    const empty = note({ content: '', title: '' });
+    expect(projectNoteRow(empty, { deleting: false, nowMs: NOW, wakeup: armed })).toEqual({
+      type: 'waiting-note',
+      title: 'Waiting on 2 repo sessions',
+      secondaryMeta: undefined,
+    });
+    // The title counts the named sessions still in flight, beside their badges.
+    expect(
+      projectNoteRow(empty, { deleting: false, nowMs: NOW, wakeup: armed, childBadges: [badge] })
+        .title
+    ).toBe('Waiting on 1 repo session');
+    // The same note with no wake-up ended without writing anything.
+    expect(projectNoteRow(empty, { deleting: false, nowMs: NOW }).type).toBe('failed-note');
+  });
+
+  it('says what a written note’s session waits on in place of its timestamp', () => {
+    expect(
+      projectNoteRow(note(), { deleting: false, nowMs: NOW, wakeup: armed, childBadges: [badge] })
+    ).toEqual({
+      type: 'note',
+      title: 'A finished note',
+      secondaryMeta: 'Waiting on 1 repo session',
+    });
+    expect(
+      projectNoteRow(note(), {
+        deleting: false,
+        nowMs: NOW,
+        wakeup: { ...armed, mode: 'any' },
+      }).secondaryMeta
+    ).toBe('Waiting on any of 2 repo sessions');
+  });
+
+  it('counts the repo sessions a finished session left running without asking to be woken', () => {
+    expect(
+      projectNoteRow(note(), { deleting: false, nowMs: NOW, childBadges: [badge] }).secondaryMeta
+    ).toBe('1 repo session still running');
+    // A session that wrote nothing keeps its failure copy as the title.
+    expect(
+      projectNoteRow(
+        note({ sessionStatus: 'error', content: '', title: '', completionReason: 'crashed' }),
+        { deleting: false, nowMs: NOW, childBadges: [badge, { ...badge, key: 'child-2' }] }
+      )
+    ).toEqual({
+      type: 'failed-note',
+      title: 'Session crashed — no note created',
+      secondaryMeta: '2 repo sessions still running',
+    });
+  });
+
+  it('keeps a running row its own while a wake-up is armed mid-turn', () => {
+    const running = note({ sessionStatus: 'running', content: '', title: '' });
+    expect(
+      projectNoteRow(running, { deleting: false, nowMs: NOW, wakeup: armed, liveHint: 'Reading' })
+    ).toEqual({
+      type: 'generating-note',
+      title: 'Generating note…',
+      secondaryMeta: 'Reading',
+    });
   });
 
   it('subtitles a deleting row "Deleting..." whatever its phase', () => {

@@ -1,12 +1,23 @@
 /**
- * Badge assembly for the repo sessions a running project session spawned.
+ * Badge assembly for the repo sessions a project session spawned.
  *
  * A running project session normally shows its newest message as a
  * subtitle. When it has repo sessions in flight, those badges say more than
  * the hint does, so they take the subtitle's place until the children finish.
+ *
+ * A project session that has finished its turn keeps the badges of children
+ * still in flight, behind a line saying what they are to it: what it is
+ * waiting on, when it armed a wake-up for them, or what it left running,
+ * when it did not.
  */
 
-import type { ChildSessionInfo } from '../../types';
+import type { ChildSessionInfo, SessionWakeup } from '../../types';
+import {
+  isWaitingOnWakeup,
+  liveWakeupTargetCount,
+  stillRunningLabel,
+  wakeupWaitLabel,
+} from '../sessions/sessionWakeup';
 import { sessionRowTitle, truncateTitle, type SessionRowKind } from './sessionRowTitle';
 
 /**
@@ -21,10 +32,11 @@ export interface ChildSessionBadgeProps {
   /** Drives the badge's colour, the same per-kind colour the branch timeline uses. */
   sessionType: SessionRowKind;
   /**
-   * Queued children wait on the branch queue; running ones get a spinner, and
-   * disconnected ones (which may still be running remotely) a cloud-off icon.
+   * Queued children wait on the branch queue; running ones get a spinner,
+   * disconnected ones (which may still be running remotely) a cloud-off icon,
+   * and paused ones (parked by a rate limit or a lost network) a pause icon.
    */
-  status: 'queued' | 'running' | 'disconnected';
+  status: ChildSessionInfo['status'];
   /** The clipped label. */
   label: string;
   /** The whole title, for the tooltip. */
@@ -96,4 +108,34 @@ export function runningSecondaryMeta(
 ): string | undefined {
   if (badges.length > 0) return undefined;
   return liveHint ?? 'Generating note';
+}
+
+/**
+ * What a finished project-session row says about its repo sessions, ahead of
+ * their badges; `undefined` when there is nothing to say and the row keeps
+ * its own subtitle.
+ *
+ * - Waiting on a wake-up: what it waits on, counting the targets still in
+ *   flight. The badges may be more than that (children it did not name), or
+ *   none (see `wakeupWaitLabel`).
+ * - No wake-up, children still in flight: how many. The agent ended its turn
+ *   without asking to be woken, so nothing will bring it back to them.
+ *
+ * `badges` are the row's, keyed by child session id.
+ */
+export function finishedSecondaryMeta(
+  sessionStatus: string | null | undefined,
+  wakeup: SessionWakeup | null | undefined,
+  badges: ChildSessionBadgeProps[]
+): string | undefined {
+  if (isWaitingOnWakeup(sessionStatus, wakeup)) {
+    return wakeupWaitLabel(
+      wakeup,
+      liveWakeupTargetCount(
+        wakeup,
+        badges.map((badge) => badge.key)
+      )
+    );
+  }
+  return badges.length > 0 ? stillRunningLabel(badges.length) : undefined;
 }

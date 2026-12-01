@@ -612,7 +612,10 @@ commits on the branch in the order the sessions were started. Use it for a
 change that does not depend on other unfinished work on the branch and is
 unlikely to touch the same files. On a remote (Blox) branch, or with an
 agent that cannot land from a second worktree, the session runs serially
-instead and the output says so.
+instead and the output says so. The output's `mode:` line (`commitMode` in
+JSON) is the mode the app reported: `independent`, `serial`, or `unknown`
+when the app did not say, which is an app from before independent sessions
+that started a serial one.
 
 Prints the new session id and the artifact's hashtag reference. Follow up
 with `stagedctl session wait <sessionId>` to block until it finishes.

@@ -303,6 +303,10 @@ const CASES = {
 // stagedctl reads files from the app, its resources and the frontend.
 const FIXTURE = {
   'Cargo.toml': '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n',
+  // The script runs `cargo metadata` in the tree. Without this file rustup
+  // picks its default toolchain there, and fails where none is set, as on a
+  // machine whose only Rust is the one bin/ installs.
+  'rust-toolchain.toml': readFileSync(path.join(REPO, 'rust-toolchain.toml'), 'utf8'),
   ...crate('alpha', 'pub fn alpha() {}\n'),
   'crates/alpha/fixtures/data.txt': 'data\n',
   ...crate('beta', 'pub fn beta() {\n    alpha::alpha()\n}\n', ['alpha']),

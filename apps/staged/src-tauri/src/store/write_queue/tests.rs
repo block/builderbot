@@ -581,6 +581,28 @@ async fn the_row_index_is_empty_once_the_queue_drains() {
     assert_eq!(stored[20].1, "row 19, final");
 }
 
+/// A flush is answered from the writer thread, and its caller can be
+/// running again before that thread has come back for its next job. So the
+/// queue must already be idle while the answer is given, which is the
+/// earliest the caller can look. The marker here looks from the writer
+/// thread at that moment, after a write the thread had to run first.
+#[test]
+fn the_queue_is_idle_while_a_flush_is_answered() {
+    let (store, session_id) = store_with_session();
+    let held = hold_writer_on_a_blocker(&store, &session_id);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let seen_from = Arc::clone(&store);
+    let queue = store.started_write_queue().unwrap();
+    queue.push(Job::Flushed(Box::new(move || {
+        let _ = tx.send(seen_from.writes_idle());
+    })));
+    assert!(!store.writes_idle());
+    drop(held);
+    let idle = rx.recv_timeout(WRITER_WAIT).unwrap();
+    assert!(idle, "the queue was not idle while its flush was answered");
+    assert_eq!(contents(&store, &session_id).len(), 1);
+}
+
 /// Two slots can name one stored row: the slot a writer added it through
 /// and a [`RowSlot::known`] made from its id by a writer catching the
 /// transcript up. Their writes fold into each other by the row's id, and

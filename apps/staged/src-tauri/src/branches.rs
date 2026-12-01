@@ -2411,18 +2411,19 @@ pub async fn get_workspace_info(
 ) -> Result<blox::WorkspaceInfo, String> {
     let store = get_store(&store)?;
 
-    let branch = store
-        .get_branch(&branch_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
-
-    let ws_name = branch
-        .workspace_name
-        .ok_or("Branch is not a remote workspace branch")?;
-
-    run_blox_blocking(move || blox::ws_info(&ws_name))
-        .await
-        .map_err(|e| e.to_string())
+    // The store read and the Blox call share one trip to the blocking pool.
+    crate::store::store_blocking(move || {
+        let branch = store
+            .get_branch(&branch_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
+        let ws_name = branch
+            .workspace_name
+            .ok_or("Branch is not a remote workspace branch")?;
+        blox::ws_info(&ws_name).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("get_workspace_info task failed: {e}"))?
 }
 
 /// Whether a raw Blox status string says the workstation exists and is

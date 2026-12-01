@@ -1613,43 +1613,40 @@ pub(crate) async fn dispatch(
             // Simplified version — just returns existing badges without AI generation
             let store = get_store(store_mutex)?;
             let repos: Vec<(String, String)> = arg(&args, "repos")?;
-            let mut result = Vec::new();
-            for (github_repo, subpath) in &repos {
-                if let Some(badge) = store
-                    .get_repo_badge(github_repo, subpath)
-                    .map_err(|e| e.to_string())?
-                {
-                    result.push(badge);
-                } else {
-                    let existing_badges = store.list_repo_badges().map_err(|e| e.to_string())?;
-                    let taken: Vec<String> = existing_badges
-                        .iter()
-                        .map(|b| b.short_name.clone())
-                        .collect();
-                    let short_name =
-                        crate::store::fallback_short_name(github_repo, subpath, &taken);
-                    let existing_hues = store.list_badge_hues().map_err(|e| e.to_string())?;
-                    let hue = crate::store::next_hue(&existing_hues);
-                    let badge = crate::store::RepoBadge {
-                        github_repo: github_repo.clone(),
-                        subpath: subpath.to_string(),
-                        short_name,
-                        hue,
-                        created_at: crate::store::now_timestamp(),
-                        pinned: false,
-                        pin_sort_order: None,
-                        default_branch: None,
-                    };
-                    let _ = store.create_repo_badge(&badge);
-                    if let Some(b) = store
-                        .get_repo_badge(github_repo, subpath)
-                        .map_err(|e| e.to_string())?
-                    {
-                        result.push(b);
+            blocking_store_json(move || {
+                let mut result = Vec::new();
+                for (github_repo, subpath) in &repos {
+                    if let Some(badge) = store.get_repo_badge(github_repo, subpath)? {
+                        result.push(badge);
+                    } else {
+                        let existing_badges = store.list_repo_badges()?;
+                        let taken: Vec<String> = existing_badges
+                            .iter()
+                            .map(|b| b.short_name.clone())
+                            .collect();
+                        let short_name =
+                            crate::store::fallback_short_name(github_repo, subpath, &taken);
+                        let existing_hues = store.list_badge_hues()?;
+                        let hue = crate::store::next_hue(&existing_hues);
+                        let badge = crate::store::RepoBadge {
+                            github_repo: github_repo.clone(),
+                            subpath: subpath.to_string(),
+                            short_name,
+                            hue,
+                            created_at: crate::store::now_timestamp(),
+                            pinned: false,
+                            pin_sort_order: None,
+                            default_branch: None,
+                        };
+                        let _ = store.create_repo_badge(&badge);
+                        if let Some(b) = store.get_repo_badge(github_repo, subpath)? {
+                            result.push(b);
+                        }
                     }
                 }
-            }
-            Ok(serde_json::to_value(result).unwrap())
+                Ok(result)
+            })
+            .await
         }
         "update_repo_badge" => {
             let store = get_store(store_mutex)?;
@@ -1718,20 +1715,24 @@ pub(crate) async fn dispatch(
         }
         "list_repos_for_home" => {
             let store = get_store(store_mutex)?;
-            let badges = store.list_repos_for_home().map_err(|e| e.to_string())?;
-            let items: Vec<crate::RepoHomeItem> = badges
-                .into_iter()
-                .map(|badge| {
-                    let has_local_clone = crate::paths::clone_path_for(&badge.github_repo)
-                        .map(|p| p.join(".git").exists())
-                        .unwrap_or(false);
-                    crate::RepoHomeItem {
-                        badge,
-                        has_local_clone,
-                    }
-                })
-                .collect();
-            Ok(serde_json::to_value(items).unwrap())
+            // The read, and a stat per repo for its clone.
+            blocking_store_json(move || {
+                let badges = store.list_repos_for_home()?;
+                let items: Vec<crate::RepoHomeItem> = badges
+                    .into_iter()
+                    .map(|badge| {
+                        let has_local_clone = crate::paths::clone_path_for(&badge.github_repo)
+                            .map(|p| p.join(".git").exists())
+                            .unwrap_or(false);
+                        crate::RepoHomeItem {
+                            badge,
+                            has_local_clone,
+                        }
+                    })
+                    .collect();
+                Ok(items)
+            })
+            .await
         }
         "set_repo_default_branch" => {
             let store = get_store(store_mutex)?;
@@ -1911,29 +1912,28 @@ pub(crate) async fn dispatch(
             let store = get_store(store_mutex)?;
             let project_id: String = arg(&args, "projectId")?;
             let branch_name: String = arg(&args, "branchName")?;
-            let trimmed = branch_name.trim();
-            if trimmed.is_empty() {
-                return Ok(serde_json::to_value(false).unwrap());
-            }
-            let project = store
-                .get_project(&project_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("Project not found: {project_id}"))?;
-            let repo_path = project
-                .primary_repo()
-                .and_then(crate::paths::clone_path_for)
-                .filter(|p| p.exists());
-            let branch_name = trimmed.to_owned();
-            let result = tauri::async_runtime::spawn_blocking(move || {
-                repo_path
-                    .map(|repo_path| {
-                        crate::git::branch_exists(&repo_path, &branch_name).unwrap_or(false)
-                    })
-                    .unwrap_or(false)
+            blocking_json(move || {
+                let branch_name = branch_name.trim();
+                if branch_name.is_empty() {
+                    return Ok(false);
+                }
+                let project = store
+                    .get_project(&project_id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("Project not found: {project_id}"))?;
+                let repo_path = project
+                    .primary_repo()
+                    .and_then(crate::paths::clone_path_for)
+                    .filter(|p| p.exists());
+                Ok::<_, String>(
+                    repo_path
+                        .map(|repo_path| {
+                            crate::git::branch_exists(&repo_path, branch_name).unwrap_or(false)
+                        })
+                        .unwrap_or(false),
+                )
             })
             .await
-            .map_err(|e| e.to_string())?;
-            Ok(serde_json::to_value(result).unwrap())
         }
         "get_pr_for_repo" => {
             let github_repo: String = arg(&args, "githubRepo")?;
@@ -2175,17 +2175,17 @@ pub(crate) async fn dispatch(
         "get_workspace_info" => {
             let store = get_store(store_mutex)?;
             let branch_id: String = arg(&args, "branchId")?;
-            let branch = store
-                .get_branch(&branch_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
-            let ws_name = branch
-                .workspace_name
-                .ok_or("Branch is not a remote workspace branch")?;
-            let info = crate::branches::run_blox_blocking(move || crate::blox::ws_info(&ws_name))
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(serde_json::to_value(info).unwrap())
+            blocking_json(move || {
+                let branch = store
+                    .get_branch(&branch_id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
+                let ws_name = branch
+                    .workspace_name
+                    .ok_or("Branch is not a remote workspace branch")?;
+                crate::blox::ws_info(&ws_name).map_err(|e| e.to_string())
+            })
+            .await
         }
         "poll_workspace_status" => {
             let store = get_store(store_mutex)?;
@@ -2411,8 +2411,7 @@ pub(crate) async fn dispatch(
         }
         "list_all_repo_actions" => {
             let store = get_store(store_mutex)?;
-            let contexts = store.list_all_repo_actions().map_err(|e| e.to_string())?;
-            Ok(serde_json::to_value(contexts).unwrap())
+            blocking_store_json(move || store.list_all_repo_actions()).await
         }
         "create_repo_action" => {
             let store = get_store(store_mutex)?;
@@ -3099,48 +3098,45 @@ pub(crate) async fn dispatch(
             let branch_id: String = arg(&args, "branchId")?;
             let commit_sha: String = arg(&args, "commitSha")?;
             let scope: String = arg(&args, "scope")?;
-            let review_scope = crate::store::ReviewScope::parse(&scope)
-                .ok_or_else(|| format!("Invalid scope: {scope}"))?;
-            let review = store
-                .ensure_review(&branch_id, &commit_sha, review_scope)
-                .map_err(|e| e.to_string())?;
-            Ok(serde_json::to_value(review).unwrap())
+            blocking_json(move || {
+                let review_scope = crate::store::ReviewScope::parse(&scope)
+                    .ok_or_else(|| format!("Invalid scope: {scope}"))?;
+                store
+                    .ensure_review(&branch_id, &commit_sha, review_scope)
+                    .map_err(|e| e.to_string())
+            })
+            .await
         }
         "find_review" => {
             let store = get_store(store_mutex)?;
             let branch_id: String = arg(&args, "branchId")?;
             let commit_sha: String = arg(&args, "commitSha")?;
             let scope: String = arg(&args, "scope")?;
-            let review_scope = crate::store::ReviewScope::parse(&scope)
-                .ok_or_else(|| format!("Invalid scope: {scope}"))?;
-            let review = store
-                .find_review(&branch_id, &commit_sha, review_scope)
-                .map_err(|e| e.to_string())?;
-            Ok(serde_json::to_value(review).unwrap())
+            blocking_json(move || {
+                let review_scope = crate::store::ReviewScope::parse(&scope)
+                    .ok_or_else(|| format!("Invalid scope: {scope}"))?;
+                store
+                    .find_review(&branch_id, &commit_sha, review_scope)
+                    .map_err(|e| e.to_string())
+            })
+            .await
         }
         "get_review" => {
             let store = get_store(store_mutex)?;
             let review_id: String = arg(&args, "reviewId")?;
-            let review = store.get_review(&review_id).map_err(|e| e.to_string())?;
-            Ok(serde_json::to_value(review).unwrap())
+            blocking_store_json(move || store.get_review(&review_id)).await
         }
         "mark_reviewed" => {
             let store = get_store(store_mutex)?;
             let review_id: String = arg(&args, "reviewId")?;
             let path: String = arg(&args, "path")?;
-            store
-                .mark_reviewed(&review_id, &path)
-                .map_err(|e| e.to_string())?;
-            Ok(Value::Null)
+            blocking_store_json(move || store.mark_reviewed(&review_id, &path)).await
         }
         "unmark_reviewed" => {
             let store = get_store(store_mutex)?;
             let review_id: String = arg(&args, "reviewId")?;
             let path: String = arg(&args, "path")?;
-            store
-                .unmark_reviewed(&review_id, &path)
-                .map_err(|e| e.to_string())?;
-            Ok(Value::Null)
+            blocking_store_json(move || store.unmark_reviewed(&review_id, &path)).await
         }
         "add_comment" => {
             let store = get_store(store_mutex)?;
@@ -3149,92 +3145,73 @@ pub(crate) async fn dispatch(
             let span_start: u32 = arg(&args, "spanStart")?;
             let span_end: u32 = arg(&args, "spanEnd")?;
             let content: String = arg(&args, "content")?;
-            let comment = crate::store::Comment::new(
-                &path,
-                crate::git::Span::new(span_start, span_end),
-                &content,
-            );
-            store
-                .add_comment(&review_id, &comment)
-                .map_err(|e| e.to_string())?;
-            Ok(serde_json::to_value(comment).unwrap())
+            blocking_store_json(move || {
+                let comment = crate::store::Comment::new(
+                    &path,
+                    crate::git::Span::new(span_start, span_end),
+                    &content,
+                );
+                store.add_comment(&review_id, &comment)?;
+                Ok(comment)
+            })
+            .await
         }
         "update_comment" => {
             let store = get_store(store_mutex)?;
             let comment_id: String = arg(&args, "commentId")?;
             let content: String = arg(&args, "content")?;
-            store
-                .update_comment(&comment_id, &content)
-                .map_err(|e| e.to_string())?;
-            Ok(Value::Null)
+            blocking_store_json(move || store.update_comment(&comment_id, &content)).await
         }
         "link_comment_session" => {
             let store = get_store(store_mutex)?;
             let comment_id: String = arg(&args, "commentId")?;
             let session_id: String = arg(&args, "sessionId")?;
             let session_type: String = arg(&args, "sessionType")?;
-            store
-                .set_comment_session(&comment_id, &session_type, &session_id)
-                .map_err(|e| e.to_string())?;
-            Ok(Value::Null)
+            blocking_store_json(move || {
+                store.set_comment_session(&comment_id, &session_type, &session_id)
+            })
+            .await
         }
         "get_branch_commit_by_session" => {
             let store = get_store(store_mutex)?;
             let session_id: String = arg(&args, "sessionId")?;
-            let commit = store
-                .get_commit_by_session(&session_id)
-                .map_err(|e| e.to_string())?;
-            Ok(serde_json::to_value(commit.and_then(|c| c.sha)).unwrap())
+            blocking_store_json(move || {
+                let commit = store.get_commit_by_session(&session_id)?;
+                Ok(commit.and_then(|c| c.sha))
+            })
+            .await
         }
         "delete_comment" => {
             let store = get_store(store_mutex)?;
             let comment_id: String = arg(&args, "commentId")?;
-            store
-                .delete_comment(&comment_id)
-                .map_err(|e| e.to_string())?;
-            Ok(Value::Null)
+            blocking_store_json(move || store.delete_comment(&comment_id)).await
         }
         "delete_all_comments" => {
             let store = get_store(store_mutex)?;
             let review_id: String = arg(&args, "reviewId")?;
-            store
-                .delete_all_comments(&review_id)
-                .map_err(|e| e.to_string())?;
-            Ok(Value::Null)
+            blocking_store_json(move || store.delete_all_comments(&review_id)).await
         }
         "restore_comment" => {
             let store = get_store(store_mutex)?;
             let comment_id: String = arg(&args, "commentId")?;
-            store
-                .restore_comment(&comment_id)
-                .map_err(|e| e.to_string())?;
-            Ok(Value::Null)
+            blocking_store_json(move || store.restore_comment(&comment_id)).await
         }
         "get_deleted_comments" => {
             let store = get_store(store_mutex)?;
             let review_id: String = arg(&args, "reviewId")?;
-            let comments = store
-                .get_deleted_comments(&review_id)
-                .map_err(|e| e.to_string())?;
-            Ok(serde_json::to_value(comments).unwrap())
+            blocking_store_json(move || store.get_deleted_comments(&review_id)).await
         }
         "add_reference_file" => {
             let store = get_store(store_mutex)?;
             let review_id: String = arg(&args, "reviewId")?;
             let path: String = arg(&args, "path")?;
-            store
-                .add_reference_file(&review_id, &path)
-                .map_err(|e| e.to_string())?;
-            Ok(Value::Null)
+            blocking_store_json(move || store.add_reference_file(&review_id, &path)).await
         }
         "remove_reference_file" => {
             let store = get_store(store_mutex)?;
             let review_id: String = arg(&args, "reviewId")?;
             let path: String = arg(&args, "path")?;
-            store
-                .remove_reference_file(&review_id, &path)
-                .map_err(|e| e.to_string())?;
-            Ok(Value::Null)
+            blocking_store_json(move || store.remove_reference_file(&review_id, &path)).await
         }
 
         // =====================================================================
@@ -3826,22 +3803,20 @@ pub(crate) async fn dispatch(
             let store = get_store(store_mutex)?;
             let branch_id: String = arg(&args, "branchId")?;
             let pr_number: u64 = arg(&args, "prNumber")?;
-            let branch = store
-                .get_branch(&branch_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
-            let project = store
-                .get_project(&branch.project_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("Project not found: {}", branch.project_id))?;
-            let repo_slug = crate::branches::resolve_branch_repo_slug(&store, &project, &branch)?;
-            let url = tauri::async_runtime::spawn_blocking(move || {
-                crate::git::fetch_pr_url(&repo_slug, pr_number)
+            blocking_json(move || {
+                let branch = store
+                    .get_branch(&branch_id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
+                let project = store
+                    .get_project(&branch.project_id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("Project not found: {}", branch.project_id))?;
+                let repo_slug =
+                    crate::branches::resolve_branch_repo_slug(&store, &project, &branch)?;
+                crate::git::fetch_pr_url(&repo_slug, pr_number).map_err(|e| e.to_string())
             })
             .await
-            .map_err(|e| format!("Task failed: {e}"))?
-            .map_err(|e| e.to_string())?;
-            Ok(serde_json::to_value(url).unwrap())
         }
         "update_branch_pr" => {
             let store = get_store(store_mutex)?;

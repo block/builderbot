@@ -261,11 +261,21 @@ pub(crate) fn spawn(
             if crate::app_lifecycle::is_quitting(&app_handle) {
                 return;
             }
-            // Nobody is waiting on the sweep: its reads leave readers free
-            // for the UI.
-            crate::store::background_reads(|| {
+            // The sweep is store work, so it runs off the async workers.
+            // Nobody is waiting on it: its reads leave readers free for the
+            // UI.
+            let (store, registry, app_handle) = (
+                Arc::clone(&store),
+                Arc::clone(&registry),
+                app_handle.clone(),
+            );
+            if let Err(e) = crate::store::store_blocking_background(move || {
                 reconcile_stranded_running_sessions(&store, &registry, &app_handle)
-            });
+            })
+            .await
+            {
+                log::error!("[session_queue] Stranded-session sweep did not finish: {e}");
+            }
         }
     });
 }

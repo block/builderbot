@@ -604,7 +604,8 @@ async fn load(
     let Some(store) = store else {
         return Round::default();
     };
-    let round = tokio::task::spawn_blocking(move || Round {
+    // Foreground lane: a window is showing what these reads deliver.
+    let round = crate::store::store_blocking(move || Round {
         version: version
             .then(|| {
                 store

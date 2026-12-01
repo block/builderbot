@@ -8968,8 +8968,8 @@ pub fn spawn_dead_session_sweep(store: Arc<Store>, app_handle: AppHandle) {
             // waiting on it, so its reads leave readers free for the UI.
             let store = Arc::clone(&store);
             let app_handle = app_handle.clone();
-            if let Err(e) = tauri::async_runtime::spawn_blocking(move || {
-                crate::store::background_reads(|| recover_dead_sessions(store, app_handle));
+            if let Err(e) = crate::store::store_blocking_background(move || {
+                recover_dead_sessions(store, app_handle)
             })
             .await
             {

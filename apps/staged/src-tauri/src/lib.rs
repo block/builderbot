@@ -1395,28 +1395,50 @@ async fn ensure_repo_badges(
     provider: Option<String>,
 ) -> Result<Vec<store::RepoBadge>, String> {
     let store = get_store(&store)?;
-    let mut result = Vec::new();
-    let all_badges = store.list_repo_badges().map_err(|e| e.to_string())?;
-    let taken: Vec<String> = all_badges.iter().map(|b| b.short_name.clone()).collect();
-    let existing_hues = store.list_badge_hues().map_err(|e| e.to_string())?;
-    let mut new_hues = existing_hues.clone();
-    let mut new_taken = taken.clone();
 
-    // Separate existing badges from repos that need generation
-    let mut existing = Vec::new();
-    let mut missing = Vec::new();
-    for (github_repo, subpath) in &repos {
-        let subpath_str = subpath.as_str();
-        if let Some(badge) = store
-            .get_repo_badge(github_repo, subpath_str)
-            .map_err(|e| e.to_string())?
-        {
-            existing.push(badge);
-        } else {
-            missing.push((github_repo.clone(), subpath.clone()));
-        }
+    // The store work runs on the blocking pool, on either side of the AI
+    // call: the reads that sort the repos into those with a badge and those
+    // without, then the writes for the names that came back.
+    struct Sorted {
+        all_badges: Vec<store::RepoBadge>,
+        existing_hues: Vec<f64>,
+        existing: Vec<store::RepoBadge>,
+        missing: Vec<(String, String)>,
     }
-    result.extend(existing);
+    let sorted = {
+        let store = Arc::clone(&store);
+        crate::store::store_blocking(move || -> Result<Sorted, String> {
+            let all_badges = store.list_repo_badges().map_err(|e| e.to_string())?;
+            let existing_hues = store.list_badge_hues().map_err(|e| e.to_string())?;
+            // Separate existing badges from repos that need generation
+            let mut existing = Vec::new();
+            let mut missing = Vec::new();
+            for (github_repo, subpath) in repos {
+                if let Some(badge) = store
+                    .get_repo_badge(&github_repo, &subpath)
+                    .map_err(|e| e.to_string())?
+                {
+                    existing.push(badge);
+                } else {
+                    missing.push((github_repo, subpath));
+                }
+            }
+            Ok(Sorted {
+                all_badges,
+                existing_hues,
+                existing,
+                missing,
+            })
+        })
+        .await
+        .map_err(|e| format!("ensure_repo_badges task failed: {e}"))??
+    };
+    let Sorted {
+        all_badges,
+        existing_hues,
+        existing: mut result,
+        missing,
+    } = sorted;
 
     if missing.is_empty() {
         return Ok(result);
@@ -1425,57 +1447,65 @@ async fn ensure_repo_badges(
     // Try AI generation for all missing repos at once
     let ai_names = ai_generate_short_names(&all_badges, &missing, provider.as_deref()).await;
 
-    for (github_repo, subpath) in &missing {
-        let subpath_str = subpath.as_str();
+    crate::store::store_blocking(move || {
+        let mut new_hues = existing_hues;
+        let mut new_taken: Vec<String> = all_badges.iter().map(|b| b.short_name.clone()).collect();
+        for (github_repo, subpath) in &missing {
+            let subpath_str = subpath.as_str();
 
-        // Look up AI-generated name by the key format used in the prompt
-        let ai_key = if subpath.is_empty() {
-            github_repo.clone()
-        } else {
-            format!("{} ({})", github_repo, subpath)
-        };
+            // Look up AI-generated name by the key format used in the prompt
+            let ai_key = if subpath.is_empty() {
+                github_repo.clone()
+            } else {
+                format!("{} ({})", github_repo, subpath)
+            };
 
-        let short_name = ai_names
-            .as_ref()
-            .and_then(|names| names.get(&ai_key))
-            .filter(|name| !new_taken.contains(name))
-            .cloned()
-            .unwrap_or_else(|| store::fallback_short_name(github_repo, subpath_str, &new_taken));
+            let short_name = ai_names
+                .as_ref()
+                .and_then(|names| names.get(&ai_key))
+                .filter(|name| !new_taken.contains(name))
+                .cloned()
+                .unwrap_or_else(|| {
+                    store::fallback_short_name(github_repo, subpath_str, &new_taken)
+                });
 
-        let hue = store::next_hue(&new_hues);
-        let badge = store::RepoBadge {
-            github_repo: github_repo.clone(),
-            subpath: subpath.to_string(),
-            short_name: short_name.clone(),
-            hue,
-            created_at: store::now_timestamp(),
-            pinned: false,
-            pin_sort_order: None,
-            default_branch: None,
-        };
-        match store.create_repo_badge(&badge) {
-            Ok(()) => {
-                new_taken.push(short_name);
-                new_hues.push(hue);
-                result.push(badge);
-            }
-            Err(_) => {
-                // Race: another call created the badge concurrently.
-                // Re-fetch the authoritative row from the database.
-                let existing = store
-                    .get_repo_badge(github_repo, subpath_str)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| {
-                        format!(
-                            "Failed to create or find badge for {}/{}",
-                            github_repo, subpath
-                        )
-                    })?;
-                result.push(existing);
+            let hue = store::next_hue(&new_hues);
+            let badge = store::RepoBadge {
+                github_repo: github_repo.clone(),
+                subpath: subpath.to_string(),
+                short_name: short_name.clone(),
+                hue,
+                created_at: store::now_timestamp(),
+                pinned: false,
+                pin_sort_order: None,
+                default_branch: None,
+            };
+            match store.create_repo_badge(&badge) {
+                Ok(()) => {
+                    new_taken.push(short_name);
+                    new_hues.push(hue);
+                    result.push(badge);
+                }
+                Err(_) => {
+                    // Race: another call created the badge concurrently.
+                    // Re-fetch the authoritative row from the database.
+                    let existing = store
+                        .get_repo_badge(github_repo, subpath_str)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| {
+                            format!(
+                                "Failed to create or find badge for {}/{}",
+                                github_repo, subpath
+                            )
+                        })?;
+                    result.push(existing);
+                }
             }
         }
-    }
-    Ok(result)
+        Ok(result)
+    })
+    .await
+    .map_err(|e| format!("ensure_repo_badges task failed: {e}"))?
 }
 
 // =============================================================================

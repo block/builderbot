@@ -84,22 +84,25 @@ pub async fn get_pr_url(
 ) -> Result<String, String> {
     let store = get_store(&store)?;
 
-    let branch = store
-        .get_branch(&branch_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
+    // The store reads and the GitHub query share one trip to the blocking
+    // pool.
+    crate::store::store_blocking(move || {
+        let branch = store
+            .get_branch(&branch_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
 
-    let project = store
-        .get_project(&branch.project_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Project not found: {}", branch.project_id))?;
+        let project = store
+            .get_project(&branch.project_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Project not found: {}", branch.project_id))?;
 
-    let (repo_slug, _) = resolve_branch_repo_and_subpath(&store, &project, &branch)?;
+        let (repo_slug, _) = resolve_branch_repo_and_subpath(&store, &project, &branch)?;
 
-    tauri::async_runtime::spawn_blocking(move || git::fetch_pr_url(&repo_slug, pr_number))
-        .await
-        .map_err(|e| format!("get_pr_url task failed: {e}"))?
-        .map_err(|e| e.to_string())
+        git::fetch_pr_url(&repo_slug, pr_number).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("get_pr_url task failed: {e}"))?
 }
 
 /// Update the PR number for a branch.

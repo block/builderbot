@@ -30,7 +30,7 @@ jobs:
           fi
 
       # Install hermit (manages node, pnpm, rust, just, go)
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1.1.5
+      - uses: ./.github/actions/activate-hermit
 
       # Cache Cargo dependencies
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2

@@ -1,0 +1,38 @@
+name: Activate Hermit
+description: Bootstrap Hermit, retrying a failed download, then activate the environment.
+
+# `bin/hermit` downloads the Hermit install script and binary with one curl
+# each on a runner that has no Hermit yet, and neither is retried. A transient
+# error from the release download (seen as `curl: (22) The requested URL
+# returned error: 618`) then fails the job before any repo code runs.
+#
+# The first step runs that bootstrap by itself and retries it. Once it has
+# succeeded the binary is in place, so `bin/hermit` in the upstream action
+# below finds it and downloads nothing.
+#
+# The repository must be checked out before this action is used. Workflows
+# refer to it as `./.github/actions/activate-hermit`. The self-repository form
+# (`$/...`) makes the runner download the whole repository as an action, which
+# fails on the symlink at `apps/penpal/frontend/src-tauri/icons/dev`.
+
+runs:
+  using: composite
+  steps:
+    - name: Bootstrap Hermit
+      shell: bash
+      run: |
+        attempts=5
+        for attempt in $(seq 1 "$attempts"); do
+          if ./bin/hermit version; then
+            exit 0
+          fi
+          if [ "$attempt" -lt "$attempts" ]; then
+            delay=$((attempt * 5))
+            echo "::warning::Hermit bootstrap failed (attempt ${attempt} of ${attempts}); retrying in ${delay}s"
+            sleep "$delay"
+          fi
+        done
+        echo "::error::Hermit bootstrap failed after ${attempts} attempts"
+        exit 1
+
+    - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1.1.5

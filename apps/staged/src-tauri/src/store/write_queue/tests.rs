@@ -68,6 +68,56 @@ fn contents(store: &Store, session_id: &str) -> Vec<(MessageRole, String)> {
         .collect()
 }
 
+/// A job on the writer thread reads on the write connection, so it does
+/// not wait for a reader: with every reader held (four stuck polls held
+/// them all for 17 s once, and the whole queue behind the job waited), the
+/// job still reads, and sees what was written before it.
+#[tokio::test]
+async fn the_writer_thread_reads_while_every_reader_is_held() {
+    let (store, session_id) = store_with_session();
+    store
+        .add_session_message(&session_id, MessageRole::User, "the prompt")
+        .unwrap();
+    let readers = store.hold_readers();
+    assert!(!readers.is_empty(), "the store has readers to hold");
+
+    // Queued ahead of the read, so the read must see it.
+    store.queue_row_write(row(&RowSlot::new(), &session_id, "an answer"));
+    let sid = session_id.clone();
+    let read = store.queued(move |store| {
+        let asked = store.any_session_input(&sid, |input| input == "the prompt");
+        let transcript = store.get_session_messages(&sid).map(|rows| rows.len());
+        let projects = store.list_projects().map(|projects| projects.len());
+        (asked, transcript, projects)
+    });
+    let read = tokio::time::timeout(WRITER_WAIT, read)
+        .await
+        .expect("the writer thread waited for a reader")
+        .unwrap();
+    drop(readers);
+
+    let (asked, transcript, projects) = read;
+    assert!(asked.unwrap());
+    assert_eq!(transcript.unwrap(), 2);
+    assert_eq!(projects.unwrap(), 1);
+}
+
+/// The writer thread's reads wait for the write connection like its writes
+/// do, and a read anywhere else still does not.
+#[tokio::test]
+async fn the_writer_threads_reads_take_the_write_connection() {
+    let (store, _session_id) = store_with_session();
+    let held = store.hold_connection();
+    let read = store.queued(|store| store.list_projects().map(|projects| projects.len()));
+    wait_until("the writer thread to wait for the write connection", || {
+        store.connection_waiters() == 1
+    });
+    assert_eq!(store.list_projects().unwrap().len(), 1);
+    drop(held);
+    let read = tokio::time::timeout(WRITER_WAIT, read).await.unwrap();
+    assert_eq!(read.unwrap().unwrap(), 1);
+}
+
 /// Writes land in the order they were queued, row writes and other jobs
 /// interleaved, and a request queued after them sees all of them.
 #[tokio::test]

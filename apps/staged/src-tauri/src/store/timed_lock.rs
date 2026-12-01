@@ -23,6 +23,12 @@
 //! heavy query (see [`super::diagnostics`]). For that each acquisition
 //! takes a few cheap baselines; the rest is gathered only for a report.
 //!
+//! A thread that asks for a lock it already holds would wait for itself for
+//! ever, and take every later caller with it. [`TimedMutex::lock`] panics
+//! instead, naming both call sites. The writer thread's reads take the
+//! write connection (see [`super::Store::read_conn`]), so there a job that
+//! uses the store while it holds a connection is this mistake.
+//!
 //! In the load-test harness build the write connection's lock also records
 //! every wait and hold in the harness's metrics (see
 //! [`TimedMutex::recording_perf_metrics`]): its wait is the write path's
@@ -31,9 +37,7 @@
 use std::ops::{Deref, DerefMut};
 use std::panic::Location;
 use std::ptr;
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{LockResult, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -104,11 +108,22 @@ enum WaitedFor {
     AnyOf(PoolWait),
 }
 
+/// A number that names the calling thread for as long as it runs, and is
+/// never 0: the address of one of its thread-locals.
+fn thread_token() -> usize {
+    thread_local! {
+        static TOKEN: u8 = const { 0 };
+    }
+    TOKEN.with(|token| ptr::from_ref(token) as usize)
+}
+
 /// A [`Mutex`] whose acquisitions are timed and slow ones logged.
 pub(crate) struct TimedMutex<T> {
     inner: Mutex<T>,
     /// The `lock()` call site of the current holder; null while free.
     holder: AtomicPtr<Location<'static>>,
+    /// The [`thread_token`] of the thread holding the lock; 0 while free.
+    holder_thread: AtomicUsize,
     /// Which lock this is, for the report ("the write connection").
     name: String,
     /// Reads how many pages the guarded connection has read so far, for
@@ -129,6 +144,7 @@ impl<T> TimedMutex<T> {
         Self {
             inner: Mutex::new(value),
             holder: AtomicPtr::new(ptr::null_mut()),
+            holder_thread: AtomicUsize::new(0),
             name: name.into(),
             pages_read: None,
             #[cfg(test)]
@@ -194,6 +210,9 @@ impl<T> TimedMutex<T> {
     }
 
     /// [`Mutex::lock`], timed against the caller's location.
+    ///
+    /// Panics if the calling thread already holds the lock, which would
+    /// otherwise never return.
     // The error is the guard itself, as with `Mutex::lock`: it is returned
     // by value either way, and boxing it would allocate on every lock.
     #[allow(clippy::result_large_err)]
@@ -201,6 +220,16 @@ impl<T> TimedMutex<T> {
     pub(crate) fn lock(&self) -> LockResult<TimedGuard<'_, T>> {
         let caller = Location::caller();
         let holder_at_entry = self.holder_location();
+        // Only this thread stores its own token, and it clears it on
+        // release, so a match means the holder is this thread.
+        if self.holder_thread.load(Ordering::Relaxed) == thread_token() {
+            let held_at = holder_at_entry.map_or_else(String::new, |at| format!(" at {at}"));
+            panic!(
+                "{caller} asked for {} on the thread that already holds it{held_at}: a store \
+                 call made while a store connection is held",
+                self.name
+            );
+        }
         let start = WaitStart::now();
         #[cfg(test)]
         self.waiting.fetch_add(1, Ordering::SeqCst);
@@ -236,6 +265,7 @@ impl<T> TimedMutex<T> {
         let baseline = HoldBaseline::take(self.pages_read(&guard));
         self.holder
             .store(ptr::from_ref(caller).cast_mut(), Ordering::Relaxed);
+        self.holder_thread.store(thread_token(), Ordering::Relaxed);
         #[cfg(feature = "perf-harness")]
         if self.perf_metrics {
             crate::perf_harness::metrics::store_lock_waited(acquired.duration_since(began));
@@ -356,6 +386,7 @@ impl<T> Drop for TimedGuard<'_, T> {
         // `None` for an ordinary acquisition, which is measured no further.
         let report = self.report(held, SLOW_LOCK);
         self.owner.holder.store(ptr::null_mut(), Ordering::Relaxed);
+        self.owner.holder_thread.store(0, Ordering::Relaxed);
         drop(self.guard.take());
         #[cfg(feature = "perf-harness")]
         if self.owner.perf_metrics {
@@ -600,6 +631,43 @@ mod tests {
         assert_eq!(mutex.holder_location().expect("held").file(), file!());
         drop(guard);
         assert_eq!(*mutex.lock().unwrap(), 2);
+    }
+
+    /// Asking again for a lock the thread holds panics with both call
+    /// sites instead of hanging. Another thread just waits, and the same
+    /// thread may take the lock again once it has let go.
+    #[test]
+    fn locking_twice_on_one_thread_panics_instead_of_hanging() {
+        let mutex = std::sync::Arc::new(TimedMutex::new(7, "the test lock"));
+        let twice = std::sync::Arc::clone(&mutex);
+        let panicked = std::thread::spawn(move || {
+            let _held = twice.lock().unwrap();
+            let _again = twice.lock();
+        })
+        .join()
+        .expect_err("the second lock must panic");
+        let message = panicked
+            .downcast_ref::<String>()
+            .expect("a formatted panic message");
+        let here = file!();
+        assert!(
+            message.starts_with(&format!("{here}:"))
+                && message.contains(" asked for the test lock on the thread that already holds it")
+                && message.contains(&format!(" at {here}:")),
+            "{message}"
+        );
+
+        // The panic unwound through the first guard, which poisons the lock
+        // and releases it.
+        let held = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| *mutex.lock().unwrap_or_else(PoisonError::into_inner));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!waiter.is_finished(), "another thread waits its turn");
+            drop(held);
+            assert_eq!(waiter.join().unwrap(), 7);
+        });
+        assert_eq!(*mutex.lock().unwrap_or_else(PoisonError::into_inner), 7);
     }
 
     #[test]

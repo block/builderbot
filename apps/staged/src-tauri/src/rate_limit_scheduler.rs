@@ -222,7 +222,11 @@ async fn run_tick(
     action_registry: Arc<ActionRegistry>,
     app_handle: AppHandle,
 ) {
-    let sessions = match store.get_rate_limited_paused_sessions() {
+    // The tick's poll, which nobody is waiting on: it leaves readers free
+    // for the UI. Only this read is marked, since the scope cannot span the
+    // awaits below.
+    let listed = crate::store::background_reads(|| store.get_rate_limited_paused_sessions());
+    let sessions = match listed {
         Ok(sessions) => sessions,
         Err(e) => {
             log::warn!("[rate_limit_recovery] failed to list paused sessions: {e}");

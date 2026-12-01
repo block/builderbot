@@ -261,7 +261,11 @@ pub(crate) fn spawn(
             if crate::app_lifecycle::is_quitting(&app_handle) {
                 return;
             }
-            reconcile_stranded_running_sessions(&store, &registry, &app_handle);
+            // Nobody is waiting on the sweep: its reads leave readers free
+            // for the UI.
+            crate::store::background_reads(|| {
+                reconcile_stranded_running_sessions(&store, &registry, &app_handle)
+            });
         }
     });
 }

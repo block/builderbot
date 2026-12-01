@@ -35,6 +35,7 @@ mod project_tags;
 mod project_transfer;
 mod projects;
 mod queued_messages;
+mod read_lane;
 mod recent_repos;
 pub mod repo_affinities;
 pub mod repo_badges;
@@ -61,6 +62,8 @@ mod migration_tests;
 #[cfg(test)]
 mod note_versions_tests;
 #[cfg(test)]
+mod read_lane_tests;
+#[cfg(test)]
 mod session_feed_tests;
 #[cfg(test)]
 mod session_feed_writer_tests;
@@ -85,6 +88,7 @@ pub use project_activity::ProjectActivity;
 pub use project_notes::DeletedProjectNoteSessions;
 pub use project_search::{ProjectSearchItem, ProjectSearchItemKind};
 pub use project_transfer::{BranchLanding, BranchTransfer, ProjectTransfer};
+pub use read_lane::background_reads;
 pub use repo_badges::{fallback_short_name, next_hue};
 pub use session_feed::{SessionDirty, SessionFeed};
 pub use session_full::SessionFull;
@@ -467,9 +471,27 @@ impl Store {
     /// otherwise the write connection. Its statements share one snapshot
     /// until the guard drops. Not for a read that decides a write (see
     /// [`connections`]).
+    ///
+    /// A read made inside [`background_reads`] takes a reader only while
+    /// its lane has room (see [`read_lane`]).
+    ///
+    /// On the writer thread's view of the store the read takes the write
+    /// connection, never a reader. Every queued write waits behind the job
+    /// the writer thread is on, so a job that waited for a reader made the
+    /// whole queue wait for whatever held the readers: 17 s in one log,
+    /// behind four polls. The write connection is the one the thread takes
+    /// for its writes anyway, and it shows the same committed state. What
+    /// a job must not do, on either connection, is use the store while it
+    /// holds one: on this view that is now the same lock twice, which
+    /// [`timed_lock`] turns into a panic.
     #[track_caller]
     pub(crate) fn read_conn(&self) -> ReadGuard<'_> {
-        let conn = match self.readers.checkout() {
+        let reader = if self.is_writer_view {
+            None
+        } else {
+            self.readers.checkout()
+        };
+        let conn = match reader {
             Some(reader) => connections::ReadConn::Reader(reader),
             None => connections::ReadConn::Writer(self.conn.lock().unwrap()),
         };

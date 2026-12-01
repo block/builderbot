@@ -491,14 +491,17 @@ async fn tick(
     // Re-derive the project list from the DB each tick (cheap indexed read) so
     // the backend owns the set of projects to poll without a frontend hint —
     // this is what replaces the old `prPollingService.setProjects`.
-    let project_ids: Vec<String> = match store.list_projects() {
+    // Both reads are in the background lane: nobody is waiting on the tick.
+    let listed =
+        crate::store::background_reads(|| (store.list_projects(), store.list_branch_ids()));
+    let project_ids: Vec<String> = match listed.0 {
         Ok(projects) => projects.into_iter().map(|p| p.id).collect(),
         Err(e) => {
             log::warn!("[pr_poll] failed to list projects: {e}");
             return;
         }
     };
-    let branch_ids: Vec<String> = match store.list_branch_ids() {
+    let branch_ids: Vec<String> = match listed.1 {
         Ok(branch_ids) => branch_ids,
         Err(e) => {
             log::warn!("[pr_poll] failed to list branches: {e}");

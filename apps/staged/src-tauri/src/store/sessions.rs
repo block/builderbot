@@ -6,19 +6,20 @@ use super::messages::VISIBLE_ASSISTANT_FILTER;
 use super::models::{
     AcpConfigSelection, CompletionReason, PipelineExecution, Session, SessionStatus,
 };
+use super::session_status_sql;
 use super::{now_timestamp, Store, StoreChange, StoreError};
 
 /// The `sessions` columns [`Store::row_to_session`] reads, in its order.
 /// Every query that maps rows through it selects this list, so a new column
 /// is added here once rather than in each query.
-const SESSION_COLUMNS: &str = "id, prompt, status, working_dir, provider, agent_id,
+pub(super) const SESSION_COLUMNS: &str = "id, prompt, status, working_dir, provider, agent_id,
     error_message, completion_reason, provider_metadata, rate_limit_resets_at, rate_limit_kind,
     created_at, updated_at, owner_pid, pipeline, acp_config_selection, acp_title, branch_id,
     completion_effects_at, parent_session_id, pre_head_sha, blox_command_id, started_by";
 
 /// [`SESSION_COLUMNS`], each qualified with a table alias, for queries that
 /// join `sessions` with another table carrying an `id`.
-fn qualified_session_columns(alias: &str) -> String {
+pub(super) fn qualified_session_columns(alias: &str) -> String {
     SESSION_COLUMNS
         .split(',')
         .map(|column| format!("{alias}.{}", column.trim()))
@@ -775,10 +776,7 @@ impl Store {
 
     pub fn get_running_sessions(&self) -> Result<Vec<Session>, StoreError> {
         let conn = self.read_conn();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {SESSION_COLUMNS}
-             FROM sessions WHERE status = 'running'"
-        ))?;
+        let mut stmt = conn.prepare(&session_status_sql::running_sessions_sql())?;
         let sessions = stmt
             .query_map([], Self::row_to_session)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -794,11 +792,7 @@ impl Store {
     /// from `updated_at`, which every write into this state restamps.
     pub fn get_detached_sessions(&self) -> Result<Vec<Session>, StoreError> {
         let conn = self.read_conn();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {SESSION_COLUMNS}
-             FROM sessions WHERE status = 'error' AND completion_reason = ?1
-             ORDER BY updated_at ASC"
-        ))?;
+        let mut stmt = conn.prepare(&session_status_sql::detached_sessions_sql())?;
         let sessions = stmt
             .query_map(
                 params![CompletionReason::Detached.as_str()],
@@ -833,19 +827,8 @@ impl Store {
         storing_claim_suffix: &str,
     ) -> Result<Vec<Session>, StoreError> {
         let conn = self.read_conn();
-        let columns = qualified_session_columns("s");
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {columns}
-             FROM sessions s
-             INNER JOIN branches b ON b.id = s.branch_id
-             WHERE s.status = 'completed' AND s.completion_reason = ?1
-               AND b.workspace_name IS NOT NULL
-               AND (s.error_message IS NULL
-                    OR substr(s.error_message, -length(?2)) = ?2)
-               AND (EXISTS (SELECT 1 FROM notes n WHERE n.session_id = s.id AND n.content = '')
-                    OR EXISTS (SELECT 1 FROM project_notes p WHERE p.session_id = s.id AND p.content = ''))
-             ORDER BY s.updated_at ASC"
-        ))?;
+        let mut stmt =
+            conn.prepare(&session_status_sql::hold_stopped_sessions_awaiting_note_sql())?;
         let sessions = stmt
             .query_map(
                 params![CompletionReason::HoldStopped.as_str(), storing_claim_suffix],
@@ -937,11 +920,7 @@ impl Store {
     /// reconcile service's work list.
     pub fn get_disconnected_sessions(&self) -> Result<Vec<Session>, StoreError> {
         let conn = self.read_conn();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {SESSION_COLUMNS}
-             FROM sessions WHERE status = 'disconnected'
-             ORDER BY created_at ASC"
-        ))?;
+        let mut stmt = conn.prepare(&session_status_sql::disconnected_sessions_sql())?;
         let sessions = stmt
             .query_map([], Self::row_to_session)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -957,11 +936,7 @@ impl Store {
     /// running, and no client can tell that from a terminal row.
     pub fn get_active_sessions(&self) -> Result<Vec<Session>, StoreError> {
         let conn = self.read_conn();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {SESSION_COLUMNS}
-             FROM sessions WHERE status IN ('running', 'queued', 'disconnected')
-             ORDER BY created_at ASC"
-        ))?;
+        let mut stmt = conn.prepare(&session_status_sql::active_sessions_sql())?;
         let sessions = stmt
             .query_map([], Self::row_to_session)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1060,12 +1035,7 @@ impl Store {
     /// Backs the auto-recovery scheduler's scan.
     pub fn get_rate_limited_paused_sessions(&self) -> Result<Vec<Session>, StoreError> {
         let conn = self.read_conn();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {SESSION_COLUMNS}
-             FROM sessions
-             WHERE status = 'paused' AND completion_reason = 'rate_limited'
-             ORDER BY updated_at ASC"
-        ))?;
+        let mut stmt = conn.prepare(&session_status_sql::rate_limited_paused_sessions_sql())?;
         let sessions = stmt
             .query_map([], Self::row_to_session)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1367,12 +1337,8 @@ impl Store {
         since: i64,
     ) -> Result<Vec<Session>, StoreError> {
         let conn = self.read_conn();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {SESSION_COLUMNS}
-             FROM sessions
-             WHERE status = 'completed' AND branch_id = ?1 AND updated_at >= ?2
-             ORDER BY created_at ASC",
-        ))?;
+        let mut stmt =
+            conn.prepare(&session_status_sql::completed_sessions_for_branch_since_sql())?;
         let sessions = stmt
             .query_map(params![branch_id, since], Self::row_to_session)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1468,9 +1434,17 @@ impl Store {
         .map_err(Into::into)
     }
 
+    /// Delete a session and, by cascade, its messages. The image files only
+    /// its tool rows used are removed after it.
     pub fn delete_session(&self, id: &str) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap();
+        let tool_images = Self::tool_image_rows(&conn);
         conn.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
+        let dropped_tool_images = Self::tool_image_rows(&conn) != tool_images;
+        drop(conn);
+        if dropped_tool_images {
+            self.remove_tool_images_after_delete();
+        }
         Ok(())
     }
 

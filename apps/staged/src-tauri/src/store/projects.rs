@@ -188,11 +188,19 @@ impl Store {
     /// this publishes [`StoreChange::Tags`] as well.
     pub fn delete_project(&self, id: &str) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap();
+        let tool_images = Self::tool_image_rows(&conn);
         conn.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
         self.publish(StoreChange::Project {
             project_id: Some(id.to_string()),
         });
         self.publish(StoreChange::Tags);
+        // Whatever messages the cascade took, the image files only their
+        // tool rows used go too.
+        let dropped_tool_images = Self::tool_image_rows(&conn) != tool_images;
+        drop(conn);
+        if dropped_tool_images {
+            self.remove_tool_images_after_delete();
+        }
         Ok(())
     }
 }

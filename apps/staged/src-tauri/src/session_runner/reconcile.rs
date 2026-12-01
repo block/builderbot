@@ -768,10 +768,11 @@ fn spawn_sweep() {
             let Some(reconciler) = active() else {
                 continue;
             };
-            // Listing the rows is a store read; the attempts run on their own
+            // Listing the rows is a store read, in the background lane since
+            // nobody is waiting on the sweep; the attempts run on their own
             // threads.
-            if let Err(e) = tauri::async_runtime::spawn_blocking(move || {
-                reconciler.reconcile_due(Trigger::Sweep);
+            if let Err(e) = crate::store::store_blocking_background(move || {
+                reconciler.reconcile_due(Trigger::Sweep)
             })
             .await
             {

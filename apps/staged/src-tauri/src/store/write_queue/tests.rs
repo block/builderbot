@@ -68,6 +68,102 @@ fn contents(store: &Store, session_id: &str) -> Vec<(MessageRole, String)> {
         .collect()
 }
 
+/// A job on the writer thread reads on the write connection, so it does
+/// not wait for a reader: with every reader held (four stuck polls held
+/// them all for 17 s once, and the whole queue behind the job waited), the
+/// job still reads, and sees what was written before it.
+#[tokio::test]
+async fn the_writer_thread_reads_while_every_reader_is_held() {
+    let (store, session_id) = store_with_session();
+    store
+        .add_session_message(&session_id, MessageRole::User, "the prompt")
+        .unwrap();
+    let readers = store.hold_readers();
+    assert!(!readers.is_empty(), "the store has readers to hold");
+
+    // Queued ahead of the read, so the read must see it.
+    store.queue_row_write(row(&RowSlot::new(), &session_id, "an answer"));
+    let sid = session_id.clone();
+    let read = store.queued(move |store| {
+        let asked = store.any_session_input(&sid, |input| input == "the prompt");
+        let transcript = store.get_session_messages(&sid).map(|rows| rows.len());
+        let projects = store.list_projects().map(|projects| projects.len());
+        (asked, transcript, projects)
+    });
+    let read = tokio::time::timeout(WRITER_WAIT, read)
+        .await
+        .expect("the writer thread waited for a reader")
+        .unwrap();
+    drop(readers);
+
+    let (asked, transcript, projects) = read;
+    assert!(asked.unwrap());
+    assert_eq!(transcript.unwrap(), 2);
+    assert_eq!(projects.unwrap(), 1);
+}
+
+/// The writer thread's reads wait for the write connection like its writes
+/// do, and a read anywhere else still does not.
+#[tokio::test]
+async fn the_writer_threads_reads_take_the_write_connection() {
+    let (store, _session_id) = store_with_session();
+    let held = store.hold_connection();
+    let read = store.queued(|store| store.list_projects().map(|projects| projects.len()));
+    wait_until("the writer thread to wait for the write connection", || {
+        store.connection_waiters() == 1
+    });
+    assert_eq!(store.list_projects().unwrap().len(), 1);
+    drop(held);
+    let read = tokio::time::timeout(WRITER_WAIT, read).await.unwrap();
+    assert_eq!(read.unwrap().unwrap(), 1);
+}
+
+/// A job that uses the store while it holds a store connection panics on
+/// the writer thread, since there that is the same lock twice. The panic
+/// unwinds through the connection it held. The writer carries on, and so
+/// does the connection: the jobs queued after it write, as does every other
+/// thread, and a transaction the job left open as plain SQL is rolled back.
+#[tokio::test]
+async fn the_store_survives_a_job_that_takes_the_write_connection_twice() {
+    let (store, session_id) = store_with_session();
+    store.queue_write(|store| {
+        let conn = store.hold_connection();
+        conn.execute_batch("BEGIN IMMEDIATE; CREATE TABLE left_open (x);")
+            .unwrap();
+        // A read on the writer thread takes the write connection.
+        let _ = store.list_projects();
+        unreachable!("the second acquisition panics");
+    });
+    let sid = session_id.clone();
+    let after = store
+        .queued(move |store| {
+            store
+                .add_session_message(&sid, MessageRole::Assistant, "after the panic")
+                .map(|_| contents(store, &sid))
+        })
+        .await
+        .expect("the writer thread carried on");
+    assert_eq!(
+        after.expect("the write connection is not poisoned"),
+        vec![(MessageRole::Assistant, "after the panic".to_string())]
+    );
+
+    // And from another thread, which takes the lock itself.
+    store
+        .create_project(&Project::new("owner/another"))
+        .unwrap();
+    let conn = store.hold_connection();
+    assert!(conn.is_autocommit(), "the open transaction was rolled back");
+    let left_open: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'left_open'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(left_open, 0);
+}
+
 /// Writes land in the order they were queued, row writes and other jobs
 /// interleaved, and a request queued after them sees all of them.
 #[tokio::test]
@@ -655,31 +751,42 @@ async fn a_write_through_the_first_slot_folds_into_the_later_one_by_id() {
 
 /// The queue shows the backlog report what is waiting: its depth, how many
 /// are row writes, how long the front job has waited (a fold does not make
-/// it younger) and how long the writer thread has been on its current job.
+/// it younger), how long the writer thread has been on its current job and
+/// where that job was queued from.
 #[test]
 fn the_backlog_report_sees_the_queue() {
     let start = Instant::now();
     let at = |secs: f64| start + Duration::from_secs_f64(secs);
     let mut state = State::default();
     let slot = RowSlot::new();
+    let running_from = Location::caller();
+    let waiting_from = Location::caller();
+    let folded_from = Location::caller();
 
-    state.push(Job::Run(Box::new(|_| {})), None, at(0.0));
+    state.push(Job::Run(Box::new(|_| {})), None, at(0.0), running_from);
     assert!(state.take(at(0.1)).is_some());
-    assert!(!state.push_row(row(&slot, "s", "v1"), at(0.2)));
-    state.push(Job::Run(Box::new(|_| {})), None, at(0.3));
+    assert!(!state.push_row(row(&slot, "s", "v1"), at(0.2), waiting_from));
+    state.push(Job::Run(Box::new(|_| {})), None, at(0.3), waiting_from);
     assert_eq!(state.observe(at(0.4)), None);
-    assert!(state.push_row(row(&slot, "s", "v2"), at(3.0)));
+    assert!(state.push_row(row(&slot, "s", "v2"), at(3.0), folded_from));
 
     let report = state.observe(at(3.0)).expect("the front job is 2.8s old");
     assert_eq!(
         report.text,
-        "Store write queue is backed up: 2 writes waiting (1 of them row writes), the oldest \
-         for 2.8s; the writer thread has been on its current write for 2.9s; 1 row write \
-         folded into waiting ones since the queue was last empty"
+        format!(
+            "Store write queue is backed up: 2 writes waiting (1 of them row writes), the \
+             oldest for 2.8s; the writer thread has been on its current write (queued at \
+             {running_from}) for 2.9s; 1 row write folded into waiting ones since the queue \
+             was last empty"
+        )
     );
 
-    // Taking the jobs empties the index with the queue.
-    assert!(matches!(state.take(at(3.1)), Some(Job::Row(write)) if write.content == "v2"));
+    // Taking the jobs empties the index with the queue. A folded write
+    // keeps the place, the age and the call site of the one it joined.
+    let taken = state.take(at(3.1)).expect("the row write");
+    assert!(matches!(&taken.job, Job::Row(write) if write.content == "v2"));
+    assert_eq!(taken.queued_at, at(0.2));
+    assert_eq!(taken.queued_from, waiting_from);
     assert!(state.rows.is_empty());
     assert!(state.take(at(3.2)).is_some());
     assert!(state.take(at(3.3)).is_none());
@@ -688,5 +795,64 @@ fn the_backlog_report_sees_the_queue() {
         caught_up.text.starts_with("Store write queue caught up"),
         "{}",
         caught_up.text
+    );
+}
+
+/// Each way of queueing a write records its caller, so a report can say
+/// which write the writer thread is on.
+#[test]
+fn queued_writes_remember_where_they_were_queued_from() {
+    let (store, session_id) = store_with_session();
+    // The writer thread is stuck, so what follows waits in the queue.
+    let held = hold_writer_on_a_blocker(&store, &session_id);
+    let here = file!();
+    let last_queued = |store: &Store| {
+        let queue = store.started_write_queue().unwrap();
+        let state = queue.shared.state.lock().unwrap();
+        state.jobs.back().map(|queued| queued.queued_from)
+    };
+
+    store.queue_write(|_| {});
+    let queue_write = last_queued(&store).unwrap();
+    drop(store.queued(|_| ()));
+    let queued = last_queued(&store).unwrap();
+    store.queue_row_write(row(&RowSlot::new(), &session_id, "text"));
+    let row_write = last_queued(&store).unwrap();
+    drop(store.flush_writes());
+    let flush = last_queued(&store).unwrap();
+
+    let lines: Vec<u32> = [queue_write, queued, row_write, flush]
+        .iter()
+        .map(|from| {
+            assert_eq!(from.file(), here, "the caller, not the queue: {from}");
+            from.line()
+        })
+        .collect();
+    assert!(
+        lines.windows(2).all(|pair| pair[0] < pair[1]),
+        "each from its own line, in order: {lines:?}"
+    );
+    drop(held);
+    assert!(store.flush_writes_blocking(WRITER_WAIT));
+}
+
+#[test]
+fn a_slow_job_report_gives_its_wait_run_and_cpu_time() {
+    let from = Location::caller();
+    assert_eq!(
+        slow_job_report(
+            from,
+            Duration::from_millis(17_500),
+            Duration::from_millis(59_000),
+            Some(Duration::from_millis(120)),
+        ),
+        format!(
+            "Slow store write job queued at {from}: waited 17.500s in the queue, ran 59.000s \
+             (0.120s on CPU)"
+        )
+    );
+    assert_eq!(
+        slow_job_report(from, Duration::ZERO, Duration::from_millis(1_000), None),
+        format!("Slow store write job queued at {from}: waited 0.000s in the queue, ran 1.000s")
     );
 }

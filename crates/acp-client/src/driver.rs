@@ -59,7 +59,7 @@ mod remote_liveness;
 mod remote_process;
 mod remote_routing;
 mod response_completion;
-mod sched_state;
+pub(crate) mod sched_state;
 mod setup_timing;
 mod transport_loss;
 

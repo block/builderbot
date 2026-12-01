@@ -32,9 +32,22 @@
 //! - **All readers busy.** A read then waits for whichever reader is
 //!   released first ([`ReadPool::checkout`]), not for one picked in advance.
 //!   If that wait is slow, the report reads as a wait for any reader and
-//!   names the store methods that held the readers when it began.
+//!   names the store methods that held the readers when it began. That
+//!   report is made when the wait ends, which is no help while the app is
+//!   frozen in it, so a long wait is also reported while it lasts (after
+//!   [`STILL_WAITING_AFTER`], then every [`STILL_WAITING_EVERY`]), each
+//!   time with whoever holds the readers by then.
+//! - **Readers kept for the UI.** Reads made by work nobody is waiting on
+//!   share a lane that holds only some of the readers, so a few stay free
+//!   for commands (see [`super::read_lane`]).
+//! - **The writer thread.** Its reads take the write connection, not a
+//!   reader (see [`super::Store::read_conn`]).
+//! - **Checkpoints.** The write connection checkpoints the WAL at commit as
+//!   SQLite does by default, through a hook that times it (see
+//!   [`super::diagnostics::checkpoint`]).
 
 use std::ops::Deref;
+use std::panic::Location;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
@@ -42,14 +55,18 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags};
 
-use super::timed_lock::{PoolWait, TimedGuard, TimedMutex};
+use super::diagnostics::checkpoint;
+use super::read_lane::{BackgroundLane, LanePlace, ReadLane};
+use super::timed_lock::{PoolWait, TimedGuard, TimedMutex, WaitStart};
 use super::StoreError;
 
 /// Read-only connections per store. Readers are the main thread's
 /// synchronous commands, the async runtime's commands and pollers, and MCP
-/// read tools on the blocking pool; four covers them without each holding a
-/// page cache for nothing.
-pub(super) const READERS: usize = 4;
+/// read tools on the blocking pool. Six is four for the pollers and other
+/// background work (as many as there used to be for everything) and two
+/// that only commands take (see [`super::read_lane`]). An idle reader costs
+/// a file handle and a page cache of at most 2 MB.
+pub(super) const READERS: usize = 6;
 
 /// How long a statement retries a locked database before failing. SQLite
 /// only returns busy across connections in WAL mode at a checkpoint or WAL
@@ -61,11 +78,22 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// machine) for as long as the app runs.
 const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 
-/// Pages of WAL that trigger the automatic (passive) checkpoint at commit.
-/// SQLite's default, stated so it is not lost. A passive checkpoint never
-/// waits for readers; it copies what no reader still needs and leaves the
-/// rest for the next one, which is fine while read transactions stay short.
+/// Pages of WAL that trigger a passive checkpoint at commit. SQLite's
+/// default for its automatic checkpoint, which [`checkpoint::install`]
+/// stands in for. A passive checkpoint never waits for readers; it copies
+/// what no reader still needs and leaves the rest for the next one, which
+/// is fine while read transactions stay short.
 const WAL_AUTOCHECKPOINT_PAGES: i64 = 1000;
+
+/// What a wait for whichever reader frees first is called in the log.
+const ANY_READER: &str = "any store reader";
+
+/// A read that has waited this long for a reader says so in the log, while
+/// it is still waiting.
+const STILL_WAITING_AFTER: Duration = Duration::from_secs(2);
+
+/// How often a read still waiting for a reader says so again.
+const STILL_WAITING_EVERY: Duration = Duration::from_secs(10);
 
 /// Settings for the write connection, before the schema is touched. Whether
 /// the database ended up in WAL mode, which readers need.
@@ -75,15 +103,62 @@ const WAL_AUTOCHECKPOINT_PAGES: i64 = 1000;
 /// shortens every write's hold on the connection under heavy I/O. It cannot
 /// corrupt the database; a power loss (not an app crash) can lose the last
 /// commits before a checkpoint.
-pub(super) fn configure_writer(conn: &Connection) -> Result<bool, StoreError> {
+///
+/// The automatic checkpoint is replaced by a hook that does the same and
+/// times it. `PRAGMA wal_autocheckpoint` would put SQLite's own back, so
+/// nothing may run it on this connection afterwards.
+pub(super) fn configure_writer(conn: &mut Connection) -> Result<bool, StoreError> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
     let mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
     conn.execute_batch(&format!(
         "PRAGMA synchronous=NORMAL;
-         PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT_BYTES};
-         PRAGMA wal_autocheckpoint={WAL_AUTOCHECKPOINT_PAGES};"
+         PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT_BYTES};"
     ))?;
+    checkpoint::install(conn, WAL_AUTOCHECKPOINT_PAGES)?;
     Ok(mode.eq_ignore_ascii_case("wal"))
+}
+
+/// Put the write connection back in order after a thread panicked while it
+/// held it (see [`super::timed_lock::TimedMutex::recovering_from_poison`]).
+///
+/// A panic changes nothing a connection has committed. What it can leave is
+/// a transaction: one begun through rusqlite's guard is rolled back as the
+/// panic unwinds, and one begun as plain SQL is still open. That one is
+/// rolled back here, so the next caller starts in autocommit as every store
+/// method expects.
+pub(super) fn recover_writer(conn: &mut Connection) {
+    if conn.is_autocommit() {
+        return;
+    }
+    if let Err(e) = conn.execute_batch("ROLLBACK") {
+        log::error!("Couldn't roll back the transaction a panic left open: {e}");
+    }
+}
+
+/// How many pages `conn` has read into its page cache since it was opened
+/// (`SQLITE_DBSTATUS_CACHE_MISS`): each is a read from the database file or
+/// the WAL. A slow lock hold reports how far this moved.
+///
+/// It reads a counter SQLite keeps anyway, with no I/O, so it is cheap
+/// enough for every acquisition. The caller holds the connection's lock.
+pub(super) fn pages_read(conn: &Connection) -> Option<u64> {
+    let mut current = 0;
+    let mut high_water = 0;
+    // SAFETY: `handle` is the open connection behind `conn`, which the
+    // borrow keeps open, and the out-pointers are to locals. Nothing is
+    // reset, and the handle is not kept.
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_db_status(
+            conn.handle(),
+            rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS,
+            &mut current,
+            &mut high_water,
+            0,
+        )
+    };
+    (rc == rusqlite::ffi::SQLITE_OK)
+        .then(|| u64::try_from(current).ok())
+        .flatten()
 }
 
 /// A read-only connection to the database at `path`.
@@ -114,6 +189,15 @@ pub(super) struct ReadPool {
     /// Signalled, under `waiting`, each time a reader is released while a
     /// checkout waits.
     released: Condvar,
+    /// How many of the readers background reads may hold between them.
+    background: BackgroundLane,
+    /// How long a checkout waits before it first reports that it is still
+    /// waiting, and then between reports. The constants, except in tests.
+    still_waiting_after: Duration,
+    still_waiting_every: Duration,
+    /// The still-waiting reports made so far.
+    #[cfg(test)]
+    still_waiting_reports: Mutex<Vec<String>>,
 }
 
 /// A reader checked out of a [`ReadPool`]. Dropping it releases the
@@ -122,6 +206,10 @@ pub(crate) struct PooledReader<'a> {
     /// `Some` until dropped; taken so the connection is free before a
     /// waiter is woken.
     conn: Option<TimedGuard<'a, Connection>>,
+    /// The checkout's place in the background lane, if it is a background
+    /// read. Given up after the connection, so the read it lets in finds a
+    /// reader free.
+    lane: Option<LanePlace<'a>>,
     pool: &'a ReadPool,
 }
 
@@ -129,7 +217,7 @@ impl PooledReader<'_> {
     /// The slow-lock report this checkout would log if released now, were
     /// a wait or hold of `threshold` slow.
     #[cfg(test)]
-    fn report_if_slower_than(&self, threshold: Duration) -> Option<String> {
+    pub(super) fn report_if_slower_than(&self, threshold: Duration) -> Option<String> {
         self.conn
             .as_ref()
             .expect("the reader is held until drop")
@@ -148,6 +236,7 @@ impl Deref for PooledReader<'_> {
 impl Drop for PooledReader<'_> {
     fn drop(&mut self) {
         drop(self.conn.take());
+        drop(self.lane.take());
         let waiting = self
             .pool
             .waiting
@@ -167,6 +256,11 @@ impl ReadPool {
             next: AtomicUsize::new(0),
             waiting: Mutex::new(0),
             released: Condvar::new(),
+            background: BackgroundLane::for_pool_of(0),
+            still_waiting_after: STILL_WAITING_AFTER,
+            still_waiting_every: STILL_WAITING_EVERY,
+            #[cfg(test)]
+            still_waiting_reports: Mutex::new(Vec::new()),
         }
     }
 
@@ -178,9 +272,10 @@ impl ReadPool {
         let mut readers = Vec::with_capacity(count);
         for index in 0..count {
             match open_reader(path) {
-                Ok(conn) => {
-                    readers.push(TimedMutex::new(conn, format!("store reader {}", index + 1)))
-                }
+                Ok(conn) => readers.push(
+                    TimedMutex::new(conn, format!("store reader {}", index + 1))
+                        .counting_pages_read(pages_read),
+                ),
                 Err(e) => {
                     log::error!(
                         "Couldn't open a read-only store connection; reads share the write \
@@ -191,6 +286,7 @@ impl ReadPool {
             }
         }
         Self {
+            background: BackgroundLane::for_pool_of(readers.len()),
             readers,
             ..Self::empty()
         }
@@ -202,35 +298,96 @@ impl ReadPool {
         self.readers.len()
     }
 
+    /// Report a wait that is still going on after `every`, and again each
+    /// `every` after that, so a test need not wait seconds for it.
+    #[cfg(test)]
+    pub(super) fn reporting_waits_every(mut self, every: Duration) -> Self {
+        self.still_waiting_after = every;
+        self.still_waiting_every = every;
+        self
+    }
+
+    /// The still-waiting reports made so far.
+    #[cfg(test)]
+    pub(super) fn still_waiting_reports(&self) -> Vec<String> {
+        self.still_waiting_reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// [`Self::checkout_in`] the lane the calling thread's reads are in.
+    #[track_caller]
+    pub(super) fn checkout(&self) -> Option<PooledReader<'_>> {
+        self.checkout_in(ReadLane::current())
+    }
+
     /// A free reader if there is one, otherwise whichever is released
     /// first. `None` when the pool is empty.
+    ///
+    /// A read in the background lane first takes a place in it, waiting for
+    /// another background read to finish if the lane is full, whatever
+    /// readers are free (see [`super::read_lane`]).
     ///
     /// A poisoned reader is handed out like any other: it is still a good
     /// connection, a panic mid-read changed nothing.
     #[track_caller]
-    pub(super) fn checkout(&self) -> Option<PooledReader<'_>> {
+    pub(super) fn checkout_in(&self, lane: ReadLane) -> Option<PooledReader<'_>> {
         if self.readers.is_empty() {
             return None;
         }
-        let began = Instant::now();
-        if let Some(conn) = self.free_reader(began, None) {
-            return Some(self.pooled(conn));
+        let caller = Location::caller();
+        let start = WaitStart::now();
+        let (lane, lane_wait) = match lane {
+            ReadLane::Foreground => (None, None),
+            ReadLane::Background => {
+                let (place, wait) = self.background.enter(
+                    caller,
+                    &start,
+                    self.still_waiting_after,
+                    self.still_waiting_every,
+                    |holders| self.report_still_waiting(caller, &start, &holders),
+                );
+                (Some(place), wait)
+            }
+        };
+        if let Some(conn) = self.free_reader(&start, lane_wait.as_ref()) {
+            return Some(self.pooled(conn, lane));
         }
-        // All busy: note who holds them, for the report if the wait is slow.
-        let wait = PoolWait::begin("any store reader", &self.readers);
+        // All busy: note who holds them, for the report if the wait is
+        // slow. A read that already waited for its lane reports that wait,
+        // which came first, and has said so if it was long.
+        let mut report_at = match lane_wait {
+            Some(_) => Instant::now() + self.still_waiting_every,
+            None => start.began + self.still_waiting_after,
+        };
+        let wait = lane_wait.unwrap_or_else(|| PoolWait::begin(ANY_READER, &self.readers));
         // Every release takes `waiting` before it decides whether to
         // signal, so one that happens after the look below finds this
         // checkout counted and wakes it.
         let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
         *waiting += 1;
         let conn = loop {
-            if let Some(conn) = self.free_reader(began, Some(&wait)) {
+            if let Some(conn) = self.free_reader(&start, Some(&wait)) {
                 break conn;
             }
+            let until_report = report_at.saturating_duration_since(Instant::now());
             waiting = self
                 .released
-                .wait(waiting)
-                .unwrap_or_else(PoisonError::into_inner);
+                .wait_timeout(waiting, until_report)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            if Instant::now() >= report_at {
+                // Not with `waiting` held: every release takes it. This
+                // checkout stays counted, and looks for a free reader again
+                // before it next sleeps, so a release it was not asleep for
+                // is not missed.
+                drop(waiting);
+                let holders = PoolWait::begin(ANY_READER, &self.readers);
+                self.report_still_waiting(caller, &start, &holders);
+                report_at = Instant::now() + self.still_waiting_every;
+                waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            }
         };
         *waiting -= 1;
         // The reader a release signalled for may have gone to a checkout
@@ -240,35 +397,74 @@ impl ReadPool {
             self.released.notify_one();
         }
         drop(waiting);
-        Some(self.pooled(conn))
+        Some(self.pooled(conn, lane))
+    }
+
+    /// Log that the read at `caller` is still waiting for what `holders`
+    /// names (a reader, or a place in the background lane), with who holds
+    /// that now and how the thread, machine and process are doing.
+    fn report_still_waiting(&self, caller: &Location<'_>, start: &WaitStart, holders: &PoolWait) {
+        let report = format!(
+            "{}, {}",
+            still_waiting_report(caller, start.began.elapsed(), holders),
+            start.slow_context()
+        );
+        log::warn!("{report}");
+        #[cfg(test)]
+        self.still_waiting_reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(report);
     }
 
     /// The first reader that is free right now, looking from the next in
-    /// turn. `began` is when the checkout started, for the lock's timing,
+    /// turn. `start` is when the checkout started, for the lock's timing,
     /// and `wait` the wait it has been in since it found them all busy.
     #[track_caller]
     fn free_reader(
         &self,
-        began: Instant,
+        start: &WaitStart,
         wait: Option<&PoolWait>,
     ) -> Option<TimedGuard<'_, Connection>> {
         let count = self.readers.len();
-        let start = self.next.fetch_add(1, Ordering::Relaxed) % count;
+        let first = self.next.fetch_add(1, Ordering::Relaxed) % count;
         for offset in 0..count {
-            let reader = &self.readers[(start + offset) % count];
-            if let Some(conn) = reader.try_lock_waiting_since(began, wait) {
+            let reader = &self.readers[(first + offset) % count];
+            if let Some(conn) = reader.try_lock_waiting_since(start, wait) {
                 return Some(conn);
             }
         }
         None
     }
 
-    fn pooled<'a>(&'a self, conn: TimedGuard<'a, Connection>) -> PooledReader<'a> {
+    fn pooled<'a>(
+        &'a self,
+        conn: TimedGuard<'a, Connection>,
+        lane: Option<LanePlace<'a>>,
+    ) -> PooledReader<'a> {
         PooledReader {
             conn: Some(conn),
+            lane,
             pool: self,
         }
     }
+}
+
+/// The line for a read at `caller` that has waited `waited` for a reader
+/// and has not got one. `holders` is who holds the readers now, not when
+/// the wait began: over a long wait they change hands.
+fn still_waiting_report(caller: &Location<'_>, waited: Duration, holders: &PoolWait) -> String {
+    let held_by = if holders.holders.is_empty() {
+        String::new()
+    } else {
+        let holders: Vec<String> = holders.holders.iter().map(ToString::to_string).collect();
+        format!(" (held now by {})", holders.join(", "))
+    };
+    format!(
+        "Still waiting for {} at {caller} after {:.1}s{held_by}",
+        holders.what,
+        waited.as_secs_f64()
+    )
 }
 
 /// What a store read runs on: a pooled reader, or the write connection when
@@ -526,10 +722,9 @@ mod tests {
             pragma(&writer, "journal_size_limit"),
             JOURNAL_SIZE_LIMIT_BYTES.to_string()
         );
-        assert_eq!(
-            pragma(&writer, "wal_autocheckpoint"),
-            WAL_AUTOCHECKPOINT_PAGES.to_string()
-        );
+        // SQLite's automatic checkpoint is off: the timing hook stands in
+        // for it (the pragma reports 0 when the WAL hook is not its own).
+        assert_eq!(pragma(&writer, "wal_autocheckpoint"), "0");
         assert_eq!(pragma(&writer, "busy_timeout"), "5000");
         drop(writer);
 
@@ -645,6 +840,106 @@ mod tests {
             .expect("a zero threshold reports everything");
         assert!(!report.contains("any store reader"), "{report}");
         assert!(!report.contains("held by"), "{report}");
+    }
+
+    /// A read that waits a long time for a reader says so while it waits,
+    /// more than once, naming where it was called from and who holds the
+    /// readers at that moment, and still gets its reader in the end.
+    #[test]
+    fn a_long_wait_for_a_reader_is_reported_while_it_lasts() {
+        let store = Store::in_memory().unwrap();
+        let path = store.temp_dir.as_ref().unwrap().path().join("staged.db");
+        let pool = ReadPool::open(&path, 2).reporting_waits_every(Duration::from_millis(50));
+        let reports = ReadPool::still_waiting_reports;
+
+        // A read that finds a reader free reports nothing.
+        drop(pool.checkout().expect("the pool has readers"));
+        let held: Vec<_> = (0..2).map(|_| pool.checkout().unwrap()).collect();
+        assert!(reports(&pool).is_empty());
+
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| {
+                let reader = pool.checkout().expect("the pool has readers");
+                assert_eq!(project_count(&reader), 0);
+            });
+            let deadline = Instant::now() + PATIENCE;
+            while reports(&pool).len() < 2 {
+                assert!(Instant::now() < deadline, "the wait was not reported twice");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!read.is_finished(), "the read ran with every reader busy");
+            drop(held);
+            read.join().unwrap();
+        });
+
+        let reports = reports(&pool);
+        let here = file!();
+        for report in &reports {
+            let rest = report
+                .strip_prefix(&format!("Still waiting for any store reader at {here}:"))
+                .unwrap_or_else(|| panic!("not a wait from this file: {report}"));
+            assert!(
+                rest.contains(&format!("s (held now by {here}:")) && !rest.contains(", src/"),
+                "one holding call site, in this file: {report}"
+            );
+            assert!(rest.contains("), on thread "), "{report}");
+        }
+        let waited = |report: &str| -> f64 {
+            let (_, after) = report.split_once(" after ").unwrap();
+            after.split_once('s').unwrap().0.parse().unwrap()
+        };
+        assert!(waited(&reports[1]) >= waited(&reports[0]), "{reports:?}");
+    }
+
+    #[test]
+    fn a_still_waiting_report_names_the_current_holders_if_any() {
+        let caller = Location::caller();
+        let holder = Location::caller();
+        let waited = Duration::from_millis(12_340);
+        let held = PoolWait {
+            what: "any store reader",
+            holders: vec![holder, caller],
+        };
+        assert_eq!(
+            still_waiting_report(caller, waited, &held),
+            format!(
+                "Still waiting for any store reader at {caller} after 12.3s (held now by \
+                 {holder}, {caller})"
+            )
+        );
+        // Every reader was released just as the report was made.
+        let free = PoolWait {
+            what: "any store reader",
+            holders: Vec::new(),
+        };
+        assert_eq!(
+            still_waiting_report(caller, waited, &free),
+            format!("Still waiting for any store reader at {caller} after 12.3s")
+        );
+    }
+
+    /// A reader counts the pages a read brings into its cache, which is
+    /// what a slow hold reports.
+    #[test]
+    fn a_reader_counts_the_pages_a_read_brings_in() {
+        let store = Store::in_memory().unwrap();
+        for n in 0..200 {
+            store
+                .create_project(&Project::new(&format!("owner/repo-{n}")))
+                .unwrap();
+        }
+        let reader = store.readers.readers[0].lock().unwrap();
+        // Its cache may hold pages from before the writes; a schema change
+        // is not needed to make it read, only pages it has not seen.
+        let before = reader.pages_read_so_far().expect("a connection counts");
+        let names: i64 = reader
+            .query_row("SELECT SUM(LENGTH(name)) FROM projects", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(names > 0);
+        let after = reader.pages_read_so_far().expect("a connection counts");
+        assert!(after > before, "{before} then {after}");
     }
 
     /// More waiting reads than readers: each release wakes one, and none

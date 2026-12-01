@@ -14,6 +14,7 @@
 //! on one write while nothing new is queued reports nothing until the next
 //! write joins.
 
+use std::panic::Location;
 use std::time::{Duration, Instant};
 
 /// The queue is behind when its oldest write has waited this long.
@@ -35,9 +36,17 @@ pub(super) struct QueueSnapshot {
     pub(super) row_writes: usize,
     /// When the write at the front joined the queue.
     pub(super) oldest_queued_at: Option<Instant>,
-    /// When the writer thread took the write it is running, if it is
-    /// running one.
-    pub(super) running_since: Option<Instant>,
+    /// The write the writer thread is running, if it is running one.
+    pub(super) running: Option<Running>,
+}
+
+/// The write the writer thread is on.
+#[derive(Clone, Copy)]
+pub(super) struct Running {
+    /// When the writer thread took it.
+    pub(super) since: Instant,
+    /// Where it was queued from, which is what says which write it is.
+    pub(super) queued_from: &'static Location<'static>,
 }
 
 /// A line for the log, and the level to log it at.
@@ -114,10 +123,14 @@ impl Backlog {
             queue.row_writes,
             waited.as_secs_f64(),
         );
-        if let Some(since) = queue.running_since {
+        if let Some(running) = queue.running {
             text.push_str(&format!(
-                "; the writer thread has been on its current write for {:.1}s",
-                queue.now.saturating_duration_since(since).as_secs_f64()
+                "; the writer thread has been on its current write (queued at {}) for {:.1}s",
+                running.queued_from,
+                queue
+                    .now
+                    .saturating_duration_since(running.since)
+                    .as_secs_f64()
             ));
         }
         if self.folded > 0 {
@@ -176,7 +189,7 @@ mod tests {
             waiting,
             row_writes: 0,
             oldest_queued_at: (waiting > 0).then(|| now - oldest_waited),
-            running_since: None,
+            running: None,
         }
     }
 
@@ -200,10 +213,12 @@ mod tests {
 
     /// The report gives the depth, how many are row writes, the oldest
     /// write's wait, how long the writer thread has been on its current
-    /// write and how many row writes were folded.
+    /// write, where that write was queued from, and how many row writes
+    /// were folded.
     #[test]
     fn an_old_write_is_reported_with_the_queue_around_it() {
         let now = Instant::now() + secs(100.0);
+        let queued_from = Location::caller();
         let mut backlog = Backlog::default();
         for _ in 0..5321 {
             backlog.folded();
@@ -214,15 +229,21 @@ mod tests {
                 waiting: 1532,
                 row_writes: 1200,
                 oldest_queued_at: Some(now - secs(12.3)),
-                running_since: Some(now - secs(12.1)),
+                running: Some(Running {
+                    since: now - secs(12.1),
+                    queued_from,
+                }),
             })
             .unwrap();
         assert_eq!(report.level, log::Level::Warn);
         assert_eq!(
             report.text,
-            "Store write queue is backed up: 1532 writes waiting (1200 of them row writes), \
-             the oldest for 12.3s; the writer thread has been on its current write for 12.1s; \
-             5321 row writes folded into waiting ones since the queue was last empty"
+            format!(
+                "Store write queue is backed up: 1532 writes waiting (1200 of them row writes), \
+                 the oldest for 12.3s; the writer thread has been on its current write (queued \
+                 at {queued_from}) for 12.1s; 5321 row writes folded into waiting ones since \
+                 the queue was last empty"
+            )
         );
     }
 

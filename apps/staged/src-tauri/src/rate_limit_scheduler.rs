@@ -214,7 +214,39 @@ pub fn spawn(
     });
 }
 
+/// One tick, on the blocking pool: everything it does up to starting the
+/// resume tasks is store work, and none of it may park a runtime worker.
+/// Nobody is waiting on the tick, so its reads (the poll, and each row's
+/// recovery state and claim checks) are in the background lane and leave
+/// readers free for the UI.
 async fn run_tick(
+    scheduler: Arc<RateLimitScheduler>,
+    store: Arc<Store>,
+    registry: Arc<crate::session_runner::SessionRegistry>,
+    action_executor: Arc<ActionExecutor>,
+    action_registry: Arc<ActionRegistry>,
+    app_handle: AppHandle,
+) {
+    let ticked = crate::store::store_blocking_background(move || {
+        tick(
+            scheduler,
+            store,
+            registry,
+            action_executor,
+            action_registry,
+            app_handle,
+        )
+    })
+    .await;
+    if let Err(e) = ticked {
+        log::error!("[rate_limit_recovery] tick did not finish: {e}");
+    }
+}
+
+/// The tick itself: list the paused sessions, claim the ones that are due
+/// and start a resume task for each. Synchronous; the resume tasks it
+/// spawns run on the runtime, in the foreground lane.
+fn tick(
     scheduler: Arc<RateLimitScheduler>,
     store: Arc<Store>,
     registry: Arc<crate::session_runner::SessionRegistry>,
@@ -1647,18 +1679,42 @@ mod tests {
         ));
     }
 
+    /// The tick is store work from its poll to its claims, and nobody is
+    /// waiting on it. `run_tick` must do nothing but hand it to the blocking
+    /// pool in the background lane: a store call left in the async fn parks
+    /// a runtime worker, and one handed off in the foreground lane can take
+    /// the readers kept for the UI. Pinned by source text, like the tests
+    /// below.
+    #[test]
+    fn run_tick_hands_the_whole_tick_to_the_blocking_pool_in_the_background_lane() {
+        let source = include_str!("rate_limit_scheduler.rs");
+        let start = "async fn run_tick(";
+        let body = &source[source.find(start).expect(start)..];
+        let body = &body[..body.find("\n}\n").expect("fn end")];
+        let handoff = "crate::store::store_blocking_background(move || {";
+        let handed = body.find(handoff).expect(handoff);
+        assert!(
+            body[handed..].contains("tick("),
+            "`run_tick` must run `tick` inside the handoff"
+        );
+        assert!(
+            !body.contains("store."),
+            "`run_tick` must not call the store itself: {body}"
+        );
+    }
+
     /// The claim flips the row to `running` under our pid, and the runner
     /// registers it only when the spawned task reaches `start_session`, after
     /// `prepare_resume` (an SSH round trip on a remote branch). The
     /// stranded-session sweep ends any `running` row nothing in the registry
-    /// owns, so `run_tick` must take its liveness hold before the claim and
+    /// owns, so the tick must take its liveness hold before the claim and
     /// move it into the task. Pinned by source text, like
     /// `session_commands::tests::queued_start_holds_liveness_before_its_claim`,
-    /// because `run_tick` needs a concrete app runtime to drive.
+    /// because `tick` needs a concrete app runtime to drive.
     #[test]
     fn run_tick_holds_liveness_before_its_claim() {
         let source = include_str!("rate_limit_scheduler.rs");
-        let start = "async fn run_tick(";
+        let start = "\nfn tick(";
         let body = &source[source.find(start).expect(start)..];
         let claim = body
             .find("claim_for_auto_resume(&store")
@@ -1666,7 +1722,7 @@ mod tests {
         let before_claim = &body[..claim];
         assert!(
             before_claim.contains("let liveness = registry.hold(&session.id);"),
-            "`run_tick` must take `registry.hold(&session.id)` before `claim_for_auto_resume(&store`"
+            "`tick` must take `registry.hold(&session.id)` before `claim_for_auto_resume(&store`"
         );
         let after_claim = &body[claim..];
         let spawn = after_claim
@@ -2476,15 +2532,15 @@ mod tests {
     }
 
     /// A claimed resume that finds its row stopped during the preparation
-    /// returns `RESUME_CLAIM_LOST_ERROR` without launching. `run_tick` must
+    /// returns `RESUME_CLAIM_LOST_ERROR` without launching. The tick must
     /// read that as a lost claim, not a failed start: no start-failure metric
     /// and no reschedule. Pinned by source text, like
-    /// `run_tick_holds_liveness_before_its_claim`, because `run_tick` needs a
+    /// `run_tick_holds_liveness_before_its_claim`, because `tick` needs a
     /// concrete app runtime to drive.
     #[test]
     fn run_tick_treats_a_stop_during_resume_preparation_as_a_lost_claim() {
         let source = include_str!("rate_limit_scheduler.rs");
-        let start = "async fn run_tick(";
+        let start = "\nfn tick(";
         let body = &source[source.find(start).expect(start)..];
         let body = &body[..body.find("\n}\n").expect("fn end")];
         let resume = body

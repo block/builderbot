@@ -25,15 +25,19 @@
 //! What these tests do not cover: a store call made inline on the runtime by
 //! an `async fn` command or a `dispatch` arm that is not in
 //! `OFFLOADED_COMMANDS`. The walk looks for child-process waits only, and the
-//! handoff-only rule is applied by name to the commands that used to be
-//! synchronous. So the guards keep the store off the main thread; they do not
-//! keep it off the runtime workers. Commands that were `async` before those
-//! conversions still call the store inline (`ensure_review`, `find_review`
-//! and `add_comment` in `review_commands.rs` are three, and the
-//! `ensure_repo_badges`, `list_repos_for_home` and `list_all_repo_actions`
-//! arms do the same), where a slow holder of the store lock parks a worker.
-//! A new `async fn` command that does so passes every test here unless it is
-//! added to `OFFLOADED_COMMANDS`.
+//! handoff-only rule is applied by name: to the commands that used to be
+//! synchronous, and to the async ones that called the store directly in
+//! their own body (the review commands, `get_workspace_info`, `get_pr_url`,
+//! `check_existing_local_branch`). So the guards keep the store off the main
+//! thread; they do not yet keep it off the runtime workers. What is left
+//! there is the commands that hand the store to an `async fn` which reads
+//! and writes between its awaits (starting or resuming a session, branch
+//! setup, the pull request and action commands, `rename_branch`), and
+//! `ensure_repo_badges`, whose two halves are offloaded around an awaited AI
+//! call and so are not a single handoff. A new `async fn` command that calls
+//! the store inline passes every test here unless it is added to
+//! `OFFLOADED_COMMANDS`; `crate::store::store_blocking` is the handoff to
+//! use.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
@@ -48,7 +52,14 @@ const OFFLOADED: &[&str] = &[
     "blocking_json(",
     "blocking_store_json(",
     "run_blox_blocking(",
+    "store_blocking(",
+    "store_blocking_background(",
 ];
+
+/// The calls that take an [`OFFLOADED_COMMANDS`] body off the runtime:
+/// `spawn_blocking`, the store's helper for it, and the review commands'
+/// wrapper of that helper.
+const COMMAND_OFFLOADERS: &[&str] = &["spawn_blocking(", "store_blocking(", "on_store("];
 
 /// Waits on a child process, a thread or the shell-env capture.
 const BLOCKING: &[&str] = &[
@@ -310,6 +321,28 @@ const OFFLOADED_COMMANDS: &[(&str, &str)] = &[
     ("tag_commands.rs", "delete_tag"),
     ("tag_commands.rs", "set_project_group_tag"),
     ("tag_commands.rs", "set_project_tag_assigned"),
+    // Reviews: one store call each. These were `async` and called the
+    // store inline, on a runtime worker.
+    ("review_commands.rs", "ensure_review"),
+    ("review_commands.rs", "find_review"),
+    ("review_commands.rs", "get_review"),
+    ("review_commands.rs", "mark_reviewed"),
+    ("review_commands.rs", "unmark_reviewed"),
+    ("review_commands.rs", "add_comment"),
+    ("review_commands.rs", "update_comment"),
+    ("review_commands.rs", "link_comment_session"),
+    ("review_commands.rs", "get_branch_commit_by_session"),
+    ("review_commands.rs", "delete_comment"),
+    ("review_commands.rs", "delete_all_comments"),
+    ("review_commands.rs", "restore_comment"),
+    ("review_commands.rs", "get_deleted_comments"),
+    ("review_commands.rs", "add_reference_file"),
+    ("review_commands.rs", "remove_reference_file"),
+    // As the reviews: a store read inline, ahead of a Blox, git or GitHub
+    // call that was already offloaded. Now one handoff for both.
+    ("branches.rs", "get_workspace_info"),
+    ("github_commands.rs", "check_existing_local_branch"),
+    ("prs/commands.rs", "get_pr_url"),
     // Connected apps: grant rows in the store.
     ("control_server/commands.rs", "list_control_grants"),
     ("control_server/commands.rs", "revoke_control_grant"),
@@ -386,15 +419,15 @@ fn offloaded_commands_run_only_the_handoff_on_the_runtime() {
              thread and freezes the window while it waits"
         );
         let (offloads, stray) =
-            left_on_runtime(&body, &["spawn_blocking("], OFFLOADED_COMMAND_INLINE);
+            left_on_runtime(&body, COMMAND_OFFLOADERS, OFFLOADED_COMMAND_INLINE);
         assert!(
             offloads,
-            "`{command}` must run its body through `spawn_blocking`"
+            "`{command}` must run its body through `store_blocking` or `spawn_blocking`"
         );
         assert!(
             stray.is_empty(),
             "`{command}` runs these on a runtime worker; move them into its \
-             `spawn_blocking` closure: {stray:?}"
+             blocking closure: {stray:?}"
         );
     }
 }

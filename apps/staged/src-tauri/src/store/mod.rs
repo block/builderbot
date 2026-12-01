@@ -15,11 +15,13 @@
 pub mod models;
 
 mod actions;
+mod blocking;
 mod branch_move;
 mod branches;
 mod commits;
 mod connections;
 mod control_grants;
+mod diagnostics;
 pub mod images;
 mod messages;
 mod migrations;
@@ -34,6 +36,7 @@ mod project_tags;
 mod project_transfer;
 mod projects;
 mod queued_messages;
+mod read_lane;
 mod recent_repos;
 pub mod repo_affinities;
 pub mod repo_badges;
@@ -41,6 +44,7 @@ mod reviews;
 mod session_feed;
 mod session_full;
 mod session_poll;
+mod session_status_sql;
 mod session_summary;
 mod session_titles;
 mod sessions;
@@ -48,6 +52,10 @@ mod tag_import;
 mod tags;
 mod timed_lock;
 mod tool_bodies;
+mod tool_image_backfill;
+mod tool_image_files;
+mod tool_image_settle;
+mod tool_image_sweep;
 mod tool_images;
 mod workdirs;
 mod write_queue;
@@ -59,19 +67,28 @@ mod migration_tests;
 #[cfg(test)]
 mod note_versions_tests;
 #[cfg(test)]
+mod read_lane_tests;
+#[cfg(test)]
 mod session_feed_tests;
 #[cfg(test)]
 mod session_feed_writer_tests;
 #[cfg(test)]
 mod session_full_tests;
 #[cfg(test)]
+mod session_status_sql_tests;
+#[cfg(test)]
 mod session_summary_tests;
 #[cfg(test)]
 mod tags_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tool_image_backfill_tests;
+#[cfg(test)]
+mod tool_image_settle_tests;
 
 // Re-export all model types for backwards compatibility.
+pub use blocking::{store_blocking, store_blocking_background};
 pub use branch_move::{BranchMove, RepoPlacement, WorkdirMove};
 pub use control_grants::{renewed_expiry, ControlGrantRecord, CONTROL_GRANT_LIFETIME_MS};
 pub use messages::TranscriptWindow;
@@ -81,6 +98,7 @@ pub use project_activity::ProjectActivity;
 pub use project_notes::DeletedProjectNoteSessions;
 pub use project_search::{ProjectSearchItem, ProjectSearchItemKind};
 pub use project_transfer::{BranchLanding, BranchTransfer, ProjectTransfer};
+pub use read_lane::background_reads;
 pub use repo_badges::{fallback_short_name, next_hue};
 pub use session_feed::{SessionDirty, SessionFeed};
 pub use session_full::SessionFull;
@@ -287,7 +305,8 @@ pub fn check_db_compatibility(path: &Path) -> Result<DbCompatibility, String> {
     }
 }
 
-/// Remove a database file and its WAL/SHM companions.
+/// Remove a database file, its WAL/SHM companions, and the directory of
+/// tool image files its rows named (see `tool_image_files`).
 pub fn remove_db_files(path: &Path) -> Result<(), StoreError> {
     for suffix in &["", "-wal", "-shm"] {
         let p = PathBuf::from(format!("{}{}", path.display(), suffix));
@@ -295,6 +314,11 @@ pub fn remove_db_files(path: &Path) -> Result<(), StoreError> {
             std::fs::remove_file(&p)
                 .map_err(|e| StoreError(format!("Failed to remove {}: {e}", p.display())))?;
         }
+    }
+    let images = tool_image_files::dir_path(path);
+    if images.exists() {
+        std::fs::remove_dir_all(&images)
+            .map_err(|e| StoreError(format!("Failed to remove {}: {e}", images.display())))?;
     }
     Ok(())
 }
@@ -353,6 +377,13 @@ pub struct Store {
     /// This is the writer thread's own view of the store: queued writes run
     /// in place.
     is_writer_view: bool,
+    /// Where settled tool rows keep their images (see `tool_image_settle`):
+    /// a directory beside the database file, named after it.
+    tool_image_dir: Option<tool_image_files::ToolImageDir>,
+    /// The sweep for image files a delete left unused, which runs on a
+    /// thread of its own (see `tool_image_sweep`). Shared with every view
+    /// of the store.
+    image_sweep: Arc<tool_image_sweep::ImageSweep>,
     /// The directory a test store's database lives in, removed with it.
     /// Last, so it goes after the connections close.
     #[cfg(test)]
@@ -370,9 +401,11 @@ impl Store {
     /// opens the read-only connections (see [`connections`]).
     pub fn new(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
-        let conn = Connection::open(path)?;
-        let wal = connections::configure_writer(&conn)?;
-        let conn = TimedMutex::new(conn, "the write connection");
+        let mut conn = Connection::open(path)?;
+        let wal = connections::configure_writer(&mut conn)?;
+        let conn = TimedMutex::new(conn, "the write connection")
+            .counting_pages_read(connections::pages_read)
+            .recovering_from_poison(connections::recover_writer);
         #[cfg(feature = "perf-harness")]
         let conn = conn.recording_perf_metrics();
         let mut store = Self {
@@ -382,6 +415,8 @@ impl Store {
             session_feed: None,
             writes: OnceLock::new(),
             is_writer_view: false,
+            tool_image_dir: tool_image_files::ToolImageDir::beside(path),
+            image_sweep: Arc::default(),
             #[cfg(test)]
             temp_dir: None,
         };
@@ -391,6 +426,7 @@ impl Store {
         } else {
             log::warn!("The store database is not in WAL mode; reads share the write connection");
         }
+        diagnostics::database::log_size(path, &store.conn.lock().unwrap());
         Ok(store)
     }
 
@@ -461,9 +497,27 @@ impl Store {
     /// otherwise the write connection. Its statements share one snapshot
     /// until the guard drops. Not for a read that decides a write (see
     /// [`connections`]).
+    ///
+    /// A read made inside [`background_reads`] takes a reader only while
+    /// its lane has room (see [`read_lane`]).
+    ///
+    /// On the writer thread's view of the store the read takes the write
+    /// connection, never a reader. Every queued write waits behind the job
+    /// the writer thread is on, so a job that waited for a reader made the
+    /// whole queue wait for whatever held the readers: 17 s in one log,
+    /// behind four polls. The write connection is the one the thread takes
+    /// for its writes anyway, and it shows the same committed state. What
+    /// a job must not do, on either connection, is use the store while it
+    /// holds one: on this view that is now the same lock twice, which
+    /// [`timed_lock`] turns into a panic.
     #[track_caller]
     pub(crate) fn read_conn(&self) -> ReadGuard<'_> {
-        let conn = match self.readers.checkout() {
+        let reader = if self.is_writer_view {
+            None
+        } else {
+            self.readers.checkout()
+        };
+        let conn = match reader {
             Some(reader) => connections::ReadConn::Reader(reader),
             None => connections::ReadConn::Writer(self.conn.lock().unwrap()),
         };

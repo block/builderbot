@@ -17,6 +17,26 @@
 //! every reader busy waited for any of them, not for the one it ended up
 //! with, and its report says so and names what held them all ([`PoolWait`]).
 //!
+//! A slow report also says what the hold cost (the thread's CPU time, pages
+//! SQLite read, time in checkpoints), which thread it was on and how the
+//! machine and process were doing, so a starved thread can be told from a
+//! heavy query (see [`super::diagnostics`]). For that each acquisition
+//! takes a few cheap baselines; the rest is gathered only for a report.
+//!
+//! A thread that asks for a lock it already holds would wait for itself for
+//! ever, and take every later caller with it. [`TimedMutex::lock`] panics
+//! instead, naming both call sites. The writer thread's reads take the
+//! write connection (see [`super::Store::read_conn`]), so there a job that
+//! uses the store while it holds a connection is this mistake.
+//!
+//! That panic, like any other under a guard, unwinds through the guard and
+//! poisons the lock. Callers take the write connection with
+//! `lock().unwrap()`, so left poisoned it would fail every later write until
+//! the app restarted: one bad job would end the store. A lock built with
+//! [`TimedMutex::recovering_from_poison`] instead clears the poison at the
+//! next acquisition, puts what it guards back in order, logs it, and
+//! carries on. The panic has already been reported where it happened.
+//!
 //! In the load-test harness build the write connection's lock also records
 //! every wait and hold in the harness's metrics (see
 //! [`TimedMutex::recording_perf_metrics`]): its wait is the write path's
@@ -25,14 +45,39 @@
 use std::ops::{Deref, DerefMut};
 use std::panic::Location;
 use std::ptr;
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{LockResult, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
+use super::diagnostics::process_usage::{self, UsageSample};
+use super::diagnostics::{self, HoldBaseline};
+
 /// A wait or hold at least this long is logged.
 const SLOW_LOCK: Duration = Duration::from_millis(500);
+
+/// When a wait for a lock began, with what a report of it will be measured
+/// from.
+pub(crate) struct WaitStart {
+    pub(crate) began: Instant,
+    /// The process's counters at about that moment.
+    usage: Option<UsageSample>,
+}
+
+impl WaitStart {
+    pub(crate) fn now() -> Self {
+        let began = Instant::now();
+        Self {
+            began,
+            usage: process_usage::baseline(began),
+        }
+    }
+
+    /// The end of a report on this wait, made while it is still going on
+    /// (see [`diagnostics::slow_context`]).
+    pub(crate) fn slow_context(&self) -> String {
+        diagnostics::slow_context(self.usage.as_ref())
+    }
+}
 
 /// A wait for whichever lock of a pool frees first, begun when all of them
 /// were found held.
@@ -71,13 +116,31 @@ enum WaitedFor {
     AnyOf(PoolWait),
 }
 
+/// A number that names the calling thread for as long as it runs, and is
+/// never 0: the address of one of its thread-locals.
+fn thread_token() -> usize {
+    thread_local! {
+        static TOKEN: u8 = const { 0 };
+    }
+    TOKEN.with(|token| ptr::from_ref(token) as usize)
+}
+
 /// A [`Mutex`] whose acquisitions are timed and slow ones logged.
 pub(crate) struct TimedMutex<T> {
     inner: Mutex<T>,
     /// The `lock()` call site of the current holder; null while free.
     holder: AtomicPtr<Location<'static>>,
+    /// The [`thread_token`] of the thread holding the lock; 0 while free.
+    holder_thread: AtomicUsize,
     /// Which lock this is, for the report ("the write connection").
     name: String,
+    /// Reads how many pages the guarded connection has read so far, for
+    /// locks that guard one (see [`Self::counting_pages_read`]).
+    pages_read: Option<fn(&T) -> Option<u64>>,
+    /// Puts the guarded value back in order after a panic under the lock
+    /// (see [`Self::recovering_from_poison`]). `None` leaves the lock
+    /// poisoned, as a [`Mutex`] is.
+    recover: Option<fn(&mut T)>,
     /// Threads inside [`Self::lock`] that do not have the lock yet, so a
     /// test can tell that another thread has reached the lock and is
     /// waiting on it.
@@ -93,12 +156,33 @@ impl<T> TimedMutex<T> {
         Self {
             inner: Mutex::new(value),
             holder: AtomicPtr::new(ptr::null_mut()),
+            holder_thread: AtomicUsize::new(0),
             name: name.into(),
+            pages_read: None,
+            recover: None,
             #[cfg(test)]
             waiting: AtomicUsize::new(0),
             #[cfg(feature = "perf-harness")]
             perf_metrics: false,
         }
+    }
+
+    /// Report how many pages a slow hold read. `pages_read` gives the
+    /// guarded value's running count; it is called with the lock held, on
+    /// every acquisition, so it must be cheap.
+    pub(crate) fn counting_pages_read(mut self, pages_read: fn(&T) -> Option<u64>) -> Self {
+        self.pages_read = Some(pages_read);
+        self
+    }
+
+    /// Do not stay poisoned. When a holder panicked, the next
+    /// [`Self::lock`] clears the poison, calls `recover` on the guarded
+    /// value with the lock held, and returns `Ok`. `recover` undoes
+    /// whatever a holder can leave half-done; for a connection that is an
+    /// open transaction.
+    pub(crate) fn recovering_from_poison(mut self, recover: fn(&mut T)) -> Self {
+        self.recover = Some(recover);
+        self
     }
 
     /// Record this lock's waits and holds in the load-test harness's metrics.
@@ -115,11 +199,11 @@ impl<T> TimedMutex<T> {
     #[cfg(test)]
     #[track_caller]
     pub(crate) fn try_lock(&self) -> Option<TimedGuard<'_, T>> {
-        self.try_lock_waiting_since(Instant::now(), None)
+        self.try_lock_waiting_since(&WaitStart::now(), None)
     }
 
     /// [`Self::try_lock`] for a caller that has been waiting for this lock
-    /// or one like it since `began` (a pool handing out whichever of its
+    /// or one like it since `start` (a pool handing out whichever of its
     /// locks frees first): the wait is timed from then, so a slow one is
     /// still reported. `pool_wait` is that wait when every lock of the pool
     /// was held (`None` for a first look that may find one free); a slow
@@ -127,7 +211,7 @@ impl<T> TimedMutex<T> {
     #[track_caller]
     pub(crate) fn try_lock_waiting_since(
         &self,
-        began: Instant,
+        start: &WaitStart,
         pool_wait: Option<&PoolWait>,
     ) -> Option<TimedGuard<'_, T>> {
         let caller = Location::caller();
@@ -145,20 +229,54 @@ impl<T> TimedMutex<T> {
                 holder_at_entry: None,
             },
         };
-        Some(self.held(guard, caller, waited_for, began))
+        Some(self.held(guard, caller, waited_for, start.began, start.usage))
     }
 
     /// [`Mutex::lock`], timed against the caller's location.
+    ///
+    /// Panics if the calling thread already holds the lock, which would
+    /// otherwise never return.
+    ///
+    /// `Err` only for a poisoned lock that does not recover (see
+    /// [`Self::recovering_from_poison`]).
+    // The error is the guard itself, as with `Mutex::lock`: it is returned
+    // by value either way, and boxing it would allocate on every lock.
+    #[allow(clippy::result_large_err)]
     #[track_caller]
     pub(crate) fn lock(&self) -> LockResult<TimedGuard<'_, T>> {
         let caller = Location::caller();
         let holder_at_entry = self.holder_location();
-        let began = Instant::now();
+        // Only this thread stores its own token, and it clears it on
+        // release, so a match means the holder is this thread.
+        if self.holder_thread.load(Ordering::Relaxed) == thread_token() {
+            let held_at = holder_at_entry.map_or_else(String::new, |at| format!(" at {at}"));
+            panic!(
+                "{caller} asked for {} on the thread that already holds it{held_at}: a store \
+                 call made while a store connection is held",
+                self.name
+            );
+        }
+        let start = WaitStart::now();
         #[cfg(test)]
         self.waiting.fetch_add(1, Ordering::SeqCst);
         let (guard, poisoned) = match self.inner.lock() {
             Ok(guard) => (guard, false),
-            Err(poison) => (poison.into_inner(), true),
+            Err(poison) => {
+                let mut guard = poison.into_inner();
+                match self.recover {
+                    Some(recover) => {
+                        self.inner.clear_poison();
+                        recover(&mut guard);
+                        log::error!(
+                            "A thread panicked while it held {}; the lock was recovered for \
+                             {caller} and stays in use",
+                            self.name
+                        );
+                        (guard, false)
+                    }
+                    None => (guard, true),
+                }
+            }
         };
         #[cfg(test)]
         self.waiting.fetch_sub(1, Ordering::SeqCst);
@@ -166,7 +284,8 @@ impl<T> TimedMutex<T> {
             guard,
             caller,
             WaitedFor::ThisLock { holder_at_entry },
-            began,
+            start.began,
+            start.usage,
         );
         if poisoned {
             Err(PoisonError::new(guard))
@@ -181,10 +300,13 @@ impl<T> TimedMutex<T> {
         caller: &'static Location<'static>,
         waited_for: WaitedFor,
         began: Instant,
+        usage_at_wait: Option<UsageSample>,
     ) -> TimedGuard<'a, T> {
         let acquired = Instant::now();
+        let baseline = HoldBaseline::take(self.pages_read(&guard));
         self.holder
             .store(ptr::from_ref(caller).cast_mut(), Ordering::Relaxed);
+        self.holder_thread.store(thread_token(), Ordering::Relaxed);
         #[cfg(feature = "perf-harness")]
         if self.perf_metrics {
             crate::perf_harness::metrics::store_lock_waited(acquired.duration_since(began));
@@ -196,7 +318,14 @@ impl<T> TimedMutex<T> {
             waited_for,
             waited: acquired.duration_since(began),
             acquired,
+            baseline,
+            usage_at_wait,
         }
+    }
+
+    /// The guarded connection's count of pages read, if this lock has one.
+    fn pages_read(&self, value: &T) -> Option<u64> {
+        self.pages_read.and_then(|read| read(value))
     }
 
     /// Which lock this is.
@@ -229,21 +358,52 @@ pub(crate) struct TimedGuard<'a, T> {
     waited_for: WaitedFor,
     waited: Duration,
     acquired: Instant,
+    /// What the hold is measured from.
+    baseline: HoldBaseline,
+    /// The process's counters at about when the wait began.
+    usage_at_wait: Option<UsageSample>,
 }
 
 impl<T> TimedGuard<'_, T> {
+    /// What the hold has cost so far (see [`diagnostics::HoldStats`]).
+    fn hold_stats(&self) -> diagnostics::HoldStats {
+        let pages_read = self
+            .guard
+            .as_ref()
+            .and_then(|guard| self.owner.pages_read(guard));
+        self.baseline.elapsed(pages_read)
+    }
+
+    /// The pages this hold has read so far, for tests of the count.
+    #[cfg(test)]
+    pub(crate) fn pages_read_so_far(&self) -> Option<u64> {
+        self.hold_stats().pages_read
+    }
+
     /// The report for this acquisition if it is released now, were a wait
     /// or hold of `threshold` slow.
     #[cfg(test)]
     pub(crate) fn report_if_slower_than(&self, threshold: Duration) -> Option<String> {
-        slow_lock_report(
+        self.report(self.acquired.elapsed(), threshold)
+    }
+
+    /// The report for this acquisition, having held for `held`, if its
+    /// wait or hold was at least `threshold`. A slow hold says what it
+    /// cost, which is read from what the lock guards: call this before
+    /// releasing it.
+    fn report(&self, held: Duration, threshold: Duration) -> Option<String> {
+        let mut report = slow_lock_report(
             &self.owner.name,
             self.caller,
             &self.waited_for,
             self.waited,
-            self.acquired.elapsed(),
+            held,
             threshold,
-        )
+        )?;
+        if held >= threshold {
+            report.push_str(&self.hold_stats().to_string());
+        }
+        Some(report)
     }
 }
 
@@ -264,25 +424,21 @@ impl<T> DerefMut for TimedGuard<'_, T> {
 impl<T> Drop for TimedGuard<'_, T> {
     fn drop(&mut self) {
         let held = self.acquired.elapsed();
+        // `None` for an ordinary acquisition, which is measured no further.
+        let report = self.report(held, SLOW_LOCK);
         self.owner.holder.store(ptr::null_mut(), Ordering::Relaxed);
+        self.owner.holder_thread.store(0, Ordering::Relaxed);
         drop(self.guard.take());
         #[cfg(feature = "perf-harness")]
         if self.owner.perf_metrics {
             crate::perf_harness::metrics::store_lock_held(held);
         }
-        if let Some(report) = slow_lock_report(
-            &self.owner.name,
-            self.caller,
-            &self.waited_for,
-            self.waited,
-            held,
-            SLOW_LOCK,
-        ) {
-            let thread = std::thread::current();
+        if let Some(report) = report {
+            // After the release: this makes system calls, and a slow
+            // acquisition has held others up long enough.
             log::warn!(
-                "{report}, on thread {} ({:?})",
-                thread.name().unwrap_or("unnamed"),
-                thread.id()
+                "{report}, {}",
+                diagnostics::slow_context(self.usage_at_wait.as_ref())
             );
         }
     }
@@ -438,6 +594,37 @@ mod tests {
         assert_eq!(report(&pooled(vec![first]), 20, 20), None);
     }
 
+    /// A slow hold says what it cost; a slow wait with a quick hold does
+    /// not, since the cost was someone else's.
+    #[test]
+    fn a_slow_hold_reports_the_pages_it_read() {
+        let mutex = TimedMutex::new(100u64, "test").counting_pages_read(|pages| Some(*pages));
+        let mut guard = mutex.lock().unwrap();
+        *guard += 7;
+        assert_eq!(guard.pages_read_so_far(), Some(7));
+        let report = guard
+            .report_if_slower_than(Duration::ZERO)
+            .expect("a zero threshold reports everything");
+        let (_, cost) = report
+            .split_once(", held ")
+            .and_then(|(_, held)| held.split_once("s ("))
+            .unwrap_or_else(|| panic!("no hold cost: {report}"));
+        assert!(cost.ends_with("7 pages read)"), "{report}");
+        #[cfg(unix)]
+        assert!(cost.contains("s on CPU, "), "{report}");
+
+        // Not slow by this threshold: no report at all.
+        assert_eq!(guard.report_if_slower_than(Duration::from_secs(3600)), None);
+        drop(guard);
+
+        // A lock that guards no connection has no pages to count.
+        let plain = TimedMutex::new(1, "test");
+        let guard = plain.lock().unwrap();
+        assert_eq!(guard.pages_read_so_far(), None);
+        let report = guard.report_if_slower_than(Duration::ZERO).unwrap();
+        assert!(!report.contains("pages read"), "{report}");
+    }
+
     #[test]
     fn a_pool_wait_names_each_holding_call_site_once() {
         let locks = [
@@ -485,6 +672,78 @@ mod tests {
         assert_eq!(mutex.holder_location().expect("held").file(), file!());
         drop(guard);
         assert_eq!(*mutex.lock().unwrap(), 2);
+    }
+
+    /// Asking again for a lock the thread holds panics with both call
+    /// sites instead of hanging. Another thread just waits, and the same
+    /// thread may take the lock again once it has let go.
+    #[test]
+    fn locking_twice_on_one_thread_panics_instead_of_hanging() {
+        let mutex = std::sync::Arc::new(TimedMutex::new(7, "the test lock"));
+        let twice = std::sync::Arc::clone(&mutex);
+        let panicked = std::thread::spawn(move || {
+            let _held = twice.lock().unwrap();
+            let _again = twice.lock();
+        })
+        .join()
+        .expect_err("the second lock must panic");
+        let message = panicked
+            .downcast_ref::<String>()
+            .expect("a formatted panic message");
+        let here = file!();
+        assert!(
+            message.starts_with(&format!("{here}:"))
+                && message.contains(" asked for the test lock on the thread that already holds it")
+                && message.contains(&format!(" at {here}:")),
+            "{message}"
+        );
+
+        // The panic unwound through the first guard, which poisons the lock
+        // and releases it.
+        let held = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| *mutex.lock().unwrap_or_else(PoisonError::into_inner));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!waiter.is_finished(), "another thread waits its turn");
+            drop(held);
+            assert_eq!(waiter.join().unwrap(), 7);
+        });
+        assert_eq!(*mutex.lock().unwrap_or_else(PoisonError::into_inner), 7);
+    }
+
+    /// One panic under a recovering lock is not the end of it: the next
+    /// caller gets `Ok`, after `recover` has run once on the value, and the
+    /// lock is not poisoned for the callers after that. This is the write
+    /// connection after a relock on the writer thread.
+    #[test]
+    fn a_recovering_lock_is_usable_after_a_holder_panics() {
+        let mutex = std::sync::Arc::new(
+            TimedMutex::new(7, "the test lock").recovering_from_poison(|value| *value += 100),
+        );
+        let twice = std::sync::Arc::clone(&mutex);
+        std::thread::spawn(move || {
+            let _held = twice.lock().unwrap();
+            let _again = twice.lock();
+        })
+        .join()
+        .expect_err("the second lock must panic");
+
+        assert_eq!(*mutex.lock().expect("recovered, not poisoned"), 107);
+        assert_eq!(
+            *mutex.lock().expect("and not poisoned afterwards"),
+            107,
+            "recovery runs once per panic"
+        );
+        assert!(mutex.try_lock().is_some());
+
+        // A second panic is recovered from as well.
+        let again = std::sync::Arc::clone(&mutex);
+        let _ = std::thread::spawn(move || {
+            let _held = again.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        assert_eq!(*mutex.lock().unwrap(), 207);
     }
 
     #[test]

@@ -8964,11 +8964,12 @@ pub fn spawn_dead_session_sweep(store: Arc<Store>, app_handle: AppHandle) {
         loop {
             interval.tick().await;
             // The sweep is synchronous (store mutex, a `kill -0` subprocess per
-            // foreign-pid row), so run it off the async workers.
+            // foreign-pid row), so run it off the async workers. Nobody is
+            // waiting on it, so its reads leave readers free for the UI.
             let store = Arc::clone(&store);
             let app_handle = app_handle.clone();
-            if let Err(e) = tauri::async_runtime::spawn_blocking(move || {
-                recover_dead_sessions(store, app_handle);
+            if let Err(e) = crate::store::store_blocking_background(move || {
+                recover_dead_sessions(store, app_handle)
             })
             .await
             {

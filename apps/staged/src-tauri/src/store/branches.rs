@@ -439,12 +439,20 @@ impl Store {
         // otherwise publish `project_id: None`, which the frontend reads as its
         // widest tier: drop every cached branch list and refetch in every window.
         let project_id = Self::branch_project_id(&conn, id);
+        let tool_images = Self::tool_image_rows(&conn);
         let rows = conn.execute("DELETE FROM branches WHERE id = ?1", params![id])?;
         if rows > 0 {
             self.publish(StoreChange::Branch {
                 branch_id: id.to_string(),
                 project_id,
             });
+        }
+        // Whatever messages the cascade took, the image files only their
+        // tool rows used go too.
+        let dropped_tool_images = Self::tool_image_rows(&conn) != tool_images;
+        drop(conn);
+        if dropped_tool_images {
+            self.remove_tool_images_after_delete();
         }
         Ok(())
     }

@@ -9,13 +9,16 @@
 //!
 //! Every query is independent and best effort: one that fails is left out,
 //! and platforms without these APIs get no snapshot at all.
+//!
+//! Public so the app can put the same snapshot on its own reports of a
+//! stalled thread (a slow store lock).
 
 use std::fmt;
 
 /// One snapshot of the calling thread's scheduling state. Fields the OS
 /// would not report are `None`.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct SchedState {
+pub struct SchedState {
     /// The process is darwin-background (`PRIO_DARWIN_PROCESS`).
     pub process_background: Option<bool>,
     /// The thread is darwin-background (`PRIO_DARWIN_THREAD`).
@@ -75,7 +78,7 @@ impl fmt::Display for SchedState {
 }
 
 /// Snapshot the calling thread's scheduling state.
-pub(crate) fn current() -> SchedState {
+pub fn current() -> SchedState {
     platform::current()
 }
 

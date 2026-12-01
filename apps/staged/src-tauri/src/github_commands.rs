@@ -139,39 +139,40 @@ pub async fn check_existing_local_branch(
     branch_name: String,
 ) -> Result<bool, String> {
     let store = crate::get_store(&store)?;
-    let branch_name = branch_name.trim();
-    if branch_name.is_empty() {
-        return Ok(false);
-    }
-
-    let project = store
-        .get_project(&project_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Project not found: {project_id}"))?;
-
-    let Some(repo_path) = project.primary_repo().and_then(paths::clone_path_for) else {
-        return Ok(false);
-    };
-
-    if !repo_path.exists() {
-        return Ok(false);
-    }
-
-    let branch_name = branch_name.to_owned();
-    let exists =
-        tauri::async_runtime::spawn_blocking(move || git::branch_exists(&repo_path, &branch_name))
-            .await
-            .map_err(|e| e.to_string())?;
-    match exists {
-        Ok(exists) => Ok(exists),
-        Err(e) => {
-            log::debug!(
-                "check_existing_local_branch failed for '{}': {e}",
-                crate::branches::project_primary_repo(&project).unwrap_or("<no-primary-repo>")
-            );
-            Ok(false)
+    // The store read, the path check and git share one trip to the blocking
+    // pool.
+    crate::store::store_blocking(move || {
+        let branch_name = branch_name.trim();
+        if branch_name.is_empty() {
+            return Ok(false);
         }
-    }
+
+        let project = store
+            .get_project(&project_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Project not found: {project_id}"))?;
+
+        let Some(repo_path) = project.primary_repo().and_then(paths::clone_path_for) else {
+            return Ok(false);
+        };
+
+        if !repo_path.exists() {
+            return Ok(false);
+        }
+
+        match git::branch_exists(&repo_path, branch_name) {
+            Ok(exists) => Ok(exists),
+            Err(e) => {
+                log::debug!(
+                    "check_existing_local_branch failed for '{}': {e}",
+                    crate::branches::project_primary_repo(&project).unwrap_or("<no-primary-repo>")
+                );
+                Ok(false)
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("check_existing_local_branch task failed: {e}"))?
 }
 
 /// Fetch a single pull request by number (via `-R owner/repo`).

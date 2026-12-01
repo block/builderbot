@@ -865,6 +865,16 @@
     void loadChildHashtagItems(note.id);
   }
 
+  /**
+   * Open a project note with its session's chat showing: beside the note
+   * when it has content, on its own otherwise. What the chat button on a
+   * note row does, and the row's body too while the note is running or
+   * failed and has no finished note to open on.
+   */
+  function openProjectNoteChat(note: ProjectNote) {
+    openProjectNote(note, true);
+  }
+
   function closeOpenNote() {
     openNote = null;
     childHashtagItems = [];
@@ -1164,15 +1174,14 @@
               chatState={row.type === 'note' ? noteChatState(note) : 'none'}
               unread={projectNoteReadState(note) === 'unread'}
               hasDraft={row.type === 'note' && replyDraftPresence.has(note.sessionId)}
-              onItemClick={row.type === 'note' || note.sessionId
-                ? // A finished note opens on the note. A running or failed one
-                  // opens with its chat: beside the note when it has content
-                  // (a rewrite), on its own otherwise.
-                  () => openProjectNote(note, row.type !== 'note')
-                : undefined}
-              onSessionClick={(sid) => {
-                openProjectNote({ ...note, sessionId: sid }, true);
-              }}
+              onItemClick={row.type === 'note'
+                ? // A finished note opens on the note.
+                  () => openProjectNote(note)
+                : note.sessionId
+                  ? // A running or failed one opens as its chat button does.
+                    () => openProjectNoteChat(note)
+                  : undefined}
+              onSessionClick={() => openProjectNoteChat(note)}
               deleteDisabledReason={isDeleting ? 'Deleting...' : undefined}
               onDeleteClick={(opts) => handleDeleteNote(note.id, opts)}
               onResumeClick={canResumeRow({

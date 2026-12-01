@@ -232,7 +232,7 @@ describe('composerSubmitBlockTitle', () => {
     expect(composerSubmitBlockTitle('disconnected')).toBe(COMPOSER_DISCONNECTED_TITLE);
     expect(COMPOSER_DISCONNECTED_TITLE).toContain('Stop it to send a follow-up');
     expect(composerSubmitBlockTitle('queued')).toBe(COMPOSER_QUEUED_TITLE);
-    expect(COMPOSER_QUEUED_TITLE).toBe("This session hasn't started yet");
+    expect(COMPOSER_QUEUED_TITLE).toBe('This session is queued');
     expect(COMPOSER_LOADING_TITLE).not.toBe(COMPOSER_UNAVAILABLE_TITLE);
   });
 

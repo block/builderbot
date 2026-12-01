@@ -197,6 +197,16 @@ export function uncommittedOnlyPossible(preflight: ProjectTransferPreflight): bo
 /** The label on a session or reply held back while its project transfers. */
 export const QUEUED_FOR_TRANSFER_LABEL = 'Queued until the transfer completes';
 
+/**
+ * The label on a queued session or reply. It names what the wait is for only
+ * when that is known to be the project's transfer; a queued session can be
+ * held for other reasons the clients are not told, so otherwise it just says
+ * queued. The timeline row and the chat pane both use it, so they agree.
+ */
+export function queuedLabel(transferring: boolean): string {
+  return transferring ? QUEUED_FOR_TRANSFER_LABEL : 'Queued';
+}
+
 /** The confirmation shown when Transfer is clicked before the scan is done. */
 export const SCAN_UNFINISHED_CONFIRMATION =
   "The scan of what will be left behind hasn't finished; files not yet listed may be lost on the remote. Transfer anyway?";

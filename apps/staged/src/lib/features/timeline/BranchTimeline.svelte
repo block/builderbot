@@ -63,7 +63,7 @@
   import { reviewBadges } from './reviewBadges';
   import { standaloneQueuedPullRowCopy } from './queuedPullRow';
   import { canStartQueuedSessionNow, type QueuedSessionKind } from './queuedSessionStart';
-  import { QUEUED_FOR_TRANSFER_LABEL } from '../projects/projectTransfer';
+  import { queuedLabel } from '../projects/projectTransfer';
   import { failedArtifactSubtitle } from './sessionFailureCopy';
   import { canResumeRow, noteRowPhase, type SessionRowPhase } from './sessionRowState';
   import { disconnectedSessionsStore } from '../../stores/disconnectedSessions.svelte';
@@ -422,7 +422,7 @@
 
   /** A git action of the branch's own is running, holding the worktree or the queue. */
   /** The meta on a queued row: what it is waiting for. */
-  let queuedMeta = $derived(transferring ? QUEUED_FOR_TRANSFER_LABEL : 'Queued');
+  let queuedMeta = $derived(queuedLabel(transferring));
 
   let gitActionRunning = $derived(
     pushingOrigin ||

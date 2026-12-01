@@ -4,10 +4,12 @@ import type { Session, SessionMessage } from '../../types';
 
 /**
  * The chat pane on a `queued` session: one waiting on the branch queue, which
- * a click on its timeline row now opens. Nothing has run, so the transcript
- * is empty and says why; and the composer takes no reply, because a reply to
- * a session that is not running resumes it, which would start it ahead of the
- * queue.
+ * a click on its timeline row now opens. Usually nothing has run, so the
+ * transcript is empty and reads as the timeline row does ("Queued", or the
+ * transfer label while the project is being transferred). A session an app
+ * quit interrupted is re-queued with its conversation, which the pane shows.
+ * Either way the composer takes no reply, because a reply to a session that
+ * is not running resumes it, which would start it ahead of the queue.
  */
 
 const { sessionRow, transcript, eventListeners, resumeSessionMock, queueSessionMessageMock } =
@@ -92,8 +94,11 @@ vi.mock('../../stores/sessionStream.svelte', () => ({
 
 import SessionChatPane from './SessionChatPane.svelte';
 import { reactiveProps } from './testStubs/reactiveProps.svelte';
+import { projectsDataStore } from '../../stores/projectsData.svelte';
+import { QUEUED_FOR_TRANSFER_LABEL } from '../projects/projectTransfer';
 
 const SESSION_ID = 'queued-session';
+const PROJECT_ID = 'project-1';
 
 function row(overrides: Partial<Session> = {}): Session {
   return {
@@ -107,10 +112,19 @@ function row(overrides: Partial<Session> = {}): Session {
   } as unknown as Session;
 }
 
+function message(id: number, role: 'user' | 'assistant', content: string): SessionMessage {
+  return { id, sessionId: SESSION_ID, role, content, createdAt: id * 1_000 } as SessionMessage;
+}
+
 let pane: ReturnType<typeof mount> | null = null;
 
-async function mountPane() {
-  const props = reactiveProps({ active: true, sessionId: SESSION_ID, hashtagItems: [] });
+async function mountPane(projectId: string | null = null) {
+  const props = reactiveProps({
+    active: true,
+    sessionId: SESSION_ID,
+    projectId,
+    hashtagItems: [],
+  });
   const target = document.createElement('div');
   document.body.appendChild(target);
   pane = mount(SessionChatPane, { target, props });
@@ -165,9 +179,44 @@ describe('SessionChatPane with a queued session', () => {
     sessionRow.current = row();
     await mountPane();
 
-    expect(centerState()).toBe('Queued — starts when the branch is free');
+    // The timeline row's label, with no reason: the pane is not told why the
+    // session is held.
+    expect(centerState()).toBe('Queued');
     expect(document.body.textContent).not.toContain('No messages');
     expect(document.body.textContent).not.toContain('Waiting for response');
+  });
+
+  it('gives the transfer as the reason only while the project is being transferred', async () => {
+    vi.spyOn(projectsDataStore, 'isProjectTransferring').mockImplementation(
+      (projectId) => projectId === PROJECT_ID
+    );
+    sessionRow.current = row();
+    await mountPane(PROJECT_ID);
+
+    expect(centerState()).toBe(QUEUED_FOR_TRANSFER_LABEL);
+    expect(composer().dataset.sessionBlock).toBe('queued');
+  });
+
+  it('shows the transcript of a re-queued session, with the composer still blocked', async () => {
+    // An app quit interrupted the session mid-turn; the backend put it back
+    // on the branch queue with the conversation it had.
+    transcript.current = [
+      message(1, 'user', 'Fix the flaky login test'),
+      message(2, 'assistant', 'Looking at the retry loop first.'),
+    ];
+    sessionRow.current = row();
+    await mountPane();
+
+    expect(centerState()).toBeNull();
+    expect(document.body.textContent).toContain('Fix the flaky login test');
+    expect(document.body.textContent).toContain('Looking at the retry loop first.');
+    expect(composer().dataset.sessionBlock).toBe('queued');
+
+    typeInComposer('Carry on');
+    await send();
+
+    expect(resumeSessionMock).not.toHaveBeenCalled();
+    expect(queueSessionMessageMock).not.toHaveBeenCalled();
   });
 
   it('blocks the composer, so a reply cannot start the session ahead of the queue', async () => {

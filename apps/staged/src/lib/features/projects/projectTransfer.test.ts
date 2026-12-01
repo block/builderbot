@@ -22,6 +22,8 @@ import {
   isTransferStaleError,
   issueMessage,
   plural,
+  QUEUED_FOR_TRANSFER_LABEL,
+  queuedLabel,
   transferActionLabel,
   transferDirectionFrom,
   transferPhaseLabel,
@@ -90,6 +92,11 @@ describe('labels', () => {
     expect(transferringTitle('toRemote')).toBe('Transferring to Blox…');
     expect(transferringTitle('toLocal')).toBe('Transferring to local…');
     expect(transferringTitle(undefined)).toBe('Transferring…');
+  });
+
+  it('names the transfer as what a queued session waits for only during one', () => {
+    expect(queuedLabel(true)).toBe(QUEUED_FOR_TRANSFER_LABEL);
+    expect(queuedLabel(false)).toBe('Queued');
   });
 
   it('counts every kind of uncommitted change', () => {

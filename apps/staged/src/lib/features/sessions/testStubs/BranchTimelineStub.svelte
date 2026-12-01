@@ -5,7 +5,10 @@
   timeline's rows and menus. A button stands in for clicking a note row, so a
   test can open the card's note dialog, and one button per session on the
   timeline (its rows' and its placeholder rows') stands in for clicking a
-  queued, running or failed row, which opens the row's session.
+  queued, running or failed row, which opens the row's session. The stub
+  offers that button for a finished row's session too, so it says nothing
+  about which rows the real timeline opens a session for:
+  `timeline/BranchTimeline.component.test.ts` clicks the real rows.
 -->
 <script lang="ts">
   import type { BranchTimeline } from '../../../types';

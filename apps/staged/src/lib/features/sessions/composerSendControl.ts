@@ -128,8 +128,9 @@ export type ComposerSessionBlock =
    */
   | 'disconnected'
   /**
-   * The session is waiting on the branch queue and has not started. A reply
-   * would take the idle path and resume it, starting it ahead of the queue.
+   * The session is waiting on the branch queue: not started yet, or put back
+   * there with its transcript after an app quit interrupted it. A reply would
+   * take the idle path and resume it, starting it ahead of the queue.
    */
   | 'queued';
 
@@ -204,8 +205,11 @@ export const COMPOSER_UNAVAILABLE_TITLE = 'Session unavailable';
 export const COMPOSER_DISCONNECTED_TITLE =
   'This Blox session lost its connection and may still be running on its workstation. Stop it to send a follow-up.';
 
-/** Hover title for the submit control while the session waits on the branch queue. */
-export const COMPOSER_QUEUED_TITLE = "This session hasn't started yet";
+/**
+ * Hover title for the submit control while the session waits on the branch
+ * queue. It does not say the session has never run: a re-queued one has.
+ */
+export const COMPOSER_QUEUED_TITLE = 'This session is queued';
 
 /**
  * The hover title a submit block earns on its own, or `null` when the

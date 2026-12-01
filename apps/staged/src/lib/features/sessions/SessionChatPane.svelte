@@ -125,7 +125,7 @@
   import DisconnectedSessionAlert from './DisconnectedSessionAlert.svelte';
   import { disconnectedSessionsStore } from '../../stores/disconnectedSessions.svelte';
   import { projectsDataStore } from '../../stores/projectsData.svelte';
-  import { QUEUED_FOR_TRANSFER_LABEL } from '../projects/projectTransfer';
+  import { queuedLabel } from '../projects/projectTransfer';
   import { isReconcileCancelNotice } from '../../shared/disconnectedSession';
   import {
     LIVE_DELIVERY_UNKNOWN,
@@ -752,8 +752,10 @@
   let isLive = $derived(session?.status === 'running');
   let isDisconnected = $derived(session?.status === 'disconnected');
   /**
-   * Waiting on the branch queue: nothing has run, so the transcript is empty,
-   * and a reply would resume the session ahead of the queue.
+   * Waiting on the branch queue, so a reply would resume the session ahead of
+   * the queue. Usually nothing has run and the transcript is empty, but not
+   * always: a session interrupted by an app quit is put back to `queued` with
+   * the conversation it had.
    */
   let isQueued = $derived(session?.status === 'queued');
   /**
@@ -3756,7 +3758,7 @@
       </div>
     {:else if grouped.length === 0 && isQueued && !session?.pipeline}
       <div class="center-state">
-        <span>Queued — starts when the branch is free</span>
+        <span>{queuedLabel(transferring)}</span>
       </div>
     {:else if grouped.length === 0 && !session?.pipeline}
       <div class="center-state">
@@ -4231,11 +4233,7 @@
           {#each queuedMessages as msg (msg.id)}
             <div class="queue-item">
               <span class="queue-item-label"
-                >{msg.status === 'sending'
-                  ? 'Sending'
-                  : transferring
-                    ? QUEUED_FOR_TRANSFER_LABEL
-                    : 'Queued'}</span
+                >{msg.status === 'sending' ? 'Sending' : queuedLabel(transferring)}</span
               >
               <div class="queue-item-body">
                 <span class="queue-item-text">{msg.content}</span>

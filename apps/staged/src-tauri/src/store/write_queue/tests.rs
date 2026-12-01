@@ -315,9 +315,13 @@ fn blocking_flush_waits_for_queued_writes() {
 /// run late.
 #[tokio::test]
 async fn an_abandoned_request_does_not_run() {
-    let (store, _session_id) = store_with_session();
+    let (store, session_id) = store_with_session();
     let ran = Arc::new(AtomicBool::new(false));
-    let held = store.hold_connection();
+    // The request needs no connection, so holding the connection alone
+    // would not keep the writer thread off it: the thread has to be stuck
+    // on a write ahead of it, or it can take the request before the caller
+    // goes.
+    let held = hold_writer_on_a_blocker(&store, &session_id);
     let request = {
         let ran = Arc::clone(&ran);
         store.queued(move |_| ran.store(true, Ordering::SeqCst))
@@ -747,6 +751,37 @@ async fn a_write_through_the_first_slot_folds_into_the_later_one_by_id() {
         vec![(MessageRole::Assistant, "v4, first slot".to_string())]
     );
     assert_eq!(store.indexed_row_writes(), 0);
+}
+
+/// A flush's marker is not a write: taking it leaves the writer thread
+/// between writes, where taking a write marks it running. So the flush the
+/// marker answers finds the queue idle, though the writer thread has not
+/// come back for the next job yet.
+#[test]
+fn a_flush_marker_is_not_a_running_write() {
+    let now = Instant::now();
+    let mut state = State::default();
+    let queued_from = Location::caller();
+    state.push(Job::Run(Box::new(|_| {})), None, now, queued_from);
+    state.push(Job::Flushed(Box::new(|| {})), None, now, queued_from);
+
+    assert!(matches!(
+        state.take(now),
+        Some(Taken {
+            job: Job::Run(_),
+            ..
+        })
+    ));
+    assert!(state.running.is_some());
+    assert!(matches!(
+        state.take(now),
+        Some(Taken {
+            job: Job::Flushed(_),
+            ..
+        })
+    ));
+    assert!(state.jobs.is_empty());
+    assert!(state.running.is_none());
 }
 
 /// The queue shows the backlog report what is waiting: its depth, how many

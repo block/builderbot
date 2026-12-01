@@ -41,8 +41,12 @@
 //!   [`Requester`]).
 //! - **Flushing.** [`Store::flush_writes`] waits until everything queued
 //!   before it is stored, and [`Store::flush_writes_blocking`] does the same
-//!   for a thread that is not on a runtime (the quit path). Dropping the
-//!   store drains the queue before the connection closes.
+//!   for a thread that is not on a runtime (the quit path). A flush's
+//!   place in the queue is held by a marker, which is not a write: the
+//!   writer thread is between writes when it answers one, so a queue with
+//!   nothing else in it is idle ([`Store::writes_idle`]) by the time the
+//!   flush returns. Dropping the store drains the queue before the
+//!   connection closes.
 //! - **Backlog.** The queue has no limit, since a limit would make a
 //!   session thread wait. Writes that cannot fold (tool-call metadata,
 //!   event rows, delivered messages) still pile up while the writer thread
@@ -226,6 +230,11 @@ enum Job {
     Run(WriteJob),
     /// Boxed: the metadata makes a row write far larger than a job pointer.
     Row(Box<RowWrite>),
+    /// A flush's marker: everything queued before it is stored once the
+    /// writer thread reaches it, and calling it tells the flush so. It
+    /// writes nothing, so the writer thread is not running a write while it
+    /// answers one (see [`State::take`]).
+    Flushed(Box<dyn FnOnce() + Send>),
 }
 
 /// A job waiting in the queue.
@@ -343,16 +352,24 @@ impl State {
     /// leaves the index with it: a write queued for the row from here on
     /// joins the queue, since this one's content is already on its way to
     /// the store.
+    ///
+    /// A write counts as running from here until the writer thread comes
+    /// back for the next job. A flush's marker does not: the flush it
+    /// answers resumes while the writer thread is still on its way back,
+    /// and must find the queue idle if nothing was queued behind it.
     fn take(&mut self, now: Instant) -> Option<Taken> {
         let queued = self.jobs.pop_front()?;
         self.taken += 1;
         if let Some(row) = queued.row {
             self.rows.remove(&row);
         }
-        self.running = Some(Running {
-            since: now,
-            queued_from: queued.queued_from,
-        });
+        self.running = match queued.job {
+            Job::Run(_) | Job::Row(_) => Some(Running {
+                since: now,
+                queued_from: queued.queued_from,
+            }),
+            Job::Flushed(_) => None,
+        };
         Some(Taken {
             job: queued.job,
             queued_at: queued.queued_at,
@@ -525,6 +542,7 @@ fn drain(shared: &Shared, store: &Store) {
         let ran = catch_unwind(AssertUnwindSafe(|| match job {
             Job::Run(job) => job(store),
             Job::Row(write) => write.apply(store),
+            Job::Flushed(answer) => answer(),
         }));
         if ran.is_err() {
             log::error!(
@@ -693,7 +711,7 @@ impl Store {
         let barrier = self.started_write_queue().map(|queue| {
             let (tx, rx) = oneshot::channel::<()>();
             queue.push(
-                Job::Run(Box::new(move |_| {
+                Job::Flushed(Box::new(move || {
                     let _ = tx.send(());
                 })),
                 queued_from,
@@ -720,7 +738,7 @@ impl Store {
         }
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         queue.push(
-            Job::Run(Box::new(move |_| {
+            Job::Flushed(Box::new(move || {
                 let _ = tx.send(());
             })),
             Location::caller(),
@@ -730,7 +748,8 @@ impl Store {
             .is_ok()
     }
 
-    /// Whether no queued write is waiting or running.
+    /// Whether no queued write is waiting or running. True straight after a
+    /// flush returns, unless something was queued behind the flush.
     pub fn writes_idle(&self) -> bool {
         self.started_write_queue().map_or(true, WriteQueue::idle)
     }

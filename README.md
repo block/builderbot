@@ -65,15 +65,19 @@ skip the areas a change leaves alone, and print `(skip)` for them:
   themselves, it looks at the checked-out branch, not the refs being pushed.
   Penpal's checks run in its CI only.
 - Of the Rust tests, pre-push runs only those the branch's changes reach: the
-  changed crates and the crates that depend on them, and in Staged's
-  `src-tauri`, the changed top-level modules, the modules that name them or a
-  changed crate, and the modules that quote a changed file's name
-  (`include_str!`). Manifest, lockfile, build script, toolchain and hook changes
-  run every test. The script prints what it picked and why (see
+  changed crates, the crates that read a changed file and the crates that
+  depend on either, and in Staged's `src-tauri`, the changed top-level modules,
+  the modules that name them or a changed crate, and the modules that read a
+  changed file (`include_str!`, `#[path]`, a path under `CARGO_MANIFEST_DIR`).
+  `lib.rs`'s tests run with any of them, and stagedctl's tests when stagedctl
+  changes or reads a changed file. Manifest, lockfile, build script, toolchain
+  and hook changes run every test, as does a file under `src-tauri` that
+  nothing names. The script prints what it picked and why (see
   `scripts/selected-tests.mjs`). Clippy, formatting and the frontend checks
   still run in full. `PRE_PUSH_ALL_TESTS=1 git push` runs every test, and CI
-  always does. `just app staged test-selection` checks what the script picks;
-  Staged's CI and the hook run it.
+  always does. `just app staged test-selection` checks what the script picks,
+  and that the path lists above watch every file a Rust test reads from outside
+  its crate; Staged's CI and the hook run it.
 
 On Blox workstations, lhm merges a global lefthook config into these hooks. Its
 pre-push used to run the full `just lint` (clippy and every app's lint, Penpal's

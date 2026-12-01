@@ -1,27 +1,41 @@
 // Checks what scripts/selected-tests.mjs selects, by running it with
-// `--dry-run -- PATH...` against this repository and reading the commands it
-// prints.
+// `--dry-run -- PATH...` and reading the commands it prints.
 //
 // Run with `node --test scripts/selected-tests.test.mjs`, or `just app staged
 // test-selection`. Staged's Rust test job and the pre-push hook both run it.
 //
-// The cases name real modules, crates and files, so one fails when the code it
-// names moves. They assert that a few names are selected or left out, not the
-// whole selection, so adding a module or a crate doesn't break them. A module
-// under `not` is one that has no reason to use the change; if it starts to,
-// name another.
+// There are three sets of tests:
+//
+// - Cases against this repository. They name real modules, crates and files,
+//   so one fails when the code it names moves. They assert that a few names
+//   are selected or left out, not the whole selection, so adding a module or
+//   a crate doesn't break them. A module under `not` is one that has no reason
+//   to use the change; if it starts to, name another.
+// - Cases against a small tree written to a temporary directory (FIXTURE),
+//   which the script takes as the repository through `--root`. It holds one
+//   of each shape the script looks for, including the ones this repository
+//   must not have, such as a test in lib.rs. These assert whole selections.
+// - Checks that the path lists which decide whether the hook and CI run at
+//   all name every file a Rust source reads from outside its crate.
+//
+// SELECTED_TESTS_SCRIPT runs the tests against another copy of the script,
+// to check that they fail when a rule in it is broken.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SCRIPT = path.join(REPO, 'scripts', 'selected-tests.mjs');
+const SCRIPT =
+  process.env.SELECTED_TESTS_SCRIPT ?? path.join(REPO, 'scripts', 'selected-tests.mjs');
 
 const TAURI = 'apps/staged/src-tauri';
 const SRC = `${TAURI}/src`;
 const STAGEDCTL = `${TAURI}/crates/stagedctl`;
+const FRONTEND = 'apps/staged/src/lib';
 // Paths that don't exist, so nothing can quote them.
 const UNQUOTED = 'zz-selected-tests-unquoted';
 
@@ -33,12 +47,14 @@ const EVERYTHING = {
 const STAGEDCTL_TESTS = `(cd ${TAURI}) cargo test -p stagedctl --lib --bins --tests`;
 
 // Each case gives the changed `paths` and one expectation:
-//   everything  every test runs
+//   everything  every test runs; `because` is a pattern for the reason printed
 //   nothing     no test runs
 //   select      names that are selected: crates in `crates` mode, staged_lib
 //               modules in `staged-rust` mode
 //   not         names that are not
+//   exactly     the whole selection
 //   stagedctl   whether stagedctl's tests run (staged-rust; default false)
+// `files`, in a fixture case, are written over the fixture tree first.
 const CASES = {
   crates: [
     {
@@ -60,9 +76,23 @@ const CASES = {
       not: ['acp-client'],
     },
     {
-      name: 'a change outside crates/ tests no crate',
+      name: 'a change outside crates/ that no crate reads tests no crate',
       paths: [`${SRC}/store/mod.rs`, 'apps/staged/src/App.svelte'],
       nothing: true,
+    },
+    {
+      name: 'a file of the app that a crate compiles by #[path] tests the crate and its dependents',
+      // acp-client's real_bridge tests compile the app's "Done" rules.
+      paths: [`${SRC}/note_done/rules.rs`],
+      select: ['acp-client', 'builderbot-actions'],
+      not: ['pm', 'blox-cli', 'git-diff'],
+    },
+    {
+      name: 'a file of the app that a crate reads at run time tests the crate',
+      // The same tests start the app's MCP script from CARGO_MANIFEST_DIR.
+      paths: [`${TAURI}/resources/remote/staged-mcp.cjs`],
+      select: ['acp-client'],
+      not: ['pm', 'blox-cli', 'git-diff'],
     },
     ...[
       'Cargo.toml',
@@ -91,26 +121,43 @@ const CASES = {
     {
       name: "a module change selects it, the modules that name it and lib.rs's tests",
       paths: [`${SRC}/store/mod.rs`],
-      select: ['store', 'session_commands', 'web_server', 'lib_tests'],
+      // branch_teardown names store only in a `use crate::{…}` group.
+      select: ['store', 'session_commands', 'web_server', 'branch_teardown', 'lib_tests'],
       not: ['pikchr_validation'],
     },
     {
-      name: "a change to lib.rs's tests selects them alone",
+      name: "lib.rs's tests run with a module they don't name",
+      // They reach `paths` only through lib.rs's own functions.
+      paths: [`${SRC}/paths.rs`],
+      select: ['paths', 'git', 'lib_tests'],
+      not: ['pikchr_validation'],
+    },
+    {
+      name: 'any change under src selects the modules whose tests scan every source file',
+      // blox::tracked_exec_guard_tests and web_server::blocking_guard_tests
+      // walk CARGO_MANIFEST_DIR/src. Neither module names terminal_output.
+      paths: [`${SRC}/terminal_output.rs`],
+      select: ['terminal_output', 'session_runner', 'blox', 'web_server', 'lib_tests'],
+      not: ['store', 'pikchr_validation'],
+    },
+    {
+      name: "a change to lib.rs's tests selects them and those scans",
       paths: [`${SRC}/lib_tests.rs`],
-      select: ['lib_tests'],
-      not: ['store', 'web_server'],
+      select: ['lib_tests', 'blox', 'web_server'],
+      not: ['store', 'pikchr_validation'],
     },
     {
       name: 'a crate change selects the modules that use the crate',
       paths: ['crates/git-diff/src/lib.rs'],
-      select: ['git', 'diff_cache'],
+      select: ['git', 'diff_cache', 'lib_tests'],
       not: ['pikchr_validation'],
     },
     {
       name: 'a crate change also selects the modules that use a crate depending on it',
+      // blox uses blox_cli. pikchr_subsession uses only acp_client, which
+      // depends on it.
       paths: ['crates/blox-cli/src/lib.rs'],
-      // blox uses blox_cli. session_runner uses acp_client, which depends on it.
-      select: ['blox', 'session_runner'],
+      select: ['blox', 'pikchr_subsession'],
       not: ['pikchr_validation'],
     },
     {
@@ -121,7 +168,7 @@ const CASES = {
     {
       name: 'a file outside src-tauri selects the module that quotes it',
       // note_done's tests include_str! this case table.
-      paths: ['apps/staged/src/lib/features/sessions/testStubs/noteDone.cases.json'],
+      paths: [`${FRONTEND}/features/sessions/testStubs/noteDone.cases.json`],
       select: ['note_done'],
       not: ['store', 'pikchr_validation'],
     },
@@ -133,8 +180,23 @@ const CASES = {
       not: ['pikchr_validation'],
     },
     {
+      name: 'a module file selects a module that quotes it without naming its module',
+      // workspace_setup's wiring tests include_str! prs/context.rs, and
+      // nothing in workspace_setup names `crate::prs`.
+      paths: [`${SRC}/prs/context.rs`],
+      select: ['prs', 'workspace_setup'],
+      not: ['pikchr_validation'],
+    },
+    {
+      name: 'a resource selects the module that quotes its name without naming a module',
+      // remote_staged_mcp embeds the script and its tests run it.
+      paths: [`${TAURI}/resources/remote/staged-mcp.cjs`],
+      select: ['remote_staged_mcp', 'lib_tests'],
+      not: ['store', 'blox', 'web_server'],
+    },
+    {
       name: 'a file outside src-tauri that nothing quotes selects nothing',
-      paths: [`apps/staged/src/lib/${UNQUOTED}.ts`],
+      paths: [`${FRONTEND}/${UNQUOTED}.ts`],
       nothing: true,
     },
     {
@@ -148,6 +210,35 @@ const CASES = {
       paths: [`${STAGEDCTL}/src/${UNQUOTED}.rs`, `${SRC}/pikchr_validation.rs`],
       stagedctl: true,
       select: ['pikchr_validation'],
+    },
+    {
+      name: 'a stagedctl file selects the module that quotes it',
+      // control_server's grant tests include_str! the CLI's client.
+      paths: [`${STAGEDCTL}/src/client.rs`],
+      stagedctl: true,
+      select: ['control_server'],
+      not: ['store', 'pikchr_validation'],
+    },
+    {
+      name: "a module file that stagedctl embeds runs stagedctl's tests",
+      // stagedctl pins its verbs to control_server.rs's table.
+      paths: [`${SRC}/control_server.rs`],
+      stagedctl: true,
+      select: ['control_server', 'web_server'],
+      not: ['pikchr_validation'],
+    },
+    {
+      name: 'a resource that a module and stagedctl both read runs both sets of tests',
+      paths: [`${TAURI}/resources/stagedctl/guide.md`],
+      stagedctl: true,
+      select: ['session_commands'],
+      not: ['store', 'blox', 'web_server'],
+    },
+    {
+      name: "a frontend file that only stagedctl embeds runs stagedctl's tests alone",
+      paths: [`${FRONTEND}/features/tags/tagTemplates.ts`],
+      stagedctl: true,
+      exactly: [],
     },
     ...[
       `${TAURI}/tauri.conf.json`,
@@ -165,7 +256,8 @@ const CASES = {
       'scripts/selected-tests.mjs',
       'apps/staged/justfile',
       '.github/workflows/staged-ci.yml',
-      // Under src-tauri, in no module, and quoted by none.
+      // Under src-tauri, in no module, and quoted by none. The one in src/ is
+      // under a directory the scans walk, which does not place it.
       `${TAURI}/icons/${UNQUOTED}.png`,
       `${SRC}/${UNQUOTED}.txt`,
     ].map((file) => ({
@@ -174,9 +266,343 @@ const CASES = {
       everything: true,
     })),
     {
-      name: 'a change that runs every test wins over a module change',
+      name: 'a file nothing quotes wins over a module change',
       paths: [`${SRC}/store/mod.rs`, `${TAURI}/icons/${UNQUOTED}.png`],
       everything: true,
+    },
+    {
+      name: 'a change that runs every test wins over a module change before it',
+      paths: [`${SRC}/store/mod.rs`, `${TAURI}/tauri.conf.json`],
+      everything: true,
+      because: /tauri\.conf\.json changed/,
+    },
+  ],
+};
+
+// A repository in miniature. The root workspace has four crates: beta depends
+// on alpha, gamma reads three files of the app, and delta walks a directory of
+// alpha. The app has a module for each way a module is selected, and
+// stagedctl reads files from the app, its resources and the frontend.
+const FIXTURE = {
+  'Cargo.toml': '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n',
+  ...crate('alpha', 'pub fn alpha() {}\n'),
+  'crates/alpha/fixtures/data.txt': 'data\n',
+  ...crate('beta', 'pub fn beta() {\n    alpha::alpha()\n}\n', ['alpha']),
+  ...crate(
+    'gamma',
+    `#[cfg(test)]
+#[path = "../../../${SRC}/rules/shared.rs"]
+mod app_rules;
+`
+  ),
+  'crates/gamma/tests/runs.rs': `use std::path::Path;
+
+#[test]
+fn runs_the_tool() {
+    let tool = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../${TAURI}/resources/tool.cjs");
+    assert!(tool.is_file());
+    // From the directory cargo runs the test in.
+    assert!(std::fs::read_to_string("../../${TAURI}/resources/cwd.txt").is_ok());
+}
+`,
+  ...crate(
+    'delta',
+    `pub fn fixtures() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../alpha/fixtures")
+}
+`
+  ),
+
+  // The comments must not count as tests.
+  [`${SRC}/lib.rs`]: `//! The app. Its tests are in lib_tests.rs, not in a #[test] here.
+pub mod api;
+pub mod embeds;
+pub mod guard;
+pub mod plain;
+pub mod rules;
+pub mod runtime;
+pub mod scan;
+pub mod store;
+pub mod uses_alpha;
+pub mod uses_beta;
+
+/// Not \`#[tokio::test]\`, and not \`#[cfg(test)] mod tests {\` either.
+#[cfg(test)]
+mod lib_tests;
+`,
+  [`${SRC}/main.rs`]: 'fn main() {}\n',
+  // Names store, and no other module.
+  [`${SRC}/lib_tests.rs`]: '#[test]\nfn opens() {\n    crate::store::open();\n}\n',
+  [`${SRC}/store.rs`]: 'pub fn open() {}\n',
+  // Names store only in a group.
+  [`${SRC}/api.rs`]: 'use crate::{\n    plain::{self as p},\n    store,\n};\n',
+  // "../" is test data, not a directory this module reads.
+  [`${SRC}/plain.rs`]: 'pub fn plain() {}\n\npub const UP: &str = "../";\n',
+  // Walks every source file, too, with the directory spelled another way.
+  [`${SRC}/scan.rs`]: 'pub const SOURCES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");\n',
+  [`${SRC}/uses_alpha.rs`]: 'pub fn run() {\n    alpha::alpha()\n}\n',
+  [`${SRC}/uses_beta.rs`]: 'pub fn run() {\n    beta::beta()\n}\n',
+  // Its tests walk every source file.
+  [`${SRC}/guard.rs`]: '#[cfg(test)]\nmod walk_tests;\n',
+  [`${SRC}/guard/walk_tests.rs`]: `#[test]
+fn every_source_file_passes() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    assert!(src.is_dir());
+}
+`,
+  [`${SRC}/rules/mod.rs`]: 'pub mod shared;\n',
+  [`${SRC}/rules/shared.rs`]: 'pub fn is_done() -> bool {\n    true\n}\n',
+  // Embeds a resource, a file of a module it doesn't name, a stagedctl file,
+  // a frontend file and a file of a crate it doesn't use.
+  [`${SRC}/embeds.rs`]: `pub const EMBEDDED: &str = include_str!("../resources/embedded.md");
+pub const RULES: &str = include_str!("rules/shared.rs");
+pub const CLIENT: &str = include_str!("../crates/stagedctl/src/client.rs");
+pub const FRONT: &str = include_str!("../../src/lib/front.ts");
+pub const DATA: &str = include_str!("../../../../crates/alpha/fixtures/data.txt");
+`,
+  // Names a resource that it joins to a directory at run time, and embeds a
+  // module's directory.
+  [`${SRC}/runtime.rs`]: `pub const GRAMMAR: &str = "resources/grammar.md";
+pub static RULES: include_dir::Dir = include_dir::include_dir!("$CARGO_MANIFEST_DIR/src/rules");
+
+pub fn grammar() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(GRAMMAR)
+}
+`,
+  [`${TAURI}/resources/embedded.md`]: 'embedded\n',
+  [`${TAURI}/resources/cli-only.md`]: 'cli only\n',
+  [`${TAURI}/resources/grammar.md`]: 'grammar\n',
+  [`${TAURI}/resources/unread.md`]: 'unread\n',
+  [`${TAURI}/resources/tool.cjs`]: '// a tool\n',
+  [`${TAURI}/resources/cwd.txt`]: 'read from the working directory\n',
+  // gone.ts is not in the tree: a file the branch deletes.
+  [`${STAGEDCTL}/src/client.rs`]: `pub const STORE: &str = include_str!("../../../src/store.rs");
+pub const EMBEDDED: &str = include_str!("../../../resources/embedded.md");
+pub const CLI_ONLY: &str = include_str!("../../../resources/cli-only.md");
+pub const TAGS: &str = include_str!("../../../../src/lib/tags.ts");
+pub const GONE: &str = include_str!("../../../../src/lib/gone.ts");
+`,
+  [`${STAGEDCTL}/tests/pins.rs`]: `const PLAIN: &str = include_str!("../../../src/plain.rs");
+
+fn walked() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../src/lib/walked")
+}
+`,
+  [`${FRONTEND}/front.ts`]: 'export const front = 1;\n',
+  [`${FRONTEND}/tags.ts`]: 'export const tags = 1;\n',
+  [`${FRONTEND}/walked/a.ts`]: 'export const a = 1;\n',
+};
+
+function crate(name, lib, deps = []) {
+  return {
+    [`crates/${name}/Cargo.toml`]:
+      `[package]\nname = "${name}"\nversion = "0.0.0"\nedition = "2021"\n\n[dependencies]\n` +
+      deps.map((dep) => `${dep} = { path = "../${dep}" }\n`).join(''),
+    [`crates/${name}/src/lib.rs`]: lib,
+  };
+}
+
+const LIB = FIXTURE[`${SRC}/lib.rs`];
+// A change that selects modules, to show that a guard overrides it.
+const STORE_CHANGE = [`${SRC}/store.rs`];
+const DEFINES_TESTS = /(lib|main)\.rs defines tests/;
+
+const FIXTURE_CASES = {
+  crates: [
+    {
+      name: 'a crate change tests it and its dependents, not a crate that reads other files of it',
+      paths: ['crates/alpha/src/lib.rs'],
+      exactly: ['alpha', 'beta'],
+    },
+    {
+      name: "a crate's own files are not what it reads",
+      paths: ['crates/gamma/src/lib.rs', 'crates/gamma/tests/runs.rs'],
+      exactly: ['gamma'],
+    },
+    {
+      name: 'a file in a directory another crate walks tests that crate too',
+      paths: ['crates/alpha/fixtures/data.txt'],
+      exactly: ['alpha', 'beta', 'delta'],
+    },
+    {
+      name: 'a file of the app compiled by #[path] tests the crate',
+      paths: [`${SRC}/rules/shared.rs`],
+      exactly: ['gamma'],
+    },
+    {
+      name: 'a file of the app joined to CARGO_MANIFEST_DIR tests the crate',
+      paths: [`${TAURI}/resources/tool.cjs`],
+      exactly: ['gamma'],
+    },
+    {
+      name: "a file of the app read from the crate's directory tests the crate",
+      paths: [`${TAURI}/resources/cwd.txt`],
+      exactly: ['gamma'],
+    },
+    {
+      name: 'a file of the app that no crate reads tests no crate',
+      paths: [`${SRC}/store.rs`, `${TAURI}/resources/embedded.md`],
+      nothing: true,
+    },
+  ],
+
+  'staged-rust': [
+    {
+      name: 'a module change selects the modules naming it, in a group too, and the walkers',
+      paths: STORE_CHANGE,
+      exactly: ['store', 'api', 'lib_tests', 'guard', 'scan'],
+      // stagedctl's client.rs embeds store.rs.
+      stagedctl: true,
+    },
+    {
+      name: "a module's file selects the modules that embed it or its directory, and lib.rs's tests",
+      // Neither embeds nor runtime names `crate::rules`, and lib_tests names
+      // only store.
+      paths: [`${SRC}/rules/shared.rs`],
+      exactly: ['rules', 'embeds', 'runtime', 'guard', 'scan', 'lib_tests'],
+    },
+    {
+      name: "a file that stagedctl's tests/ directory embeds runs stagedctl's tests",
+      paths: [`${SRC}/plain.rs`],
+      exactly: ['plain', 'api', 'guard', 'scan', 'lib_tests'],
+      stagedctl: true,
+    },
+    {
+      name: 'a crate change selects the modules using it or a crate depending on it',
+      paths: ['crates/alpha/src/lib.rs'],
+      exactly: ['uses_alpha', 'uses_beta', 'lib_tests'],
+    },
+    {
+      name: 'a crate change selects only the modules using that crate',
+      paths: ['crates/beta/src/lib.rs'],
+      exactly: ['uses_beta', 'lib_tests'],
+    },
+    {
+      name: "a crate's file selects the module that embeds it, too",
+      paths: ['crates/alpha/fixtures/data.txt'],
+      exactly: ['uses_alpha', 'uses_beta', 'embeds', 'lib_tests'],
+    },
+    {
+      name: 'a resource that a module and stagedctl embed runs both sets of tests',
+      paths: [`${TAURI}/resources/embedded.md`],
+      exactly: ['embeds', 'lib_tests'],
+      stagedctl: true,
+    },
+    {
+      name: "a resource that only stagedctl embeds runs stagedctl's tests alone",
+      paths: [`${TAURI}/resources/cli-only.md`],
+      exactly: [],
+      stagedctl: true,
+    },
+    {
+      name: 'a resource that a module names for a run-time join selects the module',
+      paths: [`${TAURI}/resources/grammar.md`],
+      exactly: ['runtime', 'lib_tests'],
+    },
+    {
+      name: 'a resource that nothing reads runs every test',
+      paths: [`${TAURI}/resources/unread.md`],
+      everything: true,
+      because: /unread\.md changed/,
+    },
+    {
+      name: 'a resource that nothing reads wins over the changes around it',
+      paths: [...STORE_CHANGE, `${TAURI}/resources/unread.md`, `${TAURI}/resources/embedded.md`],
+      everything: true,
+    },
+    {
+      name: 'a file directly in src that only the walker reaches runs every test',
+      paths: [`${SRC}/notes.txt`],
+      everything: true,
+      because: /notes\.txt is in no module/,
+    },
+    {
+      name: 'a frontend file that a module embeds selects the module',
+      paths: [`${FRONTEND}/front.ts`],
+      exactly: ['embeds', 'lib_tests'],
+    },
+    {
+      name: "a frontend file that stagedctl embeds runs stagedctl's tests alone",
+      paths: [`${FRONTEND}/tags.ts`],
+      exactly: [],
+      stagedctl: true,
+    },
+    {
+      name: "a frontend file in a directory that stagedctl walks runs stagedctl's tests alone",
+      paths: [`${FRONTEND}/walked/a.ts`],
+      exactly: [],
+      stagedctl: true,
+    },
+    {
+      name: "a deleted file that stagedctl embeds runs stagedctl's tests",
+      paths: [`${FRONTEND}/gone.ts`],
+      exactly: [],
+      stagedctl: true,
+    },
+    {
+      name: 'a frontend file that nothing reads selects nothing',
+      paths: [`${FRONTEND}/other.ts`],
+      nothing: true,
+    },
+    {
+      name: 'a stagedctl file that a module embeds selects the module',
+      paths: [`${STAGEDCTL}/src/client.rs`],
+      exactly: ['embeds', 'lib_tests'],
+      stagedctl: true,
+    },
+    {
+      name: "a stagedctl file that no module embeds runs stagedctl's tests alone",
+      paths: [`${STAGEDCTL}/tests/pins.rs`],
+      exactly: [],
+      stagedctl: true,
+    },
+
+    // Tests that no `<module>::` filter reaches run every test.
+    ...[
+      ['#[test]', '#[test]\nfn works() {}\n'],
+      ['#[tokio::test]', '#[tokio::test]\nasync fn works() {}\n'],
+      ['#[rstest]', '#[rstest]\n#[case(1)]\nfn works(#[case] n: u32) {}\n'],
+      ['#[test_case(…)]', '#[test_case(1; "one")]\nfn works(n: u32) {}\n'],
+      // The rest hold no test attribute: a macro writes the tests.
+      ['an inline #[cfg(test)] module', '#[cfg(test)]\nmod tests {\n    cases!();\n}\n'],
+      [
+        'an inline #[cfg(all(test, unix))] module',
+        '#[cfg(all(test, unix))]\nmod tests {\n    cases!();\n}\n',
+      ],
+      [
+        'an inline test module behind another attribute',
+        '#[cfg(test)]\n#[allow(dead_code)]\npub(crate) mod tests {\n    cases!();\n}\n',
+      ],
+    ].flatMap(([what, source]) => [
+      {
+        name: `lib.rs with ${what} runs every test`,
+        files: { [`${SRC}/lib.rs`]: `${LIB}\n${source}` },
+        paths: STORE_CHANGE,
+        everything: true,
+        because: DEFINES_TESTS,
+      },
+    ]),
+    {
+      name: 'main.rs with #[test] runs every test',
+      files: { [`${SRC}/main.rs`]: 'fn main() {}\n\n#[test]\nfn works() {}\n' },
+      paths: STORE_CHANGE,
+      everything: true,
+      because: DEFINES_TESTS,
+    },
+    {
+      name: 'an integration test directory runs every test',
+      files: { [`${TAURI}/tests/smoke.rs`]: '#[test]\nfn works() {}\n' },
+      paths: STORE_CHANGE,
+      everything: true,
+      because: /src-tauri\/tests holds integration tests/,
+    },
+    {
+      name: 'a src/bin directory runs every test',
+      files: { [`${SRC}/bin/tool.rs`]: 'fn main() {}\n' },
+      paths: STORE_CHANGE,
+      everything: true,
+      because: /src\/bin holds binaries/,
     },
   ],
 };
@@ -189,9 +615,17 @@ for (const [mode, cases] of Object.entries(CASES)) {
   // With no paths the script reads the branch's changes, which this variable
   // overrides.
   test(`${mode}: PRE_PUSH_ALL_TESTS=1 runs every test`, () => {
-    const selected = plan(mode, null, { PRE_PUSH_ALL_TESTS: '1' });
+    const selected = plan(mode, null, { env: { PRE_PUSH_ALL_TESTS: '1' } });
     check(mode, selected, { everything: true });
   });
+}
+
+for (const [mode, cases] of Object.entries(FIXTURE_CASES)) {
+  for (const { name, paths, files, ...expected } of cases) {
+    test(`${mode}, fixture: ${name}`, () => {
+      check(mode, plan(mode, paths, { root: fixture(files) }), expected);
+    });
+  }
 }
 
 test('a mode other than crates or staged-rust is a usage error', () => {
@@ -203,10 +637,82 @@ test('a mode other than crates or staged-rust is a usage error', () => {
   assert.match(result.stderr, /^usage: /);
 });
 
+// The hook and CI ask a path list whether to run the Rust checks at all, before
+// the script sees a change. A file that a Rust test reads from outside its
+// crate has to be on those lists, or changing it alone runs nothing.
+
+test('fixture: --outside-reads lists what each crate and module reads outside its crate', () => {
+  assert.deepEqual(outsideReads('crates', fixture()), [
+    ['delta', 'crates/alpha/fixtures'],
+    ['gamma', `${TAURI}/resources/cwd.txt`],
+    ['gamma', `${TAURI}/resources/tool.cjs`],
+    ['gamma', `${SRC}/rules/shared.rs`],
+  ]);
+  // Not what is under src-tauri, and not gone.ts, which doesn't exist.
+  assert.deepEqual(outsideReads('staged-rust', fixture()), [
+    ['embeds', `${FRONTEND}/front.ts`],
+    ['embeds', 'crates/alpha/fixtures/data.txt'],
+    ['stagedctl', `${FRONTEND}/tags.ts`],
+    ['stagedctl', `${FRONTEND}/walked`],
+  ]);
+});
+
+test('crates: the hook and Crates CI watch every file a crate reads outside crates/', () => {
+  const read = outsideReads('crates')
+    .map(([, file]) => file)
+    .filter((file) => !file.startsWith('crates/'));
+  assert.ok(read.includes(`${SRC}/note_done/rules.rs`), `found only: ${read.join(', ')}`);
+
+  const workflow = readFileSync(path.join(REPO, '.github/workflows/crates-ci.yml'), 'utf8');
+  const events = workflowPathLists(workflow);
+  assert.equal(events.length, 2, 'crates-ci.yml has on.pull_request.paths and on.push.paths');
+  const area = /\n {12}crates\)\n[\s\S]*?paths=\(\n([\s\S]*?)\n {16}\)\n/.exec(
+    readFileSync(path.join(REPO, 'scripts/unchanged'), 'utf8')
+  );
+  assert.ok(area, 'scripts/unchanged has a `crates` area with a `paths=(…)` list');
+  const patterns = [...area[1].replace(/^\s*#.*$/gm, '').matchAll(/'([^']+)'/g)];
+  const hook = new RegExp(`^(${patterns.map((m) => m[1]).join('|')})`);
+
+  for (const file of read) {
+    for (const globs of events) {
+      assert.ok(matchesGlob(globs, file), `crates-ci.yml: on.paths should list ${file}`);
+    }
+    assert.match(file, hook, `scripts/unchanged: the crates area should list ${file}`);
+  }
+});
+
+test("staged-rust: the hook and Staged CI run the Rust checks for every file the app's Rust reads", () => {
+  const read = outsideReads('staged-rust').map(([, file]) => file);
+  assert.ok(
+    read.includes(`${FRONTEND}/features/tags/tagTemplates.ts`),
+    `found only: ${read.join(', ')}`
+  );
+
+  const workflow = readFileSync(path.join(REPO, '.github/workflows/staged-ci.yml'), 'utf8');
+  const filter = /\n( +)rust:\n((?:\1 .*\n)+)/.exec(workflow);
+  assert.ok(filter, 'staged-ci.yml has a `rust` paths filter');
+  const globs = quotedItems(filter[2]);
+  const justfile = readFileSync(path.join(REPO, 'apps/staged/justfile'), 'utf8');
+  const parts = [...justfile.matchAll(/^ +rust_paths\+?='([^']*)'$/gm)].map((m) => m[1]);
+  assert.ok(parts.length > 0, 'the ci-local recipe sets rust_paths');
+  const hook = new RegExp(parts.join(''));
+
+  for (const file of read) {
+    assert.ok(matchesGlob(globs, file), `staged-ci.yml: the rust filter should list ${file}`);
+    assert.match(file, hook, `apps/staged/justfile: rust_paths should list ${file}`);
+  }
+});
+
 // Runs the script and returns the commands it would run: each as printed, and
 // the names they select.
-function plan(mode, paths, env = {}) {
-  const args = [SCRIPT, mode, '--dry-run', ...(paths ? ['--', ...paths] : [])];
+function plan(mode, paths, { env = {}, root = null } = {}) {
+  const args = [
+    SCRIPT,
+    mode,
+    '--dry-run',
+    ...(root ? ['--root', root] : []),
+    ...(paths ? ['--', ...paths] : []),
+  ];
   const result = spawnSync(process.execPath, args, {
     cwd: REPO,
     encoding: 'utf8',
@@ -240,10 +746,19 @@ function plan(mode, paths, env = {}) {
 }
 
 function check(mode, { commands, names, output }, expected) {
-  const { everything, nothing, select = [], not = [], stagedctl = false } = expected;
+  const {
+    everything,
+    because,
+    nothing,
+    select = [],
+    not = [],
+    exactly,
+    stagedctl = false,
+  } = expected;
   const printed = `\nThe script printed:\n${output}`;
   if (everything) {
     assert.deepEqual(commands, [EVERYTHING[mode]], `every test should run.${printed}`);
+    if (because) assert.match(output, because, 'every test should run for this reason');
     return;
   }
   if (nothing) {
@@ -259,6 +774,9 @@ function check(mode, { commands, names, output }, expected) {
   }
   for (const name of not) {
     assert.ok(!names.has(name), `${name} should not be selected.${printed}`);
+  }
+  if (exactly) {
+    assert.deepEqual([...names].sort(), [...exactly].sort(), `the selection differs.${printed}`);
   }
   if (mode === 'staged-rust') {
     assert.equal(
@@ -276,4 +794,60 @@ function check(mode, { commands, names, output }, expected) {
       );
     }
   }
+}
+
+// The fixture tree in a new temporary directory, with `files` written over it.
+// Without `files`, one tree is shared.
+const fixtures = [];
+let plainFixture = null;
+function fixture(files = null) {
+  if (!files && plainFixture) return plainFixture;
+  const root = mkdtempSync(path.join(tmpdir(), 'selected-tests-'));
+  fixtures.push(root);
+  for (const [file, text] of Object.entries({ ...FIXTURE, ...files })) {
+    mkdirSync(path.join(root, path.dirname(file)), { recursive: true });
+    writeFileSync(path.join(root, file), text);
+  }
+  if (!files) plainFixture = root;
+  return root;
+}
+after(() => fixtures.forEach((root) => rmSync(root, { recursive: true, force: true })));
+
+// The `[NAME, PATH]` pairs that `--outside-reads` prints.
+function outsideReads(mode, root = null) {
+  const args = [SCRIPT, mode, '--outside-reads', ...(root ? ['--root', root] : [])];
+  const result = spawnSync(process.execPath, args, { cwd: REPO, encoding: 'utf8' });
+  assert.equal(result.status, 0, `the script failed:\n${result.stderr}`);
+  return result.stdout
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => line.split('\t'));
+}
+
+// Each `paths:` list of a workflow's triggers, as its globs.
+function workflowPathLists(workflow) {
+  return [...workflow.matchAll(/\n( +)paths:\n((?:\1 .*\n)+)/g)].map((m) => quotedItems(m[2]));
+}
+
+// The `- "…"` items of a YAML list, comments left out.
+function quotedItems(yaml) {
+  return [...yaml.matchAll(/^\s*- "([^"]+)"\s*$/gm)].map((m) => m[1]);
+}
+
+// Whether a path-filter glob matches the file: `**` crosses directories and
+// `*` does not.
+function matchesGlob(globs, file) {
+  return globs.some((glob) =>
+    new RegExp(
+      `^${glob
+        .split('**')
+        .map((part) =>
+          part
+            .split('*')
+            .map((text) => text.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
+            .join('[^/]*')
+        )
+        .join('.*')}$`
+    ).test(file)
+  );
 }

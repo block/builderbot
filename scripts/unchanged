@@ -36,6 +36,9 @@ case $# in
                     'rust-toolchain\.toml$'
                     'bin/'
                     '\.github/workflows/crates-ci\.yml$'
+                    # Files of the Staged app that the tests of a crate read.
+                    'apps/staged/src-tauri/src/note_done/rules\.rs$'
+                    'apps/staged/src-tauri/resources/remote/staged-mcp\.cjs$'
                 )
                 ;;
             staged)

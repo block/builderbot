@@ -10,6 +10,11 @@ on:
       - "rust-toolchain.toml"
       - "bin/**"
       - ".github/workflows/crates-ci.yml"
+      # Files of the Staged app that acp-client's real_bridge tests read: one
+      # compiled by #[path], one run. scripts/selected-tests.test.mjs fails
+      # when a crate reads a file outside crates/ that is not listed here.
+      - "apps/staged/src-tauri/src/note_done/rules.rs"
+      - "apps/staged/src-tauri/resources/remote/staged-mcp.cjs"
   push:
     branches: [main]
     paths:
@@ -19,6 +24,11 @@ on:
       - "rust-toolchain.toml"
       - "bin/**"
       - ".github/workflows/crates-ci.yml"
+      # Files of the Staged app that acp-client's real_bridge tests read: one
+      # compiled by #[path], one run. scripts/selected-tests.test.mjs fails
+      # when a crate reads a file outside crates/ that is not listed here.
+      - "apps/staged/src-tauri/src/note_done/rules.rs"
+      - "apps/staged/src-tauri/resources/remote/staged-mcp.cjs"
   workflow_dispatch:
 
 env:

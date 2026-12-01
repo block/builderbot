@@ -63,6 +63,13 @@ jobs:
               # Read by the Rust build through include_str!
               - "apps/staged/src/lib/shared/prompts/**"
               - "apps/staged/node-runtime.lock.json"
+              # Frontend files that Rust tests read, to hold the two sides to
+              # one text. scripts/selected-tests.test.mjs fails when a Rust
+              # source reads a file that is not listed here.
+              - "apps/staged/src/lib/features/projects/workspaceLifecycle.svelte.ts"
+              - "apps/staged/src/lib/features/sessions/sessionModalHelpers.ts"
+              - "apps/staged/src/lib/features/sessions/testStubs/noteDone.cases.json"
+              - "apps/staged/src/lib/features/tags/tagTemplates.ts"
               # Defines the recipes the Rust jobs run
               - "apps/staged/justfile"
               - "crates/**"

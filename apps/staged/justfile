@@ -224,8 +224,10 @@ ci-local:
 
     # Keep in sync with the `rust` paths filter in .github/workflows/staged-ci.yml.
     # scripts/unchanged adds the hook's own files, scripts/selected-tests*.mjs
-    # among them.
-    rust_paths='^(apps/staged/src-tauri/|apps/staged/src/lib/shared/prompts/|apps/staged/node-runtime\.lock\.json$|apps/staged/justfile$|crates/|Cargo\.[^/]*$|rust-toolchain\.toml$|bin/|\.github/workflows/staged-ci\.yml$)'
+    # among them. The second line is the frontend files that Rust tests read;
+    # `test-selection` fails when a Rust source reads one that is missing.
+    rust_paths='^(apps/staged/src-tauri/|apps/staged/src/lib/shared/prompts/|apps/staged/node-runtime\.lock\.json$|apps/staged/justfile$|crates/|Cargo\.[^/]*$|rust-toolchain\.toml$|bin/|\.github/workflows/staged-ci\.yml$'
+    rust_paths+='|apps/staged/src/lib/features/(projects/workspaceLifecycle\.svelte\.ts|sessions/sessionModalHelpers\.ts|sessions/testStubs/noteDone\.cases\.json|tags/tagTemplates\.ts)$)'
 
     # Skip Rust when this branch, as its PR shows it, changes none of those
     # paths. The script explains a skip, and skips nothing without a merge-base.

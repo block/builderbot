@@ -99,7 +99,10 @@ fi
 # path containing a newline is still split in two, but the first part keeps the
 # leading directories the area path sets match. LC_ALL=C makes tr work byte by
 # byte, so BSD tr doesn't reject a path that isn't valid UTF-8.
-top=$(git rev-parse --show-toplevel)
+# The repository is the one this script is in. A hook runs with GIT_DIR set,
+# and `git rev-parse --show-toplevel` then answers with the current directory,
+# which for `just app staged ci-local` is apps/staged.
+top=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 cd "$top"
 diffed=$(git diff --name-only -z --no-renames "$base" -- | LC_ALL=C tr '\0' '\n')
 untracked=$(git ls-files -z --others --exclude-standard | LC_ALL=C tr '\0' '\n')

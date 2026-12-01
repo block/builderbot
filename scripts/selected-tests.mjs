@@ -74,6 +74,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const USAGE =
   'usage: node scripts/selected-tests.mjs crates|staged-rust [--dry-run] [--outside-reads] [--unresolved-reads] [--root DIR] [-- PATH...]';
@@ -144,10 +145,13 @@ function main(argv) {
     }
   }
 
-  // Resolved, because cargo reports manifest paths that way.
-  const top = root
-    ? realpathSync(root)
-    : run('git', ['rev-parse', '--show-toplevel'], process.cwd()).trim();
+  // Resolved, because cargo reports manifest paths that way. The repository
+  // is the one this script is in, not the one git reports: a hook runs with
+  // GIT_DIR set, and `git rev-parse --show-toplevel` then answers with the
+  // current directory, which for `just app staged …` is apps/staged.
+  const top = realpathSync(
+    root ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  );
   if (outsideReads || unresolvedReads) {
     const reads = unresolvedReads
       ? unresolvedIn(top, mode)

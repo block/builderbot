@@ -1,0 +1,21 @@
+-- Migration 0053 moves a tool row's images to files when the row settles.
+-- Rows that settled before it still hold theirs as base64 in
+-- `session_messages`, and a job that runs in the background after launch
+-- moves those too, a few rows at a time (see store/tool_image_backfill.rs).
+--
+-- The job walks `session_messages` by ascending id and can be stopped at any
+-- point: by a quit, a crash, or a launch that was busy throughout. This
+-- column is where it stops: the id of the last message it has dealt with.
+-- It is written in the same transaction as the rows of each batch, so the
+-- next launch carries on after the last batch that landed and reads no row
+-- twice. 0 means it has not started.
+--
+-- Once the walk reaches the newest message the column holds that id. Rows
+-- added later settle through the write path of migration 0053, so a later
+-- launch finds nothing above it to move.
+--
+-- It lives in `app_metadata` because that is the table's one row of
+-- application-owned state, and the walk has exactly one position per
+-- database.
+
+ALTER TABLE app_metadata ADD COLUMN tool_image_backfill_cursor INTEGER NOT NULL DEFAULT 0;

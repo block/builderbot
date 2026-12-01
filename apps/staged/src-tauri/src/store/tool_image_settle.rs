@@ -8,9 +8,10 @@
 //! leaves `{"type":"image","ref":"sha256:<hex>","mimeType":…}` in its place,
 //! and records the block in the `tool_images` table (migration 0053).
 //!
-//! Only writes do this, and only to the row they are writing. A row that
-//! settled before migration 0053 keeps its base64, and every reader still
-//! takes it.
+//! Writes do this only to the row they are writing. A row that settled
+//! before migration 0053 keeps its base64, which every reader still takes,
+//! until the walk in `tool_image_backfill.rs` reaches it and leaves it as
+//! the settling write would have.
 //!
 //! # Files and rows
 //!
@@ -135,6 +136,23 @@ impl<'a> Body<'a> {
         }
     }
 
+    /// Move the images of `stored`, the column's text as a read found it,
+    /// for a row that settled before its images went to files. Whether
+    /// every image that could be moved was: `false` means a file could not
+    /// be written.
+    fn move_stored_text(&mut self, stored: &str, dir: &ToolImageDir) -> bool {
+        let Ok(mut value) = serde_json::from_str::<Value>(stored) else {
+            return true;
+        };
+        let images = move_images_to_files(&mut value, dir);
+        let all_moved = !has_movable_images(&value);
+        if !images.is_empty() {
+            self.rewritten = Some(value);
+            self.images = images;
+        }
+        all_moved
+    }
+
     /// Check, with the write transaction open, that every file is still
     /// there, and put back any that is not. If one cannot be put back the
     /// body goes in as it was, base64 and all.
@@ -195,6 +213,41 @@ impl<'a> SettlingBodies<'a> {
             output: Body::new(ToolImageField::Output, metadata.acp_raw_output.as_ref()),
             content: Body::new(ToolImageField::Content, metadata.acp_content.as_ref()),
         }
+    }
+
+    /// The bodies a settled row already holds, as a read found their
+    /// columns, with their images moved to files: what
+    /// [`Self::move_stored`] makes of a row at the write that settles it,
+    /// for a row that settled before there were files (see
+    /// `tool_image_backfill.rs`). `None` for a column the read did not
+    /// bring. The files are written here, so call it with no connection
+    /// held.
+    ///
+    /// With the bodies comes whether every image that could be moved was.
+    /// `false` means a file could not be written, and the row should be
+    /// left for another time.
+    pub(super) fn of_stored(
+        dir: &'a ToolImageDir,
+        output: Option<&str>,
+        content: Option<&str>,
+    ) -> (Self, bool) {
+        let mut bodies = Self {
+            dir: Some(dir),
+            output: Body::new(ToolImageField::Output, None),
+            content: Body::new(ToolImageField::Content, None),
+        };
+        let output_moved = output.map_or(true, |text| bodies.output.move_stored_text(text, dir));
+        let content_moved = content.map_or(true, |text| bodies.content.move_stored_text(text, dir));
+        (bodies, output_moved && content_moved)
+    }
+
+    /// How many images were moved, and how many bytes they are as files
+    /// (a file two blocks share is counted for each).
+    pub(super) fn moved(&self) -> (usize, u64) {
+        let images = self.output.images.iter().chain(&self.content.images);
+        images.fold((0, 0), |(count, bytes), image| {
+            (count + 1, bytes + image.bytes.len() as u64)
+        })
     }
 
     /// Move the images of the supplied bodies to files. For a write whose
@@ -275,6 +328,18 @@ fn has_inline_images(value: &Value) -> bool {
         blocks
             .iter()
             .any(|entry| image_block(entry).and_then(base64_image).is_some())
+    })
+}
+
+/// Whether `value` still holds an image [`move_images_to_files`] would
+/// move: after that has run, one whose file could not be written.
+fn has_movable_images(value: &Value) -> bool {
+    blocks(value).is_some_and(|blocks| {
+        blocks.iter().any(|entry| {
+            image_block(entry)
+                .and_then(base64_image)
+                .is_some_and(|(_, data)| decode_base64(data).is_ok())
+        })
     })
 }
 

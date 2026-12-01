@@ -52,6 +52,7 @@ mod tag_import;
 mod tags;
 mod timed_lock;
 mod tool_bodies;
+mod tool_image_backfill;
 mod tool_image_files;
 mod tool_image_settle;
 mod tool_images;
@@ -80,6 +81,8 @@ mod session_summary_tests;
 mod tags_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tool_image_backfill_tests;
 #[cfg(test)]
 mod tool_image_settle_tests;
 

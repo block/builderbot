@@ -266,6 +266,9 @@ struct State {
     running: Option<Running>,
     /// What the log has been told about the queue falling behind.
     backlog: Backlog,
+    /// When a write was last queued or last finished. `None` until the
+    /// first one.
+    last_busy: Option<Instant>,
 }
 
 impl State {
@@ -282,6 +285,7 @@ impl State {
             let replaced = self.rows.insert(row, number);
             debug_assert!(replaced.is_none(), "{row:?} already had a waiting write");
         }
+        self.last_busy = Some(now);
         self.jobs.push_back(Queued {
             job,
             queued_at: now,
@@ -316,6 +320,7 @@ impl State {
                 ..
             }) = place.and_then(|place| self.jobs.get_mut(place))
             {
+                self.last_busy = Some(now);
                 waiting.content = write.content;
                 if write.on_insert.is_some() {
                     waiting.on_insert = write.on_insert;
@@ -445,6 +450,17 @@ impl WriteQueue {
         self.shared.state.lock().unwrap().rows.len()
     }
 
+    /// How long the queue has been quiet: nothing waiting, nothing running,
+    /// and this long since a write was last queued or finished. `None`
+    /// while something is waiting or running.
+    fn quiet_for(&self) -> Option<Duration> {
+        let state = self.shared.state.lock().unwrap();
+        if !state.jobs.is_empty() || state.running.is_some() {
+            return None;
+        }
+        Some(state.last_busy.map_or(Duration::MAX, |busy| busy.elapsed()))
+    }
+
     /// Whether nothing is queued or running.
     fn idle(&self) -> bool {
         let state = self.shared.state.lock().unwrap();
@@ -471,7 +487,9 @@ fn drain(shared: &Shared, store: &Store) {
     loop {
         let (job, report) = {
             let mut state = shared.state.lock().unwrap();
-            state.running = None;
+            if state.running.take().is_some() {
+                state.last_busy = Some(Instant::now());
+            }
             loop {
                 let now = Instant::now();
                 // Before taking the job, so the one about to run counts as
@@ -707,6 +725,18 @@ impl Store {
     /// Whether no queued write is waiting or running.
     pub fn writes_idle(&self) -> bool {
         self.started_write_queue().map_or(true, WriteQueue::idle)
+    }
+
+    /// How long it is since a session last had a write queued or running.
+    /// `None` while one is. [`Duration::MAX`] if none ever was.
+    ///
+    /// Every write a session makes while its agent is answering goes through
+    /// the queue (see the module docs), so a short time here means a session
+    /// is streaming. Background work that takes the write connection waits
+    /// for this to grow before each write (see `tool_image_backfill.rs`).
+    pub(super) fn writes_quiet_for(&self) -> Option<Duration> {
+        self.started_write_queue()
+            .map_or(Some(Duration::MAX), WriteQueue::quiet_for)
     }
 
     /// Jobs waiting on the writer thread, not counting one running.

@@ -12,33 +12,33 @@ use super::tool_image_files::{hash_of, ToolImageDir};
 use super::tool_image_settle::SettlingBodies;
 use super::{Store, ToolImageField};
 
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfirst screenshot";
-const JPEG: &[u8] = b"\xff\xd8\xff\xe0second screenshot";
+pub(super) const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfirst screenshot";
+pub(super) const JPEG: &[u8] = b"\xff\xd8\xff\xe0second screenshot";
 
-fn encode(bytes: &[u8]) -> String {
+pub(super) fn encode(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 /// An image block as Claude's raw tool result carries one.
-fn claude_image(bytes: &[u8], mime_type: &str) -> Value {
+pub(super) fn claude_image(bytes: &[u8], mime_type: &str) -> Value {
     json!({"type": "image", "source": {
         "type": "base64", "media_type": mime_type, "data": encode(bytes),
     }})
 }
 
 /// An image block as ACP tool content carries one, with a key of its own.
-fn acp_image(bytes: &[u8], mime_type: &str) -> Value {
+pub(super) fn acp_image(bytes: &[u8], mime_type: &str) -> Value {
     json!({"type": "content", "content": {
         "type": "image", "mimeType": mime_type, "data": encode(bytes),
         "annotations": {"audience": ["user"]},
     }})
 }
 
-fn stored_ref(bytes: &[u8]) -> String {
+pub(super) fn stored_ref(bytes: &[u8]) -> String {
     format!("sha256:{}", hash_of(bytes))
 }
 
-fn tool_update(
+pub(super) fn tool_update(
     status: Option<&str>,
     output: Option<Value>,
     content: Option<Value>,
@@ -53,25 +53,25 @@ fn tool_update(
     }
 }
 
-fn store_with_session() -> (Store, Session) {
+pub(super) fn store_with_session() -> (Store, Session) {
     let store = Store::in_memory().unwrap();
     let session = Session::new_running("screenshots", Path::new("/tmp"));
     store.create_session(&session).unwrap();
     (store, session)
 }
 
-fn tool_row(store: &Store, session: &Session) -> i64 {
+pub(super) fn tool_row(store: &Store, session: &Session) -> i64 {
     store
         .add_tool_session_message(&session.id, MessageRole::ToolCall, "Screenshot", "tc-1")
         .unwrap()
 }
 
-fn dir(store: &Store) -> &ToolImageDir {
+pub(super) fn dir(store: &Store) -> &ToolImageDir {
     store.tool_image_dir.as_ref().expect("an image directory")
 }
 
 /// The hash of every image file the store has, sorted.
-fn files(store: &Store) -> Vec<String> {
+pub(super) fn files(store: &Store) -> Vec<String> {
     let mut hashes = dir(store).hashes();
     hashes.sort();
     hashes
@@ -83,7 +83,10 @@ fn sorted(mut hashes: Vec<String>) -> Vec<String> {
 }
 
 /// `(field, block index, hash, MIME type, size)` of a message's rows.
-fn image_rows(store: &Store, message_id: i64) -> Vec<(String, i64, String, String, i64)> {
+pub(super) fn image_rows(
+    store: &Store,
+    message_id: i64,
+) -> Vec<(String, i64, String, String, i64)> {
     let conn = store.hold_connection();
     let mut statement = conn
         .prepare(
@@ -105,14 +108,14 @@ fn image_rows(store: &Store, message_id: i64) -> Vec<(String, i64, String, Strin
     rows.collect::<Result<_, _>>().unwrap()
 }
 
-fn all_image_rows(store: &Store) -> i64 {
+pub(super) fn all_image_rows(store: &Store) -> i64 {
     let conn = store.hold_connection();
     conn.query_row("SELECT COUNT(*) FROM tool_images", [], |row| row.get(0))
         .unwrap()
 }
 
 /// The row's two bodies exactly as the table holds them.
-fn stored_bodies(store: &Store, message_id: i64) -> (Option<String>, Option<String>) {
+pub(super) fn stored_bodies(store: &Store, message_id: i64) -> (Option<String>, Option<String>) {
     let conn = store.hold_connection();
     conn.query_row(
         "SELECT acp_raw_output, acp_content FROM session_messages WHERE id = ?1",
@@ -125,7 +128,7 @@ fn stored_bodies(store: &Store, message_id: i64) -> (Option<String>, Option<Stri
 /// Write a row's status and bodies behind the store's back, as a build from
 /// before migration 0053 left a settled row: base64 in the columns, nothing
 /// in `tool_images`.
-fn write_as_old_build(store: &Store, message_id: i64, output: &Value, content: &Value) {
+pub(super) fn write_as_old_build(store: &Store, message_id: i64, output: &Value, content: &Value) {
     let conn = store.hold_connection();
     conn.execute(
         "UPDATE session_messages
@@ -137,7 +140,12 @@ fn write_as_old_build(store: &Store, message_id: i64, output: &Value, content: &
     .unwrap();
 }
 
-fn image(store: &Store, message_id: i64, field: ToolImageField, index: usize) -> (String, Vec<u8>) {
+pub(super) fn image(
+    store: &Store,
+    message_id: i64,
+    field: ToolImageField,
+    index: usize,
+) -> (String, Vec<u8>) {
     let image = store
         .get_tool_image(message_id, field, index)
         .unwrap()

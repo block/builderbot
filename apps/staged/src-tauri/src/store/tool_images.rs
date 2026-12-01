@@ -20,7 +20,8 @@
 //! under migration 0053 or later has them in a file: the column holds
 //! `{"type":"image","ref":"sha256:<hex>","mimeType":…}` and the `tool_images`
 //! table maps the block to the file (see `tool_image_settle.rs`). An older
-//! row still has the base64 in the column. The projection gives both the
+//! row still has the base64 in the column until the background walk in
+//! `tool_image_backfill.rs` moves it. The projection gives both the
 //! same positional reference, and [`Store::get_tool_image`] resolves it
 //! through the table first and falls back to the column. The replay, archive
 //! and initialization readers see the column as it is stored, and none of

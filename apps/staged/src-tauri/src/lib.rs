@@ -2197,23 +2197,36 @@ pub fn run() {
                         Ok(n) => log::info!("Cleaned up {n} pending image(s) from previous run"),
                         Err(e) => log::warn!("Failed to clean up pending images: {e}"),
                     }
-                    // Remove tool image files nothing names any more: those a
-                    // crash left between writing a file and its row, or
-                    // between a delete and its cleanup. It lists a directory,
-                    // so it does not hold up launch.
+                    // Tool image housekeeping, on a thread of its own so it
+                    // does not hold up launch. First remove the files nothing
+                    // names any more: those a crash left between writing a
+                    // file and its row, or between a delete and its cleanup.
+                    // Then move the images of rows that settled before
+                    // migration 0053 into files, from where the last launch
+                    // got to (see `store/tool_image_backfill.rs`). In that
+                    // order: the move writes files before the rows that name
+                    // them. It logs its own progress.
                     {
                         let store = Arc::clone(&store_arc);
-                        let sweep = std::thread::Builder::new()
-                            .name("tool-image-sweep".to_string())
-                            .spawn(move || match store.remove_unreferenced_tool_images() {
-                                Ok(0) => {}
-                                Ok(n) => log::info!("Removed {n} unused tool image file(s)"),
-                                Err(e) => {
-                                    log::warn!("Failed to remove unused tool image files: {e}")
+                        let housekeeping = std::thread::Builder::new()
+                            .name("tool-image-housekeeping".to_string())
+                            .spawn(move || {
+                                match store.remove_unreferenced_tool_images() {
+                                    Ok(0) => {}
+                                    Ok(n) => log::info!("Removed {n} unused tool image file(s)"),
+                                    Err(e) => {
+                                        log::warn!("Failed to remove unused tool image files: {e}")
+                                    }
+                                }
+                                if let Err(e) = store.backfill_tool_images() {
+                                    log::warn!(
+                                        "Stopped moving older tool images into files; the next \
+                                         launch carries on: {e}"
+                                    );
                                 }
                             });
-                        if let Err(e) = sweep {
-                            log::warn!("Couldn't start the tool image sweep: {e}");
+                        if let Err(e) = housekeeping {
+                            log::warn!("Couldn't start the tool image housekeeping: {e}");
                         }
                     }
                     // Start the store-backed services only once the store is

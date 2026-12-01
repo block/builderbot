@@ -47,7 +47,10 @@
 //!   session thread wait. Writes that cannot fold (tool-call metadata,
 //!   event rows, delivered messages) still pile up while the writer thread
 //!   is held up, so a deep queue or an old write at its front is reported
-//!   in the log (see [`backlog`]).
+//!   in the log (see [`backlog`]), with where the write the thread is on
+//!   was queued from. A single write that runs for [`SLOW_JOB`] or more is
+//!   reported when it ends, with how much of that its thread spent on a
+//!   CPU, since the backlog report is only made when something else moves.
 //!
 //! Writes from anywhere else (UI commands, the session runner between
 //! turns) still go straight to the store. They are not ordered against
@@ -57,19 +60,23 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{catch_unwind, AssertUnwindSafe, Location};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
-use self::backlog::{Backlog, QueueSnapshot, Report};
+use self::backlog::{Backlog, QueueSnapshot, Report, Running};
+use super::diagnostics::{self, process_usage};
 use super::{AcpMessageMetadata, MessageRole, Store, StoreError};
 
 mod backlog;
 #[cfg(test)]
 mod tests;
+
+/// A queued write that runs at least this long is reported when it ends.
+const SLOW_JOB: Duration = Duration::from_secs(1);
 
 /// A queued write, run on the writer thread against the store.
 type WriteJob = Box<dyn FnOnce(&Store) + Send>;
@@ -227,8 +234,18 @@ struct Queued {
     /// When it joined the queue. A row write folded into it does not move
     /// this: the row has had something to store since then.
     queued_at: Instant,
+    /// Where it was queued from: the caller of the `Store` method that
+    /// queued it. A row write folded into it does not move this either.
+    queued_from: &'static Location<'static>,
     /// The key a row write is indexed under, for as long as it waits.
     row: Option<RowKey>,
+}
+
+/// A job the writer thread has taken to run.
+struct Taken {
+    job: Job,
+    queued_at: Instant,
+    queued_from: &'static Location<'static>,
 }
 
 #[derive(Default)]
@@ -245,16 +262,21 @@ struct State {
     rows: HashMap<RowKey, u64>,
     /// The store is going away: drain what is queued, then stop.
     closed: bool,
-    /// When the writer thread took the job it is running. `None` between
-    /// jobs.
-    running_since: Option<Instant>,
+    /// The job the writer thread is running. `None` between jobs.
+    running: Option<Running>,
     /// What the log has been told about the queue falling behind.
     backlog: Backlog,
 }
 
 impl State {
     /// Add `job` at the back of the queue.
-    fn push(&mut self, job: Job, row: Option<RowKey>, now: Instant) {
+    fn push(
+        &mut self,
+        job: Job,
+        row: Option<RowKey>,
+        now: Instant,
+        queued_from: &'static Location<'static>,
+    ) {
         if let Some(row) = row {
             let number = self.taken + self.jobs.len() as u64;
             let replaced = self.rows.insert(row, number);
@@ -263,6 +285,7 @@ impl State {
         self.jobs.push_back(Queued {
             job,
             queued_at: now,
+            queued_from,
             row,
         });
     }
@@ -270,7 +293,12 @@ impl State {
     /// Queue `write`: fold it into the write waiting for the same row if
     /// there is one, wherever that sits, otherwise add it at the back.
     /// Whether it was folded.
-    fn push_row(&mut self, write: RowWrite, now: Instant) -> bool {
+    fn push_row(
+        &mut self,
+        write: RowWrite,
+        now: Instant,
+        queued_from: &'static Location<'static>,
+    ) -> bool {
         // By id first. A write waiting under the row's id was queued after
         // any still waiting under its slot (the row had no id then), and
         // the later of the two is the one that must end up with this
@@ -301,6 +329,7 @@ impl State {
             Job::Row(Box::new(write)),
             Some(stored.unwrap_or(unwritten)),
             now,
+            queued_from,
         );
         false
     }
@@ -309,14 +338,21 @@ impl State {
     /// leaves the index with it: a write queued for the row from here on
     /// joins the queue, since this one's content is already on its way to
     /// the store.
-    fn take(&mut self, now: Instant) -> Option<Job> {
+    fn take(&mut self, now: Instant) -> Option<Taken> {
         let queued = self.jobs.pop_front()?;
         self.taken += 1;
         if let Some(row) = queued.row {
             self.rows.remove(&row);
         }
-        self.running_since = Some(now);
-        Some(queued.job)
+        self.running = Some(Running {
+            since: now,
+            queued_from: queued.queued_from,
+        });
+        Some(Taken {
+            job: queued.job,
+            queued_at: queued.queued_at,
+            queued_from: queued.queued_from,
+        })
     }
 
     /// Show the queue as it is now to the backlog report.
@@ -326,7 +362,7 @@ impl State {
             waiting: self.jobs.len(),
             row_writes: self.rows.len(),
             oldest_queued_at: self.jobs.front().map(|queued| queued.queued_at),
-            running_since: self.running_since,
+            running: self.running,
         };
         self.backlog.observe(&queue)
     }
@@ -369,10 +405,10 @@ impl WriteQueue {
         }
     }
 
-    fn push(&self, job: Job) {
+    fn push(&self, job: Job, queued_from: &'static Location<'static>) {
         let now = Instant::now();
         let mut state = self.shared.state.lock().unwrap();
-        state.push(job, None, now);
+        state.push(job, None, now, queued_from);
         let report = state.observe(now);
         drop(state);
         self.shared.work.notify_one();
@@ -383,10 +419,10 @@ impl WriteQueue {
 
     /// Queue `write`, folding it into the write already waiting for the
     /// same row, if there is one.
-    fn push_row(&self, write: RowWrite) {
+    fn push_row(&self, write: RowWrite, queued_from: &'static Location<'static>) {
         let now = Instant::now();
         let mut state = self.shared.state.lock().unwrap();
-        let folded = state.push_row(write, now);
+        let folded = state.push_row(write, now, queued_from);
         let report = state.observe(now);
         drop(state);
         if !folded {
@@ -412,7 +448,7 @@ impl WriteQueue {
     /// Whether nothing is queued or running.
     fn idle(&self) -> bool {
         let state = self.shared.state.lock().unwrap();
-        state.jobs.is_empty() && state.running_since.is_none()
+        state.jobs.is_empty() && state.running.is_none()
     }
 }
 
@@ -435,14 +471,14 @@ fn drain(shared: &Shared, store: &Store) {
     loop {
         let (job, report) = {
             let mut state = shared.state.lock().unwrap();
-            state.running_since = None;
+            state.running = None;
             loop {
                 let now = Instant::now();
                 // Before taking the job, so the one about to run counts as
                 // waiting: it is the oldest.
                 let report = state.observe(now);
-                if let Some(job) = state.take(now) {
-                    break (Some(job), report);
+                if let Some(taken) = state.take(now) {
+                    break (Some((taken, now)), report);
                 }
                 // Nothing is waiting. Say so if a backlog was reported, and
                 // come back round: the lock is not held while logging.
@@ -458,17 +494,65 @@ fn drain(shared: &Shared, store: &Store) {
         if let Some(report) = report {
             report.log();
         }
-        let Some(job) = job else {
+        let Some((taken, started)) = job else {
             continue;
         };
+        let Taken {
+            job,
+            queued_at,
+            queued_from,
+        } = taken;
+        let usage = process_usage::baseline(started);
+        let cpu = diagnostics::thread::cpu_time();
         let ran = catch_unwind(AssertUnwindSafe(|| match job {
             Job::Run(job) => job(store),
             Job::Row(write) => write.apply(store),
         }));
         if ran.is_err() {
-            log::error!("A queued store write panicked; the writer carries on with the next");
+            log::error!(
+                "A queued store write (queued at {queued_from}) panicked; the writer carries on \
+                 with the next"
+            );
+        }
+        let ran_for = started.elapsed();
+        if ran_for >= SLOW_JOB {
+            let cpu = cpu
+                .zip(diagnostics::thread::cpu_time())
+                .map(|(before, now)| now.saturating_sub(before));
+            log::warn!(
+                "{}, {}",
+                slow_job_report(
+                    queued_from,
+                    started.saturating_duration_since(queued_at),
+                    ran_for,
+                    cpu
+                ),
+                diagnostics::slow_context(usage.as_ref())
+            );
         }
     }
+}
+
+/// The line for a queued write that ran for a long time: where it was
+/// queued from, how long it waited its turn, how long it ran, and how much
+/// of that its thread was on a CPU (left out where that cannot be read).
+/// Whatever it waited on inside the store has its own slow-lock report;
+/// this covers the whole job, including time no lock was held.
+fn slow_job_report(
+    queued_from: &Location<'_>,
+    waited: Duration,
+    ran_for: Duration,
+    cpu: Option<Duration>,
+) -> String {
+    let cpu = cpu
+        .map(|cpu| format!(" ({:.3}s on CPU)", cpu.as_secs_f64()))
+        .unwrap_or_default();
+    format!(
+        "Slow store write job queued at {queued_from}: waited {:.3}s in the queue, ran \
+         {:.3}s{cpu}",
+        waited.as_secs_f64(),
+        ran_for.as_secs_f64()
+    )
 }
 
 impl Store {
@@ -507,9 +591,10 @@ impl Store {
 
     /// Run `job` on the writer thread after everything queued before it. For
     /// a session thread's writes, which must not wait on the connection lock.
+    #[track_caller]
     pub fn queue_write(&self, job: impl FnOnce(&Store) + Send + 'static) {
         match self.write_queue() {
-            Some(queue) => queue.push(Job::Run(Box::new(job))),
+            Some(queue) => queue.push(Job::Run(Box::new(job)), Location::caller()),
             None => job(self),
         }
     }
@@ -517,9 +602,10 @@ impl Store {
     /// Queue `write`. If a write for the same row is still waiting, this
     /// one is folded into it: the row's writes collapse to the latest (see
     /// the module docs).
+    #[track_caller]
     pub fn queue_row_write(&self, write: RowWrite) {
         match self.write_queue() {
-            Some(queue) => queue.push_row(write),
+            Some(queue) => queue.push_row(write, Location::caller()),
             None => write.apply(self),
         }
     }
@@ -531,6 +617,7 @@ impl Store {
     /// ordered against the caller's other writes by where it was called.
     /// Dropping the future before the job runs drops the job unrun. Resolves
     /// to an error only if the job itself never finished (it panicked).
+    #[track_caller]
     pub fn queued<T: Send + 'static>(
         &self,
         job: impl FnOnce(&Store) -> T + Send + 'static,
@@ -548,6 +635,7 @@ impl Store {
     /// to ask once it holds the connection, before it writes. Nothing stops
     /// a write that has begun: a caller that goes after the job last asked
     /// does not undo it.
+    #[track_caller]
     pub fn queued_cancellable<T: Send + 'static>(
         &self,
         job: impl FnOnce(&Store, &Requester<'_>) -> T + Send + 'static,
@@ -562,7 +650,7 @@ impl Store {
             let _ = tx.send(result);
         };
         match self.write_queue() {
-            Some(queue) => queue.push(Job::Run(Box::new(job))),
+            Some(queue) => queue.push(Job::Run(Box::new(job)), Location::caller()),
             None => job(self),
         }
         async move {
@@ -572,12 +660,17 @@ impl Store {
     }
 
     /// Resolve once everything queued before this call is stored.
+    #[track_caller]
     pub fn flush_writes(&self) -> impl Future<Output = ()> + Send + 'static {
+        let queued_from = Location::caller();
         let barrier = self.started_write_queue().map(|queue| {
             let (tx, rx) = oneshot::channel::<()>();
-            queue.push(Job::Run(Box::new(move |_| {
-                let _ = tx.send(());
-            })));
+            queue.push(
+                Job::Run(Box::new(move |_| {
+                    let _ = tx.send(());
+                })),
+                queued_from,
+            );
             rx
         });
         async move {
@@ -590,6 +683,7 @@ impl Store {
     /// [`Store::flush_writes`] for a thread that is not on a runtime: block
     /// until everything queued before this call is stored, or `timeout`
     /// passes. Whether it was all stored.
+    #[track_caller]
     pub fn flush_writes_blocking(&self, timeout: Duration) -> bool {
         let Some(queue) = self.started_write_queue() else {
             return true;
@@ -598,9 +692,12 @@ impl Store {
             return true;
         }
         let (tx, rx) = std::sync::mpsc::channel::<()>();
-        queue.push(Job::Run(Box::new(move |_| {
-            let _ = tx.send(());
-        })));
+        queue.push(
+            Job::Run(Box::new(move |_| {
+                let _ = tx.send(());
+            })),
+            Location::caller(),
+        );
         let deadline = Instant::now() + timeout;
         rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .is_ok()

@@ -27,6 +27,7 @@ pub use agent_client_protocol::schema::v1::{
     SessionConfigOption, SessionConfigOptionCategory, SessionInfoUpdate,
     SessionModeState as SessionModelState, StopReason,
 };
+pub use driver::sched_state::{current as current_sched_state, SchedState};
 pub use driver::{
     agent_output_recorded, autoapprove_permission_decision, background_continuation_origin,
     carry_config_value_hint, is_config_selection_unavailable_error, is_missing_mcp_transport_error,

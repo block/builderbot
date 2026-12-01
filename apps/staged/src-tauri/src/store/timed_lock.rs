@@ -17,6 +17,12 @@
 //! every reader busy waited for any of them, not for the one it ended up
 //! with, and its report says so and names what held them all ([`PoolWait`]).
 //!
+//! A slow report also says what the hold cost (the thread's CPU time, pages
+//! SQLite read, time in checkpoints), which thread it was on and how the
+//! machine and process were doing, so a starved thread can be told from a
+//! heavy query (see [`super::diagnostics`]). For that each acquisition
+//! takes a few cheap baselines; the rest is gathered only for a report.
+//!
 //! In the load-test harness build the write connection's lock also records
 //! every wait and hold in the harness's metrics (see
 //! [`TimedMutex::recording_perf_metrics`]): its wait is the write path's
@@ -31,8 +37,35 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{LockResult, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
+use super::diagnostics::process_usage::{self, UsageSample};
+use super::diagnostics::{self, HoldBaseline};
+
 /// A wait or hold at least this long is logged.
 const SLOW_LOCK: Duration = Duration::from_millis(500);
+
+/// When a wait for a lock began, with what a report of it will be measured
+/// from.
+pub(crate) struct WaitStart {
+    pub(crate) began: Instant,
+    /// The process's counters at about that moment.
+    usage: Option<UsageSample>,
+}
+
+impl WaitStart {
+    pub(crate) fn now() -> Self {
+        let began = Instant::now();
+        Self {
+            began,
+            usage: process_usage::baseline(began),
+        }
+    }
+
+    /// The end of a report on this wait, made while it is still going on
+    /// (see [`diagnostics::slow_context`]).
+    pub(crate) fn slow_context(&self) -> String {
+        diagnostics::slow_context(self.usage.as_ref())
+    }
+}
 
 /// A wait for whichever lock of a pool frees first, begun when all of them
 /// were found held.
@@ -78,6 +111,9 @@ pub(crate) struct TimedMutex<T> {
     holder: AtomicPtr<Location<'static>>,
     /// Which lock this is, for the report ("the write connection").
     name: String,
+    /// Reads how many pages the guarded connection has read so far, for
+    /// locks that guard one (see [`Self::counting_pages_read`]).
+    pages_read: Option<fn(&T) -> Option<u64>>,
     /// Threads inside [`Self::lock`] that do not have the lock yet, so a
     /// test can tell that another thread has reached the lock and is
     /// waiting on it.
@@ -94,11 +130,20 @@ impl<T> TimedMutex<T> {
             inner: Mutex::new(value),
             holder: AtomicPtr::new(ptr::null_mut()),
             name: name.into(),
+            pages_read: None,
             #[cfg(test)]
             waiting: AtomicUsize::new(0),
             #[cfg(feature = "perf-harness")]
             perf_metrics: false,
         }
+    }
+
+    /// Report how many pages a slow hold read. `pages_read` gives the
+    /// guarded value's running count; it is called with the lock held, on
+    /// every acquisition, so it must be cheap.
+    pub(crate) fn counting_pages_read(mut self, pages_read: fn(&T) -> Option<u64>) -> Self {
+        self.pages_read = Some(pages_read);
+        self
     }
 
     /// Record this lock's waits and holds in the load-test harness's metrics.
@@ -115,11 +160,11 @@ impl<T> TimedMutex<T> {
     #[cfg(test)]
     #[track_caller]
     pub(crate) fn try_lock(&self) -> Option<TimedGuard<'_, T>> {
-        self.try_lock_waiting_since(Instant::now(), None)
+        self.try_lock_waiting_since(&WaitStart::now(), None)
     }
 
     /// [`Self::try_lock`] for a caller that has been waiting for this lock
-    /// or one like it since `began` (a pool handing out whichever of its
+    /// or one like it since `start` (a pool handing out whichever of its
     /// locks frees first): the wait is timed from then, so a slow one is
     /// still reported. `pool_wait` is that wait when every lock of the pool
     /// was held (`None` for a first look that may find one free); a slow
@@ -127,7 +172,7 @@ impl<T> TimedMutex<T> {
     #[track_caller]
     pub(crate) fn try_lock_waiting_since(
         &self,
-        began: Instant,
+        start: &WaitStart,
         pool_wait: Option<&PoolWait>,
     ) -> Option<TimedGuard<'_, T>> {
         let caller = Location::caller();
@@ -145,15 +190,18 @@ impl<T> TimedMutex<T> {
                 holder_at_entry: None,
             },
         };
-        Some(self.held(guard, caller, waited_for, began))
+        Some(self.held(guard, caller, waited_for, start.began, start.usage))
     }
 
     /// [`Mutex::lock`], timed against the caller's location.
+    // The error is the guard itself, as with `Mutex::lock`: it is returned
+    // by value either way, and boxing it would allocate on every lock.
+    #[allow(clippy::result_large_err)]
     #[track_caller]
     pub(crate) fn lock(&self) -> LockResult<TimedGuard<'_, T>> {
         let caller = Location::caller();
         let holder_at_entry = self.holder_location();
-        let began = Instant::now();
+        let start = WaitStart::now();
         #[cfg(test)]
         self.waiting.fetch_add(1, Ordering::SeqCst);
         let (guard, poisoned) = match self.inner.lock() {
@@ -166,7 +214,8 @@ impl<T> TimedMutex<T> {
             guard,
             caller,
             WaitedFor::ThisLock { holder_at_entry },
-            began,
+            start.began,
+            start.usage,
         );
         if poisoned {
             Err(PoisonError::new(guard))
@@ -181,8 +230,10 @@ impl<T> TimedMutex<T> {
         caller: &'static Location<'static>,
         waited_for: WaitedFor,
         began: Instant,
+        usage_at_wait: Option<UsageSample>,
     ) -> TimedGuard<'a, T> {
         let acquired = Instant::now();
+        let baseline = HoldBaseline::take(self.pages_read(&guard));
         self.holder
             .store(ptr::from_ref(caller).cast_mut(), Ordering::Relaxed);
         #[cfg(feature = "perf-harness")]
@@ -196,7 +247,14 @@ impl<T> TimedMutex<T> {
             waited_for,
             waited: acquired.duration_since(began),
             acquired,
+            baseline,
+            usage_at_wait,
         }
+    }
+
+    /// The guarded connection's count of pages read, if this lock has one.
+    fn pages_read(&self, value: &T) -> Option<u64> {
+        self.pages_read.and_then(|read| read(value))
     }
 
     /// Which lock this is.
@@ -229,21 +287,52 @@ pub(crate) struct TimedGuard<'a, T> {
     waited_for: WaitedFor,
     waited: Duration,
     acquired: Instant,
+    /// What the hold is measured from.
+    baseline: HoldBaseline,
+    /// The process's counters at about when the wait began.
+    usage_at_wait: Option<UsageSample>,
 }
 
 impl<T> TimedGuard<'_, T> {
+    /// What the hold has cost so far (see [`diagnostics::HoldStats`]).
+    fn hold_stats(&self) -> diagnostics::HoldStats {
+        let pages_read = self
+            .guard
+            .as_ref()
+            .and_then(|guard| self.owner.pages_read(guard));
+        self.baseline.elapsed(pages_read)
+    }
+
+    /// The pages this hold has read so far, for tests of the count.
+    #[cfg(test)]
+    pub(crate) fn pages_read_so_far(&self) -> Option<u64> {
+        self.hold_stats().pages_read
+    }
+
     /// The report for this acquisition if it is released now, were a wait
     /// or hold of `threshold` slow.
     #[cfg(test)]
     pub(crate) fn report_if_slower_than(&self, threshold: Duration) -> Option<String> {
-        slow_lock_report(
+        self.report(self.acquired.elapsed(), threshold)
+    }
+
+    /// The report for this acquisition, having held for `held`, if its
+    /// wait or hold was at least `threshold`. A slow hold says what it
+    /// cost, which is read from what the lock guards: call this before
+    /// releasing it.
+    fn report(&self, held: Duration, threshold: Duration) -> Option<String> {
+        let mut report = slow_lock_report(
             &self.owner.name,
             self.caller,
             &self.waited_for,
             self.waited,
-            self.acquired.elapsed(),
+            held,
             threshold,
-        )
+        )?;
+        if held >= threshold {
+            report.push_str(&self.hold_stats().to_string());
+        }
+        Some(report)
     }
 }
 
@@ -264,25 +353,20 @@ impl<T> DerefMut for TimedGuard<'_, T> {
 impl<T> Drop for TimedGuard<'_, T> {
     fn drop(&mut self) {
         let held = self.acquired.elapsed();
+        // `None` for an ordinary acquisition, which is measured no further.
+        let report = self.report(held, SLOW_LOCK);
         self.owner.holder.store(ptr::null_mut(), Ordering::Relaxed);
         drop(self.guard.take());
         #[cfg(feature = "perf-harness")]
         if self.owner.perf_metrics {
             crate::perf_harness::metrics::store_lock_held(held);
         }
-        if let Some(report) = slow_lock_report(
-            &self.owner.name,
-            self.caller,
-            &self.waited_for,
-            self.waited,
-            held,
-            SLOW_LOCK,
-        ) {
-            let thread = std::thread::current();
+        if let Some(report) = report {
+            // After the release: this makes system calls, and a slow
+            // acquisition has held others up long enough.
             log::warn!(
-                "{report}, on thread {} ({:?})",
-                thread.name().unwrap_or("unnamed"),
-                thread.id()
+                "{report}, {}",
+                diagnostics::slow_context(self.usage_at_wait.as_ref())
             );
         }
     }
@@ -436,6 +520,37 @@ mod tests {
             format!("Slow store lock on store reader 2 at {caller}: waited 0.020s, held 1.400s")
         );
         assert_eq!(report(&pooled(vec![first]), 20, 20), None);
+    }
+
+    /// A slow hold says what it cost; a slow wait with a quick hold does
+    /// not, since the cost was someone else's.
+    #[test]
+    fn a_slow_hold_reports_the_pages_it_read() {
+        let mutex = TimedMutex::new(100u64, "test").counting_pages_read(|pages| Some(*pages));
+        let mut guard = mutex.lock().unwrap();
+        *guard += 7;
+        assert_eq!(guard.pages_read_so_far(), Some(7));
+        let report = guard
+            .report_if_slower_than(Duration::ZERO)
+            .expect("a zero threshold reports everything");
+        let (_, cost) = report
+            .split_once(", held ")
+            .and_then(|(_, held)| held.split_once("s ("))
+            .unwrap_or_else(|| panic!("no hold cost: {report}"));
+        assert!(cost.ends_with("7 pages read)"), "{report}");
+        #[cfg(unix)]
+        assert!(cost.contains("s on CPU, "), "{report}");
+
+        // Not slow by this threshold: no report at all.
+        assert_eq!(guard.report_if_slower_than(Duration::from_secs(3600)), None);
+        drop(guard);
+
+        // A lock that guards no connection has no pages to count.
+        let plain = TimedMutex::new(1, "test");
+        let guard = plain.lock().unwrap();
+        assert_eq!(guard.pages_read_so_far(), None);
+        let report = guard.report_if_slower_than(Duration::ZERO).unwrap();
+        assert!(!report.contains("pages read"), "{report}");
     }
 
     #[test]

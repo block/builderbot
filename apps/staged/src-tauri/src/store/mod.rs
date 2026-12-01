@@ -20,6 +20,7 @@ mod branches;
 mod commits;
 mod connections;
 mod control_grants;
+mod diagnostics;
 pub mod images;
 mod messages;
 mod migrations;
@@ -373,9 +374,10 @@ impl Store {
     /// opens the read-only connections (see [`connections`]).
     pub fn new(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
-        let conn = Connection::open(path)?;
-        let wal = connections::configure_writer(&conn)?;
-        let conn = TimedMutex::new(conn, "the write connection");
+        let mut conn = Connection::open(path)?;
+        let wal = connections::configure_writer(&mut conn)?;
+        let conn = TimedMutex::new(conn, "the write connection")
+            .counting_pages_read(connections::pages_read);
         #[cfg(feature = "perf-harness")]
         let conn = conn.recording_perf_metrics();
         let mut store = Self {
@@ -394,6 +396,7 @@ impl Store {
         } else {
             log::warn!("The store database is not in WAL mode; reads share the write connection");
         }
+        diagnostics::database::log_size(path, &store.conn.lock().unwrap());
         Ok(store)
     }
 

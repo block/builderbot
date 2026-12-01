@@ -15,8 +15,10 @@
 //! - [`pass`] puts the three together for every armed row, and [`spawn`]
 //!   runs a pass whenever something may have changed.
 //! - [`arm`](mod@arm) is how a wake-up comes to exist and stops existing on
-//!   request. Nothing calls it yet: the MCP tool that does is a separate
-//!   change.
+//!   request: the body of the project MCP server's
+//!   `wake_when_repo_sessions_end` tool (`project_mcp::wake`).
+//! - [`changed`] is what a client is told about a session's wake-up, and
+//!   [`commands`] is what it can ask and do: read it, and cancel it.
 //!
 //! The service is level-triggered. A pass re-reads the armed rows and the
 //! sessions they name and acts on what it finds, so it does not matter which
@@ -31,8 +33,14 @@
 //! is running, paused, or has a follow-up message queued, and fires after
 //! the turn that follows. It is removed without firing when its session is
 //! stopped or fails: from then on the user decides what the session does.
+//! That rule has one statement (`evaluate::drop_reason`) and two callers: a
+//! pass, for every way a session can end, and the runner at the end of a
+//! run ([`run_ended`]), so that the row is already gone when the run's end
+//! reaches the user.
 
 pub(crate) mod arm;
+pub(crate) mod changed;
+pub mod commands;
 pub(crate) mod deliver;
 pub(crate) mod evaluate;
 pub(crate) mod message;
@@ -48,7 +56,7 @@ use crate::actions::{ActionExecutor, ActionRegistry};
 use crate::session_runner::SessionRegistry;
 use crate::store::{Session, Store};
 
-use pass::{run_pass, PassEnv, PassReport};
+use pass::{run_pass, EndedRun, PassEnv, PassReport};
 
 /// How often a pass runs with nothing signalled. Covers what the status
 /// signal cannot see: another Staged process ending a session, and a
@@ -140,7 +148,7 @@ async fn run_app_pass(
         note_guidance: |session: &Session| note_guidance_for(app_handle, session),
         quitting: || crate::app_lifecycle::is_quitting(app_handle),
     };
-    run_pass(store, registry, env, |claim, message| {
+    let report = run_pass(store, registry, env, |claim, message| {
         crate::session_commands::resume_claimed_session_for_store(
             Arc::clone(store),
             Arc::clone(registry),
@@ -152,7 +160,48 @@ async fn run_app_pass(
             Vec::new(),
         )
     })
-    .await
+    .await;
+    // Either way the session is no longer waiting as it was.
+    for session_id in report.delivered.iter().chain(&report.dropped) {
+        changed::emit_changed(app_handle, store, session_id);
+    }
+    report
+}
+
+/// A run of `session_id` has ended and the runner has let go of the session:
+/// the runner's call, made for every run.
+///
+/// A run that was stopped or that failed takes the session's wake-up with it
+/// here and now, by the rule a pass applies (`evaluate::drop_reason`), so
+/// clients hear that the session is no longer waiting along with the news
+/// that it stopped. A pass would reach the same decision a moment later,
+/// from the same row; nothing depends on this call having been made.
+///
+/// A wake-up that stays armed is looked at by a pass straight away: the turn
+/// that just finished may be the one it was waiting behind. The status write
+/// that ended the run raised the signal already, but before the runner let
+/// go, and a pass that finds the session still held only comes back later.
+pub(crate) fn run_ended<R: tauri::Runtime>(
+    store: &Store,
+    app_handle: &tauri::AppHandle<R>,
+    session_id: &str,
+) {
+    match pass::settle_ended_run(store, session_id) {
+        EndedRun::NotArmed => {}
+        EndedRun::Removed => changed::emit_changed(app_handle, store, session_id),
+        EndedRun::Armed => store.session_status_signal().raise(),
+    }
+}
+
+/// Whether the session has a wake-up armed. A failed read counts as none.
+pub(crate) fn is_armed(store: &Store, session_id: &str) -> bool {
+    match store.get_session_wakeup(session_id) {
+        Ok(wakeup) => wakeup.is_some(),
+        Err(e) => {
+            log::warn!("[session_wakeups] could not read the wake-up for {session_id}: {e}");
+            false
+        }
+    }
 }
 
 /// The note-revision guidance a woken session gets: what a note follow-up

@@ -2698,7 +2698,9 @@ pub fn start_session(
                         // wasn't posted, it didn't happen. A note that
                         // already has a stored body gets none: the turn was
                         // a chat answer, and the hooks keep the note as it
-                        // is (`note_write_followup_due`).
+                        // is. Nor does a session that armed a wake-up: it
+                        // ended its turn to wait, and writes its note when
+                        // it is woken (`note_write_followup_due`).
                         if is_note_session
                             && note_write_followup_due(
                                 note_turn_delivered(
@@ -2708,6 +2710,7 @@ pub fn start_session(
                                     &note_slot,
                                 ),
                                 stored_note_has_body(&store, &config.session_id),
+                                crate::session_wakeups::is_armed(&store, &config.session_id),
                                 note_followup_attempts,
                             )
                         {
@@ -3589,11 +3592,24 @@ fn finish_session_run(
             &session_id_for_status,
             registration,
         ) {
+            crate::session_wakeups::run_ended(
+                &store_for_status,
+                &app_handle,
+                &session_id_for_status,
+            );
             return;
         }
     } else {
         registry.deregister(&session_id_for_status, registration);
     }
+
+    // The run is over and the registry no longer holds the session: a
+    // wake-up it armed is settled against how the run ended. A Stop or a
+    // failure removes it, by the wake-up service's own rule; one that stays
+    // armed is evaluated now that a resume can be claimed. Before the
+    // terminal status event, so a client that hears the session stopped has
+    // already heard that it is no longer waiting.
+    crate::session_wakeups::run_ended(&store_for_status, &app_handle, &session_id_for_status);
 
     // Parse and persist pr/push outcomes and emit the pr-created /
     // push-completed domain events. Gated on winning the transition so
@@ -4147,12 +4163,14 @@ const NOTE_WRITE_FOLLOWUP_MAX_ATTEMPTS: u32 = 1;
 /// prompt asking for the note ([`note_write_followup_prompt`]).
 ///
 /// The follow-up exists so that an empty note is not stored. It is therefore
-/// sent only when all three hold:
+/// sent only when all four hold:
 ///
 /// - the turn delivered no note (`turn_delivered`, see
 ///   [`note_turn_delivered`]);
 /// - the note has no stored body yet (`stored_note_has_body`, see
 ///   [`stored_note_has_body`]);
+/// - the session has no wake-up armed (`wakeup_armed`, see
+///   `session_wakeups::is_armed`);
 /// - the run has an attempt left (`attempts_used` against
 ///   [`NOTE_WRITE_FOLLOWUP_MAX_ATTEMPTS`]).
 ///
@@ -4162,12 +4180,24 @@ const NOTE_WRITE_FOLLOWUP_MAX_ATTEMPTS: u32 = 1;
 /// which is what lets the chat pane offer to ask for the note to be updated.
 /// Forcing a republish there would cost an agent turn and restamp a note
 /// that did not change.
+///
+/// A session with a wake-up armed ended its turn in order to wait for the
+/// sessions it started, and Staged starts its next turn when they end. The
+/// prompt asks it to publish a note so far first; one that did not has
+/// nothing to report yet, and the follow-up would only have it write "still
+/// waiting" in a turn nobody asked for. The note stays empty until the
+/// wake-up's turn, whose message asks for it. A call that found the sessions
+/// already ended armed nothing, so that turn is asked as usual.
 fn note_write_followup_due(
     turn_delivered: bool,
     stored_note_has_body: bool,
+    wakeup_armed: bool,
     attempts_used: u32,
 ) -> bool {
-    !turn_delivered && !stored_note_has_body && attempts_used < NOTE_WRITE_FOLLOWUP_MAX_ATTEMPTS
+    !turn_delivered
+        && !stored_note_has_body
+        && !wakeup_armed
+        && attempts_used < NOTE_WRITE_FOLLOWUP_MAX_ATTEMPTS
 }
 
 /// Follow-up prompt for a note session whose turn ended without delivering

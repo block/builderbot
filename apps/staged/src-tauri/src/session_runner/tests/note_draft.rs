@@ -567,29 +567,42 @@ fn a_failed_draft_seed_leaves_the_recovery_settled() {
 
 /// The automatic follow-up guards against storing an empty note, so it is
 /// due only for a turn that delivered nothing on a note with no stored
-/// body, and only while the run has its one attempt left.
+/// body, in a session that is not waiting to be woken, and only while the
+/// run has its one attempt left.
 #[test]
 fn the_automatic_follow_up_is_due_only_for_an_undelivered_note_with_no_stored_body() {
-    // (turn delivered, stored note has a body, attempts used) -> due
+    // (turn delivered, stored note has a body, wake-up armed, attempts used)
+    // -> due
     let cases = [
         // A fresh note's silent turn: asked once, then left alone.
-        (false, false, 0, true),
-        (false, false, NOTE_WRITE_FOLLOWUP_MAX_ATTEMPTS, false),
+        (false, false, false, 0, true),
+        (false, false, false, NOTE_WRITE_FOLLOWUP_MAX_ATTEMPTS, false),
         // A chat answer on a note that has a body: the stored note stands.
-        (false, true, 0, false),
-        (false, true, NOTE_WRITE_FOLLOWUP_MAX_ATTEMPTS, false),
+        (false, true, false, 0, false),
+        (false, true, false, NOTE_WRITE_FOLLOWUP_MAX_ATTEMPTS, false),
         // A delivered note needs no prompt, fresh or amended.
-        (true, false, 0, false),
-        (true, true, 0, false),
-        (true, false, NOTE_WRITE_FOLLOWUP_MAX_ATTEMPTS, false),
-        (true, true, NOTE_WRITE_FOLLOWUP_MAX_ATTEMPTS, false),
+        (true, false, false, 0, false),
+        (true, true, false, 0, false),
+        (true, false, false, NOTE_WRITE_FOLLOWUP_MAX_ATTEMPTS, false),
+        (true, true, false, NOTE_WRITE_FOLLOWUP_MAX_ATTEMPTS, false),
+        // A session that ended its turn to wait for a wake-up is not asked
+        // for a note, whatever else holds.
+        (false, false, true, 0, false),
+        (false, true, true, 0, false),
+        (true, false, true, 0, false),
+        (true, true, true, 0, false),
     ];
-    for (turn_delivered, stored_note_has_body, attempts_used, due) in cases {
+    for (turn_delivered, stored_note_has_body, wakeup_armed, attempts_used, due) in cases {
         assert_eq!(
-            note_write_followup_due(turn_delivered, stored_note_has_body, attempts_used),
+            note_write_followup_due(
+                turn_delivered,
+                stored_note_has_body,
+                wakeup_armed,
+                attempts_used
+            ),
             due,
             "delivered={turn_delivered} stored_body={stored_note_has_body} \
-             attempts={attempts_used}"
+             wakeup_armed={wakeup_armed} attempts={attempts_used}"
         );
     }
 }
@@ -622,6 +635,7 @@ fn a_chat_only_turn_gets_the_follow_up_on_a_fresh_note_and_none_on_an_amended_on
                 note_write_followup_due(
                     note_turn_delivered(&store, &session_id, turn_start, &slot),
                     stored_note_has_body(&store, &session_id),
+                    crate::session_wakeups::is_armed(&store, &session_id),
                     attempts_used,
                 )
             };
@@ -647,6 +661,61 @@ fn a_chat_only_turn_gets_the_follow_up_on_a_fresh_note_and_none_on_an_amended_on
             );
         }
     }
+}
+
+/// A project session that asked to be woken and ended its turn has said why
+/// there is no note yet: the sessions it started are still running. It is
+/// not asked for one, even with nothing stored. Once the wake-up is gone
+/// (delivered, or the user stopped the wait) a turn that publishes nothing
+/// is asked as before.
+#[test]
+fn a_session_waiting_to_be_woken_is_not_asked_for_its_note() {
+    use crate::store::{SessionWakeup, WakeupArtifactKind, WakeupMode, WakeupTarget};
+
+    let store = Arc::new(Store::in_memory().unwrap());
+    let session_id = note_session(&store, true, "");
+    let turn_start = store
+        .add_session_message(&session_id, MessageRole::User, "Fix the login flow.")
+        .unwrap();
+    store
+        .add_session_message(&session_id, MessageRole::Assistant, "Done")
+        .unwrap();
+    let slot = new_submission_slot();
+    let follow_up = || {
+        note_write_followup_due(
+            note_turn_delivered(&store, &session_id, turn_start, &slot),
+            stored_note_has_body(&store, &session_id),
+            crate::session_wakeups::is_armed(&store, &session_id),
+            0,
+        )
+    };
+    assert!(follow_up(), "nothing published and nothing armed");
+
+    let child = Session::new_running("do the work", std::path::Path::new("."))
+        .with_parent_session(&session_id);
+    store.create_session(&child).unwrap();
+    let armed = store
+        .arm_session_wakeup_unless(
+            &SessionWakeup {
+                session_id: session_id.clone(),
+                mode: WakeupMode::All,
+                targets: vec![WakeupTarget {
+                    session_id: child.id.clone(),
+                    artifact_kind: WakeupArtifactKind::Commit,
+                    artifact_id: "commit-1".to_string(),
+                }],
+                check_in_at: None,
+                created_at: crate::store::now_timestamp(),
+            },
+            |_| Ok(false),
+        )
+        .unwrap();
+    assert!(armed.armed);
+
+    assert!(!follow_up(), "the turn ended to wait, not without a note");
+
+    assert!(store.delete_session_wakeup(&session_id).unwrap());
+    assert!(follow_up());
 }
 
 #[test]

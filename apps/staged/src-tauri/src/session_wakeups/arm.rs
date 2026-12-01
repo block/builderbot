@@ -1,12 +1,13 @@
 //! Arming and clearing a wake-up on request.
 //!
-//! This is the API of the tool a session uses to ask for a wake-up. Nothing
-//! calls it yet: the MCP tool is a separate change, which is why the items
-//! here are allowed to be unused.
+//! This is the body of the tool a session uses to ask for a wake-up
+//! (`wake_when_repo_sessions_end`, in `project_mcp::wake`), and of the
+//! command a client uses to stop one (`commands::cancel_session_wakeup`).
 
 use std::collections::HashSet;
 
 use crate::launch_resume::AnswerGate;
+use crate::project_mcp::wakeup_target::handle_for_target;
 use crate::store::{SessionWakeup, Store, StoreError, WakeupMode, WakeupTarget};
 
 use super::evaluate::{self, condition_met};
@@ -15,13 +16,10 @@ use super::message::{summarize_targets, TargetSummary};
 /// How many sessions one wake-up may wait on. Far above what a project
 /// session starts at once; a bound so that a row, and the message built
 /// from it, stay small.
-#[allow(dead_code)]
 pub(crate) const MAX_TARGETS: usize = 32;
 
 /// A session's request to be woken.
 #[derive(Debug, Clone)]
-// Built by the MCP tool, which a later change adds.
-#[allow(dead_code)]
 pub(crate) struct WakeupRequest {
     /// The session asking, which is the one that will be resumed.
     pub(crate) session_id: String,
@@ -35,7 +33,6 @@ pub(crate) struct WakeupRequest {
 
 /// What [`arm`] did with a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum ArmOutcome {
     /// The wake-up is armed, in place of any earlier one for the session.
     /// `sessions` is each target as it was when the row was written.
@@ -62,12 +59,12 @@ pub(crate) enum ArmOutcome {
 ///
 /// Every target that still exists must have been started by the requesting
 /// session (`sessions.parent_session_id`); a handle for someone else's
-/// session is refused, and the earlier wake-up is left as it was. A target
+/// session is refused, and the earlier wake-up is left as it was. The error
+/// names the handle, which is what the caller knows the session by. A target
 /// that no longer exists cannot be checked and counts as ended.
 ///
 /// `gate` is the launch-resume state to judge quit-ended targets by
 /// (`launch_resume::answer_gate`), taken before the call.
-#[allow(dead_code)]
 pub(crate) fn arm(
     store: &Store,
     gate: &AnswerGate,
@@ -111,9 +108,10 @@ pub(crate) fn arm(
                     session.parent_session_id.as_deref() == Some(wakeup.session_id.as_str())
                 });
                 if !owned {
+                    let handle =
+                        handle_for_target(target).unwrap_or_else(|_| target.session_id.clone());
                     return Err(StoreError(format!(
-                        "Session {} was not started by this session, so it cannot be waited on",
-                        target.session_id
+                        "`{handle}` was not started by this session, so it cannot be waited on"
                     )));
                 }
             }
@@ -131,7 +129,6 @@ pub(crate) fn arm(
 
 /// Remove the session's wake-up without waking it. Returns whether it had
 /// one.
-#[allow(dead_code)]
 pub(crate) fn clear(store: &Store, session_id: &str) -> Result<bool, String> {
     store
         .delete_session_wakeup(session_id)

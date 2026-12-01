@@ -3690,6 +3690,29 @@ pub(crate) async fn dispatch(
                 session_registry.background_hold(&session_id).into();
             Ok(serde_json::to_value(snapshot).unwrap())
         }
+        "get_session_wakeup" => {
+            let store = get_store(store_mutex)?;
+            let session_id: String = arg(&args, "sessionId")?;
+            blocking_json(move || {
+                crate::session_wakeups::changed::wakeup_state(&store, &session_id)
+            })
+            .await
+        }
+        "cancel_session_wakeup" => {
+            let store = get_store(store_mutex)?;
+            let session_id: String = arg(&args, "sessionId")?;
+            let app_handle = app_handle.clone();
+            // Shared with the Tauri command, so a browser's "Stop waiting"
+            // also tells every client the session is no longer waiting.
+            blocking_json(move || {
+                crate::session_wakeups::commands::cancel_session_wakeup_impl(
+                    &store,
+                    &app_handle,
+                    &session_id,
+                )
+            })
+            .await
+        }
         "delete_session" => {
             let store = get_store(store_mutex)?;
             let session_id: String = arg(&args, "sessionId")?;

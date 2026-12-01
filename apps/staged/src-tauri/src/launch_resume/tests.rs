@@ -409,6 +409,21 @@ fn project_resume_prompt_scopes_continue_to_the_sessions_own_goal() {
         .contains("with `continue_repo_session` to finish its own goal, or started again"));
 }
 
+/// A resumed project session is pointed at the wake-up for sessions that
+/// will not end soon, and told that one it had asked for is still armed.
+#[test]
+fn project_resume_prompt_sends_long_waits_to_the_wake_up_tool() {
+    assert!(PROJECT_SESSION_RESUME_PROMPT
+        .contains("check any handle you were waiting on with `wait_for_repo_session`"));
+    assert!(PROJECT_SESSION_RESUME_PROMPT.contains(
+        "call `wake_when_repo_sessions_end` with their handles and end your turn instead of \
+         waiting in a loop"
+    ));
+    assert!(PROJECT_SESSION_RESUME_PROMPT
+        .contains("a wake-up you had already asked for is still in place"));
+    assert!(!PROJECT_SESSION_RESUME_PROMPT.contains("call `wait_for_repo_session` again"));
+}
+
 /// Repo sessions come first, grouped by branch in `created_at` order; project
 /// sessions follow in `created_at` order; internal rows are dropped.
 #[test]

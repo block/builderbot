@@ -142,26 +142,42 @@ pub(crate) enum Decision {
     Fire(WakeReason),
 }
 
+/// Why an armed wake-up should be removed without waking its session, when
+/// it should be.
+///
+/// The one statement of that rule. A pass applies it to every armed row
+/// ([`decide`]), which covers every way a session can end: its own run, a
+/// Stop with no run to hear it, a sweep, another Staged process. The runner
+/// applies it to the session whose run it has just ended
+/// (`super::run_ended`), so the row is gone by the time that run's end is
+/// announced rather than a pass later.
+pub(crate) fn drop_reason(snapshot: &WakeupSnapshot) -> Option<&'static str> {
+    let Some(session) = snapshot.session.as_ref() else {
+        return Some("its session no longer exists");
+    };
+    if snapshot.wakeup.targets.is_empty() {
+        return Some("it names no sessions to wait on");
+    }
+    (waiting_session_state(session) == WaitingSession::Stopped)
+        .then_some("its session was stopped or failed")
+}
+
 /// Decide for one wake-up, from its snapshot.
 ///
 /// A queued follow-up goes first: the user's message is delivered when the
 /// session's turn ends, that turn's end is a status write, and the wake-up
 /// is decided again then. Nothing is ever steered into a live turn.
 pub(crate) fn decide(snapshot: &WakeupSnapshot, gate: &AnswerGate, now: i64) -> Decision {
-    let Some(session) = snapshot.session.as_ref() else {
-        return Decision::Drop("its session no longer exists");
-    };
-    if snapshot.wakeup.targets.is_empty() {
-        return Decision::Drop("it names no sessions to wait on");
+    if let Some(why) = drop_reason(snapshot) {
+        return Decision::Drop(why);
     }
-    match waiting_session_state(session) {
-        WaitingSession::Stopped => {
-            return Decision::Drop("its session was stopped or failed");
-        }
-        WaitingSession::Busy => return Decision::Wait,
-        WaitingSession::Idle => {}
-    }
-    if snapshot.has_queued_message {
+    // `drop_reason` answers for a missing session; what is left is idle or
+    // busy.
+    let idle = snapshot
+        .session
+        .as_ref()
+        .is_some_and(|session| waiting_session_state(session) == WaitingSession::Idle);
+    if !idle || snapshot.has_queued_message {
         return Decision::Wait;
     }
     if condition_met(snapshot.wakeup.mode, &snapshot.targets, gate) {

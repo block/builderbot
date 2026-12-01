@@ -6,10 +6,10 @@ use std::sync::Arc;
 use crate::launch_resume::AnswerGate;
 use crate::session_commands::ClaimedResume;
 use crate::session_runner::SessionRegistry;
-use crate::store::{Session, Store};
+use crate::store::{Session, Store, WakeupSnapshot};
 
 use super::deliver::{self, Delivery};
-use super::evaluate::{decide, Decision};
+use super::evaluate::{decide, drop_reason, Decision};
 use super::message::{build_wake_up_message, summarize_targets};
 
 /// What a pass needs from the app, apart from the store and the registry.
@@ -97,14 +97,8 @@ where
         match decide(&snapshot, &gate, env.now) {
             Decision::Wait => {}
             Decision::Drop(why) => {
-                log::info!("[session_wakeups] removing the wake-up for {session_id}: {why}");
-                match store.delete_session_wakeup_armed_at(&session_id, snapshot.wakeup.created_at)
-                {
-                    Ok(true) => report.dropped.push(session_id),
-                    Ok(false) => {}
-                    Err(e) => log::warn!(
-                        "[session_wakeups] could not remove the wake-up for {session_id}: {e}"
-                    ),
+                if remove(store, &snapshot, why) {
+                    report.dropped.push(session_id);
                 }
             }
             Decision::Fire(reason) => {
@@ -166,4 +160,50 @@ where
         }
     }
     report
+}
+
+/// Remove the wake-up `snapshot` was read from without waking its session,
+/// for the reason given. Returns whether it was removed: `false` when the
+/// session has armed another since, which is kept.
+fn remove(store: &Store, snapshot: &WakeupSnapshot, why: &str) -> bool {
+    let session_id = &snapshot.wakeup.session_id;
+    log::info!("[session_wakeups] removing the wake-up for {session_id}: {why}");
+    match store.delete_session_wakeup_armed_at(session_id, snapshot.wakeup.created_at) {
+        Ok(removed) => removed,
+        Err(e) => {
+            log::warn!("[session_wakeups] could not remove the wake-up for {session_id}: {e}");
+            false
+        }
+    }
+}
+
+/// What [`settle_ended_run`] found for a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndedRun {
+    /// The session has no wake-up armed.
+    NotArmed,
+    /// Its wake-up was removed: the run was stopped or it failed
+    /// ([`drop_reason`]).
+    Removed,
+    /// Its wake-up stays armed, for a pass to decide.
+    Armed,
+}
+
+/// Apply the removal rule to one session's wake-up, for the runner when a
+/// run of that session has ended. The same rule a pass applies
+/// ([`drop_reason`]), read from the same snapshot; only sooner.
+pub(crate) fn settle_ended_run(store: &Store, session_id: &str) -> EndedRun {
+    let snapshot = match store.session_wakeup_snapshot(session_id) {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => return EndedRun::NotArmed,
+        Err(e) => {
+            // Left for the next pass, which reads it again.
+            log::warn!("[session_wakeups] could not read the wake-up for {session_id}: {e}");
+            return EndedRun::Armed;
+        }
+    };
+    match drop_reason(&snapshot) {
+        Some(why) if remove(store, &snapshot, why) => EndedRun::Removed,
+        _ => EndedRun::Armed,
+    }
 }

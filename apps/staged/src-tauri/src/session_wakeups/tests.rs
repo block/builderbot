@@ -1,6 +1,7 @@
 //! Tests for the wake-up service: the rules ([`evaluate`]), the message
 //! ([`message`]), a pass with its deliveries ([`pass`]), the arming API
-//! ([`arm`]) and a launch after a quit ([`launch`]).
+//! ([`arm`]), a launch after a quit ([`launch`]), and what clients are told
+//! with what a run's ending does ([`changed`]).
 //!
 //! No agent runs here. A delivery is everything up to the resume being
 //! claimed, with the resume itself a recorder: the claim is the real one
@@ -8,6 +9,7 @@
 //! the recorder is called, as it is in the app.
 
 mod arm;
+mod changed;
 mod evaluate;
 mod launch;
 mod message;
@@ -126,7 +128,7 @@ impl Fixture {
     }
 
     /// Arm a wake-up for the parent through the service's own API, as the
-    /// MCP tool will, with every launch offer answered.
+    /// MCP tool does, with every launch offer answered.
     fn arm(&self, mode: WakeupMode, targets: &[&WakeupTarget]) -> SessionWakeup {
         let outcome = super::arm::arm(
             &self.store,

@@ -25,8 +25,6 @@ pub(crate) fn handle_for_target(target: &WakeupTarget) -> Result<String, String>
 }
 
 /// The session a handle names, as a wake-up stores it.
-// Called by the tool that arms a wake-up, which a later change adds.
-#[allow(dead_code)]
 pub(crate) fn target_for_handle(repo_session_id: &str) -> Result<WakeupTarget, String> {
     let handle = ProjectToolsHandler::decode_repo_session_handle(repo_session_id)?;
     Ok(WakeupTarget {

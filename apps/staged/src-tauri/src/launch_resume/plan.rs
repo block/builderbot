@@ -18,14 +18,23 @@ pub(crate) const REPO_SESSION_RESUME_PROMPT: &str = "Staged was closed and relau
 
 /// The next user turn a resumed project session gets. Its children were
 /// restarted (or re-queued) in the phase before it, so the handles it already
-/// holds are worth polling again; the ones that could not be restarted still
+/// holds are worth checking again; the ones that could not be restarted still
 /// read as ended by `app_quit`.
+///
+/// A project session that was waiting for a wake-up is not one of these: it
+/// had ended its turn, so the quit did not interrupt it, and its wake-up is
+/// still armed (`session_wakeups`). The one resumed here was mid-turn, most
+/// often waiting on its children, so the prompt points it at the wake-up for
+/// whatever will not end soon. A wake-up it armed earlier in the interrupted
+/// turn survived the quit too, which is why it is told so.
 pub(crate) const PROJECT_SESSION_RESUME_PROMPT: &str = "Staged was closed and relaunched while \
-     you were working. The repo sessions you started were restarted where possible; call \
-     `wait_for_repo_session` again on any handle you were waiting on. A handle that reports \
-     `cancelled` or `failed` with reason `app_quit` could not be restarted and may be continued \
-     with `continue_repo_session` to finish its own goal, or started again. Then continue where \
-     you left off.";
+     you were working. The repo sessions you started were restarted where possible; check any \
+     handle you were waiting on with `wait_for_repo_session`. For sessions that will take more \
+     than a few minutes, call `wake_when_repo_sessions_end` with their handles and end your turn \
+     instead of waiting in a loop; a wake-up you had already asked for is still in place. A \
+     handle that reports `cancelled` or `failed` with reason `app_quit` could not be restarted \
+     and may be continued with `continue_repo_session` to finish its own goal, or started again. \
+     Then continue where you left off.";
 
 /// Why a session is listed but not restarted automatically.
 pub(crate) const PROJECT_NEVER_STARTED_REASON: &str =

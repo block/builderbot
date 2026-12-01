@@ -1,4 +1,4 @@
-//! Arming and clearing through the service's API, as the MCP tool will.
+//! Arming and clearing through the service's API, as the MCP tool does.
 
 use super::super::arm::{arm, clear, ArmOutcome, WakeupRequest, MAX_TARGETS};
 use super::super::evaluate::{
@@ -6,6 +6,7 @@ use super::super::evaluate::{
 };
 use super::{end, fixture, Fixture};
 use crate::launch_resume::AnswerGate;
+use crate::project_mcp::wakeup_target::handle_for_target;
 use crate::store::{
     CompletionReason, Session, SessionStatus, WakeupArtifactKind, WakeupMode, WakeupTarget,
 };
@@ -169,7 +170,7 @@ fn a_session_can_only_wait_on_sessions_it_started() {
     // Started by another project session, and started by the user.
     let other = Session::new_running("Another project", std::path::Path::new("/tmp"));
     f.store.create_session(&other).unwrap();
-    let (theirs, their_target) = f.child_of(&other.id, WakeupArtifactKind::Note);
+    let (_theirs, their_target) = f.child_of(&other.id, WakeupArtifactKind::Note);
     let users =
         Session::new_running("By hand", std::path::Path::new("/tmp")).with_branch(&f.branch.id);
     f.store.create_session(&users).unwrap();
@@ -185,11 +186,7 @@ fn a_session_can_only_wait_on_sessions_it_started() {
         artifact_id: "note".to_string(),
     };
 
-    for (target, session_id) in [
-        (&their_target, &theirs.id),
-        (&users_target, &users.id),
-        (&own_target, &f.parent.id),
-    ] {
+    for target in [&their_target, &users_target, &own_target] {
         let error = arm(
             &f.store,
             &answered(),
@@ -197,8 +194,10 @@ fn a_session_can_only_wait_on_sessions_it_started() {
             NOW,
         )
         .unwrap_err();
+        // Named by its handle, which is all the caller knows it by.
+        let handle = handle_for_target(target).unwrap();
         assert!(
-            error.contains(session_id) && error.contains("was not started by this session"),
+            error.contains(&handle) && error.contains("was not started by this session"),
             "{error}"
         );
         // Refused whole: the earlier wake-up is as it was.

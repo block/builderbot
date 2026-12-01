@@ -30,7 +30,7 @@ fn dropped_for(f: &Fixture) -> PassReport {
 }
 
 /// Put the parent back to work and end that turn with `status`/`reason`.
-fn run_parent_turn(f: &Fixture, status: SessionStatus, reason: CompletionReason) {
+pub(super) fn run_parent_turn(f: &Fixture, status: SessionStatus, reason: CompletionReason) {
     assert!(f.store.transition_to_running(&f.parent.id).unwrap());
     end(&f.store, &f.parent.id, status, reason);
 }

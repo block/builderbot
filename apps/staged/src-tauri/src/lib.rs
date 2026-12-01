@@ -2732,6 +2732,8 @@ pub fn run() {
             session_commands::cancel_session,
             session_commands::stop_session_async_task,
             session_commands::get_session_background_hold,
+            session_wakeups::commands::get_session_wakeup,
+            session_wakeups::commands::cancel_session_wakeup,
             session_runner::reconcile::reconcile_session,
             session_runner::reconcile::get_session_reconcile_states,
             workspace_setup::failures::get_workspace_setup_errors,

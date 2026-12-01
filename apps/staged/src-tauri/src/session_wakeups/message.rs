@@ -62,15 +62,21 @@ pub(crate) struct TargetSummary {
 }
 
 impl TargetSummary {
-    /// The summary as one line of the wake-up message. `now` (ms) dates the
-    /// last activity of a session that has not ended.
+    /// The summary as one line of the wake-up message: a list item. `now`
+    /// (ms) dates the last activity of a session that has not ended.
     pub(crate) fn line(&self, now: i64) -> String {
+        format!("- {}", self.describe(now))
+    }
+
+    /// The summary without the list marker: an entry in the reply of the
+    /// tool that arms a wake-up, which lists sessions as an array.
+    pub(crate) fn describe(&self, now: i64) -> String {
         let mut what = self.artifact_type.to_string();
         if let Some(repo) = &self.repo {
             what.push_str(" in ");
             what.push_str(repo);
         }
-        let mut line = format!("- `{}` ({what}): {}", self.repo_session_id, self.state);
+        let mut line = format!("`{}` ({what}): {}", self.repo_session_id, self.state);
         if let Some(reason) = &self.completion_reason {
             line.push_str(&format!(", reason `{reason}`"));
         }

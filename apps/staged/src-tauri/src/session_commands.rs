@@ -5027,17 +5027,27 @@ of a commit, or applying review feedback as a new commit. Notes and other earlie
 already in the branch history of new repo sessions in the same repo; point to them with hashtag \
 references, so reusing a session is not needed for its context.";
 
-/// The `wait_for_repo_session`, `cancel_repo_session`, and
-/// `continue_repo_session` bullets. They are the same in the local and remote
-/// prompts (only the `start_repo_session` bullet differs), so sharing them
-/// keeps the two from drifting apart.
+/// The `wait_for_repo_session`, `wake_when_repo_sessions_end`,
+/// `cancel_repo_session`, and `continue_repo_session` bullets. They are the
+/// same in the local and remote prompts (only the `start_repo_session` bullet
+/// differs), so sharing them keeps the two from drifting apart.
+///
+/// The first two draw the line between waiting and being woken by how long
+/// the session is expected to take: a wait of minutes holds the turn open,
+/// anything longer ends it (see `session_wakeups`).
 const PROJECT_SESSION_REPO_SESSION_FOLLOW_UP_TOOLS: &str = "- wait_for_repo_session: Use this to \
-wait on a previously started repo session by passing the `repo_session_id`. It returns the queue \
-state (`queued`, `running`, `completed`, `cancelled`, or `failed`), any available artifacts, and \
-activity details. Prefer another `wait_for_repo_session` call when the returned activity shows \
-recent progress. A completed session has finished its one goal: follow up with \
-`continue_repo_session` only to answer a question it ended on or to fix that outcome, and start a \
-new repo session for whatever comes next.\n\
+wait a few minutes on a previously started repo session by passing the `repo_session_id`. It \
+returns the session's current state (`queued`, `running`, `disconnected`, `paused`, `completed`, \
+`cancelled`, or `failed`), any available artifacts, and activity details. Use it when you expect \
+the session to end soon, and to read the result of a session that has ended, for which it returns \
+at once. A completed session has finished its one goal: follow up with `continue_repo_session` \
+only to answer a question it ended on or to fix that outcome, and start a new repo session for \
+whatever comes next.\n\
+- wake_when_repo_sessions_end: Use this for anything longer, and whenever a wait or two has \
+passed with no end in sight. Call it with the `repo_session_id` handles of the sessions you are \
+waiting on, publish your note so far with `write_note` (say which sessions are still running), \
+reply \"Done\", and end your turn. Staged starts a new turn here when they end and tells you how \
+each one ended. Do not loop on `wait_for_repo_session`.\n\
 - cancel_repo_session: Use this to abort a queued or running repo session by `repo_session_id` \
 when the user wants the session stopped. Cancellation is best used when the user wants to go \
 down a different path rather than when you are surprised at how long the session is taking. \
@@ -5050,6 +5060,19 @@ its work; a completed, cancelled, or failed session is resumed with it as the ne
 session that has not started yet cannot take a message; wait for it to run or cancel it and start \
 a new one. When correcting or retrying the session's own goal and its work so far is still \
 wanted, prefer this over cancelling and starting over.";
+
+/// What a project session publishes before it ends a turn to wait for a
+/// wake-up, and what it does with that note when it is woken.
+///
+/// Stated in the project session's own prompt and not in
+/// [`note_delivery_guidance`], which branch note sessions share: they have
+/// no `wake_when_repo_sessions_end` tool to arm a wake-up with.
+const PROJECT_SESSION_INTERIM_NOTE_GUIDANCE: &str = "When you have called \
+`wake_when_repo_sessions_end` and repo sessions you started are still running, the note you \
+publish before ending your turn is an interim note: say what you started, what is still running, \
+and what you will add when it ends. That is the whole deliverable for that turn; do not hold the \
+turn open to make the note final. When Staged starts the next turn, your note draft file holds \
+that note: revise it with what the sessions produced and call `write_note` again.";
 
 const PROJECT_SESSION_TIMELINE_REFERENCE_GUIDANCE: &str = "When referring to existing timeline \
 items in notes or repo-session instructions, use hashtag references in the form #<type>:<id>, \
@@ -5146,6 +5169,7 @@ When you delegate work via `start_repo_session`, organize the end of the note in
 that group the delegated work — for example `## Research`, `## Plans`, or `## Collected logs` — \
 and reference each spawned child note using the hashtag form `#note:<id>`, where `<id>` is the \
 `artifact.id` returned by `start_repo_session`.\n\n\
+{PROJECT_SESSION_INTERIM_NOTE_GUIDANCE}\n\n\
 {delivery_guidance}\n\n"
     )
 }
@@ -14726,8 +14750,11 @@ mod tests {
 
     fn assert_project_session_repo_session_progress_guidance(prompt: &str) {
         assert!(prompt.contains("activity details"));
-        assert!(prompt.contains("Prefer another `wait_for_repo_session` call"));
-        assert!(prompt.contains("when the returned activity shows recent progress"));
+        // Waiting is for minutes; anything longer ends the turn.
+        assert!(prompt.contains("Use it when you expect the session to end soon"));
+        assert!(prompt.contains("Do not loop on `wait_for_repo_session`"));
+        assert!(!prompt.contains("Prefer another `wait_for_repo_session` call"));
+        assert!(prompt.contains(PROJECT_SESSION_INTERIM_NOTE_GUIDANCE));
         assert!(prompt.contains("when the user wants the session stopped"));
         assert!(prompt.contains("Cancellation is best used"));
         assert!(prompt.contains("go down a different path"));
@@ -14784,6 +14811,85 @@ mod tests {
         assert!(tools.contains(
             "When correcting or retrying the session's own goal and its work so far is still wanted, prefer this over cancelling and starting over"
         ));
+    }
+
+    /// A wait of minutes holds the turn open; anything longer ends it. The
+    /// shared bullets say which tool is for which, tell the agent what to do
+    /// before it ends its turn, and no longer tell it to wait again.
+    #[test]
+    fn project_session_guidance_sends_long_waits_to_the_wake_up_tool() {
+        let tools = PROJECT_SESSION_REPO_SESSION_FOLLOW_UP_TOOLS;
+        let wait = &tools[tools.find("- wait_for_repo_session:").expect("wait bullet")..];
+        let wait = &wait[..wait
+            .find("- wake_when_repo_sessions_end:")
+            .expect("wake bullet after the wait bullet")];
+        assert!(wait.contains("wait a few minutes"));
+        assert!(wait.contains("Use it when you expect the session to end soon"));
+        assert!(wait.contains("to read the result of a session that has ended"));
+        // Every state the tool reports is named, the two a waiting agent
+        // used not to be told about included.
+        for state in [
+            "queued",
+            "running",
+            "disconnected",
+            "paused",
+            "completed",
+            "cancelled",
+            "failed",
+        ] {
+            assert!(wait.contains(&format!("`{state}`")), "{state}: {wait}");
+        }
+        assert!(!wait.contains("Prefer another"), "{wait}");
+
+        let wake = &tools[tools
+            .find("- wake_when_repo_sessions_end:")
+            .expect("wake bullet")..];
+        let wake = &wake[..wake.find("- cancel_repo_session:").expect("cancel bullet")];
+        assert!(wake.contains("Use this for anything longer"));
+        assert!(wake.contains("whenever a wait or two has passed with no end in sight"));
+        assert!(wake.contains("publish your note so far with `write_note`"));
+        assert!(wake.contains("say which sessions are still running"));
+        assert!(wake.contains("reply \"Done\", and end your turn"));
+        assert!(wake.contains("Staged starts a new turn here when they end"));
+        assert!(wake.contains("Do not loop on `wait_for_repo_session`"));
+
+        // The note published before waiting is allowed to be unfinished, and
+        // the woken turn is told where to find it.
+        let interim = PROJECT_SESSION_INTERIM_NOTE_GUIDANCE;
+        assert!(interim.contains("is an interim note"));
+        assert!(interim.contains("what is still running"));
+        assert!(interim.contains("do not hold the turn open to make the note final"));
+        assert!(interim.contains("your note draft file holds that note"));
+        assert!(interim.contains("call `write_note` again"));
+    }
+
+    /// The interim-note allowance belongs to project sessions, the only ones
+    /// with a wake-up tool: the delivery guidance every note session shares
+    /// does not mention it, and both project prompts carry it ahead of that
+    /// guidance.
+    #[test]
+    fn the_interim_note_allowance_is_stated_for_project_sessions_only() {
+        let delivery = note_delivery_guidance("/tmp/staged-note-draft-sess-1.md");
+        assert!(
+            !delivery.contains("wake_when_repo_sessions_end"),
+            "{delivery}"
+        );
+        assert!(!delivery.contains("interim"), "{delivery}");
+
+        for is_remote in [false, true] {
+            let prompt = build_project_session_action_instructions_with_pikchr_reference(
+                is_remote,
+                "/tmp/pikchr-grammar.md",
+                "/tmp/staged-note-draft-sess-1.md",
+            );
+            let interim = prompt
+                .find(PROJECT_SESSION_INTERIM_NOTE_GUIDANCE)
+                .expect("interim note guidance");
+            let delivery = prompt
+                .find("Your note draft file is")
+                .expect("delivery guidance");
+            assert!(interim < delivery, "is_remote={is_remote}");
+        }
     }
 
     fn assert_project_session_outcome_guidance(prompt: &str) {

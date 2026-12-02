@@ -124,7 +124,7 @@ impl Store {
                 expected_agent_id,
             ],
         )?;
-        Ok(self.mark_session_written(id, rows))
+        Ok(self.mark_session_status_written(id, rows))
     }
 
     /// Park a session whose implementation turn ended with commits: move it
@@ -152,7 +152,7 @@ impl Store {
                 IndependentPhase::Implementing.as_str(),
             ],
         )?;
-        Ok(self.mark_session_written(id, rows))
+        Ok(self.mark_session_status_written(id, rows))
     }
 
     /// Claim a session that is waiting to integrate, for this process: move
@@ -182,7 +182,7 @@ impl Store {
                 IndependentPhase::AwaitingIntegration.as_str(),
             ],
         )?;
-        Ok(self.mark_session_written(id, rows))
+        Ok(self.mark_session_status_written(id, rows))
     }
 
     /// Mark a session's commits as landed on its branch: move a `running`
@@ -271,7 +271,7 @@ impl Store {
                 IndependentPhase::Integrating.as_str(),
             ],
         )?;
-        Ok(self.mark_session_written(id, rows))
+        Ok(self.mark_session_status_written(id, rows))
     }
 
     /// Put a session whose integration a rate-limit or network pause cut
@@ -312,7 +312,7 @@ impl Store {
                 IndependentPhase::Integrating.as_str(),
             ],
         )?;
-        Ok(self.mark_session_written(id, rows))
+        Ok(self.mark_session_status_written(id, rows))
     }
 
     /// Claim a landed session to go round its life again, for this process:
@@ -353,7 +353,7 @@ impl Store {
                 IndependentPhase::Integrated.as_str(),
             ],
         )?;
-        Ok(self.mark_session_written(id, rows))
+        Ok(self.mark_session_status_written(id, rows))
     }
 
     /// Record the commit a restarted session's new side worktree was

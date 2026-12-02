@@ -498,14 +498,20 @@ pub(crate) struct SessionGrantRequest {
 
 /// Whether a session start gets a control credential: local sessions
 /// (remote ones cannot reach the socket) that belong to a project (the
-/// scope the grant is confined to) and are not project (MCP) sessions, whose
-/// MCP tools stay their only control surface.
+/// scope the grant is confined to).
+///
+/// What kind of session it is does not enter into it. A project session —
+/// the coordinator that writes a project note — runs locally in its project
+/// and gets the same grant a repo session in that project does, beside its
+/// MCP tools. It was once left out so that those tools stayed its only
+/// control surface, which also left its agent process unregistered, and so
+/// outside the rule that a spawned session neither enrols as a connected
+/// app nor borrows one's grant (see `enrol`).
 pub(crate) fn session_grant_applies(
     workspace_name: Option<&str>,
     project_id: Option<&str>,
-    mcp_project_id: Option<&str>,
 ) -> bool {
-    workspace_name.is_none() && project_id.is_some() && mcp_project_id.is_none()
+    workspace_name.is_none() && project_id.is_some()
 }
 
 /// A minted session grant plus the per-session file that delivers it.
@@ -946,19 +952,15 @@ mod tests {
     // -------------------------------------------------------------------
 
     #[test]
-    fn grants_apply_to_local_project_bound_non_mcp_sessions_only() {
-        assert!(session_grant_applies(None, Some("p"), None));
+    fn grants_apply_to_local_project_bound_sessions_only() {
+        assert!(session_grant_applies(None, Some("p")));
         assert!(
-            !session_grant_applies(Some("ws"), Some("p"), None),
+            !session_grant_applies(Some("ws"), Some("p")),
             "remote sessions cannot reach the socket"
         );
         assert!(
-            !session_grant_applies(None, None, None),
+            !session_grant_applies(None, None),
             "no project means no scope to confine the grant to"
-        );
-        assert!(
-            !session_grant_applies(None, Some("p"), Some("p")),
-            "project (MCP) sessions keep their MCP tools as the only control surface"
         );
     }
 

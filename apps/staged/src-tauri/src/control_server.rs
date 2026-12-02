@@ -1609,6 +1609,158 @@ mod tests {
         );
     }
 
+    /// A project session's credential, end to end on the receiving side.
+    /// The request is what `session_runner::control_grant_request` makes of
+    /// a project session: its project, and no branch. The lease's file is
+    /// what `STAGEDCTL_LOCK` names; the token in it passes the invoke
+    /// route's bearer check, and the scope table lets the grant behind it
+    /// act within its project — on its own session, which is found through
+    /// its project note, as well — and nowhere else. While it runs the
+    /// session's agent process counts as a spawned session's, and the
+    /// credential ends with the run.
+    #[tokio::test]
+    async fn a_project_sessions_credential_is_accepted_within_its_project() {
+        use crate::store::{Branch, Project, ProjectNote, Session, Store};
+        use crate::web_server::control_scope::check_with_store;
+        use serde_json::json;
+        use tower::ServiceExt;
+
+        let store = Store::in_memory().unwrap();
+        let own = Project::named("alpha");
+        let other = Project::named("beta");
+        store.create_project(&own).unwrap();
+        store.create_project(&other).unwrap();
+        let dir = std::env::temp_dir();
+        let coordinator = Session::new_running("coordinate", &dir);
+        store.create_session(&coordinator).unwrap();
+        store
+            .create_project_note(&ProjectNote::new(&own.id, "", "").with_session(&coordinator.id))
+            .unwrap();
+        let own_branch = Branch::new(&own.id, "feat/a", "main");
+        let other_branch = Branch::new(&other.id, "feat/b", "main");
+        store.create_branch(&own_branch).unwrap();
+        store.create_branch(&other_branch).unwrap();
+        let elsewhere = Session::new_running("elsewhere", &dir).with_branch(&other_branch.id);
+        store.create_session(&elsewhere).unwrap();
+
+        let root = private_tempdir();
+        let instance = files::instance_dir_path(root.path(), 4242);
+        files::create_fresh_instance_dir(&instance).unwrap();
+        let grants = ControlGrants::default();
+        let transport = ControlTransport::Unix {
+            socket: instance.join("sock"),
+        };
+        let lease = grants::mint_session_lease_at(
+            &grants,
+            &files::sessions_dir_path(&instance),
+            &transport,
+            4242,
+            1,
+            SessionGrantRequest {
+                session_id: coordinator.id.clone(),
+                epoch: 3,
+                project_id: own.id.clone(),
+                branch_id: None,
+            },
+        )
+        .expect("a project session is handed a credential");
+
+        // What the CLI reads from `$STAGEDCTL_LOCK`, and nothing else.
+        let lock = stagedctl_env(Some(&lease))
+            .into_iter()
+            .find(|(name, _)| name == STAGEDCTL_LOCK_ENV)
+            .map(|(_, path)| PathBuf::from(path))
+            .expect("STAGEDCTL_LOCK");
+        let file: Value = serde_json::from_slice(&std::fs::read(&lock).unwrap()).unwrap();
+        let token = file["token"].as_str().expect("a token").to_string();
+
+        let router = grant_router(&grants);
+        let response = router
+            .clone()
+            .oneshot(invoke_request_with_bearer(Some(&token)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await["scope"], own.id.as_str());
+
+        let grant = grants.authorize(&token).unwrap();
+        assert_eq!(
+            grant,
+            ControlGrant {
+                actor: Actor::Session {
+                    session_id: coordinator.id.clone(),
+                    epoch: 3,
+                },
+                scope: Scope::Project(own.id.clone()),
+                branch_id: None,
+                access: Access::ReadWrite,
+            },
+            "the grant a repo session in this project holds, less the branch"
+        );
+        for (cmd, args) in [
+            ("get_project_timeline", json!({ "projectId": own.id })),
+            ("list_project_notes", json!({ "projectId": own.id })),
+            ("get_branch_timeline", json!({ "branchId": own_branch.id })),
+            ("get_session", json!({ "sessionId": coordinator.id })),
+            (
+                "start_branch_session",
+                json!({ "branchId": own_branch.id, "prompt": "go" }),
+            ),
+            (
+                "set_project_tag_assigned",
+                json!({ "projectId": own.id, "tagId": "t", "assigned": true }),
+            ),
+            ("create_project", json!({ "name": "gamma" })),
+        ] {
+            check_with_store(cmd, &args, &grant, &store)
+                .unwrap_or_else(|e| panic!("{cmd} within the project was refused: {e}"));
+        }
+        for (cmd, args) in [
+            ("get_project_timeline", json!({ "projectId": other.id })),
+            (
+                "get_branch_timeline",
+                json!({ "branchId": other_branch.id }),
+            ),
+            ("get_session", json!({ "sessionId": elsewhere.id })),
+            (
+                "start_project_session",
+                json!({ "projectId": other.id, "prompt": "go" }),
+            ),
+            // A session's credential never moves the user's window, and a
+            // confined one never edits the shared tag catalog.
+            ("open_project", json!({ "projectId": own.id })),
+            ("update_tag", json!({ "tagId": "t", "name": "n" })),
+        ] {
+            let err = check_with_store(cmd, &args, &grant, &store).expect_err(&format!(
+                "{cmd} outside the project's reach must be refused"
+            ));
+            assert!(
+                err.starts_with(crate::web_server::SCOPE_DENIED_PREFIX),
+                "{cmd}: {err}"
+            );
+        }
+
+        // Its agent's process tree is the session's for the enrolment gate.
+        let observer = lease.agent_process_observer();
+        observer(acp_client::AgentProcessEvent::Spawned(4321));
+        assert_eq!(
+            grants
+                .spawned_session_of(4321)
+                .map(|session| (session.session_id, session.project_id)),
+            Some((coordinator.id.clone(), own.id.clone()))
+        );
+
+        drop(lease);
+        assert!(!lock.exists(), "the credential file goes with the run");
+        assert_eq!(grants.spawned_session_of(4321), None);
+        let response = router
+            .oneshot(invoke_request_with_bearer(Some(&token)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(json_body(response).await["code"], "authorization_revoked");
+    }
+
     /// A scope refusal from `dispatch` answers `403 scope_denied` with the
     /// prefix stripped; any other dispatch error stays a plain `400`.
     #[tokio::test]

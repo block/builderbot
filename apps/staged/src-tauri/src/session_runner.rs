@@ -1924,8 +1924,8 @@ pub fn start_session(
             // pointing at its per-session credential file plus STAGEDCTL_BIN
             // pointing at the bundled sidecar, so the agent can run stagedctl
             // with zero configuration. Sessions with no lease — remote
-            // (Blox) ones, which can't reach the socket or the file, and the
-            // others `control_grant_request` excludes — get neither.
+            // (Blox) ones, which can't reach the socket or the file, and
+            // ones with no project — get neither.
             let mut session_env = config.extra_env.clone();
             session_env.extend(crate::control_server::stagedctl_env(
                 control_lease.as_ref(),
@@ -3032,11 +3032,15 @@ pub fn start_session(
 }
 
 /// The control credential a session start asks for, or `None` when it gets
-/// none: remote sessions (no path to the socket), sessions with no project
-/// (no scope to confine a grant to) and project (MCP) sessions, whose MCP
-/// tools stay their only control surface. The gate itself lives with the
+/// none: remote sessions (no path to the socket) and sessions with no
+/// project (no scope to confine a grant to). The gate itself lives with the
 /// grants (`control_server::session_grant_applies`); this just reads the
 /// config.
+///
+/// A project session (`mcp_project_id` set) asks like any other local
+/// session: its project is the grant's scope, and it has no branch. Every
+/// way one starts or resumes ends in [`start_session`], so this is the one
+/// place its credential comes from.
 fn control_grant_request(
     config: &SessionConfig,
     registration: RegistrationEpoch,
@@ -3044,7 +3048,6 @@ fn control_grant_request(
     if !crate::control_server::session_grant_applies(
         config.workspace_name.as_deref(),
         config.project_id.as_deref(),
-        config.mcp_project_id.as_deref(),
     ) {
         return None;
     }
@@ -10219,6 +10222,7 @@ pub fn emit_session_running(
 
 #[cfg(test)]
 mod tests {
+    mod control_grant;
     mod detached_recovery;
     mod detached_turn_pickup;
     mod note_completion;

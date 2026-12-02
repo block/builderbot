@@ -54,6 +54,7 @@ use crate::session_runner::{self, SessionConfig};
 use crate::store::{self, Store};
 
 mod delivered_row;
+mod project_stagedctl;
 
 const PIKCHR_GRAMMAR_RESOURCE: &str = "resources/pikchr/grammar.md";
 const PIKCHR_GRAMMAR_REMOTE_PATH_PREFIX: &str = "/tmp/staged-pikchr-grammar-";
@@ -5234,10 +5235,15 @@ pub async fn start_project_session_for_store(
     // A project session always runs locally, whatever the project's location.
     let note_draft_path =
         crate::note_draft::prompt_draft_path(&session.id, crate::note_draft::DraftLocation::Local);
-    let action_instructions = build_project_session_action_instructions_with_pikchr_reference(
-        is_remote,
-        &pikchr_grammar_reference,
-        &note_draft_path,
+    let action_instructions = project_stagedctl::with_guidance(
+        build_project_session_action_instructions_with_pikchr_reference(
+            is_remote,
+            &pikchr_grammar_reference,
+            &note_draft_path,
+        ),
+        // No workspace: the session runs locally, so it holds a stagedctl
+        // credential whenever the control server is up.
+        stagedctl_session_guidance(&app_handle, None).as_deref(),
     );
 
     let full_prompt = project_session_prompt(&action_instructions, &project_context, &prompt);

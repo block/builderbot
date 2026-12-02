@@ -11,6 +11,14 @@ by Staged receive everything needed to use it with zero configuration:
   project and the projects the session created with
   `stagedctl project create`, and is revoked when the session ends.
 
+A project session, the coordinator that writes a project note, receives the
+same, with the same reach. It also has MCP tools for its project's
+repositories (`start_repo_session` and its follow-up tools,
+`add_project_repo`), and those stay the way to do that work: a repo session
+started through them can be waited on, continued and cancelled by the
+project session, and its note can attach to the project note. Use
+`stagedctl` there for what those tools do not cover.
+
 Outside a Staged-spawned session (a terminal, a script, an agent the user
 started themselves) there is no `$STAGEDCTL_LOCK`. Run
 `stagedctl connect --client <name>` once: the Staged user sees a consent

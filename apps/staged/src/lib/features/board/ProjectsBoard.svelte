@@ -87,6 +87,8 @@
     neighbourAfterRemove,
   } from '../projects/focusAfterRemove';
   import { keepFocusThroughReorder } from '../projects/focusThroughReorder.svelte';
+  import { springLoadTargets } from '../branches/springLoadTarget';
+  import type { SpringLoadTarget } from '../../shared/springLoad';
   import type { BoardCardHandlers } from './BoardCard.svelte';
   import BoardAddColumn from './BoardAddColumn.svelte';
   import BoardColumn, { type BoardColumnDragHandlers } from './BoardColumn.svelte';
@@ -347,6 +349,22 @@
     edgeScroll.stop();
   });
 
+  // A file drag from the OS that rests on a card opens its project, as on
+  // the grid's cards and the sidebar's rows, so the drag can carry on to one
+  // of the project's branch cards. One registration for the board rather
+  // than one per card. Opening a project leaves the board, so no card is
+  // ever the open one.
+  function springLoadCardAt(hit: Element): SpringLoadTarget | null {
+    const card = hit.closest<HTMLElement>('[data-board-card]');
+    const projectId = card?.dataset.boardCard;
+    if (!card || !projectId || projectsDataStore.isProjectDeleting(projectId)) return null;
+    return {
+      key: `board-project:${projectId}`,
+      element: card,
+      open: () => handlers.open(projectId),
+    };
+  }
+
   const handlers: BoardCardHandlers = {
     get draggingId() {
       return draggingId;
@@ -559,6 +577,7 @@
   class:dragging={draggingId !== null}
   class:drag-refused={refused}
   bind:this={boardEl}
+  use:springLoadTargets={springLoadCardAt}
 >
   {#if !tagsStore.loaded}
     <div class="board-state">Loading tags…</div>

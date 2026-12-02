@@ -87,6 +87,7 @@
   } from './independentSessionCopy';
   import { isImplementingPhase } from '../../shared/independentPhase';
   import { parallelSlotFree } from '../branches/branchSessionQueue';
+  import { springLoadTarget } from '../branches/springLoadTarget';
   import { disconnectedSessionsStore } from '../../stores/disconnectedSessions.svelte';
   import { disconnectedLabel } from '../../shared/disconnectedSession';
   import { resumeButtonLabel } from '../../shared/resumeLabel';
@@ -1593,7 +1594,13 @@
             class:footer-left-actions-enlarged={actionButtonsEnlarged}
           >
             {#if onNewNote && !footerOverflow.note}
-              <span class={actionButtonsEnlarged ? 'inline-flex flex-1' : 'inline-flex'}>
+              <span
+                class={[
+                  'spring-load-note',
+                  actionButtonsEnlarged ? 'inline-flex flex-1' : 'inline-flex',
+                ]}
+                use:springLoadTarget={{ open: () => onNewNote?.(), disabled: newSessionDisabled }}
+              >
                 <Button
                   variant="ghost"
                   onclick={onNewNote}
@@ -1633,7 +1640,13 @@
               </span>
             {/if}
             {#if onNewCommit && !footerOverflow.commit}
-              <span class={actionButtonsEnlarged ? 'inline-flex flex-1' : 'inline-flex'}>
+              <span
+                class={[
+                  'spring-load-commit',
+                  actionButtonsEnlarged ? 'inline-flex flex-1' : 'inline-flex',
+                ]}
+                use:springLoadTarget={{ open: () => onNewCommit?.(), disabled: newSessionDisabled }}
+              >
                 <Button
                   variant="ghost"
                   onclick={onNewCommit}
@@ -1673,7 +1686,13 @@
               </span>
             {/if}
             {#if onNewReview && !footerOverflow.review}
-              <span class={actionButtonsEnlarged ? 'inline-flex flex-1' : 'inline-flex'}>
+              <span
+                class={[
+                  'spring-load-review',
+                  actionButtonsEnlarged ? 'inline-flex flex-1' : 'inline-flex',
+                ]}
+                use:springLoadTarget={{ open: () => onNewReview?.(), disabled: newSessionDisabled }}
+              >
                 <Button
                   variant="ghost"
                   onclick={(e) => onNewReview?.(e)}
@@ -1850,6 +1869,32 @@
   .footer-left-actions-enlarged {
     gap: 10px;
     flex: 1;
+  }
+
+  /* A file drag from the OS that rests on a new-session button opens its
+     dialog, which takes the drop (shared/springLoad.ts). The wrapper carries
+     the attribute, set from script, and the button takes the look of its own
+     hover plus a ring, blinked off and on before the dialog opens. */
+  .spring-load-note {
+    --spring-load-color: var(--note-color);
+    --spring-load-bg: var(--note-bg);
+  }
+
+  .spring-load-commit {
+    --spring-load-color: var(--commit-color);
+    --spring-load-bg: var(--commit-bg);
+  }
+
+  .spring-load-review {
+    --spring-load-color: var(--review-color);
+    --spring-load-bg: var(--review-bg);
+  }
+
+  .footer-left-actions > :global(span[data-spring-loaded='on'] [data-slot='button']) {
+    border-color: var(--spring-load-color);
+    background-color: var(--spring-load-bg);
+    color: var(--spring-load-color);
+    box-shadow: 0 0 0 1px var(--spring-load-color);
   }
 
   /* Taller footer controls on a touch screen rather than `touch-hit` areas,

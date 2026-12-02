@@ -65,6 +65,8 @@
   import { focusThroughMove, neighbourAfterRemove } from './focusAfterRemove';
   import { keepFocusThroughReorder } from './focusThroughReorder.svelte';
   import { createScrollIfActive } from './activeRowScroll';
+  import { springLoadTargets } from '../branches/springLoadTarget';
+  import type { SpringLoadTarget } from '../../shared/springLoad';
   import * as ContextMenu from '$lib/components/ui/context-menu';
 
   const devBranch = import.meta.env.VITE_DEV_BRANCH as string | undefined;
@@ -214,6 +216,25 @@
     );
     if (status.kind === 'deleting') return;
     selectProject(projectId);
+  }
+
+  // A file drag from the OS that rests on a project's row opens the project,
+  // so the drag can carry on to one of its branch cards. Resolved from the
+  // element under the drag and keyed by project, not by row element: the
+  // list re-sorts under an OS drag, which no pointer press holds still.
+  // "Already open" is the row this sidebar shows as active. A project that
+  // is being deleted has nothing to open, so its row does not highlight.
+  function springLoadRowAt(hit: Element): SpringLoadTarget | null {
+    const row = hit.closest<HTMLElement>('.project-row[data-project-id]');
+    const projectId = row?.dataset.projectId;
+    if (!row || !projectId) return null;
+    if (projectsDataStore.isProjectDeleting(projectId)) return null;
+    return {
+      key: `sidebar-project:${projectId}`,
+      element: row,
+      active: projectId === layerProjectId,
+      open: () => openProject(projectId),
+    };
   }
 
   // The row goes as soon as the remove is confirmed, taking focus with it, so
@@ -502,7 +523,12 @@
       />
     </div>
 
-    <div class="sidebar-body" use:trackSidebarBody onscroll={handleSidebarScroll}>
+    <div
+      class="sidebar-body"
+      use:trackSidebarBody
+      use:springLoadTargets={springLoadRowAt}
+      onscroll={handleSidebarScroll}
+    >
       {#if error}
         <div class="state error">{error}</div>
       {:else if loading}
@@ -890,14 +916,24 @@
     }
   }
 
-  .project-row.active {
+  /* A file drag resting on a row selects it until it opens or blinks off
+     (shared/springLoad.ts). The attribute is set from script. */
+  .project-row.active,
+  .project-row:global([data-spring-loaded='on']) {
     color: var(--text-primary);
     background-color: var(--bg-hover);
     /* Read by ProjectRowContent: brighten its meta line to match the row. */
     --project-row-meta-color: var(--text-primary);
   }
 
-  .project-row.active .row-status :global(svg) {
+  /* The gaps of the blink show the bare row, whatever the pointer is held to
+     be hovering. */
+  .project-row:global([data-spring-loaded='off']) {
+    background-color: transparent;
+  }
+
+  .project-row.active .row-status :global(svg),
+  .project-row:global([data-spring-loaded='on']) .row-status :global(svg) {
     stroke: var(--text-primary);
   }
 

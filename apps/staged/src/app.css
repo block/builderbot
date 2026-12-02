@@ -679,6 +679,19 @@ mark.search-match-current {
   cursor: not-allowed !important;
 }
 
+/* ── Spring-loaded file drags (shared/springLoad.ts) ──
+   A file drag from the OS that rests on a navigation target opens it. The
+   target carries `data-spring-loaded` while it is highlighted, "on" or "off"
+   through a double blink timed from script; each target's component paints
+   the "on" state. The steps are 75 ms apart, so nothing may fade between
+   them: a transition would leave the highlight weak on its first frames and
+   smear the blink. Outside the layers and important, to beat the targets'
+   own transitions. */
+[data-spring-loaded],
+[data-spring-loaded] * {
+  transition: none !important;
+}
+
 /* The chip that follows a drag's pointer, naming what is dragged: an icon
    and a name on an opaque ground, so nothing under it shows through the
    name. The action makes it a child of the body, fixed at the window's

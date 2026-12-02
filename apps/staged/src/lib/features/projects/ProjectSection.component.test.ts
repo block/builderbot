@@ -106,7 +106,11 @@ vi.mock(
   () => import('../sessions/testStubs/EmptyStub.svelte')
 );
 vi.mock('../agents/AcpConfigPicker.svelte', () => import('../sessions/testStubs/EmptyStub.svelte'));
-vi.mock('../branches/dragDrop', () => ({ subscribeDragDrop: () => () => {} }));
+vi.mock('../branches/dragDrop', () => ({
+  subscribeDragDrop: () => () => {},
+  // The New project note button registers as a spring-load target.
+  subscribeSpringLoad: () => () => {},
+}));
 vi.mock('../agents/agent.svelte', () => ({ agentState: { providers: [] } }));
 vi.mock('../settings/preferences.svelte', () => ({ getPreferredAgent: () => undefined }));
 // The section's workspace layer, for the tests that take it off screen and

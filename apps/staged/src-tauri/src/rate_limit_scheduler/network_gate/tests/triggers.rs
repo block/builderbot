@@ -115,6 +115,101 @@ fn a_long_gap_resets_the_probe_delay() {
     );
 }
 
+/// The same gap with the machine awake throughout is a tick that ran late,
+/// which says nothing about the network: the two minute wait stands, and
+/// the next failure doubles it as if the gap had not happened.
+#[test]
+fn a_late_tick_leaves_the_probe_delay_alone() {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let scheduler = FakeNetwork::with_addresses(WIFI).scheduler();
+    let now = crate::store::now_timestamp();
+    network_paused_sessions(&store, &scheduler, 2, now);
+    // The machine has been asleep for an hour since it booted, and does not
+    // sleep again in this test.
+    let asleep = 60 * 60_000;
+    let mut at = now;
+    let mut failures = 0;
+    while failures < 4 {
+        for session_id in tick_with_sleep_clock(&scheduler, &store, at, asleep) {
+            fail_on_network(&store, &scheduler, &session_id, at);
+            failures += 1;
+        }
+        at += TICK_MS;
+    }
+    let last = at - TICK_MS;
+    assert_eq!(last, now + 7 * TICK_MS);
+    let due = last + 120_000;
+
+    // The scheduler stalls for longer than the gap that reads as a suspend.
+    let late = last + TICK_MS + SUSPENDED_MS;
+    assert!(late < due);
+    let mut at = late;
+    while at < due {
+        assert!(
+            tick_with_sleep_clock(&scheduler, &store, at, asleep).is_empty(),
+            "{} ms before the probe is due",
+            due - at
+        );
+        at += TICK_MS;
+    }
+    let probe = tick_with_sleep_clock(&scheduler, &store, at, asleep);
+    assert_eq!(probe.len(), 1);
+
+    // The doubling carries on from two minutes to four.
+    fail_on_network(&store, &scheduler, &probe[0], at);
+    assert!(tick_with_sleep_clock(&scheduler, &store, at + 240_000 - 1, asleep).is_empty());
+    assert_eq!(
+        tick_with_sleep_clock(&scheduler, &store, at + 240_000, asleep).len(),
+        1
+    );
+}
+
+/// A late tick may start a probe: the machine was awake, so the tick is as
+/// good as any other.
+#[test]
+fn a_probe_starts_on_a_late_tick() {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let scheduler = FakeNetwork::with_addresses(WIFI).scheduler();
+    let now = crate::store::now_timestamp();
+    assert!(tick_with_sleep_clock(&scheduler, &store, now, 0).is_empty());
+    let sessions = network_paused_sessions(&store, &scheduler, 1, now);
+
+    assert_eq!(
+        tick_with_sleep_clock(&scheduler, &store, now + SUSPENDED_MS, 0),
+        sessions
+    );
+}
+
+/// A gap the machine slept through is a suspend by measurement, and does
+/// what a long gap always did: nothing starts on that tick, and the probe
+/// delay is reset for the next.
+#[test]
+fn a_gap_the_machine_slept_through_resets_the_probe_delay() {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let scheduler = FakeNetwork::with_addresses(WIFI).scheduler();
+    let now = crate::store::now_timestamp();
+    network_paused_sessions(&store, &scheduler, 2, now);
+    let mut at = now;
+    let mut failures = 0;
+    while failures < 4 {
+        for session_id in tick_with_sleep_clock(&scheduler, &store, at, 0) {
+            fail_on_network(&store, &scheduler, &session_id, at);
+            failures += 1;
+        }
+        at += TICK_MS;
+    }
+    let before_sleep = at;
+    assert!(tick_with_sleep_clock(&scheduler, &store, before_sleep, 0).is_empty());
+
+    let woke = before_sleep + SUSPENDED_MS;
+    let slept = SUSPENDED_MS - TICK_MS;
+    assert!(tick_with_sleep_clock(&scheduler, &store, woke, slept).is_empty());
+    assert_eq!(
+        tick_with_sleep_clock(&scheduler, &store, woke + TICK_MS, slept).len(),
+        1
+    );
+}
+
 #[test]
 fn no_probe_starts_on_the_tick_after_a_long_gap() {
     let store = Arc::new(Store::in_memory().unwrap());

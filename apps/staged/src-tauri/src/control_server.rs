@@ -907,7 +907,7 @@ async fn invoke(
         return response;
     }
     enrol::note_app_bearer_use(&state, &grant);
-    match crate::web_server::dispatch(
+    match crate::web_server::dispatch_named(
         &command,
         args,
         &state.app_handle,

@@ -18,6 +18,7 @@ mod actions;
 mod blocking;
 mod branch_move;
 mod branches;
+pub(crate) mod caller;
 mod commits;
 mod connections;
 mod control_grants;
@@ -421,6 +422,9 @@ impl Store {
     /// opens the read-only connections (see [`connections`]).
     pub fn new(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
+        // Before anything can be slow, and with no connection held: slow
+        // reports say how late this thread has been waking.
+        diagnostics::heartbeat::start();
         let mut conn = Connection::open(path)?;
         let wal = connections::configure_writer(&mut conn)?;
         let conn = TimedMutex::new(conn, "the write connection")

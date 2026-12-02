@@ -31,9 +31,24 @@ pub struct SchedState {
     pub thread_base_priority: Option<i32>,
     /// The task's role (`TASK_CATEGORY_POLICY`).
     pub task_role: Option<&'static str>,
-    /// The 1, 5 and 15 minute load averages.
+    /// The 1, 5 and 15 minute load averages, as `getloadavg` gives them.
+    ///
+    /// Each is a count of runnable threads, and on macOS each wraps at
+    /// [`LOAD_AVERAGE_WRAPS_AT`]: a small figure can stand for a machine
+    /// with thousands of runnable threads. They are printed with that
+    /// warning, and are a hint, not a measure.
     pub load_average: Option<[f64; 3]>,
 }
+
+/// Where a macOS load average wraps round to zero.
+///
+/// XNU keeps each average as a 32-bit fixed-point number with 11 fractional
+/// bits, and the update multiplies two such numbers before it shifts
+/// (`bsd/kern/kern_synch.c`), so the product overflows once the average
+/// would pass 1024. The figure then drops to near zero and climbs again.
+/// `bsd/sys/param.h` gives the limit as a "maximum load avg of ~1024". The
+/// real count cannot be recovered from `getloadavg`.
+const LOAD_AVERAGE_WRAPS_AT: u32 = 1024;
 
 impl SchedState {
     /// Whether anything marks the thread as throttled.
@@ -67,7 +82,11 @@ impl fmt::Display for SchedState {
             parts.push(format!("role {role}"));
         }
         if let Some([one, five, fifteen]) = self.load_average {
-            parts.push(format!("load {one:.1}/{five:.1}/{fifteen:.1}"));
+            // The warning goes with the figure: a wrapped average looks
+            // like an idle machine.
+            parts.push(format!(
+                "load {one:.1}/{five:.1}/{fifteen:.1} (each wraps at {LOAD_AVERAGE_WRAPS_AT})"
+            ));
         }
         if parts.is_empty() {
             f.write_str("unavailable")
@@ -246,8 +265,35 @@ mod tests {
         };
         assert_eq!(
             state.to_string(),
-            "pri 4/31, darwin-bg process, qos user-initiated, role background, load 155.2/52.4/12.6"
+            "pri 4/31, darwin-bg process, qos user-initiated, role background, load \
+             155.2/52.4/12.6 (each wraps at 1024)"
         );
+    }
+
+    /// A 15 minute average that has just wrapped, beside a 5 minute one
+    /// that has not: 901.0 and 4.8 were logged together on 2026-12-01 with
+    /// about 2,100 threads runnable (the 1 minute figure here is made up).
+    /// Nothing in 4.8 says it wrapped, so the warning goes with every load.
+    #[test]
+    fn a_load_that_may_have_wrapped_is_printed_with_the_warning() {
+        let state = SchedState {
+            load_average: Some([950.0, 901.0, 4.8]),
+            ..SchedState::default()
+        };
+        assert_eq!(
+            state.to_string(),
+            "load 950.0/901.0/4.8 (each wraps at 1024)"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_with_no_load_has_no_warning() {
+        let state = SchedState {
+            thread_priority: Some(31),
+            thread_base_priority: Some(31),
+            ..SchedState::default()
+        };
+        assert_eq!(state.to_string(), "pri 31/31");
     }
 
     #[test]

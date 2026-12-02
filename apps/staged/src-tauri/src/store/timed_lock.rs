@@ -18,7 +18,8 @@
 //! with, and its report says so and names what held them all ([`PoolWait`]).
 //!
 //! A slow report also says what the hold cost (the thread's CPU time, pages
-//! SQLite read, time in checkpoints), which thread it was on and how the
+//! SQLite read, time in checkpoints), which thread it was on, who the work
+//! was for where that was named (see [`super::caller`]), and how the
 //! machine and process were doing, so a starved thread can be told from a
 //! heavy query (see [`super::diagnostics`]). For that each acquisition
 //! takes a few cheap baselines; the rest is gathered only for a report.
@@ -82,7 +83,7 @@ impl WaitStart {
     /// The end of a report on this wait, made while it is still going on
     /// (see [`diagnostics::slow_context`]).
     pub(crate) fn slow_context(&self) -> String {
-        diagnostics::slow_context(self.usage.as_ref())
+        diagnostics::slow_context(self.began, self.usage.as_ref())
     }
 }
 
@@ -453,10 +454,15 @@ impl<T> Drop for TimedGuard<'_, T> {
             // After the release: this makes system calls, and a slow
             // acquisition has held others up long enough. If the thread
             // holds another connection, it waits for that one's release.
+            // The wait began `waited` before the lock was acquired.
+            let began = self
+                .acquired
+                .checked_sub(self.waited)
+                .unwrap_or(self.acquired);
             store_log!(
                 Warn,
                 "{report}, {}",
-                diagnostics::slow_context(self.usage_at_wait.as_ref())
+                diagnostics::slow_context(began, self.usage_at_wait.as_ref())
             );
         }
     }
@@ -818,6 +824,47 @@ mod tests {
         assert!(
             recovered.starts_with("A thread panicked while it held the test lock; "),
             "{recovered}"
+        );
+    }
+
+    /// The whole path of a slow report, from a hold that really was slow to
+    /// the line that is written: it names who the hold was for, and ends
+    /// with how late the heartbeat woke while it lasted.
+    #[test]
+    fn a_slow_hold_is_reported_with_its_caller_and_the_heartbeat() {
+        use crate::store::caller::{self, Caller};
+        use crate::store::deferred_log::capture;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        diagnostics::heartbeat::start();
+        let mutex = TimedMutex::new(7, "the test lock");
+        let written: Rc<RefCell<Vec<String>>> = Rc::default();
+        let _capturing = capture::lines({
+            let written = Rc::clone(&written);
+            move |_, line| written.borrow_mut().push(line.to_string())
+        });
+
+        caller::named(Caller::web_route("get_session_messages"), || {
+            let _held = mutex.lock().unwrap();
+            std::thread::sleep(SLOW_LOCK + Duration::from_millis(50));
+        });
+
+        let written = written.borrow();
+        let [report] = written.as_slice() else {
+            panic!("one line: {written:?}");
+        };
+        assert!(
+            report.starts_with("Slow store lock on the test lock"),
+            "{report}"
+        );
+        assert!(
+            report.contains("), for web route /api/invoke/get_session_messages; "),
+            "{report}"
+        );
+        assert!(
+            report.contains("; scheduling heartbeat over the last "),
+            "{report}"
         );
     }
 

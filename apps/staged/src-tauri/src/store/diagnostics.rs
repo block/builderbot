@@ -11,28 +11,37 @@
 //! - **The thread** ([`thread`]): its name, and whether the call ran inside
 //!   an async task (where it stalls a runtime thread) or on the blocking
 //!   pool.
-//! - **The machine and the process** ([`slow_context`]): load average, task
-//!   role and thread priority, and the process's page-ins, disk bytes read
-//!   and runnable time over the wait and hold ([`process_usage`]).
+//! - **The caller** ([`super::caller`]): the command, web route or task the
+//!   work was for, where that was named.
+//! - **The machine and the process** ([`slow_context`]): task role and
+//!   thread priority; the load average, which wraps at 1024 on macOS and
+//!   is printed with that warning; the process's page-ins, disk bytes
+//!   read, CPU time and time running or runnable over the wait and hold
+//!   ([`process_usage`]); and how late a thread that only sleeps woke over
+//!   the same time ([`heartbeat`]), which is the direct measure of threads
+//!   waiting for a CPU.
 //!
 //! Cost. An ordinary acquisition pays for the baselines only: one thread
 //! CPU clock read (a system call of a fraction of a microsecond), one
 //! SQLite counter read, one thread-local read, and a copy of the process
 //! sample, which is refreshed by a system call at most once per
-//! [`process_usage::BASELINE_MAX_AGE`]. Everything else here runs once
-//! something is already slow.
+//! [`process_usage::BASELINE_MAX_AGE`]. The heartbeat is one thread that
+//! wakes ten times a second, whatever the store is doing. Everything else
+//! here runs once something is already slow.
 //!
 //! Also here: the timing of each WAL checkpoint ([`checkpoint`]) and the
 //! database's size when the store opens ([`database`]).
 
 pub(super) mod checkpoint;
 pub(super) mod database;
+pub(super) mod heartbeat;
 pub(super) mod process_usage;
 pub(super) mod thread;
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use super::caller;
 use checkpoint::CheckpointTotals;
 use process_usage::UsageSample;
 
@@ -120,19 +129,26 @@ impl fmt::Display for HoldStats {
     }
 }
 
-/// The end of a slow report: the calling thread, how the OS is scheduling
-/// it, the machine's load, and what the process did since `since` (the
-/// sample taken when the slow thing began). Only for something already
-/// slow: this makes several system calls.
-pub(super) fn slow_context(since: Option<&UsageSample>) -> String {
-    let mut context = format!(
-        "on thread {}; {}",
-        thread::describe_current(),
-        acp_client::current_sched_state()
-    );
+/// The end of a slow report: the calling thread and who its work is for
+/// (see [`caller`]), how the OS is scheduling it, the machine's load, what
+/// the process did since `since` (the sample taken when the slow thing
+/// began), and how late the scheduling heartbeat woke since `began` (when
+/// it began). Only for something already slow: this makes several system
+/// calls.
+///
+/// Call it on the thread the slow thing ran on: the thread, its caller and
+/// its scheduling are the calling thread's.
+pub(super) fn slow_context(began: Instant, since: Option<&UsageSample>) -> String {
+    let mut context = format!("on thread {}", thread::describe_current());
+    if let Some(caller) = caller::current() {
+        context.push_str(&format!(", for {caller}"));
+    }
+    context.push_str(&format!("; {}", acp_client::current_sched_state()));
     if let Some(usage) = since.and_then(process_usage::since) {
-        context.push_str("; ");
-        context.push_str(&usage.to_string());
+        context.push_str(&format!("; {usage}"));
+    }
+    if let Some(lateness) = heartbeat::since(began) {
+        context.push_str(&format!("; {lateness}"));
     }
     context
 }
@@ -200,7 +216,7 @@ mod tests {
     fn the_slow_context_names_the_thread() {
         let context = std::thread::Builder::new()
             .name("store-diagnostics-test".to_string())
-            .spawn(|| slow_context(None))
+            .spawn(|| slow_context(Instant::now(), None))
             .unwrap()
             .join()
             .unwrap();
@@ -208,6 +224,51 @@ mod tests {
             context.starts_with("on thread store-diagnostics-test (ThreadId("),
             "{context}"
         );
+        // No caller was named on that thread, so none is printed.
         assert!(context.contains("not a runtime thread); "), "{context}");
+        assert!(!context.contains(", for "), "{context}");
+    }
+
+    /// The caller goes with the thread, ahead of the scheduling state.
+    #[test]
+    fn the_slow_context_names_the_caller_the_thread_is_working_for() {
+        let context = caller::named(caller::Caller::web_route("get_session_messages"), || {
+            slow_context(Instant::now(), None)
+        });
+        assert!(
+            context.contains("), for web route /api/invoke/get_session_messages; "),
+            "{context}"
+        );
+    }
+
+    /// The heartbeat's lateness since the slow thing began ends the
+    /// context, once the heartbeat is running.
+    #[test]
+    fn the_slow_context_ends_with_how_late_the_heartbeat_woke() {
+        heartbeat::start();
+        let began = Instant::now();
+        std::thread::sleep(Duration::from_millis(20));
+        let context = slow_context(began, None);
+        let (_, lateness) = context
+            .rsplit_once("; scheduling heartbeat over the last ")
+            .unwrap_or_else(|| panic!("no heartbeat: {context}"));
+        assert!(lateness.contains(" 100ms apart, up to "), "{context}");
+    }
+
+    /// With the process's counters the context gives CPU time beside the
+    /// time running or runnable, and not the old "runnable" on its own.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_slow_context_gives_cpu_time_beside_running_or_runnable() {
+        let began = Instant::now();
+        let usage = process_usage::baseline(began);
+        let context = slow_context(began, usage.as_ref());
+        assert!(context.contains("; process over the last "), "{context}");
+        assert!(
+            context.contains("s on CPU, ")
+                && context.contains("s running or runnable (may include earlier waits)"),
+            "{context}"
+        );
+        assert!(context.contains(" (each wraps at 1024)"), "{context}");
     }
 }

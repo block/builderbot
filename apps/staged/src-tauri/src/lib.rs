@@ -401,6 +401,24 @@ fn start_store_services(
 // Store status commands
 // =============================================================================
 
+/// `commands`, the handler `generate_handler!` builds, with each command
+/// named as the caller of the store work it does on the thread that invokes
+/// it (see [`store::caller`]), so a slow store report made for it says
+/// "for command cancel_session".
+///
+/// That is all of a synchronous command. An `async` one is spawned by the
+/// handler as a task of its own before this returns, and nothing here can
+/// be put round that task: its store work is named only where it goes
+/// through `store_blocking`, after the function that asked.
+fn naming_commands<R: tauri::Runtime>(
+    commands: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        let caller = store::caller::Caller::command(invoke.message.command());
+        store::caller::named(caller, || commands(invoke))
+    }
+}
+
 /// Returns null if the store is ready, or version info if a reset is needed.
 #[tauri::command]
 fn get_store_status(db_state: tauri::State<'_, DbState>) -> Option<StoreIncompatibility> {
@@ -2510,7 +2528,7 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(naming_commands(tauri::generate_handler![
             get_store_status,
             confirm_reset_store,
             // Windows
@@ -2794,7 +2812,7 @@ pub fn run() {
             project_open::commands::answer_project_open,
             // stagedctl on PATH (Settings action)
             stagedctl_link::commands::link_stagedctl_on_path,
-        ])
+        ]))
         .build(context)
         .expect("error while building tauri application")
         .run(|app_handle, event| match event {

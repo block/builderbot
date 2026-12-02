@@ -70,11 +70,27 @@ fn tick(scheduler: &RateLimitScheduler, store: &Arc<Store>, now: i64) -> Vec<Str
     admit_and_claim(scheduler, store, now)
 }
 
-/// The whole synchronous part of `run_tick`, triggers included.
+/// The whole synchronous part of `run_tick`, triggers included, on a
+/// machine with no reading of its time asleep: every long gap is then taken
+/// for a suspend, which is what the tests that jump the clock mean by one.
 fn tick_with_triggers(scheduler: &RateLimitScheduler, store: &Arc<Store>, now: i64) -> Vec<String> {
     let sessions = store.get_rate_limited_paused_sessions().unwrap();
     scheduler.settle_network_probe(store, now);
-    scheduler.observe_network_tick(now, network_rows_waiting(&sessions));
+    scheduler.observe_network_tick(now, None, network_rows_waiting(&sessions));
+    admit_and_claim(scheduler, store, now)
+}
+
+/// [`tick_with_triggers`] on a machine that can say how long it has been
+/// asleep: `asleep_ms` is that total as of this tick.
+fn tick_with_sleep_clock(
+    scheduler: &RateLimitScheduler,
+    store: &Arc<Store>,
+    now: i64,
+    asleep_ms: i64,
+) -> Vec<String> {
+    let sessions = store.get_rate_limited_paused_sessions().unwrap();
+    scheduler.settle_network_probe(store, now);
+    scheduler.observe_network_tick(now, Some(asleep_ms), network_rows_waiting(&sessions));
     admit_and_claim(scheduler, store, now)
 }
 
@@ -823,9 +839,15 @@ fn a_probe_failure_counts_only_awake_with_a_network_present() {
     }
 
     // The machine slept while the probe ran.
-    gate.observe_tick(1_000);
+    gate.observe_tick(1_000, Some(0));
     gate.probe_started("lone", 1_000);
-    assert!(gate.observe_tick(1_000 + WAKE_GAP_MS + 1));
+    assert_eq!(
+        gate.observe_tick(1_000 + WAKE_GAP_MS + 1, Some(WAKE_GAP_MS)),
+        TickGap::Suspended {
+            gap_ms: WAKE_GAP_MS + 1,
+            asleep_ms: WAKE_GAP_MS
+        }
+    );
     assert_eq!(
         gate.record_failure("lone", 2_000_000),
         PauseAccounting::Waiting
@@ -953,6 +975,130 @@ fn a_late_probe_failure_keeps_a_later_probe_time() {
     assert_eq!(gate.next_probe_at, timed_out_at + BASE_PROBE_DELAY_MS);
 }
 
+/// A tick that ran late on a machine that stayed awake is not a suspend:
+/// the probe that ran across it had a network to use, so its failure is
+/// charged like any other, and the tick may start a probe.
+#[test]
+fn a_late_tick_is_not_a_suspend() {
+    let mut gate = gate_with_a_network();
+    for _ in 1..MAX_CONSECUTIVE_PROBE_FAILURES {
+        fail_a_probe(&mut gate, "lone", 1_000);
+    }
+
+    // The machine has slept before (an hour, since it booted), and not at
+    // all across this gap of twenty minutes.
+    gate.observe_tick(1_000, Some(HOUR_MS));
+    gate.probe_started("lone", 1_000);
+    let late = 1_000 + 20 * 60_000;
+    assert_eq!(
+        gate.observe_tick(late, Some(HOUR_MS)),
+        TickGap::Late {
+            gap_ms: 20 * 60_000
+        }
+    );
+    assert!(!TickGap::Late { gap_ms: 1 }.counts_as_suspend());
+    assert_eq!(
+        gate.record_failure("lone", late),
+        PauseAccounting::ProbesExhausted,
+        "the twentieth failure in a row, with the machine awake throughout"
+    );
+    // Closed again by that failure, and a probe is not held back by the gap.
+    assert_eq!(gate.turn(late + MAX_PROBE_DELAY_MS), NetworkTurn::Probe);
+}
+
+/// How long the machine slept decides, not how long the gap was. Under a
+/// second of it is within the reading's error and is a late tick; a second
+/// or more is a suspend, however much of the gap the rest was.
+#[test]
+fn a_long_gap_is_a_suspend_only_if_the_machine_slept() {
+    let gap_ms = WAKE_GAP_MS + 1;
+    let after = |asleep_before: Option<i64>, asleep_after: Option<i64>| {
+        let mut gate = NetworkGate::default();
+        gate.observe_tick(1_000, asleep_before);
+        gate.observe_tick(1_000 + gap_ms, asleep_after)
+    };
+
+    assert_eq!(after(Some(500), Some(500)), TickGap::Late { gap_ms });
+    assert_eq!(
+        after(Some(500), Some(500 + MIN_SLEEP_MS - 1)),
+        TickGap::Late { gap_ms }
+    );
+    // The reading can come out a little lower than the one before it.
+    assert_eq!(after(Some(500), Some(400)), TickGap::Late { gap_ms });
+    assert_eq!(
+        after(Some(500), Some(500 + MIN_SLEEP_MS)),
+        TickGap::Suspended {
+            gap_ms,
+            asleep_ms: MIN_SLEEP_MS
+        }
+    );
+    // No reading on either side: it cannot be told, and counts as a suspend.
+    for (before, now) in [(None, None), (Some(500), None), (None, Some(500))] {
+        let gap = after(before, now);
+        assert_eq!(gap, TickGap::Unexplained { gap_ms });
+        assert!(gap.counts_as_suspend());
+    }
+
+    // A gap within the limit is normal whatever the machine did, and so is
+    // the first tick.
+    let mut gate = NetworkGate::default();
+    assert_eq!(gate.observe_tick(1_000, Some(0)), TickGap::Normal);
+    assert_eq!(
+        gate.observe_tick(1_000 + WAKE_GAP_MS, Some(WAKE_GAP_MS)),
+        TickGap::Normal
+    );
+}
+
+/// What the log says about each kind of gap. A late tick is never called a
+/// suspend, and a gap that cannot be told apart says so.
+#[test]
+fn a_gap_is_logged_as_what_it_was() {
+    let late = TickGap::Late { gap_ms: 208_400 };
+    assert_eq!(
+        trigger_report(late, false, false).unwrap(),
+        "[network_gate] tick ran late: 208 s since the last tick with the machine awake, so \
+         not a suspend; probe schedule unchanged"
+    );
+    // The fingerprint changed on the same tick: that is what reset the delay.
+    assert_eq!(
+        trigger_report(late, true, true).unwrap(),
+        "[network_gate] tick ran late: 208 s since the last tick with the machine awake, so \
+         not a suspend; network interfaces changed; probe delay reset"
+    );
+
+    let suspended = TickGap::Suspended {
+        gap_ms: 3_600_000,
+        asleep_ms: 3_584_000,
+    };
+    assert_eq!(
+        trigger_report(suspended, false, true).unwrap(),
+        "[network_gate] woke from a suspend (3600 s since the last tick, the machine asleep \
+         for 3584 s of it); probe delay reset"
+    );
+    assert_eq!(
+        trigger_report(suspended, false, false).unwrap(),
+        "[network_gate] woke from a suspend (3600 s since the last tick, the machine asleep \
+         for 3584 s of it); no network interface has an address; probe schedule unchanged"
+    );
+
+    assert_eq!(
+        trigger_report(TickGap::Unexplained { gap_ms: 46_000 }, false, true).unwrap(),
+        "[network_gate] 46 s since the last tick: a suspend or a late tick (time asleep \
+         cannot be read here to tell which), treated as a suspend; probe delay reset"
+    );
+
+    assert_eq!(
+        trigger_report(TickGap::Normal, true, true).unwrap(),
+        "[network_gate] network interfaces changed; probe delay reset"
+    );
+    assert_eq!(
+        trigger_report(TickGap::Normal, true, false).unwrap(),
+        "[network_gate] network interfaces changed; no network interface has an address; \
+         probe schedule unchanged"
+    );
+    assert_eq!(trigger_report(TickGap::Normal, false, false), None);
+}
+
 #[test]
 fn a_late_probe_failure_counts_only_awake_with_a_network_present() {
     let mut gate = gate_with_a_network();
@@ -961,20 +1107,24 @@ fn a_late_probe_failure_counts_only_awake_with_a_network_present() {
     }
 
     // The machine slept after the gate stopped waiting for the probe.
-    gate.observe_tick(1_000);
+    gate.observe_tick(1_000, None);
     gate.probe_started("lone", 1_000);
     gate.probe_timed_out("lone", 1_000 + PROBE_TIMEOUT_MS);
-    gate.observe_tick(1_000 + PROBE_TIMEOUT_MS);
-    assert!(gate.observe_tick(1_000 + PROBE_TIMEOUT_MS + WAKE_GAP_MS + 1));
+    gate.observe_tick(1_000 + PROBE_TIMEOUT_MS, None);
+    assert!(gate
+        .observe_tick(1_000 + PROBE_TIMEOUT_MS + WAKE_GAP_MS + 1, None)
+        .counts_as_suspend());
     assert_eq!(
         gate.record_failure("lone", 2 * HOUR_MS),
         PauseAccounting::Waiting
     );
 
     // It slept while the probe ran, before the timeout.
-    gate.observe_tick(3 * HOUR_MS);
+    gate.observe_tick(3 * HOUR_MS, None);
     gate.probe_started("lone", 3 * HOUR_MS);
-    assert!(gate.observe_tick(3 * HOUR_MS + PROBE_TIMEOUT_MS));
+    assert!(gate
+        .observe_tick(3 * HOUR_MS + PROBE_TIMEOUT_MS, None)
+        .counts_as_suspend());
     gate.probe_timed_out("lone", 3 * HOUR_MS + PROBE_TIMEOUT_MS);
     assert_eq!(
         gate.record_failure("lone", 4 * HOUR_MS),

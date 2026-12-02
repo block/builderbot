@@ -279,7 +279,11 @@ fn tick(
     let mut started = 0usize;
     let mut drained_branches: HashSet<String> = HashSet::new();
     scheduler.settle_network_probe(&store, now);
-    scheduler.observe_network_tick(now, network_rows_waiting(&sessions));
+    scheduler.observe_network_tick(
+        now,
+        network_gate::sleep_clock::asleep_ms(),
+        network_rows_waiting(&sessions),
+    );
 
     for session in sessions {
         if started >= MAX_RESUMES_PER_TICK {

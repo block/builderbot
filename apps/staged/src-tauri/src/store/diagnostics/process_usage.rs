@@ -1,11 +1,27 @@
 //! What the whole process did while something in the store was slow:
-//! page-ins, bytes read from disk, and time its threads spent runnable but
-//! not running.
+//! page-ins, bytes read from disk, CPU time, and the time its threads
+//! spent running or waiting to run.
 //!
-//! These tell the causes of a stall apart. Runnable time far above the
-//! wall time means threads were waiting for a CPU; page-ins mean memory
-//! that had been paged out or file pages that were not resident; disk
-//! bytes mean real I/O.
+//! These tell the causes of a stall apart. Page-ins mean memory that had
+//! been paged out or file pages that were not resident; disk bytes mean
+//! real I/O; and time "running or runnable" beyond the CPU time is time
+//! threads were ready to run and had no CPU.
+//!
+//! That last figure needs care, for two reasons (both from XNU, and both
+//! seen in the log of 2026-12-01):
+//!
+//! - **It includes running time.** `ri_runnable_time` sums each thread's
+//!   `runnable_timer`, which `osfmk/kern/thread.h` describes as the time
+//!   "the thread is runnable (including running)". Four threads spinning
+//!   for a second add about four seconds to it and to the CPU time alike.
+//!   So the report gives the CPU time beside it, and only the difference
+//!   is waiting.
+//! - **It is credited late.** The kernel adds to a thread's timer when the
+//!   thread is switched onto a CPU or blocks (`thread_invoke` and
+//!   `thread_dispatch` in `osfmk/kern/sched_prim.c`). A thread that sat on
+//!   a run queue for a minute adds the whole minute at the moment it
+//!   finally runs. One window can therefore carry waits that began long
+//!   before it: 577 s landed in a window of 5.8 s. The report says so.
 //!
 //! They are counters, so a report needs one sample from when the slow
 //! thing began. Taking one costs a system call, too much for every store
@@ -36,8 +52,12 @@ pub(in crate::store) struct UsageSample {
 struct Counters {
     page_ins: u64,
     disk_bytes_read: u64,
-    /// Time threads were ready to run and not running.
-    runnable: Duration,
+    /// CPU time the process's threads used, user and system.
+    cpu: Duration,
+    /// Time its threads were running or ready to run. Not waiting alone,
+    /// and credited when a thread next runs or blocks: see the module
+    /// docs.
+    running_or_runnable: Duration,
 }
 
 /// What the process did between two samples.
@@ -46,14 +66,20 @@ pub(in crate::store) struct UsageDelta {
     window: Duration,
     page_ins: u64,
     disk_bytes_read: u64,
-    runnable: Duration,
+    cpu: Duration,
+    running_or_runnable: Duration,
 }
+
+/// What follows the "running or runnable" figure in a report: it is the
+/// one figure here that can be larger than its window allows.
+const EARLIER_WAITS_CAVEAT: &str = "may include earlier waits";
 
 impl fmt::Display for UsageDelta {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "process over the last {:.1}s: {} {}, {:.1} MB read from disk, {:.1}s runnable",
+            "process over the last {:.1}s: {} {}, {:.1} MB read from disk, {:.1}s on CPU, \
+             {:.1}s running or runnable ({EARLIER_WAITS_CAVEAT})",
             self.window.as_secs_f64(),
             self.page_ins,
             if self.page_ins == 1 {
@@ -62,7 +88,8 @@ impl fmt::Display for UsageDelta {
                 "page-ins"
             },
             self.disk_bytes_read as f64 / (1024.0 * 1024.0),
-            self.runnable.as_secs_f64(),
+            self.cpu.as_secs_f64(),
+            self.running_or_runnable.as_secs_f64(),
         )
     }
 }
@@ -79,10 +106,11 @@ impl UsageSample {
                 .counters
                 .disk_bytes_read
                 .saturating_sub(self.counters.disk_bytes_read),
-            runnable: later
+            cpu: later.counters.cpu.saturating_sub(self.counters.cpu),
+            running_or_runnable: later
                 .counters
-                .runnable
-                .saturating_sub(self.counters.runnable),
+                .running_or_runnable
+                .saturating_sub(self.counters.running_or_runnable),
         }
     }
 }
@@ -180,7 +208,8 @@ mod platform {
         Some(Counters {
             page_ins: info.ri_pageins,
             disk_bytes_read: info.ri_diskio_bytesread,
-            runnable: mach_time(info.ri_runnable_time)?,
+            cpu: mach_time(info.ri_user_time.saturating_add(info.ri_system_time))?,
+            running_or_runnable: mach_time(info.ri_runnable_time)?,
         })
     }
 }
@@ -204,14 +233,16 @@ mod tests {
         at: Instant,
         page_ins: u64,
         disk_bytes_read: u64,
-        runnable_ms: u64,
+        cpu_ms: u64,
+        running_or_runnable_ms: u64,
     ) -> UsageSample {
         UsageSample {
             at,
             counters: Counters {
                 page_ins,
                 disk_bytes_read,
-                runnable: Duration::from_millis(runnable_ms),
+                cpu: Duration::from_millis(cpu_ms),
+                running_or_runnable: Duration::from_millis(running_or_runnable_ms),
             },
         }
     }
@@ -219,22 +250,50 @@ mod tests {
     #[test]
     fn a_delta_reads_as_what_the_process_did_over_the_window() {
         let start = Instant::now();
-        let before = sample_at(start, 100, 10 * 1024 * 1024, 5_000);
+        let before = sample_at(start, 100, 10 * 1024 * 1024, 2_000, 5_000);
         let after = sample_at(
             start + Duration::from_millis(26_900),
             1_304,
             10 * 1024 * 1024 + 50_541_363,
+            14_300,
             315_400,
         );
         assert_eq!(
             before.until(&after).to_string(),
-            "process over the last 26.9s: 1204 page-ins, 48.2 MB read from disk, 310.4s runnable"
+            "process over the last 26.9s: 1204 page-ins, 48.2 MB read from disk, 12.3s on CPU, \
+             310.4s running or runnable (may include earlier waits)"
         );
-        let one = sample_at(start + Duration::from_secs(1), 101, 10 * 1024 * 1024, 5_000);
+        let one = sample_at(
+            start + Duration::from_secs(1),
+            101,
+            10 * 1024 * 1024,
+            2_000,
+            5_000,
+        );
         assert_eq!(
             before.until(&one).to_string(),
-            "process over the last 1.0s: 1 page-in, 0.0 MB read from disk, 0.0s runnable"
+            "process over the last 1.0s: 1 page-in, 0.0 MB read from disk, 0.0s on CPU, 0.0s \
+             running or runnable (may include earlier waits)"
         );
+    }
+
+    /// The figure that used to be printed as "runnable", as if it were all
+    /// waiting. A report names it for what it holds, gives the CPU time to
+    /// take away from it, and says that it can exceed its window: 577.0 s
+    /// in 5.8 s is the report of 2026-12-01 10:39:02 (its CPU time was not
+    /// logged; 1.9 s here is made up).
+    #[test]
+    fn the_runnable_figure_is_named_for_what_it_holds() {
+        let start = Instant::now();
+        let before = sample_at(start, 0, 0, 0, 0);
+        let after = sample_at(start + Duration::from_millis(5_800), 0, 0, 1_900, 577_000);
+        let report = before.until(&after).to_string();
+        assert!(
+            report
+                .ends_with(", 1.9s on CPU, 577.0s running or runnable (may include earlier waits)"),
+            "{report}"
+        );
+        assert!(!report.contains("s runnable"), "{report}");
     }
 
     #[cfg(target_os = "macos")]
@@ -289,6 +348,34 @@ mod tests {
         assert!(
             (0.5..2.0).contains(&ratio),
             "mach {from_mach}s, getrusage {from_getrusage}s"
+        );
+    }
+
+    /// What the rename rests on: a thread that only runs adds its running
+    /// time to `ri_runnable_time`. Were the counter waiting time alone, a
+    /// spinning thread would add next to nothing to it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn running_time_counts_as_running_or_runnable() {
+        let before = sample(Instant::now()).expect("macOS has process counters");
+        // On a thread of its own, and joined: the kernel credits a thread's
+        // time when it is switched out or blocks, and a thread that has
+        // exited has done both.
+        std::thread::spawn(|| {
+            let spin_until = Instant::now() + Duration::from_millis(200);
+            let mut n: u64 = 0;
+            while Instant::now() < spin_until {
+                n = std::hint::black_box(n.wrapping_add(1));
+            }
+        })
+        .join()
+        .unwrap();
+        let delta = since(&before).expect("macOS has process counters");
+        // Other tests' threads only add to both.
+        assert!(delta.cpu >= Duration::from_millis(100), "{delta:?}");
+        assert!(
+            delta.running_or_runnable >= Duration::from_millis(100),
+            "{delta:?}"
         );
     }
 

@@ -301,6 +301,15 @@ impl ControlState {
 /// nothing — there is no credential to point it at, and the CLI would only
 /// report `authorization_required`.
 pub(crate) fn stagedctl_env(lease: Option<&SessionLease>) -> Vec<(String, String)> {
+    stagedctl_env_with(lease, STAGEDCTL_BIN.get().map(PathBuf::as_path))
+}
+
+/// [`stagedctl_env`] with the sidecar's path given: `sidecar` is what the
+/// control server resolved at start, or `None` when it found none.
+pub(crate) fn stagedctl_env_with(
+    lease: Option<&SessionLease>,
+    sidecar: Option<&std::path::Path>,
+) -> Vec<(String, String)> {
     let Some(lease) = lease else {
         return Vec::new();
     };
@@ -308,7 +317,7 @@ pub(crate) fn stagedctl_env(lease: Option<&SessionLease>) -> Vec<(String, String
         STAGEDCTL_LOCK_ENV.to_string(),
         lease.file().display().to_string(),
     )];
-    if let Some(bin) = STAGEDCTL_BIN.get() {
+    if let Some(bin) = sidecar {
         vars.push((STAGEDCTL_BIN_ENV.to_string(), bin.display().to_string()));
     }
     vars
@@ -330,13 +339,26 @@ pub(crate) fn mint_session_lease(
     let instance_dir = INSTANCE_DIR.get()?;
     let (transport, generation) = ENDPOINT.get()?;
     let grants = app_handle.try_state::<ControlGrants>()?.inner().clone();
+    mint_session_lease_in(&grants, instance_dir, transport, *generation, request)
+}
+
+/// [`mint_session_lease`] with what it reads from the running control
+/// server given: the grants registry, this instance's control directory, and
+/// the bound transport and generation the credential file repeats.
+pub(crate) fn mint_session_lease_in(
+    grants: &ControlGrants,
+    instance_dir: &std::path::Path,
+    transport: &ControlTransport,
+    generation: u64,
+    request: SessionGrantRequest,
+) -> Option<SessionLease> {
     let session_id = request.session_id.clone();
     match grants::mint_session_lease_at(
-        &grants,
+        grants,
         &files::sessions_dir_path(instance_dir),
         transport,
         std::process::id(),
-        *generation,
+        generation,
         request,
     ) {
         Ok(lease) => Some(lease),
@@ -345,6 +367,21 @@ pub(crate) fn mint_session_lease(
             None
         }
     }
+}
+
+/// A control instance on disk for tests outside this module that mint a
+/// session lease through [`mint_session_lease_in`]: a private temporary
+/// root, a fresh instance directory under it laid out as [`start`] lays one
+/// out, and the transport its credential files name. Nothing listens on it.
+#[cfg(test)]
+pub(crate) fn test_instance() -> (tempfile::TempDir, PathBuf, ControlTransport) {
+    let root = files::tests::private_tempdir();
+    let instance_dir = files::instance_dir_path(root.path(), std::process::id());
+    files::create_fresh_instance_dir(&instance_dir).expect("an instance directory");
+    let transport = ControlTransport::Unix {
+        socket: files::socket_path(&instance_dir),
+    };
+    (root, instance_dir, transport)
 }
 
 /// Prepend this instance's shim dir to a captured env snapshot's PATH so a
@@ -1618,6 +1655,14 @@ mod tests {
     /// its project note, as well — and nowhere else. While it runs the
     /// session's agent process counts as a spawned session's, and the
     /// credential ends with the run.
+    ///
+    /// This pins the receiving side, which is the same code for every
+    /// session grant; `session_runner/tests/control_grant.rs` is where a
+    /// project session failing to get a credential would show. What is
+    /// specific to a coordinator holding one is decided here on purpose:
+    /// it may not start another project session in its own project, it may
+    /// start one in a project it created, and it may cancel its own
+    /// session, as any session may.
     #[tokio::test]
     async fn a_project_sessions_credential_is_accepted_within_its_project() {
         use crate::store::{Branch, Project, ProjectNote, Session, Store};
@@ -1642,6 +1687,11 @@ mod tests {
         store.create_branch(&other_branch).unwrap();
         let elsewhere = Session::new_running("elsewhere", &dir).with_branch(&other_branch.id);
         store.create_session(&elsewhere).unwrap();
+        // A project the coordinator created, recorded as `create_project`
+        // records it: under the actor string, which carries no epoch.
+        let created =
+            Project::named("gamma").with_created_by(&format!("session:{}", coordinator.id));
+        store.create_project(&created).unwrap();
 
         let root = private_tempdir();
         let instance = files::instance_dir_path(root.path(), 4242);
@@ -1710,11 +1760,58 @@ mod tests {
                 "set_project_tag_assigned",
                 json!({ "projectId": own.id, "tagId": "t", "assigned": true }),
             ),
-            ("create_project", json!({ "name": "gamma" })),
+            ("create_project", json!({ "name": "delta" })),
+            // Its own session, by its own id: allowed, as for any session.
+            ("cancel_session", json!({ "sessionId": coordinator.id })),
+            // A project session in a project it created.
+            (
+                "start_project_session",
+                json!({ "projectId": created.id, "prompt": "go" }),
+            ),
         ] {
             check_with_store(cmd, &args, &grant, &store)
                 .unwrap_or_else(|e| panic!("{cmd} within the project was refused: {e}"));
         }
+
+        // The one thing in its own project it is refused: a second project
+        // session there. The refusal says where to go instead.
+        let err = check_with_store(
+            "start_project_session",
+            &json!({ "projectId": own.id, "prompt": "go" }),
+            &grant,
+            &store,
+        )
+        .expect_err("a project session must not start another in its own project");
+        assert!(
+            err.starts_with(crate::web_server::SCOPE_DENIED_PREFIX),
+            "{err}"
+        );
+        assert!(
+            err.contains("may not start another in its own project")
+                && err.contains("MCP tools")
+                && err.contains("`start_repo_session`"),
+            "{err}"
+        );
+        // A repo session in the same project holds the same grant but for
+        // its actor and branch, and is not refused: the rule is the
+        // coordinator's alone.
+        let repo_session = Session::new_running("repo", &dir).with_branch(&own_branch.id);
+        store.create_session(&repo_session).unwrap();
+        let repo_grant = ControlGrant {
+            actor: Actor::Session {
+                session_id: repo_session.id.clone(),
+                epoch: 1,
+            },
+            branch_id: Some(own_branch.id.clone()),
+            ..grant.clone()
+        };
+        check_with_store(
+            "start_project_session",
+            &json!({ "projectId": own.id, "prompt": "go" }),
+            &repo_grant,
+            &store,
+        )
+        .expect("a repo session's grant is decided as before");
         for (cmd, args) in [
             ("get_project_timeline", json!({ "projectId": other.id })),
             (

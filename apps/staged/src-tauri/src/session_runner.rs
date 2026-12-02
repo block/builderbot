@@ -1926,14 +1926,11 @@ pub fn start_session(
             // with zero configuration. Sessions with no lease — remote
             // (Blox) ones, which can't reach the socket or the file, and
             // ones with no project — get neither.
-            let mut session_env = config.extra_env.clone();
-            session_env.extend(crate::control_server::stagedctl_env(
-                control_lease.as_ref(),
-            ));
             let driver = driver
-                .with_extra_env(crate::agent::env_vars::merge_agent_env(
+                .with_extra_env(agent_extra_env(
+                    &config,
                     agent_env,
-                    session_env,
+                    crate::control_server::stagedctl_env(control_lease.as_ref()),
                 ))
                 // Each agent process the driver spawns is registered as this
                 // session's until it exits (or the lease ends), so the
@@ -3041,6 +3038,11 @@ pub fn start_session(
 /// session: its project is the grant's scope, and it has no branch. Every
 /// way one starts or resumes ends in [`start_session`], so this is the one
 /// place its credential comes from.
+///
+/// It asks for a remote project as well, since it runs locally whatever the
+/// project's location. That project's repo sessions have a `workspace_name`
+/// and get `None` here, so in a remote project the project session is the
+/// only session that holds a credential. That is intended.
 fn control_grant_request(
     config: &SessionConfig,
     registration: RegistrationEpoch,
@@ -3057,6 +3059,24 @@ fn control_grant_request(
         project_id: config.project_id.clone()?,
         branch_id: config.branch_id.clone(),
     })
+}
+
+/// The variables a session start hands its agent's driver
+/// (`with_extra_env`), over the inherited environment: the user's per-agent
+/// variables (`agent_env`), then the session's own. The session's own are
+/// its config's `extra_env` followed by `stagedctl_env`, the pair that
+/// names its control credential (`control_server::stagedctl_env`; empty
+/// when the run holds none). The session's come last and win, so a variable
+/// the user set for the agent cannot point `stagedctl` at another
+/// credential.
+fn agent_extra_env(
+    config: &SessionConfig,
+    agent_env: Vec<(String, String)>,
+    stagedctl_env: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut session_env = config.extra_env.clone();
+    session_env.extend(stagedctl_env);
+    crate::agent::env_vars::merge_agent_env(agent_env, session_env)
 }
 
 /// How a run's last connection settled, beyond its result: what the

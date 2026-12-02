@@ -12,12 +12,21 @@ by Staged receive everything needed to use it with zero configuration:
   `stagedctl project create`, and is revoked when the session ends.
 
 A project session, the coordinator that writes a project note, receives the
-same, with the same reach. It also has MCP tools for its project's
-repositories (`start_repo_session` and its follow-up tools,
-`add_project_repo`), and those stay the way to do that work: a repo session
-started through them can be waited on, continued and cancelled by the
-project session, and its note can attach to the project note. Use
-`stagedctl` there for what those tools do not cover.
+same, and its credential covers the same: its own project and the projects
+it created. It always runs on this machine, whichever kind of project it
+coordinates. The repo sessions of a remote project run on the project's
+workspace, where they cannot reach the app, and receive no credential. So
+in a remote project the project session is the only session that holds
+one, and anything done there through `stagedctl` is done by it.
+
+A project session also has MCP tools for its project's repositories
+(`start_repo_session` and its follow-up tools, `add_project_repo`), and
+those stay the way to do that work: a repo session started through them
+can be waited on, continued and cancelled by the project session, and its
+note can attach to the project note. It cannot start another project
+session in its own project with `stagedctl`; see "The boundary for spawned
+sessions" below. Otherwise, use `stagedctl` there for what those tools do
+not cover.
 
 Outside a Staged-spawned session (a terminal, a script, an agent the user
 started themselves) there is no `$STAGEDCTL_LOCK`. Run
@@ -73,6 +82,15 @@ not a sandbox. The rule stands regardless of whether a given attempt would
 be caught. If a task genuinely needs access beyond this session's project
 and the projects it created, say so in your output and let the user run
 `stagedctl connect` from their own terminal.
+
+A project session has one more limit. It cannot start another project
+session in its own project: `stagedctl session start` without `--repo` is
+refused there (exit 4, `scope_denied`), because the project already has its
+project session, the caller, whose MCP tools are how work in that project
+is started. It should start a further project session only in a project it
+created, and only when the task calls for a coordinator there. That is
+allowed, and so is everything else in its own project that the credential
+covers. A repo session is not held to this limit.
 
 ## Discover, don't memorize
 

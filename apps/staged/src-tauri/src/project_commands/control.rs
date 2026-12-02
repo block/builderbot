@@ -38,26 +38,34 @@ use super::repo_spec::{
     normalize_subpath, resolve_repo_spec, GitHubCli, RepoHost, RepoSpecRequest, ResolvedRepoSpec,
 };
 use crate::blox;
-use crate::control_server::ControlGrant;
+use crate::control_server::{Actor, ControlGrant};
 use crate::store::Store;
 
-/// The most projects one confined control actor may hold at once. For a
-/// session the allowance is shared with the sessions in its chain: the
-/// session that started it, and so on up, and every session started from
-/// those (see `creation_limit`). A runaway stops here, whether it creates
-/// projects itself or starts sessions that do. Deleting a created project in
-/// the app frees a slot.
+/// The most projects one session may hold at once. The allowance is shared
+/// with the sessions in its chain: the session that started it, and so on
+/// up, and every session started from those (see `creation_limit`). A
+/// runaway stops here, whether it creates projects itself or starts sessions
+/// that do. Deleting a created project in the app frees a slot.
+///
+/// The limit is on the actor and not on the grant's scope. A session's
+/// grant reaches every project, as a connected app's approved for every
+/// project does, and the app is not limited: the user runs it, where a
+/// session is an agent that can start more agents.
 pub(crate) const CREATED_PROJECT_LIMIT: usize = 10;
 
 impl ProjectCreator {
-    /// The creator a control grant is. A grant confined to one project is
-    /// limited, and in practice that is a session: the scope check refuses
-    /// `create_project` to a connected app confined to one project. A
-    /// connected app approved for every project is not limited.
+    /// The creator a control grant is. A session is limited, whatever its
+    /// grant reaches. A connected app is not: one approved for every project
+    /// may create freely, and the scope check refuses `create_project` to one
+    /// confined to a single project.
     pub(crate) fn for_grant(grant: &ControlGrant) -> Self {
+        let limit = match grant.actor {
+            Actor::Session { .. } => Some(CREATED_PROJECT_LIMIT),
+            Actor::App { .. } => None,
+        };
         Self {
             actor: grant.actor.started_by(),
-            limit: grant.project_scope().map(|_| CREATED_PROJECT_LIMIT),
+            limit,
         }
     }
 }

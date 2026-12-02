@@ -286,8 +286,9 @@ pub fn discover_and_connect(
             client.attach_grant_credential(data_dir)?;
         }
     } else {
-        // A per-session control file carries a session lease, which the
-        // app confines to the session's project.
+        // A per-session control file carries a session lease. It reaches
+        // every project, and is told apart for what the app refuses a
+        // session.
         client.scope = CredentialScope::Session;
     }
     Ok(client)
@@ -324,8 +325,8 @@ pub fn is_instance_discovery_file(path: &Path) -> bool {
 /// control file resolves to one: an explicit `--lock-path` or
 /// `$STAGEDCTL_LOCK` naming anything but an instance `discovery.json`.
 /// `stagedctl connect` and `disconnect` refuse to run under one — a spawned
-/// session's credential covers its project and the projects it created, and
-/// cannot request connected-app access — without a round trip to the app.
+/// session's credential already covers every project, and a session cannot
+/// request connected-app access — without a round trip to the app.
 /// The data-dir fallback only ever yields instance files, so it never
 /// answers `Some`.
 pub fn session_credential_in_use(
@@ -611,24 +612,25 @@ struct PingResponse {
 
 /// A verified connection to one Staged instance's control server.
 /// How far the credential this client sends reaches, as far as the client
-/// can tell without a round trip. The app scopes two kinds of credential
-/// to one project: a session lease (a per-session control file), which
-/// also reaches the projects the session created, and a grant approved for
-/// one project (`connect --project`); both are known at connect time.
-/// Anything else is either unconfined or refused by the app as
-/// `authorization_required` before any answer is read.
+/// can tell without a round trip. The app scopes one kind of credential to
+/// one project: a grant approved for one project (`connect --project`),
+/// known at connect time. A session lease (a per-session control file)
+/// reaches every project, as a grant approved for all of them does.
+/// Anything else is refused by the app as `authorization_required` before
+/// any answer is read.
 ///
-/// The two confined kinds are kept apart because their remedies differ. A
-/// grant can be swapped for one that reaches further. A session lease
-/// cannot, and the app refuses it some commands outright, `open_project`
-/// among them, whatever project they name.
+/// A session lease is kept apart from an all-projects grant though their
+/// reach is the same. The app refuses a session `open_project` outright,
+/// whatever project it names, and no other credential is open to it, so
+/// what a session is told on a failure differs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialScope {
     /// A grant approved for every project.
     AllProjects,
     /// A grant approved for one project.
     Project,
-    /// An agent session's lease, confined to the session's own project.
+    /// An agent session's lease: every project, like
+    /// [`AllProjects`](Self::AllProjects), but held by a session.
     Session,
 }
 
@@ -2358,9 +2360,8 @@ pub(crate) mod tests {
         let client = discover_and_connect(Some(&session_file), None, Some(dir.path())).unwrap();
         assert_eq!(client.bearer(), Some(token.as_str()));
         assert_eq!(seen.lock().unwrap().len(), 1, "ping only; no challenge");
-        // A session lease is confined to its project (and reaches what the
-        // session created); the client knows without asking, and knows it
-        // is a lease and not a grant.
+        // A session lease reaches every project; the client knows without
+        // asking that it is a lease and not a grant.
         assert_eq!(client.scope, CredentialScope::Session);
     }
 

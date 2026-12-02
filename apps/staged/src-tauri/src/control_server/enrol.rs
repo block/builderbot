@@ -22,10 +22,14 @@
 //! [`NONCE_TTL_MS`].
 //!
 //! **Who may enrol.** Only a caller outside every running session. A
-//! Staged-spawned session (class A) holds a bearer that covers its own
-//! project and the projects it created; letting it `connect` would let a
-//! prompt-injected agent ask the user for an all-projects grant under any
-//! name it likes, attributed only to a `node`/`claude` process.
+//! Staged-spawned session (class A) holds a bearer that already covers
+//! every project, so `connect` would gain it no reach. It would gain it a
+//! grant that outlasts the session, where its own is revoked when the run
+//! ends, and one that is not a session's: free of the limit on created
+//! projects and of the `open_project` refusal, and recorded under a client
+//! name in place of the session's id. A prompt-injected agent could ask the
+//! user for that under any name it likes, attributed only to a
+//! `node`/`claude` process.
 //! [`reject_spawned_session`] refuses every
 //! enrolment route before any request is parked or prompt shown when the
 //! caller is traceable to a running session, two ways: by *credential* (its
@@ -34,8 +38,8 @@
 //! session's agent; see `ancestry`). The second holds whether or not the
 //! caller presents, strips or empties its `STAGEDCTL_LOCK`, and
 //! [`refuse_app_bearer_from_session`] applies the same classification on
-//! `/api/invoke`, so a session cannot widen itself to a connected-app grant
-//! the user approved for something else. Ancestry is best effort — same-uid
+//! `/api/invoke`, so a session cannot act as a connected app the user
+//! approved for something else. Ancestry is best effort — same-uid
 //! processes are not a hard security boundary, and a process that escapes
 //! its tree is not recognised — so unrelated user processes are never
 //! refused on it, and the docs an agent reads say so plainly.
@@ -629,9 +633,8 @@ fn session_bearer(
 pub(crate) fn session_enrolment_refusal(session_id: &str) -> String {
     format!(
         "spawned sessions cannot request connected-app access: this credential belongs to \
-         Staged session {session_id} and covers that session's project and the projects it \
-         created; `stagedctl connect` and `disconnect` are for clients the user runs outside a \
-         session"
+         Staged session {session_id} and already covers every project, read-write; `stagedctl \
+         connect` and `disconnect` are for clients the user runs outside a session"
     )
 }
 
@@ -641,9 +644,9 @@ pub(crate) fn session_enrolment_refusal(session_id: &str) -> String {
 pub(crate) fn session_process_refusal(session: &SpawnedSession) -> String {
     format!(
         "spawned sessions cannot request connected-app access: this process runs inside Staged \
-         session {} (its agent's process tree), whose own credential covers that session's \
-         project and the projects it created; `stagedctl connect` and `disconnect` are for \
-         clients the user runs outside a session",
+         session {} (its agent's process tree), whose own credential already covers every \
+         project, read-write; `stagedctl connect` and `disconnect` are for clients the user \
+         runs outside a session",
         session.session_id
     )
 }
@@ -680,8 +683,7 @@ pub(crate) fn app_bearer_in_session_refusal(session: &SpawnedSession, client: &s
     format!(
         "spawned sessions cannot use connected-app credentials: this process runs inside Staged \
          session {} and presented the grant approved for {client:?}; use the session's own \
-         credential ($STAGEDCTL_LOCK), which covers the session's project and the projects it \
-         created",
+         credential ($STAGEDCTL_LOCK), which covers every project, read-write",
         session.session_id
     )
 }
@@ -1306,7 +1308,13 @@ mod tests {
         assert!(app_grant_scope_exists(&store, &app(Scope::Project(project.id.clone()))).unwrap());
         assert!(app_grant_scope_exists(&store, &app(Scope::AllProjects)).unwrap());
         assert!(!app_grant_scope_exists(&store, &app(Scope::Project("gone".to_string()))).unwrap());
-        // A session grant is the lease's business, never orphaned here.
+        // A session grant is the lease's business, never orphaned here. It
+        // names no project to lose; the check would pass one that did.
+        assert!(app_grant_scope_exists(
+            &store,
+            &ControlGrant::for_session("s".to_string(), 1, None)
+        )
+        .unwrap());
         let session = ControlGrant {
             actor: Actor::Session {
                 session_id: "s".to_string(),
@@ -1347,10 +1355,10 @@ mod tests {
 
     #[test]
     fn the_session_refusals_say_what_a_session_credential_covers() {
-        // A session reaches its own project and the projects it created
-        // (`control_scope`). A refusal that still called the credential
-        // confined to one project would tell an agent it cannot use
-        // `stagedctl project create`.
+        // A session's credential reaches every project (`control_scope`). A
+        // refusal that still described it as covering the session's own
+        // project would send an agent looking for wider access it already
+        // has.
         let session = SpawnedSession {
             session_id: "s-3".to_string(),
             epoch: 1,
@@ -1361,11 +1369,10 @@ mod tests {
             session_process_refusal(&session),
             app_bearer_in_session_refusal(&session, "Claude Code"),
         ] {
-            assert!(
-                text.contains("project and the projects it created"),
-                "{text}"
-            );
-            assert!(!text.contains("confined"), "{text}");
+            assert!(text.contains("covers every project, read-write"), "{text}");
+            for gone in ["confined", "session's project", "projects it created"] {
+                assert!(!text.contains(gone), "{gone:?} in: {text}");
+            }
         }
     }
 

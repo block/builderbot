@@ -517,8 +517,8 @@ fn a_landing_row_the_app_could_not_read_back_is_left_out() {
 
 #[test]
 fn a_destination_the_credential_does_not_list_is_not_found_and_nothing_is_written() {
-    // A session's project list holds its own project and the ones it
-    // created. Any other project is unknown to it, by name and by id.
+    // The project list holds what the credential reaches. A project that
+    // is not in it is unknown to the caller, by name and by id.
     for to in ["Elsewhere", "p3"] {
         let app = App::with_projects();
         let err = transfer_with(app.invoke(), Transfer::Move, &branch_note(), to).unwrap_err();
@@ -599,14 +599,16 @@ fn the_transfers_refusals_pass_through_as_command_failures() {
 
 #[test]
 fn a_scope_refusal_keeps_its_code_and_exit_4() {
+    // Refusals a credential confined to one project meets (a connected-app
+    // grant approved for it), and a read-only one. A session's reaches
+    // every project and meets neither of the first two.
     for refusal in [
         // The note is in a project the credential does not reach.
-        "the note belongs to another project; this credential covers project p1 and the \
-         projects it created",
+        "the note belongs to another project; this credential covers project p1 only",
         // The destination is one, which the project list hid from this
         // caller but not from the app.
         "the destination is a project outside this credential's reach; this credential \
-         covers project p1 and the projects it created",
+         covers project p1 only",
         "move_note_to_project changes the app and this credential is read-only",
     ] {
         for (note, command) in [
@@ -957,7 +959,9 @@ fn help_states_the_transfers_rules_as_the_app_has_them() {
     }
     for help in [&move_help, &copy_help] {
         for promise in [
-            "A credential confined to some",
+            "A credential confined to one",
+            "which a connected-app grant",
+            "A session's own",
             "a <NOTE> that names no note of that kind",
             "says \"not found\"",
             "`app_error`",
@@ -1032,9 +1036,11 @@ fn the_guide_describes_both_verbs() {
         "(`children: null` under `--json`), they moved all the same",
         "the error names it",
         "Exit 4 (`scope_denied`)",
-        "A reference that names no note of its kind also exits 4",
-        "a message that says \"not found\"",
-        "embeds an image or video from such a project",
+        "a session's credential does not meet it: it reaches every project",
+        "A reference that names no note of its kind exits 1 for a session",
+        "a reference that names no note of its kind (exit 4 there, with a message that says \
+         \"not found\")",
+        "embeds an image or video from a project out of its reach",
         "refused for media a child note embeds too",
     ] {
         assert!(flat.contains(expected), "the guide lacks {expected:?}");

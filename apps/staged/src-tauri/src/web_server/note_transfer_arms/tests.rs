@@ -28,13 +28,17 @@ enum Add {
     AttachAndResume,
 }
 
-/// The caller is a session in `own`. It created `created`, which tracks no
-/// repo, and the user made `third`, which it does not reach. `own` tracks
-/// `acme/widgets` at `apps/web` and `acme/gadgets`, with a branch on each.
+/// Three projects. `own` tracks `acme/widgets` at `apps/web` and
+/// `acme/gadgets`, with a branch on each. `bare` tracks no repo, so a note
+/// sent there takes its repo along. `third` tracks `acme/widgets` too.
+///
+/// The transfers are made with a session's credential, which reaches all
+/// three ([`session_credential`]). A connected app approved for `own`
+/// reaches that project alone ([`confined_grant`]).
 struct Fixture {
     store: Store,
     own: Project,
-    created: Project,
+    bare: Project,
     third: Project,
     widgets: Branch,
     gadgets: Branch,
@@ -42,14 +46,12 @@ struct Fixture {
     resumed: std::cell::RefCell<Option<String>>,
 }
 
-const CALLER: &str = "session:caller";
-
 fn fixture() -> Fixture {
     let store = Store::in_memory().unwrap();
     let own = Project::named("own");
-    let created = Project::named("created").with_created_by(CALLER);
+    let bare = Project::named("bare");
     let third = Project::named("third");
-    for project in [&own, &created, &third] {
+    for project in [&own, &bare, &third] {
         store.create_project(project).unwrap();
     }
     let branch_on = |project: &Project, github_repo: &str, subpath: Option<&str>, name: &str| {
@@ -65,7 +67,7 @@ fn fixture() -> Fixture {
     Fixture {
         store,
         own,
-        created,
+        bare,
         third,
         widgets,
         gadgets,
@@ -74,17 +76,25 @@ fn fixture() -> Fixture {
     }
 }
 
-/// The caller's credential: a session's, confined to `own`.
-fn session_grant(f: &Fixture) -> ControlGrant {
+/// A confined credential, so the scope check has something to decide: a
+/// connected app the user approved for `own` alone, which is the confined
+/// grant production mints.
+fn confined_grant(f: &Fixture) -> ControlGrant {
     ControlGrant {
-        actor: Actor::Session {
-            session_id: "caller".to_string(),
-            epoch: 1,
+        actor: Actor::App {
+            grant_id: "g1".to_string(),
+            client: "terminal".to_string(),
         },
         scope: Scope::Project(f.own.id.clone()),
         branch_id: None,
         access: Access::ReadWrite,
     }
+}
+
+/// A session's credential as a session start mints it: every project,
+/// read-write.
+fn session_credential() -> ControlGrant {
+    ControlGrant::for_session("caller".to_string(), 1, None)
 }
 
 impl Fixture {
@@ -186,10 +196,23 @@ impl Fixture {
         }
     }
 
-    /// [`Self::dispatch`] as the session, with a repo add that works.
+    /// [`Self::dispatch`] as a session's credential, with a repo add that
+    /// works: the control caller that sends notes from one project to
+    /// another.
     async fn control(&self, command: &str, args: Value) -> Result<Value, String> {
         self.dispatch(
-            DispatchCaller::Control(session_grant(self)),
+            DispatchCaller::Control(session_credential()),
+            command,
+            args,
+            Add::Attach,
+        )
+        .await
+    }
+
+    /// [`Self::dispatch`] as the connected app approved for `own` alone.
+    async fn confined(&self, command: &str, args: Value) -> Result<Value, String> {
+        self.dispatch(
+            DispatchCaller::Control(confined_grant(self)),
             command,
             args,
             Add::Attach,
@@ -263,7 +286,7 @@ async fn a_moved_branch_note_is_answered_with_its_note_item_and_where_it_landed(
     let answer = f
         .control(
             "move_note_to_project",
-            json!({ "noteId": note.id, "targetProjectId": f.created.id }),
+            json!({ "noteId": note.id, "targetProjectId": f.bare.id }),
         )
         .await
         .unwrap();
@@ -282,11 +305,11 @@ async fn a_moved_branch_note_is_answered_with_its_note_item_and_where_it_landed(
     // Where it landed, as the branch list and the repo list give a row.
     let landed = f.branch_of(&note.id);
     assert_eq!(answer["branch"]["id"], landed);
-    assert_eq!(answer["branch"]["projectId"], f.created.id);
+    assert_eq!(answer["branch"]["projectId"], f.bare.id);
     assert_eq!(answer["branch"]["branchName"], "landing-acme-widgets");
     assert_eq!(answer["branch"].get("worktreePath"), Some(&Value::Null));
     assert_eq!(answer["repo"]["id"], answer["branch"]["projectRepoId"]);
-    assert_eq!(answer["repo"]["projectId"], f.created.id);
+    assert_eq!(answer["repo"]["projectId"], f.bare.id);
     assert_eq!(answer["repo"]["githubRepo"], "acme/widgets");
     assert_eq!(answer["repo"]["subpath"], "apps/web");
     assert_eq!(answer["addedRepos"], json!([widgets_key()]));
@@ -300,7 +323,7 @@ async fn a_copied_branch_note_is_answered_with_the_new_standalone_note() {
     let answer = f
         .control(
             "copy_note_to_project",
-            json!({ "noteId": note.id, "targetProjectId": f.created.id }),
+            json!({ "noteId": note.id, "targetProjectId": f.bare.id }),
         )
         .await
         .unwrap();
@@ -317,7 +340,7 @@ async fn a_copied_branch_note_is_answered_with_the_new_standalone_note() {
     assert_eq!(answer["note"]["sessionStatus"], Value::Null);
     assert_eq!(answer["note"]["subtype"], "written");
     assert_eq!(answer["branch"]["id"], f.branch_of(copy_id));
-    assert_eq!(answer["branch"]["projectId"], f.created.id);
+    assert_eq!(answer["branch"]["projectId"], f.bare.id);
     assert_eq!(answer["repo"]["githubRepo"], "acme/widgets");
     assert_eq!(answer["addedRepos"], json!([widgets_key()]));
     assert_eq!(f.branch_of(&note.id), f.widgets.id, "the original stays");
@@ -330,18 +353,18 @@ async fn a_copied_branch_note_is_answered_with_the_new_standalone_note() {
 async fn a_branch_note_sent_to_a_project_that_tracks_its_repo_adds_none() {
     let f = fixture();
     let (note, _) = f.session_note(&f.widgets, "Findings");
-    f.attach(&f.created.id, widgets_repo()).unwrap();
+    f.attach(&f.bare.id, widgets_repo()).unwrap();
 
     for command in ["copy_note_to_project", "move_note_to_project"] {
         let answer = f
             .control(
                 command,
-                json!({ "noteId": note.id, "targetProjectId": f.created.id }),
+                json!({ "noteId": note.id, "targetProjectId": f.bare.id }),
             )
             .await
             .unwrap();
         assert_eq!(answer["addedRepos"], json!([]), "{command}");
-        assert_eq!(answer["branch"]["projectId"], f.created.id, "{command}");
+        assert_eq!(answer["branch"]["projectId"], f.bare.id, "{command}");
         assert_eq!(
             answer["branch"]["branchName"], "landing-acme-widgets",
             "{command}"
@@ -349,7 +372,7 @@ async fn a_branch_note_sent_to_a_project_that_tracks_its_repo_adds_none() {
         assert_eq!(answer["repo"]["githubRepo"], "acme/widgets", "{command}");
     }
     assert_eq!(
-        f.store.list_project_repos(&f.created.id).unwrap().len(),
+        f.store.list_project_repos(&f.bare.id).unwrap().len(),
         1,
         "the destination tracks the one repo it had"
     );
@@ -365,7 +388,7 @@ async fn a_window_is_answered_with_the_note_alone() {
         .dispatch(
             DispatchCaller::Web,
             "move_note_to_project",
-            json!({ "noteId": note.id, "targetProjectId": f.created.id }),
+            json!({ "noteId": note.id, "targetProjectId": f.bare.id }),
             Add::Attach,
         )
         .await
@@ -379,14 +402,14 @@ async fn a_window_is_answered_with_the_note_alone() {
         .dispatch(
             DispatchCaller::Web,
             "move_project_note_to_project",
-            json!({ "projectNoteId": parent.id, "targetProjectId": f.created.id }),
+            json!({ "projectNoteId": parent.id, "targetProjectId": f.bare.id }),
             Add::Attach,
         )
         .await
         .unwrap();
     assert_eq!(keys(&answer), keys(&serde_json::to_value(&before).unwrap()));
     assert_eq!(answer["id"], parent.id);
-    assert_eq!(answer["projectId"], f.created.id);
+    assert_eq!(answer["projectId"], f.bare.id);
 }
 
 // ---------------------------------------------------------------------------
@@ -401,12 +424,12 @@ async fn a_moved_project_note_is_answered_with_its_session_status_and_its_childr
     let f = fixture();
     let (parent, children) = f.family();
     // The destination already tracks one of the two repos.
-    f.attach(&f.created.id, widgets_repo()).unwrap();
+    f.attach(&f.bare.id, widgets_repo()).unwrap();
 
     let answer = f
         .control(
             "move_project_note_to_project",
-            json!({ "projectNoteId": parent.id, "targetProjectId": f.created.id }),
+            json!({ "projectNoteId": parent.id, "targetProjectId": f.bare.id }),
         )
         .await
         .unwrap();
@@ -416,7 +439,7 @@ async fn a_moved_project_note_is_answered_with_its_session_status_and_its_childr
         BTreeSet::from(["addedRepos", "children", "note"])
     );
     assert_eq!(answer["note"]["id"], parent.id);
-    assert_eq!(answer["note"]["projectId"], f.created.id);
+    assert_eq!(answer["note"]["projectId"], f.bare.id);
     assert_eq!(answer["note"]["title"], "Plan");
     assert_eq!(
         answer["note"]["sessionId"],
@@ -424,10 +447,7 @@ async fn a_moved_project_note_is_answered_with_its_session_status_and_its_childr
     );
     assert_eq!(answer["note"]["sessionStatus"], "completed");
     // The note reads as the project's note list gives it.
-    let listed = f
-        .store
-        .list_project_notes_with_status(&f.created.id)
-        .unwrap();
+    let listed = f.store.list_project_notes_with_status(&f.bare.id).unwrap();
     assert_eq!(answer["note"], serde_json::to_value(&listed[0]).unwrap());
 
     // Each child, by its reference, on the destination's branch for its
@@ -461,7 +481,7 @@ async fn a_moved_project_note_is_answered_with_its_session_status_and_its_childr
         );
         assert_eq!(row["title"], title);
         assert_eq!(row["branch"]["id"], f.branch_of(&child.id));
-        assert_eq!(row["branch"]["projectId"], f.created.id);
+        assert_eq!(row["branch"]["projectId"], f.bare.id);
         assert_eq!(row["branch"]["branchName"], branch_name);
         assert_eq!(row["repo"]["id"], row["branch"]["projectRepoId"]);
         assert_eq!(row["repo"]["githubRepo"], github_repo);
@@ -479,7 +499,7 @@ async fn a_copied_project_note_is_answered_without_children_or_repos() {
     let answer = f
         .control(
             "copy_project_note_to_project",
-            json!({ "projectNoteId": parent.id, "targetProjectId": f.created.id }),
+            json!({ "projectNoteId": parent.id, "targetProjectId": f.bare.id }),
         )
         .await
         .unwrap();
@@ -489,7 +509,7 @@ async fn a_copied_project_note_is_answered_without_children_or_repos() {
         BTreeSet::from(["addedRepos", "children", "note"])
     );
     assert_ne!(answer["note"]["id"], parent.id);
-    assert_eq!(answer["note"]["projectId"], f.created.id);
+    assert_eq!(answer["note"]["projectId"], f.bare.id);
     assert_eq!(answer["note"]["sessionId"], Value::Null);
     assert_eq!(answer["note"]["sessionStatus"], Value::Null);
     assert_eq!(answer["children"], json!([]));
@@ -514,7 +534,7 @@ async fn a_branch_note_failure_after_the_repo_was_added_names_it_to_a_control_ca
         (
             true,
             format!(
-                "{REFUSAL} acme/widgets at apps/web was added to created along the way and \
+                "{REFUSAL} acme/widgets at apps/web was added to bare along the way and \
                  remains tracked there."
             ),
         ),
@@ -524,7 +544,7 @@ async fn a_branch_note_failure_after_the_repo_was_added_names_it_to_a_control_ca
         let (note, session) = f.session_note(&f.widgets, "Findings");
         *f.resumed.borrow_mut() = Some(session.id.clone());
         let caller = if caller_is_control {
-            DispatchCaller::Control(session_grant(&f))
+            DispatchCaller::Control(session_credential())
         } else {
             DispatchCaller::Web
         };
@@ -533,7 +553,7 @@ async fn a_branch_note_failure_after_the_repo_was_added_names_it_to_a_control_ca
             .dispatch(
                 caller,
                 "move_note_to_project",
-                json!({ "noteId": note.id, "targetProjectId": f.created.id }),
+                json!({ "noteId": note.id, "targetProjectId": f.bare.id }),
                 Add::AttachAndResume,
             )
             .await
@@ -543,7 +563,7 @@ async fn a_branch_note_failure_after_the_repo_was_added_names_it_to_a_control_ca
         assert_eq!(f.branch_of(&note.id), f.widgets.id, "the note stays put");
         assert!(
             f.store
-                .find_project_repo(&f.created.id, "acme/widgets", Some("apps/web"))
+                .find_project_repo(&f.bare.id, "acme/widgets", Some("apps/web"))
                 .unwrap()
                 .is_some(),
             "the repo stays added"
@@ -561,9 +581,9 @@ async fn a_project_note_failure_after_a_repo_was_added_names_it_once() {
 
     let err = f
         .dispatch(
-            DispatchCaller::Control(session_grant(&f)),
+            DispatchCaller::Control(session_credential()),
             "move_project_note_to_project",
-            json!({ "projectNoteId": parent.id, "targetProjectId": f.created.id }),
+            json!({ "projectNoteId": parent.id, "targetProjectId": f.bare.id }),
             Add::AttachAndResume,
         )
         .await
@@ -573,7 +593,7 @@ async fn a_project_note_failure_after_a_repo_was_added_names_it_once() {
     let said = |first: &str, second: &str| {
         format!(
             "\"Plan\"'s session is running again; wait for it to finish before moving the \
-             note. {first} and {second} were added to created along the way and remain tracked \
+             note. {first} and {second} were added to bare along the way and remain tracked \
              there."
         )
     };
@@ -604,9 +624,9 @@ async fn a_failed_repo_add_is_reported_as_the_transfer_words_it() {
 
     let err = f
         .dispatch(
-            DispatchCaller::Control(session_grant(&f)),
+            DispatchCaller::Control(session_credential()),
             "copy_note_to_project",
-            json!({ "noteId": note.id, "targetProjectId": f.created.id }),
+            json!({ "noteId": note.id, "targetProjectId": f.bare.id }),
             Add::Fail,
         )
         .await
@@ -614,13 +634,86 @@ async fn a_failed_repo_add_is_reported_as_the_transfer_words_it() {
 
     assert_eq!(
         err,
-        "Could not add acme/widgets at apps/web to created: clone failed"
+        "Could not add acme/widgets at apps/web to bare: clone failed"
     );
 }
 
 // ---------------------------------------------------------------------------
 // Scope, end to end
 // ---------------------------------------------------------------------------
+
+/// A session's credential sends a note out of a project that is not the
+/// session's own and that it did not create, and into one: the user's
+/// `third`, in both directions. The same calls are scope refusals for the
+/// connected app approved for `own`, as is a transfer into `bare`.
+#[tokio::test]
+async fn a_sessions_credential_transfers_notes_to_and_from_a_project_not_its_own() {
+    let f = fixture();
+    let session = || DispatchCaller::Control(session_credential());
+    let (theirs, _) = f.session_note(&f.third_branch, "Theirs");
+    let (ours, _) = f.session_note(&f.widgets, "Ours");
+
+    for (note, target) in [(&theirs, &f.own), (&ours, &f.third)] {
+        let args = json!({ "noteId": note.id, "targetProjectId": target.id });
+        let err = f
+            .confined("copy_note_to_project", args.clone())
+            .await
+            .unwrap_err();
+        assert!(err.starts_with(SCOPE_DENIED_PREFIX), "{err}");
+
+        let answer = f
+            .dispatch(session(), "copy_note_to_project", args, Add::Attach)
+            .await
+            .unwrap_or_else(|e| panic!("a copy into {}: {e}", target.name));
+        assert_eq!(answer["branch"]["projectId"], target.id);
+        assert_eq!(answer["addedRepos"], json!([]), "both track acme/widgets");
+    }
+
+    // The app's own project and nothing else: a project that tracks no
+    // repo and that nobody else is using is still not its to send a note to.
+    let args = json!({ "noteId": ours.id, "targetProjectId": f.bare.id });
+    for command in ["move_note_to_project", "copy_note_to_project"] {
+        let err = f.confined(command, args.clone()).await.unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "{SCOPE_DENIED_PREFIX}the destination is a project outside this credential's \
+                 reach; this credential covers project {} only",
+                f.own.id
+            ),
+            "{command}"
+        );
+    }
+    assert_eq!(f.branch_of(&ours.id), f.widgets.id, "nothing moved");
+    // Within its own project the check lets a copy through.
+    let duplicate = f
+        .confined(
+            "copy_note_to_project",
+            json!({ "noteId": ours.id, "targetProjectId": f.own.id }),
+        )
+        .await
+        .expect("a copy within the app's own project");
+    assert_eq!(duplicate["branch"]["projectId"], f.own.id);
+
+    let answer = f
+        .dispatch(
+            session(),
+            "move_note_to_project",
+            json!({ "noteId": theirs.id, "targetProjectId": f.bare.id }),
+            Add::Attach,
+        )
+        .await
+        .expect("a move out of the user's project");
+    assert_eq!(answer["branch"]["projectId"], f.bare.id);
+    assert_eq!(
+        f.store
+            .get_branch(&f.branch_of(&theirs.id))
+            .unwrap()
+            .unwrap()
+            .project_id,
+        f.bare.id
+    );
+}
 
 /// A note in the caller's own project whose body embeds media from a
 /// project out of its reach is refused before the transfer runs: nothing
@@ -645,28 +738,24 @@ async fn media_from_a_project_out_of_reach_stops_the_transfer_before_it_runs() {
     let (parent, children) = f.family();
     f.store.update_note_content(&children[1].id, &body).unwrap();
 
+    // Within the caller's own project, the one place its credential lets a
+    // note go: a copy there duplicates the media just the same.
     for (command, args) in [
         (
+            "copy_note_to_project",
+            json!({ "noteId": note.id, "targetProjectId": f.own.id }),
+        ),
+        (
             "move_note_to_project",
-            json!({ "noteId": note.id, "targetProjectId": f.created.id }),
-        ),
-        (
-            "copy_note_to_project",
-            json!({ "noteId": note.id, "targetProjectId": f.created.id }),
-        ),
-        // Into the note's own project too: a copy there duplicates the
-        // media just the same.
-        (
-            "copy_note_to_project",
             json!({ "noteId": note.id, "targetProjectId": f.own.id }),
         ),
         // Through a child note, which a move takes along.
         (
             "move_project_note_to_project",
-            json!({ "projectNoteId": parent.id, "targetProjectId": f.created.id }),
+            json!({ "projectNoteId": parent.id, "targetProjectId": f.own.id }),
         ),
     ] {
-        let err = f.control(command, args).await.unwrap_err();
+        let err = f.confined(command, args).await.unwrap_err();
         assert!(
             err.starts_with(SCOPE_DENIED_PREFIX),
             "{command} must be refused by scope: {err}"
@@ -687,22 +776,15 @@ async fn media_from_a_project_out_of_reach_stops_the_transfer_before_it_runs() {
             .project_id,
         f.own.id
     );
-    assert!(
-        f.store
-            .list_project_repos(&f.created.id)
-            .unwrap()
-            .is_empty(),
-        "a refused transfer adds no repo"
-    );
     let still = f.store.get_image(&foreign.id).unwrap().unwrap();
     assert_eq!(still.project_id, f.third.id);
 
     // A copy of the project note leaves its children where they are, so
     // what a child embeds is not the copy's to answer for.
     let answer = f
-        .control(
+        .confined(
             "copy_project_note_to_project",
-            json!({ "projectNoteId": parent.id, "targetProjectId": f.created.id }),
+            json!({ "projectNoteId": parent.id, "targetProjectId": f.own.id }),
         )
         .await
         .unwrap();
@@ -734,10 +816,20 @@ async fn a_reference_to_media_with_no_row_is_let_through_and_left_as_written() {
         .unwrap();
     f.store.update_note_content(&children[1].id, &body).unwrap();
 
+    // The confined caller's one transfer, a copy within its own project.
+    let duplicate = f
+        .confined(
+            "copy_note_to_project",
+            json!({ "noteId": note.id, "targetProjectId": f.own.id }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate["note"]["content"], body.as_str());
+    // And a session's, from one project to another.
     let copy = f
         .control(
             "copy_note_to_project",
-            json!({ "noteId": note.id, "targetProjectId": f.created.id }),
+            json!({ "noteId": note.id, "targetProjectId": f.bare.id }),
         )
         .await
         .unwrap();
@@ -745,7 +837,7 @@ async fn a_reference_to_media_with_no_row_is_let_through_and_left_as_written() {
     let moved = f
         .control(
             "move_note_to_project",
-            json!({ "noteId": note.id, "targetProjectId": f.created.id }),
+            json!({ "noteId": note.id, "targetProjectId": f.bare.id }),
         )
         .await
         .unwrap();
@@ -756,11 +848,11 @@ async fn a_reference_to_media_with_no_row_is_let_through_and_left_as_written() {
     let moved = f
         .control(
             "move_project_note_to_project",
-            json!({ "projectNoteId": parent.id, "targetProjectId": f.created.id }),
+            json!({ "projectNoteId": parent.id, "targetProjectId": f.bare.id }),
         )
         .await
         .unwrap();
-    assert_eq!(moved["note"]["projectId"], f.created.id);
+    assert_eq!(moved["note"]["projectId"], f.bare.id);
     assert_eq!(moved["note"]["content"], body.as_str());
     let child = f.store.get_note(&children[1].id).unwrap().unwrap();
     assert_eq!(child.content, body);
@@ -782,16 +874,16 @@ async fn a_note_id_that_names_no_note_of_that_kind_is_refused_by_scope_when_conf
     for (command, args, wording) in [
         (
             "move_note_to_project",
-            json!({ "noteId": "nope", "targetProjectId": f.created.id }),
+            json!({ "noteId": "nope", "targetProjectId": f.own.id }),
             "note nope not found".to_string(),
         ),
         (
             "copy_note_to_project",
-            json!({ "noteId": parent.id, "targetProjectId": f.created.id }),
+            json!({ "noteId": parent.id, "targetProjectId": f.own.id }),
             format!("note {} not found", parent.id),
         ),
     ] {
-        let err = f.control(command, args.clone()).await.unwrap_err();
+        let err = f.confined(command, args.clone()).await.unwrap_err();
         assert_eq!(err, format!("{SCOPE_DENIED_PREFIX}{wording}"));
 
         let err = f
@@ -919,7 +1011,7 @@ async fn the_answers_contain_the_ones_stagedctl_is_tested_against() {
     let branch_note = f
         .control(
             "move_note_to_project",
-            json!({ "noteId": note.id, "targetProjectId": f.created.id }),
+            json!({ "noteId": note.id, "targetProjectId": f.bare.id }),
         )
         .await
         .unwrap();
@@ -932,11 +1024,11 @@ async fn the_answers_contain_the_ones_stagedctl_is_tested_against() {
     // one and gains the other's.
     let f = fixture();
     let (parent, children) = f.family();
-    f.attach(&f.created.id, widgets_repo()).unwrap();
+    f.attach(&f.bare.id, widgets_repo()).unwrap();
     let mut project_note = f
         .control(
             "move_project_note_to_project",
-            json!({ "projectNoteId": parent.id, "targetProjectId": f.created.id }),
+            json!({ "projectNoteId": parent.id, "targetProjectId": f.bare.id }),
         )
         .await
         .unwrap();

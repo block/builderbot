@@ -475,9 +475,9 @@ mod tests {
     }
 
     /// The desktop and browser requests name no creator, so the column stays
-    /// NULL: the project is the user's own, no control credential reaches it
-    /// by the creator rule, and it counts toward nobody's limit. They write
-    /// their pull request note themselves, so the body writes none.
+    /// NULL: the project is the user's own and counts toward nobody's limit.
+    /// They write their pull request note themselves, so the body writes
+    /// none.
     #[test]
     fn a_project_made_in_the_app_has_no_creator_and_no_note() {
         let store = Arc::new(Store::in_memory().unwrap());

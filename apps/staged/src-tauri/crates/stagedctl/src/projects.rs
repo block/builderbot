@@ -568,9 +568,10 @@ pub fn project_add_repo(
 /// [`project_add_repo`] over any `invoke`, so it can be tested without a
 /// Client.
 ///
-/// `<PROJECT>` resolves among the projects `list_projects` returns, which
-/// for a session is its own project and the ones it created. Anything else
-/// is `not_found`, by name or by id, and the app is asked nothing more.
+/// `<PROJECT>` resolves among the projects `list_projects` returns: every
+/// project for a session or a grant approved for all of them, one project
+/// for a grant approved for it. Anything else is `not_found`, by name or by
+/// id, and the app is asked nothing more.
 pub(crate) fn add_repo_with(
     mut invoke: impl FnMut(&str, Value) -> Result<Value, CtlError>,
     needle: &str,

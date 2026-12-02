@@ -170,13 +170,16 @@ pub fn target(
     }
 }
 
-/// What an agent session is told when its lease does not reach a directory's
-/// project. There is no credential for it to switch to: the app refuses
-/// `open_project` to every session, whichever project is named.
+/// What an agent session is told beside the news that a directory's project
+/// is not in the app's list. Its lease reaches every project, so the list
+/// was whole and the project is gone. Had it been there the session still
+/// could not have opened it: the app refuses `open_project` to every
+/// session, whichever project is named, and there is no credential for it
+/// to switch to.
 const SESSION_CANNOT_OPEN: &str =
-    "No credential lets an agent session open it: the app refuses `project open` to every \
-     session, for the session's own project too. Name the project for the user and let them \
-     open it";
+    "An agent session could not have opened it in any case: the app refuses `project open` to \
+     every session, whichever project is named. Tell the user what you found and let them \
+     open a project themselves";
 
 /// The project whose workspace `dir` is in, from the app's list. Matched on
 /// the id alone: the segment is an id by construction, so a project that
@@ -184,15 +187,16 @@ const SESSION_CANNOT_OPEN: &str =
 ///
 /// Why a project is missing from the list depends on `scope`, the reach of
 /// the credential the list was read with. An unconfined credential sees
-/// every project, so the app does not have this one. A credential confined
-/// to one project is listed that project and no other, so all that is known
-/// is that it does not reach this one; the project may well exist.
+/// every project, so the app does not have this one. That is a grant
+/// approved for every project, and a session's lease. A grant confined to
+/// one project is listed that project and no other, so all that is known is
+/// that it does not reach this one; the project may well exist, and the
+/// grant can be swapped for one that covers it.
 ///
-/// What to do about it depends on the kind of confined credential. A grant
-/// for one project can be swapped for one that covers this project. A
-/// session's lease cannot: the app refuses `open_project` to every session,
-/// for its own project too, so pointing a session at `stagedctl connect`
-/// would send it after a credential that does not exist.
+/// A session is told one thing more: the app refuses `open_project` to
+/// every session, so it must not go looking for the project or for a
+/// credential. Pointing it at `stagedctl connect` would send it after one
+/// that does not exist.
 fn project_for_directory<'a>(
     projects: &'a [Project],
     project_id: &str,
@@ -226,15 +230,13 @@ fn project_for_directory<'a>(
                 names.join(", ")
             ),
             (CredentialScope::Session, true) => format!(
-                "{dir} is in the workspace of project id {project_id}, which this agent \
-                 session's credential does not reach: it is confined to the session's own \
-                 project, and Staged lists it none. The project may still exist. \
+                "{dir} is in the workspace of project id {project_id}, which Staged does not \
+                 have; the project was probably deleted, and the app lists no projects. \
                  {SESSION_CANNOT_OPEN}"
             ),
             (CredentialScope::Session, false) => format!(
-                "{dir} is in the workspace of project id {project_id}, which this agent \
-                 session's credential does not reach: it is confined to the session's own \
-                 project ({}). The project may still exist. {SESSION_CANNOT_OPEN}",
+                "{dir} is in the workspace of project id {project_id}, which Staged does not \
+                 have; the project was probably deleted. Projects: {}. {SESSION_CANNOT_OPEN}",
                 names.join(", ")
             ),
         };
@@ -805,12 +807,13 @@ mod tests {
         );
     }
 
-    /// A session's lease is confined like a one-project grant and lands on
-    /// the same branch, but a grant is no remedy for it: the app refuses
-    /// `open_project` to every session. The message must not send it after
-    /// one.
+    /// A session's lease reaches every project, so a project missing from
+    /// its list is gone, as under a grant for every project. A grant is no
+    /// remedy for a session: the app refuses `open_project` to every one.
+    /// The message must not send it after a credential, nor say its own
+    /// does not reach the project.
     #[test]
-    fn a_session_outside_its_project_is_not_told_to_use_a_grant() {
+    fn a_session_is_told_the_project_is_gone_and_not_to_use_a_grant() {
         let err = open_target(
             &directory("p7"),
             4242,
@@ -823,14 +826,13 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "not_found: /Users/me/.staged/workspaces/local/projects/p7/wt is in the workspace of \
-             project id p7, which this agent session's credential does not reach: it is \
-             confined to the session's own project (Widgets). The project may still exist. No \
-             credential lets an agent session open it: the app refuses `project open` to every \
-             session, for the session's own project too. Name the project for the user and \
-             let them open it"
+             project id p7, which Staged does not have; the project was probably deleted. \
+             Projects: Widgets. An agent session could not have opened it in any case: the app \
+             refuses `project open` to every session, whichever project is named. Tell the \
+             user what you found and let them open a project themselves"
         );
 
-        // The session's own project is gone, so it is listed none.
+        // The app has no projects at all.
         let listed_none = open_target(
             &directory("p7"),
             4242,
@@ -845,15 +847,21 @@ mod tests {
         );
         assert!(
             listed_none.to_string().contains(
-                "confined to the session's own project, and Staged lists it none. The project \
-                 may still exist. No credential lets an agent session open it"
+                "which Staged does not have; the project was probably deleted, and the app \
+                 lists no projects. An agent session could not have opened it in any case"
             ),
             "{listed_none}"
         );
 
         for err in [&err, &listed_none] {
             let text = err.to_string();
-            for wrong in ["grant", "stagedctl connect", "does not have", "deleted"] {
+            for wrong in [
+                "grant",
+                "stagedctl connect",
+                "does not reach",
+                "confined",
+                "may still exist",
+            ] {
                 assert!(!text.contains(wrong), "must not say {wrong:?}: {text}");
             }
         }

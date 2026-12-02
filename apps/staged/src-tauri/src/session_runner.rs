@@ -1819,7 +1819,7 @@ pub fn start_session(
 
     std::thread::spawn(move || {
         // The session's stagedctl credential (control_server's class A
-        // grant): read-write within this session's own project, delivered
+        // grant): read-write across every project, delivered
         // through an owner-only per-session file whose path rides in
         // STAGEDCTL_LOCK. Held by this thread for the run's life so its Drop
         // — the revoke, and the file's removal — runs after the terminal
@@ -3090,12 +3090,13 @@ pub fn start_session(
 
 /// The control credential a session start asks for, or `None` when it gets
 /// none: remote sessions (no path to the socket) and sessions with no
-/// project (no scope to confine a grant to). The gate itself lives with the
-/// grants (`control_server::session_grant_applies`); this just reads the
-/// config.
+/// project (the grant is not confined to one, but only sessions that
+/// belong to a project have ever held one). The gate itself lives with the
+/// grants (`control_server::session_grant_applies`), which says which
+/// sessions those are; this just reads the config.
 ///
 /// A project session (`mcp_project_id` set) asks like any other local
-/// session: its project is the grant's scope, and it has no branch. Every
+/// session: its grant reaches every project, and it has no branch. Every
 /// way one starts or resumes ends in [`start_session`], so this is the one
 /// place its credential comes from.
 ///

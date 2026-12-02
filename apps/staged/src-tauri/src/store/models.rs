@@ -67,9 +67,9 @@ pub struct Project {
     /// `stagedctl`, when one did: `session:<session-id>` for a session
     /// Staged spawned, `app:<grant-id>` for an outside client the user
     /// approved. `None` for projects created from the app's own UI. Set at
-    /// creation and never changed: a control credential confined to one
-    /// project also reaches the projects its actor created (see
-    /// `web_server/control_scope.rs`).
+    /// creation and never changed. A session's limit on created projects is
+    /// counted from it (`project_commands::creation_limit`). It decides no
+    /// credential's reach (see `web_server/control_scope.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
 }

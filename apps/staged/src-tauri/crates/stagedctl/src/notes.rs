@@ -261,9 +261,10 @@ pub fn note_transfer(
 /// [`note_transfer`] over any `invoke`, so it can be tested without a
 /// Client.
 ///
-/// `--to` resolves among the projects `list_projects` returns, which for a
-/// session is its own project and the ones it created. Anything else is
-/// `not_found`, by name or by id, and the app is asked nothing more. The
+/// `--to` resolves among the projects `list_projects` returns: every
+/// project for a session or a grant approved for all of them, one project
+/// for a grant approved for it. Anything else is `not_found`, by name or by
+/// id, and the app is asked nothing more. The
 /// note is not looked up first: the app finds it, checks that its project
 /// is within the credential's reach, and answers for both.
 pub(crate) fn transfer_with(

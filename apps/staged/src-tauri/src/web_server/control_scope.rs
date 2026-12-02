@@ -1,8 +1,8 @@
 //! Scope enforcement for control-server callers, consulted by `dispatch`
 //! ahead of its arm table.
 //!
-//! A `DispatchCaller::Control(grant)` carries the project its credential is
-//! scoped to and whether it may write. Every allowlisted control command
+//! A `DispatchCaller::Control(grant)` carries the projects its credential
+//! reaches (one, or all of them) and whether it may write. Every allowlisted control command
 //! has a row in [`CONTROL_SCOPE`] saying how to find the project a call
 //! addresses — a `projectId` argument, a branch id, a session id, the
 //! `create_image` pair, or a note and the project it is sent to — and
@@ -14,19 +14,32 @@
 //! instead, through [`reach`]. `create_project` addresses no project either,
 //! since the project does not exist yet. It has its own rule, below.
 //!
+//! # Who is confined
+//!
+//! A session's credential is not: it is minted for every project, read-write
+//! (`ControlGrant::for_session`), the same scope as a connected app the user
+//! approved for every project. So a session passes every reach test here, for
+//! any project's ids, and its listings are not filtered. The one confined
+//! credential is a connected app approved for a single project (`stagedctl
+//! connect --project`). A session is told apart from an unconfined app in
+//! one row only, `open_project` (see "Table shape"), and in the arm of
+//! `create_project`, which limits how many projects it may hold.
+//!
 //! # Reach
 //!
 //! A confined credential reaches its own project and the projects its actor
 //! created. A project records its creator in `projects.created_by`, as the
 //! string [`Actor::started_by`](crate::control_server::Actor::started_by)
-//! gives: `session:<session-id>` or `app:<grant-id>`. The rule exists
-//! because a session's credential lasts one run. A resume or a follow-up
-//! message mints a fresh one under the same session id, scoped to the
-//! session's own project again. The session id is all that survives, so the
-//! projects a session created are looked up from it on every check, and
-//! they stay within reach across runs and app restarts. Reach grows only by
-//! creating a project. Projects the user made in the app have no creator,
-//! so no credential reaches one this way.
+//! gives: `session:<session-id>` or `app:<grant-id>`. The actor string is
+//! looked up on every check, so created projects stay within reach across
+//! app restarts. Projects the user made in the app have no creator, so no
+//! credential reaches one this way.
+//!
+//! The rule was written for sessions, when theirs was the confined
+//! credential that could create projects. No credential minted today is
+//! widened by it: a session's is unconfined, and a connected app confined to
+//! one project is refused `create_project`. It still holds for any confined
+//! grant whose actor has created a project.
 //!
 //! The check applies the rule in [`require_in_scope`], with one single-row
 //! read of the addressed project, and only when that project is not the
@@ -40,23 +53,25 @@
 //! create one, and so may a connected app approved for every project. A
 //! connected app approved for one project may not: the user's consent named
 //! that project. The arm stamps the new project with the caller's actor
-//! string, which is what puts it within the caller's reach from then on,
-//! and holds a session to a limit on how many it may hold
-//! (`project_commands::control`). `add_project_repo` is an ordinary
-//! `projectId` command, so a session may add repos to its own project and
-//! to the ones it created.
+//! string and holds a session to a limit on how many it may hold
+//! (`project_commands::control`). The limit is counted from that stamp. It
+//! guards against a runaway agent and has nothing to do with reach, so it
+//! stayed when a session's credential stopped being confined.
+//! `add_project_repo` is an ordinary `projectId` command, so a session may
+//! add repos to any project.
 //!
 //! # Tags
 //!
 //! The tag catalog (groups and tags) is shared by every project, so it has
 //! its own rules. Any grant may read it (`get_tag_state`; the arm confines
-//! the `assignments` to the projects within [`reach`], so a session learns
-//! no other project's tags), and any writing grant may set the assignments
-//! of a project it reaches (`set_project_group_tag`,
+//! the `assignments` to the projects within [`reach`], so a confined grant
+//! learns no other project's tags), and any writing grant may set the
+//! assignments of a project it reaches (`set_project_group_tag`,
 //! `set_project_tag_assigned`, by `projectId`). Editing the catalog itself
 //! (`update_tag`, `move_tag` and the group commands) takes an unconfined
-//! writing grant, since a rename from one project's session would show on
-//! every project. `create_tag` is the one exception: a confined grant may
+//! writing grant, which a session's is, since a rename from a grant approved
+//! for one project would show on every project. `create_tag` is the one
+//! exception: a confined grant may
 //! create a tag if the call assigns it to a project it reaches in the same
 //! request (`assignProjectId`), which is what the tag picker's "Create tag"
 //! row does. The two deletes are not allowlisted at all.
@@ -107,7 +122,9 @@
 //! `open_project` is the one command decided by who holds the grant as well
 //! as by its scope. It raises a window and switches the project it shows,
 //! which is the user's to ask for: a connected app's grant covering the
-//! project may, a session's credential may not, even for its own project.
+//! project may, a session's credential may not, though it reaches every
+//! project. The refusal is about who moves the user's window, not about
+//! reach.
 //!
 //! This is a table iterated with `find`, not a `match`, on purpose: the
 //! dispatch parity tests locate `dispatch`'s arm table by its `match` over
@@ -156,8 +173,8 @@ pub(crate) enum ScopeKey {
     /// An edit to the shared tag catalog: only an unconfined grant.
     Unconfined,
     /// `open_project`'s `projectId`, from a connected app only: a session's
-    /// credential is refused, so an agent cannot pull the user's window to
-    /// its project.
+    /// credential is refused though it reaches the project, so an agent
+    /// cannot pull the user's window to a project.
     OpenProject,
     /// A branch note's `noteId` and the `targetProjectId` it moves or copies
     /// to: the note's project, through its branch, and the destination. Both
@@ -270,7 +287,8 @@ pub(crate) const CONTROL_SCOPE: &[(&str, ScopeKey, Access)] = &[
 /// The projects a caller's results are confined to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Reach {
-    /// Every project: a web caller, or an all-projects grant.
+    /// Every project: a web caller, or an all-projects grant (a session's,
+    /// or a connected app's approved for every project).
     All,
     /// A confined credential: its own project and the projects its actor
     /// created.
@@ -724,6 +742,15 @@ mod tests {
         }
     }
 
+    /// A grant of any scope and access under one actor, `session:caller`.
+    ///
+    /// The check reads the scope and the access and, outside `open_project`
+    /// and `create_project`, never the kind of actor. So the tests of
+    /// confinement below hold for whoever carries a `Scope::Project`. No
+    /// session does any more: a session start mints `Scope::AllProjects`
+    /// ([`session_credential`]), and the confined credential in production is a
+    /// connected app's. The session actor is kept here because the creator
+    /// rule is tested against its epochs.
     fn grant(scope: Scope, access: Access) -> ControlGrant {
         ControlGrant {
             actor: Actor::Session {
@@ -736,8 +763,15 @@ mod tests {
         }
     }
 
+    /// A read-write grant confined to `project_id` (see [`grant`]).
     fn scoped(project_id: &str) -> ControlGrant {
         grant(Scope::Project(project_id.to_string()), Access::ReadWrite)
+    }
+
+    /// A session's grant as a session start mints it: every project,
+    /// read-write.
+    fn session_credential(session_id: &str) -> ControlGrant {
+        ControlGrant::for_session(session_id.to_string(), 1, None)
     }
 
     fn assert_denied(result: Result<(), String>, needle: &str) {
@@ -1003,7 +1037,10 @@ mod tests {
     /// The string `grant` and `scoped` callers record as a creator.
     const CALLER: &str = "session:caller";
 
-    fn session_grant(session_id: &str, epoch: u64, project_id: &str) -> ControlGrant {
+    /// A confined grant under a session actor, for the creator rule: who
+    /// counts as the same creator, across ids and epochs. A session start no
+    /// longer mints this shape (see [`grant`]).
+    fn confined_session_grant(session_id: &str, epoch: u64, project_id: &str) -> ControlGrant {
         ControlGrant {
             actor: Actor::Session {
                 session_id: session_id.to_string(),
@@ -1076,7 +1113,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_grant_reaches_a_project_it_created_by_every_identifier() {
+    fn a_confined_grant_reaches_a_project_its_actor_created_by_every_identifier() {
         let f = fixture();
         let created = create_project_by(&f, "gamma", CALLER);
         let g = scoped(&f.project_a);
@@ -1150,11 +1187,20 @@ mod tests {
         let f = fixture();
         let created = create_project_by(&f, "gamma", CALLER);
         let strangers = [
-            ("another session", session_grant("other", 1, &f.project_a)),
+            (
+                "another session",
+                confined_session_grant("other", 1, &f.project_a),
+            ),
             // The creator is compared whole: neither a longer nor a shorter
             // session id matches.
-            ("a longer id", session_grant("caller2", 1, &f.project_a)),
-            ("a shorter id", session_grant("calle", 1, &f.project_a)),
+            (
+                "a longer id",
+                confined_session_grant("caller2", 1, &f.project_a),
+            ),
+            (
+                "a shorter id",
+                confined_session_grant("calle", 1, &f.project_a),
+            ),
             ("an app grant", app_grant("g1", &f.project_a)),
             // Nor does an app grant whose id happens to be the session's.
             ("an app named alike", app_grant("caller", &f.project_a)),
@@ -1184,7 +1230,7 @@ mod tests {
             );
         }
         // A project the user made has no creator, so it stays out of every
-        // confined credential's reach, the creating session's included.
+        // confined credential's reach, the creating actor's included.
         assert_denied(
             check_with_store(
                 "list_project_repos",
@@ -1210,7 +1256,7 @@ mod tests {
             check_with_store(
                 "list_project_repos",
                 &json!({ "projectId": by_app.project }),
-                &session_grant("g1", 1, &f.project_a),
+                &confined_session_grant("g1", 1, &f.project_a),
                 &f.store,
             ),
             "another project",
@@ -1218,12 +1264,12 @@ mod tests {
     }
 
     #[test]
-    fn a_new_run_of_the_same_session_still_reaches_what_it_created() {
+    fn the_creator_rule_ignores_a_session_actors_epoch() {
         let f = fixture();
         let created = create_project_by(&f, "gamma", CALLER);
         // A resume or follow-up registers again: a new epoch, the same
-        // session id, and the session's own project as the scope.
-        let resumed = session_grant("caller", 7, &f.project_a);
+        // session id, so the same creator.
+        let resumed = confined_session_grant("caller", 7, &f.project_a);
         assert_ne!(resumed, scoped(&f.project_a));
         for (cmd, args) in calls_addressing(&created, &f.project_a) {
             check_with_store(cmd, &args, &resumed, &f.store)
@@ -1360,30 +1406,37 @@ mod tests {
             projects.iter().map(|id| id.to_string()).collect()
         };
 
-        // The creating session: its own project and the one it created.
+        // The creating actor, confined: its own project and the one it
+        // created.
         let own_and_created = ids(&[&f.project_a, &created.project]);
         for results in filtered_results(&f, &scoped(&f.project_a)) {
             assert_eq!(results, own_and_created);
         }
-        // A later run of that session sees the same.
-        for results in filtered_results(&f, &session_grant("caller", 2, &f.project_a)) {
+        // The same actor under a later epoch sees the same.
+        for results in filtered_results(&f, &confined_session_grant("caller", 2, &f.project_a)) {
             assert_eq!(results, own_and_created);
         }
-        // A session that created nothing sees its own project only, as
-        // before the creator rule.
-        for results in filtered_results(&f, &session_grant("idle", 1, &f.project_a)) {
+        // A confined actor that created nothing sees its own project only.
+        for results in filtered_results(&f, &confined_session_grant("idle", 1, &f.project_a)) {
             assert_eq!(results, ids(&[&f.project_a]));
         }
         // An unconfined grant sees every project. Its session list also
-        // carries the sessions that belong to no project.
-        let [projects, sessions, assignments] =
-            filtered_results(&f, &ControlGrant::test_all_projects());
+        // carries the sessions that belong to no project. A session's grant
+        // is one: it lists what a connected app approved for every project
+        // does, whichever projects it created.
         let everything = ids(&every_project);
-        assert_eq!(projects, everything);
-        assert_eq!(assignments, everything);
         let mut with_unowned = everything.clone();
         with_unowned.insert("none".to_string());
-        assert_eq!(sessions, with_unowned);
+        for unconfined in [
+            ControlGrant::test_all_projects(),
+            session_credential("caller"),
+            session_credential("idle"),
+        ] {
+            let [projects, sessions, assignments] = filtered_results(&f, &unconfined);
+            assert_eq!(projects, everything, "{:?}", unconfined.actor);
+            assert_eq!(assignments, everything, "{:?}", unconfined.actor);
+            assert_eq!(sessions, with_unowned, "{:?}", unconfined.actor);
+        }
     }
 
     // -------------------------------------------------------------------
@@ -1530,14 +1583,18 @@ mod tests {
     #[test]
     fn catalog_writes_need_an_unconfined_grant() {
         let f = fixture();
-        let session = scoped(&f.project_a);
+        let confined = scoped(&f.project_a);
         let all = ControlGrant::test_all_projects();
+        // A session's grant is unconfined, so the catalog is its to edit.
+        let session = session_credential("caller");
         for (cmd, args) in catalog_writes() {
             assert_denied(
-                check_with_store(cmd, &args, &session, &f.store),
+                check_with_store(cmd, &args, &confined, &f.store),
                 "covers project",
             );
             check_with_store(cmd, &args, &all, &f.store).unwrap();
+            check_with_store(cmd, &args, &session, &f.store)
+                .unwrap_or_else(|e| panic!("{cmd} under a session's grant: {e}"));
         }
         let unconfined: Vec<&str> = CONTROL_SCOPE
             .iter()
@@ -1623,13 +1680,15 @@ mod tests {
         }
     }
 
-    /// An agent must not pull the user's window to its project, so a
-    /// session's credential is refused for its own project too, and before
-    /// the argument is looked at.
+    /// An agent must not pull the user's window to a project, so a
+    /// session's credential is refused for every project, and before the
+    /// argument is looked at. Its reach is not the reason: it reaches them
+    /// all.
     #[test]
     fn open_project_is_refused_to_a_session_credential() {
         let f = fixture();
-        let session = scoped(&f.project_a);
+        let session = session_credential("caller");
+        assert_eq!(session.project_scope(), None);
         for args in [
             json!({ "projectId": f.project_a }),
             json!({ "projectId": f.project_b }),
@@ -1640,13 +1699,13 @@ mod tests {
                 "spawned session may not",
             );
         }
-        // Whatever its scope: no session grant is unconfined today, and one
-        // that was would still be an agent's.
+        // Whatever its scope: the refusal reads the actor, so a confined
+        // grant under a session actor is refused the same.
         assert_denied(
             check_with_store(
                 "open_project",
                 &json!({ "projectId": f.project_a }),
-                &grant(Scope::AllProjects, Access::ReadWrite),
+                &scoped(&f.project_a),
                 &f.store,
             ),
             "spawned session may not",
@@ -1668,16 +1727,17 @@ mod tests {
     fn a_session_and_an_all_projects_grant_may_create_a_project() {
         let f = fixture();
         let args = json!({ "name": "gamma" });
-        // A session is confined to one project and may still create one:
-        // that is how its reach grows.
-        check_with_store("create_project", &args, &scoped(&f.project_a), &f.store).unwrap();
+        // A session may, and how many it may hold is the arm's to limit.
         check_with_store(
             "create_project",
             &args,
-            &session_grant("other", 3, &f.project_b),
+            &session_credential("caller"),
             &f.store,
         )
         .unwrap();
+        // The rule asks only that the actor is not an app confined to one
+        // project, so a session actor passes under any scope.
+        check_with_store("create_project", &args, &scoped(&f.project_a), &f.store).unwrap();
         check_with_store(
             "create_project",
             &args,
@@ -1740,9 +1800,9 @@ mod tests {
             check_with_store("add_project_repo", &add_to("nope"), &g, &f.store),
             "another project",
         );
-        // Another session reaches neither the creator's project nor the
-        // one it created.
-        let other = session_grant("other", 1, &f.project_b);
+        // Another confined actor reaches neither the creator's project nor
+        // the one it created.
+        let other = confined_session_grant("other", 1, &f.project_b);
         for project_id in [&f.project_a, &created.project] {
             assert_denied(
                 check_with_store("add_project_repo", &add_to(project_id), &other, &f.store),
@@ -1798,125 +1858,219 @@ mod tests {
         json!({ "projectId": project_id, "prompt": "go" })
     }
 
-    /// A project session's credential starts a project session in its own
-    /// project, on any run of that session, exactly as a repo session's does
-    /// there. The table decides `start_project_session` by the grant's reach
+    /// A project session's credential starts a project session in any
+    /// project, on any run of that session, exactly as a repo session's
+    /// does. The table decides `start_project_session` by the grant's reach
     /// and the images alone, and does not ask what kind of session holds the
-    /// grant. A connected app's grant, confined or not, is decided the same.
+    /// grant. A connected app's grant is decided the same, within its reach.
     #[test]
-    fn a_project_session_starts_one_in_its_own_project_as_a_repo_session_does() {
+    fn a_project_session_starts_one_in_any_project_as_a_repo_session_does() {
         let f = fixture();
         let coordinator = project_session_in(&f, &f.project_a);
-        let args = start_project_session_in(&f.project_a);
+        // A project that has a project session of its own is no different.
+        project_session_in(&f, &f.project_b);
 
         for epoch in [1, 2] {
-            let project_session = session_grant(&coordinator, epoch, &f.project_a);
-            let repo_session = session_grant(&f.session_a, epoch, &f.project_a);
-            assert_eq!(
-                check_with_store("start_project_session", &args, &project_session, &f.store),
-                Ok(()),
-                "a project session's grant, run {epoch}"
-            );
-            assert_eq!(
-                check_with_store("start_project_session", &args, &repo_session, &f.store),
-                Ok(()),
-                "a repo session's grant, run {epoch}"
-            );
+            let project_session = ControlGrant::for_session(coordinator.clone(), epoch, None);
+            let repo_session =
+                ControlGrant::for_session(f.session_a.clone(), epoch, Some(f.branch_a.clone()));
+            for project in [&f.project_a, &f.project_b] {
+                let args = start_project_session_in(project);
+                assert_eq!(
+                    check_with_store("start_project_session", &args, &project_session, &f.store),
+                    Ok(()),
+                    "a project session's grant, run {epoch}"
+                );
+                assert_eq!(
+                    check_with_store("start_project_session", &args, &repo_session, &f.store),
+                    Ok(()),
+                    "a repo session's grant, run {epoch}"
+                );
+            }
         }
+        let own = start_project_session_in(&f.project_a);
         for g in [
             &app_grant("g1", &f.project_a),
             &ControlGrant::test_all_projects(),
         ] {
-            check_with_store("start_project_session", &args, g, &f.store)
+            check_with_store("start_project_session", &own, g, &f.store)
                 .unwrap_or_else(|e| panic!("{:?}: {e}", g.actor));
         }
-    }
-
-    /// The rest of a project session's reach is a session grant's: a project
-    /// it created, whether or not that project has a project session of its
-    /// own, and its own project's other commands. A project out of reach is
-    /// refused in the usual words, for it and for a project session there.
-    #[test]
-    fn a_project_session_starts_one_in_a_project_it_created_and_nowhere_out_of_reach() {
-        let f = fixture();
-        let coordinator = project_session_in(&f, &f.project_a);
-        let g = session_grant(&coordinator, 1, &f.project_a);
-        let made = create_project_by(&f, "made", &format!("session:{coordinator}"));
-
-        for coordinated in [false, true] {
-            if coordinated {
-                project_session_in(&f, &made.project);
-            }
-            check_with_store(
-                "start_project_session",
-                &start_project_session_in(&made.project),
-                &g,
-                &f.store,
-            )
-            .unwrap_or_else(|e| panic!("a created project (coordinated: {coordinated}): {e}"));
-        }
-
-        for (cmd, args) in [
-            ("get_project_timeline", json!({ "projectId": f.project_a })),
-            (
-                "start_branch_session",
-                json!({ "branchId": f.branch_a, "prompt": "go" }),
-            ),
-            ("add_project_repo", json!({ "projectId": f.project_a })),
-            ("get_session", json!({ "sessionId": coordinator })),
-            ("cancel_session", json!({ "sessionId": coordinator })),
-        ] {
-            check_with_store(cmd, &args, &g, &f.store)
-                .unwrap_or_else(|e| panic!("{cmd} in the own project: {e}"));
-        }
-
         assert_denied(
             check_with_store(
                 "start_project_session",
                 &start_project_session_in(&f.project_b),
-                &g,
-                &f.store,
-            ),
-            "another project",
-        );
-        let elsewhere = project_session_in(&f, &f.project_b);
-        assert_denied(
-            check_with_store(
-                "start_project_session",
-                &start_project_session_in(&f.project_a),
-                &session_grant(&elsewhere, 1, &f.project_b),
+                &app_grant("g1", &f.project_a),
                 &f.store,
             ),
             "another project",
         );
     }
 
-    /// A project session's start in its own project is held to the same
-    /// argument and image checks as any `projectId` command with images: a
-    /// missing argument is a plain command error, and an image from a
-    /// project out of reach is refused, there and in a created project.
+    /// A session's start is held to the argument check like any `projectId`
+    /// command: a missing argument is a plain command error, not a scope
+    /// refusal. Images are not a scope matter for it, since it reaches every
+    /// project's.
     #[test]
-    fn a_project_sessions_start_keeps_the_argument_and_image_checks() {
+    fn a_project_sessions_start_keeps_the_argument_check() {
         let f = fixture();
         let coordinator = project_session_in(&f, &f.project_a);
-        let g = session_grant(&coordinator, 1, &f.project_a);
+        let g = session_credential(&coordinator);
 
         let err = check_with_store("start_project_session", &json!({}), &g, &f.store).unwrap_err();
         assert!(
             err.contains("missing argument: projectId") && !err.starts_with(SCOPE_DENIED_PREFIX),
             "{err}"
         );
-        let made = create_project_by(&f, "made", &format!("session:{coordinator}"));
-        for project in [&f.project_a, &made.project] {
+        check_with_store(
+            "start_project_session",
+            &json!({ "projectId": f.project_a, "imageIds": [f.image_a, f.image_b] }),
+            &g,
+            &f.store,
+        )
+        .unwrap();
+    }
+
+    // -------------------------------------------------------------------
+    // A session's credential reaches every project
+    // -------------------------------------------------------------------
+
+    /// The grant a session start mints is not confined to the session's
+    /// project. Every command that addresses a project, by any identifier,
+    /// passes for a project the session neither runs in nor created: here a
+    /// project the user made (`project_b`) and one another session created.
+    #[test]
+    fn a_session_grant_reaches_a_project_other_than_its_own_by_every_identifier() {
+        let f = fixture();
+        // The session runs in project A, on branch A.
+        let g = ControlGrant::for_session(f.session_a.clone(), 1, Some(f.branch_a.clone()));
+        assert_eq!(g.project_scope(), None, "minted for every project");
+        assert_eq!(g.access, Access::ReadWrite);
+        assert_eq!(
+            reach(&DispatchCaller::Control(g.clone()), &f.store).unwrap(),
+            Reach::All
+        );
+
+        let by_other = create_project_by(&f, "gamma", "session:other");
+        for (cmd, args) in calls_addressing(&by_other, &f.project_a) {
+            check_with_store(cmd, &args, &g, &f.store)
+                .unwrap_or_else(|e| panic!("{cmd} {args} on another session's project: {e}"));
+        }
+        for (cmd, args) in [
+            ("list_project_repos", json!({ "projectId": f.project_b })),
+            (
+                "list_branches_for_project",
+                json!({ "projectId": f.project_b }),
+            ),
+            ("get_project_timeline", json!({ "projectId": f.project_b })),
+            ("list_project_notes", json!({ "projectId": f.project_b })),
+            (
+                "add_project_repo",
+                json!({ "projectId": f.project_b, "githubRepo": "a/b" }),
+            ),
+            ("get_branch_timeline", json!({ "branchId": f.branch_b })),
+            (
+                "start_branch_session",
+                json!({ "branchId": f.branch_b, "prompt": "go", "imageIds": [f.image_a, f.image_b] }),
+            ),
+            (
+                "start_project_session",
+                json!({ "projectId": f.project_b, "prompt": "go", "imageIds": [f.image_b] }),
+            ),
+            ("get_session", json!({ "sessionId": f.session_b })),
+            ("cancel_session", json!({ "sessionId": f.session_b })),
+            (
+                "create_image",
+                json!({ "branchId": f.branch_b, "projectId": f.project_b, "filePath": "/tmp/x.png" }),
+            ),
+            (
+                "set_project_group_tag",
+                json!({ "projectId": f.project_b, "groupId": "g", "tagId": "t" }),
+            ),
+            (
+                "set_project_tag_assigned",
+                json!({ "projectId": f.project_b, "tagId": "t", "assigned": true }),
+            ),
+            // The tag catalog: any tag, assigned anywhere or nowhere.
+            ("create_tag", json!({ "name": "q4" })),
+            ("create_tag", json!({ "name": "q4", "groupId": "g" })),
+            (
+                "create_tag",
+                json!({ "name": "q4", "assignProjectId": f.project_b }),
+            ),
+        ] {
+            check_with_store(cmd, &args, &g, &f.store)
+                .unwrap_or_else(|e| panic!("{cmd} {args} on a project not its own: {e}"));
+        }
+        for (cmd, args) in catalog_writes() {
+            check_with_store(cmd, &args, &g, &f.store)
+                .unwrap_or_else(|e| panic!("{cmd} {args}: {e}"));
+        }
+
+        // Notes move and copy between two projects, neither the session's.
+        let notes = Notes::in_fixture(&f);
+        for (cmd, id_arg) in note_transfers() {
+            let (in_a, in_b) = notes.of(id_arg);
+            for (note_id, target) in [
+                (in_b, by_other.project.as_str()),
+                (in_b, f.project_a.as_str()),
+                (in_a, f.project_b.as_str()),
+            ] {
+                check_with_store(cmd, &transfer(id_arg, note_id, target), &g, &f.store)
+                    .unwrap_or_else(|e| panic!("{cmd} {note_id} -> {target}: {e}"));
+            }
+        }
+    }
+
+    /// What a session's grant is still refused, and why each is not a matter
+    /// of reach: `open_project` is refused to the actor, and the pair
+    /// `create_image` takes must agree for every caller.
+    #[test]
+    fn a_session_grant_is_still_refused_what_does_not_turn_on_reach() {
+        let f = fixture();
+        let g = session_credential(&f.session_a);
+        for project in [&f.project_a, &f.project_b] {
             assert_denied(
                 check_with_store(
-                    "start_project_session",
-                    &json!({ "projectId": project, "imageIds": [f.image_b] }),
+                    "open_project",
+                    &json!({ "projectId": project }),
                     &g,
                     &f.store,
                 ),
-                "image",
+                "spawned session may not",
             );
+        }
+        assert_denied(
+            check_with_store(
+                "create_image",
+                &json!({ "branchId": f.branch_b, "projectId": f.project_a, "filePath": "/tmp/x" }),
+                &g,
+                &f.store,
+            ),
+            "belongs to project",
+        );
+        assert_denied(
+            check_with_store("no_such_command", &json!({}), &g, &f.store),
+            "no control scope rule",
+        );
+        // Every other row passes it: the session is told apart from an
+        // unconfined app in `open_project` alone.
+        let all = ControlGrant::test_all_projects();
+        for (cmd, key, _) in CONTROL_SCOPE {
+            if *key == ScopeKey::OpenProject {
+                continue;
+            }
+            let args = json!({
+                "projectId": f.project_b, "branchId": f.branch_b, "sessionId": f.session_b,
+                "filePath": "/tmp/x", "noteId": "n", "projectNoteId": "n",
+                "targetProjectId": f.project_b, "name": "x",
+            });
+            assert_eq!(
+                check_with_store(cmd, &args, &g, &f.store),
+                check_with_store(cmd, &args, &all, &f.store),
+                "{cmd}"
+            );
+            check_with_store(cmd, &args, &g, &f.store).unwrap_or_else(|e| panic!("{cmd}: {e}"));
         }
     }
 
@@ -2210,7 +2364,7 @@ mod tests {
         let f = fixture();
         let notes = Notes::in_fixture(&f);
         let created = create_project_by(&f, "gamma", CALLER);
-        let other = session_grant("other", 1, &f.project_b);
+        let other = confined_session_grant("other", 1, &f.project_b);
         for (cmd, id_arg) in note_transfers() {
             let (in_a, in_b) = notes.of(id_arg);
             assert_denied(

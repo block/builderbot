@@ -499,14 +499,16 @@ pub(crate) fn render_tag_show(
 
 /// The usage counts' reach, for output that shows them. The app confines
 /// `get_tag_state`'s assignments (and `list_projects`) to the projects a
-/// project-scoped credential covers: its own, and for a session the ones
-/// it created. Under one the counts leave every other project out, and a
-/// tag that reads as unused may be carried by them. `--json` carries it as
-/// `usageScope`; the human output gets [`USAGE_SCOPE_NOTE`].
+/// credential covers. A grant approved for one project covers that one.
+/// Under it the counts leave every other project out, and a tag that reads
+/// as unused may be carried by them. A session's lease covers every
+/// project, as a grant approved for all of them does, and its counts are
+/// whole. `--json` carries it as `usageScope`; the human output gets
+/// [`USAGE_SCOPE_NOTE`].
 pub fn usage_scope(scope: CredentialScope) -> &'static str {
     match scope {
-        CredentialScope::AllProjects => "all",
-        CredentialScope::Project | CredentialScope::Session => "project",
+        CredentialScope::AllProjects | CredentialScope::Session => "all",
+        CredentialScope::Project => "project",
     }
 }
 
@@ -517,10 +519,8 @@ pub const USAGE_SCOPE_NOTE: &str = "(project counts cover only the projects this
 /// `human` with the note appended when `scope` is confined.
 fn with_usage_scope_note(human: String, scope: CredentialScope) -> String {
     match scope {
-        CredentialScope::AllProjects => human,
-        CredentialScope::Project | CredentialScope::Session => {
-            format!("{human}\n{USAGE_SCOPE_NOTE}")
-        }
+        CredentialScope::AllProjects | CredentialScope::Session => human,
+        CredentialScope::Project => format!("{human}\n{USAGE_SCOPE_NOTE}"),
     }
 }
 
@@ -1703,14 +1703,14 @@ mod tests {
     fn usage_counts_say_when_they_cover_one_project_only() {
         assert_eq!(usage_scope(CredentialScope::AllProjects), "all");
         assert_eq!(usage_scope(CredentialScope::Project), "project");
-        // A session's lease reaches one project too, and reads the same.
-        assert_eq!(usage_scope(CredentialScope::Session), "project");
-        let text = with_usage_scope_note("Tags\n  a".to_string(), CredentialScope::AllProjects);
-        assert_eq!(text, "Tags\n  a");
-        for confined in [CredentialScope::Project, CredentialScope::Session] {
-            let text = with_usage_scope_note("Tags\n  a".to_string(), confined);
-            assert_eq!(text, format!("Tags\n  a\n{USAGE_SCOPE_NOTE}"));
+        // A session's lease reaches every project, so its counts are whole.
+        assert_eq!(usage_scope(CredentialScope::Session), "all");
+        for whole in [CredentialScope::AllProjects, CredentialScope::Session] {
+            let text = with_usage_scope_note("Tags\n  a".to_string(), whole);
+            assert_eq!(text, "Tags\n  a");
         }
+        let text = with_usage_scope_note("Tags\n  a".to_string(), CredentialScope::Project);
+        assert_eq!(text, format!("Tags\n  a\n{USAGE_SCOPE_NOTE}"));
         assert!(
             USAGE_SCOPE_NOTE.contains("only the projects this credential covers"),
             "{USAGE_SCOPE_NOTE}"

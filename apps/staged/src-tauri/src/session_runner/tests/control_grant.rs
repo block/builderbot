@@ -112,10 +112,11 @@ fn var<'a>(env: &'a [(String, String)], name: &str) -> &'a str {
     value
 }
 
-/// The regression: a project session asks for a credential, scoped to its
-/// project and naming no branch.
+/// The regression: a project session asks for a credential, naming its
+/// project and no branch. The project is the session's own and does not
+/// bound the grant.
 #[test]
-fn a_project_session_asks_for_a_credential_scoped_to_its_project() {
+fn a_project_session_asks_for_a_credential_naming_its_project() {
     assert_eq!(
         control_grant_request(&project_session("coordinator"), RegistrationEpoch(1)),
         Some(SessionGrantRequest {
@@ -226,7 +227,8 @@ async fn a_project_sessions_agent_is_handed_its_credential_on_every_run() {
                     session_id: stored.session.id.clone(),
                     epoch,
                 },
-                scope: Scope::Project(stored.project.id.clone()),
+                // Every project, not only `stored.project`.
+                scope: Scope::AllProjects,
                 branch_id: None,
                 access: Access::ReadWrite,
             }),
@@ -282,7 +284,7 @@ fn a_project_session_asks_for_the_reach_a_repo_session_in_its_project_does() {
 }
 
 /// The sessions still left out: a remote one cannot reach the socket, and
-/// one with no project has nothing to confine a grant to.
+/// one with no project gets none, as before a grant reached every project.
 #[test]
 fn remote_and_projectless_sessions_ask_for_nothing() {
     let remote = SessionConfig {

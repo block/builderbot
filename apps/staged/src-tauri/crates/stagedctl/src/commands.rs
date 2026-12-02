@@ -41,9 +41,9 @@ pub fn run(cli: Cli) -> Result<CmdOutput, CtlError> {
     // The credential verbs come before the credential lookup: `connect`
     // is how a grant is obtained, `disconnect` must work with a grant the
     // app no longer accepts. Neither is available to a spawned session,
-    // whose credential is its own and scoped to its project and the
-    // projects it created; the app refuses the same way, but the answer is
-    // known here without a round trip.
+    // whose credential is its own and already covers every project; the
+    // app refuses the same way, but the answer is known here without a
+    // round trip.
     match &cli.command {
         Noun::Connect { .. } | Noun::Disconnect { .. } => {
             if let Some(path) = session_credential_in_use(
@@ -408,9 +408,9 @@ fn session_enrolment_refusal(command: &Noun, path: &std::path::Path) -> CtlError
         message: format!(
             "spawned sessions cannot request connected-app access: `stagedctl {verb}` is for \
              clients the user runs outside a Staged session, and this invocation runs inside \
-             one ({} is the session's own credential, which covers its project and the \
-             projects it created). Use that credential as is; if the task needs wider \
-             access, ask the user to run `stagedctl connect` from their own terminal",
+             one ({} is the session's own credential, which already covers every project, \
+             read-write). Use that credential as is; a connected app's would reach no \
+             further",
             path.display()
         ),
     }

@@ -1027,9 +1027,9 @@ fn confine_active_sessions(
 
 /// The tag catalog as a control caller may see it: the shared groups and
 /// tags whole, and the per-project `assignments` confined to the projects
-/// within the caller's reach, so a session learns which tags exist but not
-/// which other projects carry them. Unconfined callers get the state
-/// unchanged.
+/// within the caller's reach, so a connected app approved for one project
+/// learns which tags exist but not which other projects carry them.
+/// Unconfined callers, a session among them, get the state unchanged.
 fn confine_tag_state(mut state: store::TagState, reach: &control_scope::Reach) -> store::TagState {
     state
         .assignments
@@ -1101,9 +1101,10 @@ pub(crate) async fn dispatch(
     let action_registry: &Arc<ActionRegistry> = &app_handle.state::<Arc<ActionRegistry>>();
     let pr_scheduler: &Arc<PrPollScheduler> = &app_handle.state::<Arc<PrPollScheduler>>();
 
-    // A control caller's grant confines it to its own project and the ones
-    // it created (and maybe to reads); refused here, before any arm, so no
-    // arm has to remember to.
+    // A control caller's grant says which projects it reaches (one, or all
+    // of them, as a session's does) and whether it may write. What falls
+    // outside that is refused here, before any arm, so no arm has to
+    // remember to.
     if let DispatchCaller::Control(grant) = &caller {
         control_scope::check(command, &args, grant, store_mutex)?;
     }
@@ -1207,8 +1208,9 @@ pub(crate) async fn dispatch(
         // =====================================================================
         "list_projects" => {
             let store = get_store(store_mutex)?;
-            // A project-scoped control credential sees only its own project
-            // and the ones it created.
+            // A control credential confined to one project sees only that
+            // project and the ones it created. A session's is not confined
+            // and sees them all.
             let caller = caller.clone();
             blocking_json(move || -> Result<_, String> {
                 let projects = store.list_projects().map_err(|e| e.to_string())?;
@@ -1224,7 +1226,7 @@ pub(crate) async fn dispatch(
                 // the checks run here, ahead of any write: the creator's
                 // limit, `sq` for a remote project, then the repository.
                 // The project records the caller as its creator, which is
-                // what keeps it within the caller's reach.
+                // what a session's limit is counted from.
                 DispatchCaller::Control(grant) => {
                     crate::project_commands::control_create_project_request(
                         Arc::clone(&store),
@@ -3241,8 +3243,9 @@ pub(crate) async fn dispatch(
         "get_active_sessions" => {
             let store = get_store(store_mutex)?;
             let registry = Arc::clone(session_registry);
-            // A project-scoped control credential sees only the sessions of
-            // its own project and of the ones it created.
+            // A control credential confined to one project sees only the
+            // sessions of that project and of the ones it created. A
+            // session's is not confined and sees them all.
             let caller = caller.clone();
             blocking_json(move || -> Result<_, String> {
                 let sessions =
@@ -4238,15 +4241,8 @@ mod tests {
     #[test]
     fn control_callers_record_their_actor_as_started_by_on_both_start_arms() {
         use crate::control_server::{Access, Actor, ControlGrant, Scope};
-        let session_caller = DispatchCaller::Control(ControlGrant {
-            actor: Actor::Session {
-                session_id: "s1".to_string(),
-                epoch: 1,
-            },
-            scope: Scope::Project("p1".to_string()),
-            branch_id: None,
-            access: Access::ReadWrite,
-        });
+        let session_caller =
+            DispatchCaller::Control(ControlGrant::for_session("s1".to_string(), 1, None));
         assert_eq!(session_caller.started_by().as_deref(), Some("session:s1"));
         let app_caller = DispatchCaller::Control(ControlGrant {
             actor: Actor::App {
@@ -4314,9 +4310,10 @@ mod tests {
     // get_tag_state through the control surface shows one project's tags
     // -------------------------------------------------------------------
 
-    /// A project-scoped control caller gets the whole catalog but only its
-    /// own project's assignments; an unconfined caller, and the web, get
-    /// everything. Pins that the arm goes through the helper, since
+    /// A control caller confined to one project (a connected app approved
+    /// for it) gets the whole catalog but only its own project's
+    /// assignments; an unconfined caller (a session, or an app approved for
+    /// every project) and the web get everything. Pins that the arm goes through the helper, since
     /// `dispatch` itself can't run in a unit test.
     #[test]
     fn get_tag_state_filters_assignments_for_a_scoped_caller() {
@@ -4362,9 +4359,9 @@ mod tests {
         assert_eq!(state.assignments.len(), 3, "two Done, one q4");
 
         let scoped = DispatchCaller::Control(ControlGrant {
-            actor: Actor::Session {
-                session_id: "s1".to_string(),
-                epoch: 1,
+            actor: Actor::App {
+                grant_id: "g1".to_string(),
+                client: "agent".to_string(),
             },
             scope: Scope::Project(own.id.clone()),
             branch_id: None,
@@ -4386,7 +4383,8 @@ mod tests {
         );
 
         let all = DispatchCaller::Control(ControlGrant::test_all_projects());
-        for unconfined in [all, DispatchCaller::Web] {
+        let session = DispatchCaller::Control(ControlGrant::for_session("s1".to_string(), 1, None));
+        for unconfined in [all, session, DispatchCaller::Web] {
             let reach = reach(&unconfined, &store).unwrap();
             assert_eq!(
                 confine_tag_state(state.clone(), &reach).assignments.len(),

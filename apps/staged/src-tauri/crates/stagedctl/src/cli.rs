@@ -11,11 +11,11 @@ Control a running Staged app from the command line.
 stagedctl is built for agents running inside Staged-spawned sessions: the
 app injects $STAGEDCTL_LOCK into those sessions — a per-session credential
 file — and stagedctl uses it to find the app and authenticate with zero
-configuration. The credential covers the session's own project and the
-projects the session created (see `stagedctl project create --help`),
-and is revoked when the session ends; it is the only credential a
-spawned session is issued, and a session must not try to obtain wider
-access (see `stagedctl connect --help`). Outside a session it tries each
+configuration. The credential covers every project in the app,
+read-write, not only the session's own, and is revoked when the session
+ends; it is the only credential a spawned session is issued, and a
+session must not try to obtain another (see `stagedctl connect --help`).
+Outside a session it tries each
 running Staged instance (~/.staged/control/<pid>/discovery.json), newest
 first, until one answers, and authenticates with a connected-app grant
 if `stagedctl connect` has been approved on this machine; without any
@@ -120,15 +120,15 @@ left unanswered for five minutes expires in the app; the default
 this command has stopped listening for it.
 
 Not for Staged-spawned sessions. A spawned session is issued only its
-own credential, which covers its project and the projects it created,
-and must not try to obtain wider access: the app refuses `connect`
+own credential, which already covers every project, read-write, and
+must not try to obtain a connected-app grant: the app refuses `connect`
 (exit 4, `scope_denied`) when the caller presents a session credential
 or when its process is traceable to a running session's agent, and the
 CLI refuses it locally under a per-session $STAGEDCTL_LOCK. That check
 is a strong default, not a sandbox — same-user processes are not a hard
-security boundary — and the rule holds either way. If a task needs
-wider access, say so and let the user run this command from their own
-terminal.")]
+security boundary — and the rule holds either way. A grant would reach
+no further than the session's credential does. It would outlast the
+session and be recorded as a client's work, not the session's.")]
     Connect {
         /// The name shown to the user in the consent dialog
         #[arg(long, value_name = "NAME")]
@@ -177,10 +177,9 @@ Each line shows the project name, its primary repo address, where its
 branches run (local or remote), and the project id. Both the name and the
 id are accepted anywhere a <project> argument is expected.
 
-Under a session's own credential the list holds the session's own
-project and the projects it created with `stagedctl project create`.
-Under a connected-app grant approved for one project it holds that
-project.
+A session's own credential lists every project, as a connected-app
+grant approved for every project does. Under a grant approved for one
+project the list holds that project.
 
 With --tag, only the projects carrying that tag are listed. Repeating the
 flag narrows further: a project must carry every tag named (AND), even
@@ -238,8 +237,9 @@ Needs a connected-app grant with write access that reaches the project
 (see `stagedctl connect --help`): showing a project marks it read and
 records it as the last one shown, so a read-only grant is refused (exit
 4, `scope_denied`). Not for Staged-spawned sessions: the app refuses a
-session's credential the same way, for the session's own project too, so
-an agent cannot pull the user's window away.
+session's credential the same way, whichever project is named, though
+that credential reaches every project. An agent must not pull the user's
+window away.
 
 When Staged is not running, the command starts it, waits for it to come
 up, and then asks as above; the app holds the request until its window
@@ -320,9 +320,9 @@ background, and a failure there is written to the app's log, not
 reported here. `stagedctl project get` shows the branch's worktree once
 it exists.
 
-A session may create projects. Its credential covers its own project
-and the projects it created, in later runs of the session too, so it
-can add repos to a created project, read it and start sessions in it.
+A session may create projects, and its credential covers them as it
+covers every other project: it can add repos to a created project, read
+it and start sessions in it. What is limited is how many it may hold.
 The allowance is shared along a chain of sessions: a session, the
 sessions it starts and the sessions those start in turn may together
 hold at most 10 created projects at a time. It makes no difference how
@@ -408,8 +408,8 @@ background after the command returns:
 A failure in that setup is written to the app's log, not reported here.
 
 Needs write access to the project (exit 4, `scope_denied`, under a
-read-only credential). A session may add repos to its own project and to
-the projects it created; it cannot address any other. The repo shows at
+read-only credential, or a grant approved for another project). A
+session may add repos to any project. The repo shows at
 once in the project, where the user can remove it. stagedctl has no
 remove.")]
     AddRepo {
@@ -552,9 +552,9 @@ With --group, only that group's tags are listed.")]
 Show one tag: its group (if any), colour and icon, and every project that
 carries it.
 
-Under a session's own credential the project list holds at most the
-session's own project and the projects it created. Under a connected-app
-grant approved for one project it holds at most that project.")]
+A session's own credential shows every project carrying the tag. Under a
+connected-app grant approved for one project the list holds at most that
+project.")]
     Show {
         /// Tag id, <group>/<name>, or a bare tag name (see `stagedctl tag list`)
         tag: String,
@@ -573,10 +573,11 @@ draws as a dot. A name is trimmed, must be 1 to 64 characters, and must
 not match another tag in the same group (or another ungrouped tag),
 ignoring case.
 
-Needs a credential that reaches every project: a session's own
-credential is refused (exit 4, `scope_denied`), since the catalog is
-shared by every project. To create and assign an ungrouped tag from a
-session, use `stagedctl project tag <project> <name> --create`.
+Needs a credential that reaches every project, since the catalog is
+shared by every project. A session's own credential does. A
+connected-app grant approved for one project is refused (exit 4,
+`scope_denied`); to create and assign an ungrouped tag under one, use
+`stagedctl project tag <project> <name> --create`.
 
 Shows at once in Settings ▸ Tags, where the user can rename or delete it.")]
     Create {
@@ -611,8 +612,8 @@ value, so a change made elsewhere (Settings ▸ Tags, another stagedctl)
 between that read and the write is overwritten; the printed row is the
 tag as it stands afterwards.
 
-Needs a credential that reaches every project (exit 4, `scope_denied`,
-under a session's own credential). Shows at once in Settings ▸ Tags.")]
+Needs a credential that reaches every project, which a session's own
+does (exit 4, `scope_denied`, under a grant approved for one project). Shows at once in Settings ▸ Tags.")]
     Edit {
         /// Tag id, <group>/<name>, or a bare tag name (see `stagedctl tag list`)
         tag: String,
@@ -652,8 +653,8 @@ within a group, or out to the ungrouped list, never drops anything.
 The tag keeps its id. A tag whose name matches another in the destination,
 ignoring case, is refused before anything is written; rename one first.
 
-Needs a credential that reaches every project (exit 4, `scope_denied`,
-under a session's own credential). Shows at once in Settings ▸ Tags and
+Needs a credential that reaches every project, which a session's own
+does (exit 4, `scope_denied`, under a grant approved for one project). Shows at once in Settings ▸ Tags and
 in the header of every project carrying the tag.")]
     Move {
         /// Tag id, <group>/<name>, or a bare tag name (see `stagedctl tag list`)
@@ -709,8 +710,8 @@ New group menu. The name is free: a second Status group may be called
 When no group drives the project icon yet, the new group does, as in
 Settings, so projects get an icon as soon as they pick a tag from it.
 
-Needs a credential that reaches every project (exit 4, `scope_denied`,
-under a session's own credential). Shows at once in Settings ▸ Tags,
+Needs a credential that reaches every project, which a session's own
+does (exit 4, `scope_denied`, under a grant approved for one project). Shows at once in Settings ▸ Tags,
 where the user can rename or delete it.")]
     Create {
         /// The group's name
@@ -727,8 +728,8 @@ Rename a tag group. Its tags, their ids and every project's choice stay
 as they are; only the name shown on pills, menus and the board changes.
 The new name must not be another group's, ignoring case.
 
-Needs a credential that reaches every project (exit 4, `scope_denied`,
-under a session's own credential). Shows at once in Settings ▸ Tags.")]
+Needs a credential that reaches every project, which a session's own
+does (exit 4, `scope_denied`, under a grant approved for one project). Shows at once in Settings ▸ Tags.")]
     Rename {
         /// Group name or id (see `stagedctl tag group list`)
         group: String,
@@ -745,8 +746,8 @@ current one. With --none no group does, and every project shows its
 pull-request status instead. A project without a tag in the icon group
 shows its pull-request status too.
 
-Needs a credential that reaches every project (exit 4, `scope_denied`,
-under a session's own credential). Shows at once in Settings ▸ Tags and
+Needs a credential that reaches every project, which a session's own
+does (exit 4, `scope_denied`, under a grant approved for one project). Shows at once in Settings ▸ Tags and
 on every project's icon.")]
     SetIcon {
         /// Group name or id (see `stagedctl tag group list`)
@@ -765,8 +766,8 @@ A pinned group gets a row under the Projects heading that opens its board,
 one column per tag, in place of a project. Any number of groups may be
 pinned. Exactly one of --on and --off is required.
 
-Needs a credential that reaches every project (exit 4, `scope_denied`,
-under a session's own credential). Shows at once in the sidebar and in
+Needs a credential that reaches every project, which a session's own
+does (exit 4, `scope_denied`, under a grant approved for one project). Shows at once in the sidebar and in
 Settings ▸ Tags.")]
     SetSidebar {
         /// Group name or id (see `stagedctl tag group list`)
@@ -789,8 +790,8 @@ Tags, the project header's pills, the menus and the filter list. A list
 that leaves a group out or names one twice is refused before anything is
 written.
 
-Needs a credential that reaches every project (exit 4, `scope_denied`,
-under a session's own credential). Shows at once in Settings ▸ Tags.")]
+Needs a credential that reaches every project, which a session's own
+does (exit 4, `scope_denied`, under a grant approved for one project). Shows at once in Settings ▸ Tags.")]
     Reorder {
         /// Every group, in the new order (names or ids)
         #[arg(required = true, value_name = "GROUP")]
@@ -1075,8 +1076,8 @@ The app refuses a move, with the note left where it was (exit 1,
 
 Needs write access to both projects, the one the note is in and the
 destination. A read-only credential is refused (exit 4, `scope_denied`).
-A credential confined to some projects, which a session's is, also
-exits 4 (`scope_denied`) for:
+A credential confined to one project, which a connected-app grant
+approved for that project is, also exits 4 (`scope_denied`) for:
   - a note in a project it does not reach;
   - a <NOTE> that names no note of that kind: an id that does not
     exist, or a project note's id written as #note:<id>, or the other
@@ -1088,8 +1089,8 @@ exits 4 (`scope_denied`) for:
     not reach, or a project note with such a child note. The move would
     carry that media into the destination.
 A destination it does not reach is not among its projects and exits 1
-(`not_found`). A session may move notes between its own project and the
-projects it created, in either direction, and nowhere else.
+(`not_found`). A session's own credential is not confined: it may move
+notes between any two projects.
 
 A move shows at once in both projects. The user can move the note back
 in the app, and `stagedctl note move` can too. stagedctl has no delete,
@@ -1143,8 +1144,9 @@ copy is the note as it reads now.
 
 Needs write access to both projects, the one the note is in and the
 destination, as `stagedctl note move` does. A read-only credential is
-refused (exit 4, `scope_denied`). A credential confined to some
-projects, which a session's is, also exits 4 (`scope_denied`) for:
+refused (exit 4, `scope_denied`). A credential confined to one
+project, which a connected-app grant approved for that project is, also
+exits 4 (`scope_denied`) for:
   - a note in a project it does not reach;
   - a <NOTE> that names no note of that kind: an id that does not
     exist, or the other kind's id. The message then says \"not found\",
@@ -1153,7 +1155,8 @@ projects, which a session's is, also exits 4 (`scope_denied`) for:
     not reach. The copy would duplicate that media in the destination.
     A project note's child notes are not copied, so theirs do not
     count.
-A destination it does not reach exits 1 (`not_found`).
+A destination it does not reach exits 1 (`not_found`). A session's own
+credential is not confined: it may copy notes between any two projects.
 
 A copy shows at once in the destination, where the user can delete it.
 stagedctl has no delete.")]

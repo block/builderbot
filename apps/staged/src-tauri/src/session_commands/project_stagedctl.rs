@@ -140,7 +140,7 @@ mod tests {
     /// The paragraph is guidance about which tool fits the project's own
     /// repositories, and it ends there: it leaves stagedctl the rest without
     /// a prohibition, since the app allows a project session whatever it
-    /// allows a repo session in the same project.
+    /// allows a repo session, in every project.
     #[test]
     fn the_project_paragraph_leaves_stagedctl_the_rest_without_a_prohibition() {
         let own = PROJECT_SESSION_STAGEDCTL_GUIDANCE;
@@ -173,7 +173,7 @@ mod tests {
              tools do not cover.",
             "A project session's credential is held to this boundary and to nothing narrower.",
             "It may start further project sessions (`stagedctl session start` without `--repo`) \
-             in its own project or in a project it created, as a repo session's credential may.",
+             in any project, as a repo session's credential may.",
             "Project sessions are not queued, so each one started runs at once, alongside any \
              already running.",
         ] {

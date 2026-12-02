@@ -13,17 +13,10 @@ fn store() -> Arc<Store> {
     Arc::new(Store::in_memory().unwrap())
 }
 
-/// The grant a session spawned in project `own` holds.
+/// The grant a session holds, as a session start mints it: every project,
+/// read-write. The limit is on its actor, not on its scope.
 fn session_grant(session_id: &str) -> ControlGrant {
-    ControlGrant {
-        actor: Actor::Session {
-            session_id: session_id.to_string(),
-            epoch: 1,
-        },
-        scope: Scope::Project("own".to_string()),
-        branch_id: None,
-        access: Access::ReadWrite,
-    }
+    ControlGrant::for_session(session_id.to_string(), 1, None)
 }
 
 /// The grant a connected app approved for every project holds.
@@ -153,7 +146,11 @@ fn a_session_creates_a_project_stamped_with_its_session_id() {
     let host = FakeHost::with_widgets();
     let creator = session("s1");
     assert_eq!(creator.actor, "session:s1");
-    assert_eq!(creator.limit, Some(CREATED_PROJECT_LIMIT));
+    assert_eq!(
+        creator.limit,
+        Some(CREATED_PROJECT_LIMIT),
+        "a session is limited though its grant reaches every project"
+    );
 
     let created = create(&host, &store, creator, bare("Fix login")).unwrap();
 
@@ -164,7 +161,7 @@ fn a_session_creates_a_project_stamped_with_its_session_id() {
     assert_eq!(
         store.list_project_ids_created_by("session:s1").unwrap(),
         vec![created.project.id.clone()],
-        "the project is what the session's reach is looked up from"
+        "the stamp is what the session's limit is counted from"
     );
     assert_eq!(created.project.location, store::ProjectLocation::Local);
 }
@@ -175,7 +172,7 @@ fn an_all_projects_app_creates_a_project_stamped_with_its_grant_id() {
     let host = FakeHost::with_widgets();
     let creator = ProjectCreator::for_grant(&all_projects_app_grant("g1"));
     assert_eq!(creator.actor, "app:g1");
-    assert_eq!(creator.limit, None, "an all-projects grant is not limited");
+    assert_eq!(creator.limit, None, "a connected app is not limited");
 
     let created = create(&host, &store, creator, bare("Fix login")).unwrap();
 

@@ -42,10 +42,10 @@
 //! ahead of the arm table. A grant scoped to one project reaches that
 //! project and the projects its actor created through this server, which
 //! each record their creator. Class A: a local session start mints a
-//! read-write grant scoped to the session's own project, delivered through
-//! an owner-only per-session file (see [`grants`]), and revokes it when the
-//! run ends. The next run of the same session gets a fresh grant and still
-//! reaches what an earlier run created. A same-user caller with no grant —
+//! read-write grant for every project, the scope a connected app approved
+//! without `--project` holds, delivered through an owner-only per-session
+//! file (see [`grants`]), and revokes it when the run ends. The next run of
+//! the same session gets a fresh grant. A same-user caller with no grant —
 //! a user shell, say — is refused `authorization_required` until it enrols: class
 //! B, `stagedctl connect`, asks the user by name in a consent dialog and,
 //! once approved, holds a durable thirty-day grant it reconnects to with a
@@ -55,8 +55,14 @@
 //! its process ancestry reaching a pid the session runner registered as a
 //! live session's agent ([`ancestry`]) — and the invoke route refuses a
 //! class B bearer presented from inside a session, so a spawned agent can
-//! neither ask the user for a wider grant than the one it was spawned with
-//! nor borrow one the user approved for a client outside any session. The
+//! neither ask the user for a grant of its own nor borrow one the user
+//! approved for a client outside any session. A session's grant already
+//! reaches every project, so this is not about reach. A class B grant is
+//! durable where a session's ends with its run, it is attributed to the
+//! client and not to the session, and it is free of the two rules that ask
+//! whether the actor is a session (`open_project`, and the limit on created
+//! projects). Asking for one would also put a consent prompt in front of the
+//! user on an agent's initiative. The
 //! ancestry check is best effort (same-uid processes are not a hard
 //! security boundary): it never refuses an unrelated user process, and the
 //! agent-facing docs state the rule as a rule, not as a sandbox.
@@ -324,8 +330,8 @@ pub(crate) fn stagedctl_env_with(
 }
 
 /// Mint a class A credential for a session this instance is starting: a
-/// read-write grant scoped to the session's project, which also reaches the
-/// projects the session created (see `web_server::control_scope`), written to
+/// read-write grant that reaches every project (see
+/// `web_server::control_scope`), written to
 /// `~/.staged/control/<pid>/sessions/<session_id>-<epoch>.json` for
 /// `STAGEDCTL_LOCK`.
 /// `None` when the control server is not up or the grants registry is not
@@ -1240,15 +1246,7 @@ mod tests {
                 .unwrap()
         };
 
-        let session = grants.mint(ControlGrant {
-            actor: grants::Actor::Session {
-                session_id: "s-1".to_string(),
-                epoch: 1,
-            },
-            scope: Scope::Project("p".to_string()),
-            branch_id: None,
-            access: grants::Access::ReadWrite,
-        });
+        let session = grants.mint(ControlGrant::for_session("s-1".to_string(), 1, None));
         for path in ["/api/connect", "/api/reconnect/challenge"] {
             let response = router
                 .clone()
@@ -1462,15 +1460,7 @@ mod tests {
             i64::MAX,
         );
         let app_grant = grants.authorize(&app_token).unwrap();
-        let session_grant = ControlGrant {
-            actor: Actor::Session {
-                session_id: "s-1".to_string(),
-                epoch: 1,
-            },
-            scope: Scope::Project("p".to_string()),
-            branch_id: None,
-            access: Access::ReadWrite,
-        };
+        let session_grant = ControlGrant::for_session("s-1".to_string(), 1, None);
 
         let refused = enrol::refuse_app_bearer_from_session(&gate, Some(fp(503)), &app_grant)
             .expect("a class B bearer from inside session s-1 is refused");
@@ -1613,9 +1603,9 @@ mod tests {
         );
 
         let token = grants.mint(ControlGrant {
-            actor: Actor::Session {
-                session_id: "s1".to_string(),
-                epoch: 1,
+            actor: Actor::App {
+                grant_id: "g1".to_string(),
+                client: "agent".to_string(),
             },
             scope: Scope::Project("p1".to_string()),
             branch_id: None,
@@ -1651,20 +1641,20 @@ mod tests {
     /// a project session: its project, and no branch. The lease's file is
     /// what `STAGEDCTL_LOCK` names; the token in it passes the invoke
     /// route's bearer check, and the scope table lets the grant behind it
-    /// act within its project — on its own session, which is found through
-    /// its project note, as well — and nowhere else. While it runs the
-    /// session's agent process counts as a spawned session's, and the
-    /// credential ends with the run.
+    /// act in its own project — on its own session, which is found through
+    /// its project note, as well — and in every other project. While it
+    /// runs the session's agent process counts as a spawned session's, and
+    /// the credential ends with the run.
     ///
     /// This pins the receiving side, which is the same code for every
     /// session grant; `session_runner/tests/control_grant.rs` is where a
     /// project session failing to get a credential would show. Three cases
     /// a coordinator holding one raises are decided here on purpose: it may
-    /// start a project session in its own project, as a repo session there
-    /// may; it may start one in a project it created; and it may cancel its
-    /// own session, as any session may.
+    /// start a project session in any project, as a repo session may; it
+    /// may cancel its own session, as any session may; and it may not move
+    /// the user's window.
     #[tokio::test]
-    async fn a_project_sessions_credential_is_accepted_within_its_project() {
+    async fn a_project_sessions_credential_is_accepted_in_every_project() {
         use crate::store::{Branch, Project, ProjectNote, Session, Store};
         use crate::web_server::control_scope::check_with_store;
         use serde_json::json;
@@ -1731,7 +1721,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(json_body(response).await["scope"], own.id.as_str());
+        assert_eq!(
+            json_body(response).await["scope"],
+            Value::Null,
+            "the handler sees a grant confined to no project"
+        );
 
         let grant = grants.authorize(&token).unwrap();
         assert_eq!(
@@ -1741,11 +1735,11 @@ mod tests {
                     session_id: coordinator.id.clone(),
                     epoch: 3,
                 },
-                scope: Scope::Project(own.id.clone()),
+                scope: Scope::AllProjects,
                 branch_id: None,
                 access: Access::ReadWrite,
             },
-            "the grant a repo session in this project holds, less the branch"
+            "the grant a repo session holds, less the branch: every project, not `own`"
         );
         for (cmd, args) in [
             ("get_project_timeline", json!({ "projectId": own.id })),
@@ -1776,6 +1770,36 @@ mod tests {
             check_with_store(cmd, &args, &grant, &store)
                 .unwrap_or_else(|e| panic!("{cmd} within the project was refused: {e}"));
         }
+        // A project that is not the session's and that it did not create:
+        // the user's, with another session running in it. And the shared
+        // tag catalog, which takes an unconfined grant.
+        for (cmd, args) in [
+            ("get_project_timeline", json!({ "projectId": other.id })),
+            ("list_project_notes", json!({ "projectId": other.id })),
+            (
+                "get_branch_timeline",
+                json!({ "branchId": other_branch.id }),
+            ),
+            (
+                "start_branch_session",
+                json!({ "branchId": other_branch.id, "prompt": "go" }),
+            ),
+            ("get_session", json!({ "sessionId": elsewhere.id })),
+            ("cancel_session", json!({ "sessionId": elsewhere.id })),
+            (
+                "start_project_session",
+                json!({ "projectId": other.id, "prompt": "go" }),
+            ),
+            (
+                "add_project_repo",
+                json!({ "projectId": other.id, "githubRepo": "a/b" }),
+            ),
+            ("update_tag", json!({ "tagId": "t", "name": "n" })),
+            ("create_tag_group", json!({ "name": "Status", "tags": [] })),
+        ] {
+            check_with_store(cmd, &args, &grant, &store)
+                .unwrap_or_else(|e| panic!("{cmd} in another project was refused: {e}"));
+        }
 
         // A repo session in the same project holds the same grant but for
         // its actor and branch, and the table decides the same start the
@@ -1797,25 +1821,21 @@ mod tests {
             &store,
         )
         .expect("a repo session's grant starts one in its own project too");
+        check_with_store(
+            "start_project_session",
+            &json!({ "projectId": other.id, "prompt": "go" }),
+            &repo_grant,
+            &store,
+        )
+        .expect("and in a project that is not its own");
+        // A session's credential never moves the user's window, in its own
+        // project or another. That is the one refusal left to it.
         for (cmd, args) in [
-            ("get_project_timeline", json!({ "projectId": other.id })),
-            (
-                "get_branch_timeline",
-                json!({ "branchId": other_branch.id }),
-            ),
-            ("get_session", json!({ "sessionId": elsewhere.id })),
-            (
-                "start_project_session",
-                json!({ "projectId": other.id, "prompt": "go" }),
-            ),
-            // A session's credential never moves the user's window, and a
-            // confined one never edits the shared tag catalog.
             ("open_project", json!({ "projectId": own.id })),
-            ("update_tag", json!({ "tagId": "t", "name": "n" })),
+            ("open_project", json!({ "projectId": other.id })),
         ] {
-            let err = check_with_store(cmd, &args, &grant, &store).expect_err(&format!(
-                "{cmd} outside the project's reach must be refused"
-            ));
+            let err = check_with_store(cmd, &args, &grant, &store)
+                .expect_err(&format!("{cmd} must be refused to a session"));
             assert!(
                 err.starts_with(crate::web_server::SCOPE_DENIED_PREFIX),
                 "{cmd}: {err}"

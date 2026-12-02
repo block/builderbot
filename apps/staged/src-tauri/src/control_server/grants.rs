@@ -8,10 +8,10 @@
 //! them to the server's bearer middleware, and forgets them on revoke.
 //!
 //! Today the only minter is a local session start (class A of the two-caller
-//! model): `session_runner` mints a read-write grant scoped to the session's
-//! own project, writes it to an owner-only per-session file whose path rides
-//! into the agent as `STAGEDCTL_LOCK`, and holds a [`SessionLease`] for the
-//! run's life. The lease's `Drop` revokes the grant by token — never by
+//! model): `session_runner` mints a read-write grant that reaches every
+//! project ([`ControlGrant::for_session`]), writes it to an owner-only
+//! per-session file whose path rides into the agent as `STAGEDCTL_LOCK`, and
+//! holds a [`SessionLease`] for the run's life. The lease's `Drop` revokes the grant by token — never by
 //! session id, since a resume or queued follow-up can register a successor
 //! under the same id before this run's thread exits — and unlinks its file,
 //! which carries the registration epoch in its name so two runs of one
@@ -39,12 +39,14 @@ use super::files::{self, ControlTransport};
 /// the sessions it starts (`sessions.started_by`) and the projects it
 /// creates (`projects.created_by`).
 ///
-/// The actor is consulted for two authorization decisions. A grant confined
-/// to one project also reaches the projects its actor created, which are
-/// found by comparing [`Actor::started_by`] with `projects.created_by` (see
-/// `web_server/control_scope.rs`). And `open_project` moves the user's
-/// window, so the scope table refuses it to a [`Session`](Self::Session)
-/// whatever its scope. Every other decision is the scope and access alone.
+/// The actor is consulted for three decisions. A grant confined to one
+/// project also reaches the projects its actor created, which are found by
+/// comparing [`Actor::started_by`] with `projects.created_by` (see
+/// `web_server/control_scope.rs`). `open_project` moves the user's window,
+/// so the scope table refuses it to a [`Session`](Self::Session) whatever
+/// its scope. And a session is held to a limit on the projects it creates
+/// (`project_commands::control`). Every other decision is the scope and
+/// access alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Actor {
     /// A session this instance spawned. `epoch` is the registry
@@ -63,8 +65,8 @@ impl Actor {
     /// `session:<session-id>` or `app:<grant-id>`. Stable identifiers only —
     /// never the client's display name, which the grant row keeps. A
     /// session's `epoch` is left out on purpose, so every run of one session
-    /// is the same creator and a resumed session still reaches the projects
-    /// an earlier run created.
+    /// is the same creator: the projects an earlier run created still count
+    /// toward a resumed session's limit.
     pub fn started_by(&self) -> String {
         match self {
             Self::Session { session_id, .. } => format!("session:{session_id}"),
@@ -92,7 +94,8 @@ pub(crate) enum Scope {
     /// dispatch arm, and listing commands return only the rows of the
     /// projects within that reach.
     Project(String),
-    /// Every project (an approved class B grant without `--project`).
+    /// Every project: a session's grant, and an approved class B grant
+    /// without `--project`.
     AllProjects,
 }
 
@@ -145,8 +148,8 @@ impl Access {
 pub(crate) struct ControlGrant {
     pub actor: Actor,
     pub scope: Scope,
-    /// The branch the granted session runs on, when it has one. Informational
-    /// for now: scope is per project, not per branch.
+    /// The branch the granted session runs on, when it has one.
+    /// Informational: no decision reads it.
     pub branch_id: Option<String>,
     pub access: Access,
 }
@@ -158,6 +161,19 @@ impl ControlGrant {
         match &self.scope {
             Scope::Project(project_id) => Some(project_id),
             Scope::AllProjects => None,
+        }
+    }
+
+    /// The grant a session start mints: the session as actor, every project,
+    /// read-write. The same reach as a connected app the user approved for
+    /// every project, so the scope table decides both alike, apart from the
+    /// decisions that ask who the actor is (see [`Actor`]).
+    pub(crate) fn for_session(session_id: String, epoch: u64, branch_id: Option<String>) -> Self {
+        Self {
+            actor: Actor::Session { session_id, epoch },
+            scope: Scope::AllProjects,
+            branch_id,
+            access: Access::ReadWrite,
         }
     }
 
@@ -492,13 +508,20 @@ fn token_hash(token: &str) -> String {
 pub(crate) struct SessionGrantRequest {
     pub session_id: String,
     pub epoch: u64,
+    /// The session's own project. It does not bound the grant, which
+    /// reaches every project; it is recorded on the [`SpawnedSession`].
     pub project_id: String,
     pub branch_id: Option<String>,
 }
 
 /// Whether a session start gets a control credential: local sessions
-/// (remote ones cannot reach the socket) that belong to a project (the
-/// scope the grant is confined to).
+/// (remote ones cannot reach the socket) that belong to a project.
+///
+/// The project is not the grant's scope: a session's grant reaches every
+/// project. The condition dates from when the grant was confined to the
+/// session's own project and needed one to be confined to. It is kept so
+/// that the same sessions hold a credential as did then. A session with no
+/// project still gets none.
 ///
 /// What kind of session it is does not enter into it. A project session —
 /// the coordinator that writes a project note — runs locally in its project
@@ -518,7 +541,7 @@ pub(crate) struct SessionGrantRequest {
 /// What the grant then allows is the scope table's to say
 /// (`web_server::control_scope`), and the table does not ask which kind of
 /// session holds it: a project session's grant starts a project session in
-/// its own project, as a repo session's does.
+/// any project, as a repo session's does.
 pub(crate) fn session_grant_applies(
     workspace_name: Option<&str>,
     project_id: Option<&str>,
@@ -624,15 +647,7 @@ pub(crate) fn mint_session_lease_at(
         epoch: request.epoch,
         project_id: request.project_id.clone(),
     };
-    let grant = ControlGrant {
-        actor: Actor::Session {
-            session_id: request.session_id,
-            epoch: request.epoch,
-        },
-        scope: Scope::Project(request.project_id),
-        branch_id: request.branch_id,
-        access: Access::ReadWrite,
-    };
+    let grant = ControlGrant::for_session(request.session_id, request.epoch, request.branch_id);
     let token = grants.mint(grant);
     let mut payload = files::discovery_payload(transport, pid, generation);
     payload["token"] = serde_json::Value::String(token.clone());
@@ -738,7 +753,7 @@ mod tests {
                 session_id: "s1".to_string(),
                 epoch: 1,
             },
-            scope: Scope::Project("p".to_string()),
+            scope: Scope::AllProjects,
             branch_id: None,
             access: Access::ReadWrite,
         });
@@ -747,7 +762,7 @@ mod tests {
                 session_id: "s1".to_string(),
                 epoch: 2,
             },
-            scope: Scope::Project("p".to_string()),
+            scope: Scope::AllProjects,
             branch_id: None,
             access: Access::ReadWrite,
         });
@@ -972,7 +987,7 @@ mod tests {
         );
         assert!(
             !session_grant_applies(None, None),
-            "no project means no scope to confine the grant to"
+            "a session with no project still gets no credential"
         );
     }
 
@@ -1018,7 +1033,8 @@ mod tests {
                     session_id: "s1".to_string(),
                     epoch: 7
                 },
-                scope: Scope::Project("project-a".to_string()),
+                // Every project, not the session's own "project-a".
+                scope: Scope::AllProjects,
                 branch_id: Some("branch-a".to_string()),
                 access: Access::ReadWrite,
             }

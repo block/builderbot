@@ -28,8 +28,10 @@ enum Add {
     AttachAndResume,
 }
 
-/// The caller is a session in `own`. It created `created`, which tracks no
-/// repo, and the user made `third`, which it does not reach. `own` tracks
+/// The caller holds a credential confined to `own`. Its actor created
+/// `created`, which tracks no repo, and the user made `third`, which that
+/// credential does not reach. A session's own credential is not confined
+/// and reaches all three ([`session_credential`]). `own` tracks
 /// `acme/widgets` at `apps/web` and `acme/gadgets`, with a branch on each.
 struct Fixture {
     store: Store,
@@ -74,8 +76,11 @@ fn fixture() -> Fixture {
     }
 }
 
-/// The caller's credential: a session's, confined to `own`.
-fn session_grant(f: &Fixture) -> ControlGrant {
+/// The caller's credential: confined to `own`, so the scope check has
+/// something to decide. A session start no longer mints this shape; a
+/// connected app approved for one project is what holds a confined grant.
+/// The actor stays `session:caller` because `created` is recorded under it.
+fn confined_grant(f: &Fixture) -> ControlGrant {
     ControlGrant {
         actor: Actor::Session {
             session_id: "caller".to_string(),
@@ -85,6 +90,12 @@ fn session_grant(f: &Fixture) -> ControlGrant {
         branch_id: None,
         access: Access::ReadWrite,
     }
+}
+
+/// A session's credential as a session start mints it: every project,
+/// read-write.
+fn session_credential() -> ControlGrant {
+    ControlGrant::for_session("caller".to_string(), 1, None)
 }
 
 impl Fixture {
@@ -186,10 +197,10 @@ impl Fixture {
         }
     }
 
-    /// [`Self::dispatch`] as the session, with a repo add that works.
+    /// [`Self::dispatch`] as the confined caller, with a repo add that works.
     async fn control(&self, command: &str, args: Value) -> Result<Value, String> {
         self.dispatch(
-            DispatchCaller::Control(session_grant(self)),
+            DispatchCaller::Control(confined_grant(self)),
             command,
             args,
             Add::Attach,
@@ -524,7 +535,7 @@ async fn a_branch_note_failure_after_the_repo_was_added_names_it_to_a_control_ca
         let (note, session) = f.session_note(&f.widgets, "Findings");
         *f.resumed.borrow_mut() = Some(session.id.clone());
         let caller = if caller_is_control {
-            DispatchCaller::Control(session_grant(&f))
+            DispatchCaller::Control(confined_grant(&f))
         } else {
             DispatchCaller::Web
         };
@@ -561,7 +572,7 @@ async fn a_project_note_failure_after_a_repo_was_added_names_it_once() {
 
     let err = f
         .dispatch(
-            DispatchCaller::Control(session_grant(&f)),
+            DispatchCaller::Control(confined_grant(&f)),
             "move_project_note_to_project",
             json!({ "projectNoteId": parent.id, "targetProjectId": f.created.id }),
             Add::AttachAndResume,
@@ -604,7 +615,7 @@ async fn a_failed_repo_add_is_reported_as_the_transfer_words_it() {
 
     let err = f
         .dispatch(
-            DispatchCaller::Control(session_grant(&f)),
+            DispatchCaller::Control(confined_grant(&f)),
             "copy_note_to_project",
             json!({ "noteId": note.id, "targetProjectId": f.created.id }),
             Add::Fail,
@@ -621,6 +632,53 @@ async fn a_failed_repo_add_is_reported_as_the_transfer_words_it() {
 // ---------------------------------------------------------------------------
 // Scope, end to end
 // ---------------------------------------------------------------------------
+
+/// A session's credential sends a note out of a project that is not the
+/// session's own and that it did not create, and into one: the user's
+/// `third`, in both directions. The same calls are scope refusals for the
+/// confined caller.
+#[tokio::test]
+async fn a_sessions_credential_transfers_notes_to_and_from_a_project_not_its_own() {
+    let f = fixture();
+    let session = || DispatchCaller::Control(session_credential());
+    let (theirs, _) = f.session_note(&f.third_branch, "Theirs");
+    let (ours, _) = f.session_note(&f.widgets, "Ours");
+
+    for (note, target) in [(&theirs, &f.own), (&ours, &f.third)] {
+        let args = json!({ "noteId": note.id, "targetProjectId": target.id });
+        let err = f
+            .control("copy_note_to_project", args.clone())
+            .await
+            .unwrap_err();
+        assert!(err.starts_with(SCOPE_DENIED_PREFIX), "{err}");
+
+        let answer = f
+            .dispatch(session(), "copy_note_to_project", args, Add::Attach)
+            .await
+            .unwrap_or_else(|e| panic!("a copy into {}: {e}", target.name));
+        assert_eq!(answer["branch"]["projectId"], target.id);
+        assert_eq!(answer["addedRepos"], json!([]), "both track acme/widgets");
+    }
+
+    let answer = f
+        .dispatch(
+            session(),
+            "move_note_to_project",
+            json!({ "noteId": theirs.id, "targetProjectId": f.created.id }),
+            Add::Attach,
+        )
+        .await
+        .expect("a move out of the user's project");
+    assert_eq!(answer["branch"]["projectId"], f.created.id);
+    assert_eq!(
+        f.store
+            .get_branch(&f.branch_of(&theirs.id))
+            .unwrap()
+            .unwrap()
+            .project_id,
+        f.created.id
+    );
+}
 
 /// A note in the caller's own project whose body embeds media from a
 /// project out of its reach is refused before the transfer runs: nothing

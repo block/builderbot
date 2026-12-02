@@ -1500,6 +1500,40 @@ fn test_list_active_child_sessions_includes_queued_children() {
     }
 }
 
+/// A child paused by a rate limit has not ended: it resumes by itself or
+/// waits for a manual resume, and a wake-up waiting on it stays armed. A
+/// parent waiting on that one child must still show it, flagged `paused`.
+/// Children that have ended stay out.
+#[test]
+fn test_list_active_child_sessions_includes_paused_children_and_no_ended_ones() {
+    let store = Store::in_memory().unwrap();
+    let (_project, branch, _repo, parent) = child_session_fixture(&store);
+
+    let paused = child_session(&store, &parent.id, &branch.id, "commit");
+    store.transition_queued_to_running(&paused.id).unwrap();
+    assert!(store
+        .transition_running_to_rate_limited(&paused.id, Some("rate limit"), None, None)
+        .unwrap());
+
+    for (kind, status) in [
+        ("note", SessionStatus::Completed),
+        ("commit", SessionStatus::Cancelled),
+        ("review", SessionStatus::Error),
+    ] {
+        let ended = child_session(&store, &parent.id, &branch.id, kind);
+        store.transition_queued_to_running(&ended.id).unwrap();
+        store
+            .update_session_status(&ended.id, status, None, None)
+            .unwrap();
+    }
+
+    let children = store.list_active_child_sessions(&parent.id).unwrap();
+    assert_eq!(children.len(), 1, "only the paused child is in flight");
+    assert_eq!(children[0].session_id, paused.id);
+    assert_eq!(children[0].status, "paused");
+    assert_eq!(children[0].session_type, "commit");
+}
+
 /// Each badge carries the title the branch timeline would give the same
 /// session: a commit's live ACP title else its prompt, a note's stored title
 /// (ACP titles never apply to notes), and a review's stored title else — only

@@ -1,6 +1,7 @@
 //! MCP server for project sessions.
 //! Exposes the repo-session tools (`start_repo_session`, `wait_for_repo_session`,
-//! `cancel_repo_session`, `continue_repo_session`) and `add_project_repo` to the agent.
+//! `wake_when_repo_sessions_end`, `cancel_repo_session`, `continue_repo_session`) and
+//! `add_project_repo` to the agent.
 
 use std::sync::Arc;
 
@@ -23,6 +24,8 @@ use crate::store::{
 use tokio_util::sync::CancellationToken;
 
 mod wait;
+mod wake;
+pub(crate) mod wakeup_target;
 
 /// What outcome the caller expects from a `start_repo_session` call.
 #[derive(Debug, Clone, Copy, serde::Deserialize, schemars::JsonSchema)]
@@ -986,16 +989,13 @@ impl ProjectToolsHandler {
             "repo": target.repo.github_repo,
             "subpath": target.repo.subpath,
             "branch_id": target.branch.id,
-            "message": format!(
-                "Repo session enqueued. Wait with wait_for_repo_session({{\"repo_session_id\":\"{}\",\"wait_for_completion_seconds\":240}}).",
-                repo_session_id
-            ),
+            "message": start_repo_session_next_step(&repo_session_id),
         })
         .to_string()
     }
 
     #[tool(
-        description = "Wait for a repo session started by `start_repo_session`. Returns the current state and any available artifacts for the opaque `repo_session_id`; note content references attached images and videos by local file path. `wait_for_completion_seconds` defaults to 240. Calls without an MCP progress token return within 30 seconds; repeat the wait if the session is still queued or running, disconnected (a remote session Staged lost its connection to; it may still be working), or paused with `will_auto_resume` true (its agent hit a provider limit or lost its network connection, and Staged will resume it by itself, so it needs no follow-up). A paused session with `will_auto_resume` false and a `manual_resume_reason` will not restart by itself, so the wait returns at once and repeating the wait changes nothing; the reason says what to do. `gave_up_retrying`: Staged retried and stopped, and found no tool call that may have been running when the turn stopped, so resume it with `continue_repo_session` once the limit or the connection has likely recovered, or tell the user. `tool_call_may_have_been_running`: the turn stopped while a tool call may have been running, and Staged held the session back because nothing records whether that call finished, stopped partway or never ran. Do not resume it blindly: tell the user it needs a manual resume, or resume it with `continue_repo_session` only after you have checked the state of its work yourself, and tell it what you found; if you cannot check, tell the user. `no_agent_session`: it has no agent conversation to resume, so `continue_repo_session` cannot restart it; tell the user, or cancel it and start a new repo session. With `will_auto_resume` false and no `manual_resume_reason`, Staged has not decided yet: repeat the wait. A `failed` session reports `completion_reason` and `error_message`; `remote_agent_lost` means its remote workspace agent died under it (the message names why, such as the workstation restarting), so work it left may be uncommitted on the workspace. A completed session has finished its one goal: follow up with `continue_repo_session` only to answer a question it ended on or to fix that outcome, and start a new repo session for whatever comes next."
+        description = "Wait for a repo session started by `start_repo_session`. Returns the current state and any available artifacts for the opaque `repo_session_id`; note content references attached images and videos by local file path. `wait_for_completion_seconds` defaults to 240. Use it when you expect the session to end within a few minutes, and to read the result of a session that has ended, for which it returns at once. A longer wait belongs to `wake_when_repo_sessions_end`, which lets you end your turn and be woken when the session ends: use that instead of waiting here more than a few times. Calls without an MCP progress token return within 30 seconds; repeat the wait if the session is still queued or running, disconnected (a remote session Staged lost its connection to; it may still be working), or paused with `will_auto_resume` true (its agent hit a provider limit or lost its network connection, and Staged will resume it by itself, so it needs no follow-up). A paused session with `will_auto_resume` false and a `manual_resume_reason` will not restart by itself, so the wait returns at once and repeating the wait changes nothing; the reason says what to do. `gave_up_retrying`: Staged retried and stopped, and found no tool call that may have been running when the turn stopped, so resume it with `continue_repo_session` once the limit or the connection has likely recovered, or tell the user. `tool_call_may_have_been_running`: the turn stopped while a tool call may have been running, and Staged held the session back because nothing records whether that call finished, stopped partway or never ran. Do not resume it blindly: tell the user it needs a manual resume, or resume it with `continue_repo_session` only after you have checked the state of its work yourself, and tell it what you found; if you cannot check, tell the user. `no_agent_session`: it has no agent conversation to resume, so `continue_repo_session` cannot restart it; tell the user, or cancel it and start a new repo session. With `will_auto_resume` false and no `manual_resume_reason`, Staged has not decided yet: repeat the wait. A `failed` session reports `completion_reason` and `error_message`; `remote_agent_lost` means its remote workspace agent died under it (the message names why, such as the workstation restarting), so work it left may be uncommitted on the workspace. A completed session has finished its one goal: follow up with `continue_repo_session` only to answer a question it ended on or to fix that outcome, and start a new repo session for whatever comes next."
     )]
     async fn wait_for_repo_session(
         &self,
@@ -1030,6 +1030,43 @@ impl ProjectToolsHandler {
                 unreachable!("the progress keep-alive loop never completes")
             }
         }
+    }
+
+    #[tool(description = wake::DESCRIPTION)]
+    async fn wake_when_repo_sessions_end(
+        &self,
+        Parameters(p): Parameters<wake::WakeWhenRepoSessionsEndParams>,
+    ) -> String {
+        log::debug!(
+            "[project_mcp] wake_when_repo_sessions_end called: sessions={} mode={:?} check_in_after_minutes={}",
+            p.repo_session_ids.len(),
+            p.mode,
+            p.check_in_after_minutes,
+        );
+        // Store transactions and a read of the preferences file, none of it
+        // async. The launch-resume state is read before the store is, as a
+        // wake-up pass reads it (`session_wakeups::pass::run_pass`).
+        self.blocking(move |handler| {
+            let gate = crate::launch_resume::answer_gate(&handler.app_handle);
+            let reply = wake::wake_when_repo_sessions_end(
+                &handler.store,
+                &gate,
+                &handler.parent_session_id,
+                p,
+                crate::store::now_timestamp(),
+            );
+            if reply.is_ok() {
+                crate::session_wakeups::changed::emit_changed(
+                    &handler.app_handle,
+                    &handler.store,
+                    &handler.parent_session_id,
+                );
+            }
+            reply
+        })
+        .await
+        .and_then(|reply| reply)
+        .map_or_else(|error| error, |reply| reply.to_string())
     }
 
     #[tool(
@@ -1343,6 +1380,19 @@ impl ProjectToolsHandler {
     }
 }
 
+/// What `start_repo_session`'s reply tells the agent to do next with the
+/// handle it was given: wait briefly for a session that will end soon, ask
+/// to be woken for one that will not.
+fn start_repo_session_next_step(repo_session_id: &str) -> String {
+    format!(
+        "Repo session enqueued. If you expect it to end within a few minutes, wait with \
+         wait_for_repo_session({{\"repo_session_id\":\"{repo_session_id}\",\"wait_for_completion_seconds\":240}}). \
+         If it will take longer, call wake_when_repo_sessions_end({{\"repo_session_ids\":[\"{repo_session_id}\"]}}) \
+         (with the handles of any other sessions you are waiting on), publish your note so far \
+         with write_note, and end your turn: Staged starts a new turn here when the sessions end."
+    )
+}
+
 /// `add_project_repo`'s reply once the worktree is on disk.
 ///
 /// `runs_setup_actions` is whether this handler has the action executor and
@@ -1409,8 +1459,9 @@ pub fn start_project_mcp_server(
 mod tests {
     use super::{
         build_repo_note_stub, build_repo_session_stub, comment_line_range,
-        inherited_acp_config_selection, worktree_ready_reply, ProjectToolsHandler,
-        RepoArtifactKind, RepoSessionHandle, REPO_SESSION_ACTIVITY_PREVIEW_MAX_CHARS,
+        inherited_acp_config_selection, start_repo_session_next_step, worktree_ready_reply,
+        ProjectToolsHandler, RepoArtifactKind, RepoSessionHandle,
+        REPO_SESSION_ACTIVITY_PREVIEW_MAX_CHARS,
     };
     use crate::git::Span;
     use crate::session_runner::SessionRegistry;
@@ -1746,6 +1797,40 @@ mod tests {
         assert!(start_description.contains("\"commit\""));
         assert!(start_description.contains("code_review"));
         assert!(start_description.contains("AI code review"));
+    }
+
+    /// A wait holds the turn open, so it is for a session about to end. The
+    /// description and the reply that hands out the handle both name the
+    /// tool for anything longer, and the reply spells out both calls with
+    /// the handle filled in.
+    #[test]
+    fn a_long_wait_is_sent_to_the_wake_up_tool() {
+        let router = ProjectToolsHandler::tool_router();
+        let wait = router
+            .get("wait_for_repo_session")
+            .and_then(|tool| tool.description.as_deref())
+            .expect("wait tool description");
+
+        assert!(wait.contains("when you expect the session to end within a few minutes"));
+        assert!(wait.contains("a session that has ended, for which it returns at once"));
+        assert!(wait.contains("A longer wait belongs to `wake_when_repo_sessions_end`"));
+        assert!(wait.contains("instead of waiting here more than a few times"));
+        // A short call may still be repeated for a session that is close.
+        assert!(wait.contains("repeat the wait if the session is still"));
+        assert!(
+            router.get("wake_when_repo_sessions_end").is_some(),
+            "the tool the description names is offered"
+        );
+
+        let next = start_repo_session_next_step("repo_session_abc");
+        assert!(next.contains(
+            "wait_for_repo_session({\"repo_session_id\":\"repo_session_abc\",\"wait_for_completion_seconds\":240})"
+        ));
+        assert!(next.contains(
+            "wake_when_repo_sessions_end({\"repo_session_ids\":[\"repo_session_abc\"]})"
+        ));
+        assert!(next.contains("publish your note so far with write_note, and end your turn"));
+        assert!(next.contains("Staged starts a new turn here when the sessions end"));
     }
 
     /// Each repo session is one artifact with one goal, so the tool

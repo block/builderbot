@@ -37,8 +37,8 @@ use crate::session_runner::{self, SessionRegistry};
 use crate::store::{CompletionReason, Session, SessionStatus, Store};
 
 use super::plan::{
-    classify_candidate, plan_launch_resume, LaunchAction, PlannedSession,
-    PROJECT_SESSION_RESUME_PROMPT, REPO_SESSION_RESUME_PROMPT,
+    classify_candidate, plan_launch_resume, project_session_resume_prompt, LaunchAction,
+    PlannedSession, REPO_SESSION_RESUME_PROMPT,
 };
 use super::LaunchResumeSummary;
 
@@ -274,6 +274,12 @@ pub(crate) async fn wait_until_settled(
 /// Phase 2 over the planned project sessions. No branch schedule applies, so
 /// the gate is the status CAS alone; a session that is blocked (it started
 /// again under us) or refused is left as it is.
+///
+/// `resume` finishes a claim with the prompt the phase hands it. The phase
+/// picks the prompt itself, once the session is claimed
+/// ([`project_session_resume_prompt`]): which text is true depends on
+/// whether the session has a wake-up armed, and the claim is what keeps one
+/// from being delivered between that read and the turn.
 pub(crate) async fn run_project_phase<F, Fut>(
     store: &Arc<Store>,
     registry: &Arc<SessionRegistry>,
@@ -281,7 +287,7 @@ pub(crate) async fn run_project_phase<F, Fut>(
     resume: F,
 ) -> PhaseOutcome
 where
-    F: Fn(ClaimedResume) -> Fut,
+    F: Fn(ClaimedResume, &'static str) -> Fut,
     Fut: Future<Output = Result<(), String>>,
 {
     let mut outcome = PhaseOutcome::default();
@@ -313,16 +319,19 @@ where
             }
         }
         match continue_resume_gate(store, registry, session) {
-            Ok(Ok(claim)) => match resume(claim).await {
-                Ok(()) => outcome.resumed.push(item.session_id.clone()),
-                Err(e) => {
-                    log::warn!(
-                        "[launch_resume] resume of project session {} failed: {e}",
-                        item.session_id
-                    );
-                    outcome.failed.push((item.session_id.clone(), e));
+            Ok(Ok(claim)) => {
+                let prompt = project_session_resume_prompt(store, &claim.session.id);
+                match resume(claim, prompt).await {
+                    Ok(()) => outcome.resumed.push(item.session_id.clone()),
+                    Err(e) => {
+                        log::warn!(
+                            "[launch_resume] resume of project session {} failed: {e}",
+                            item.session_id
+                        );
+                        outcome.failed.push((item.session_id.clone(), e));
+                    }
                 }
-            },
+            }
             Ok(Err(refusal)) => {
                 let reason = refusal.reason().unwrap_or("not resumable").to_string();
                 log::warn!(
@@ -410,9 +419,9 @@ pub(crate) async fn run_launch_resume(
         log::info!("[launch_resume] app is quitting; project sessions are not resumed");
         PhaseOutcome::default()
     } else {
-        run_project_phase(&store, &registry, &plan.project, |claim| {
+        run_project_phase(&store, &registry, &plan.project, |claim, prompt| {
             let deps = deps.clone();
-            async move { deps.resume(claim, PROJECT_SESSION_RESUME_PROMPT).await }
+            async move { deps.resume(claim, prompt).await }
         })
         .await
     };

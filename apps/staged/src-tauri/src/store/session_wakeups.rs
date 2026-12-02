@@ -1,0 +1,400 @@
+//! Armed wake-ups: a session's request to be started again when other
+//! sessions end (migration 0055).
+//!
+//! A row exists only while the request is armed. The wake-up service
+//! (`crate::session_wakeups`) owns the meaning: what counts as ended, when
+//! the condition holds, and how the wake-up is delivered. This module stores
+//! the rows and gives the service two reads it cannot assemble safely from
+//! separate calls:
+//!
+//! - [`Store::arm_session_wakeup_unless`] evaluates the condition and arms
+//!   the row in one transaction, so a target that ends while the request is
+//!   being registered is either seen by the evaluation or lands after the
+//!   row exists and is seen by the next one.
+//! - [`Store::session_wakeup_snapshot`] reads a row, its session, its
+//!   targets and its follow-up queue under one read snapshot, so the service
+//!   decides on a state that existed at one moment.
+//!
+//! Arming, replacing and clearing a row raise the store's session status
+//! signal (see [`super::session_signal`]): they change what the service has
+//! to do exactly as a status write does.
+
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+
+use super::models::{QueuedSessionMessageStatus, Session};
+use super::sessions::RESUME_CLAIM_UPDATE;
+use super::{now_timestamp, Store, StoreError};
+
+/// Which of its targets a wake-up waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeupMode {
+    /// Every target has ended.
+    All,
+    /// At least one target has ended.
+    Any,
+}
+
+impl WakeupMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Any => "any",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        match s {
+            "all" => Some(Self::All),
+            "any" => Some(Self::Any),
+            _ => None,
+        }
+    }
+}
+
+/// The artifact a target session produces, as its repo-session handle names
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeupArtifactKind {
+    Note,
+    Commit,
+    Review,
+}
+
+impl WakeupArtifactKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Note => "note",
+            Self::Commit => "commit",
+            Self::Review => "review",
+        }
+    }
+}
+
+/// One session a wake-up waits on: the decoded form of the handle
+/// `start_repo_session` returned for it, kept whole so the wake-up message
+/// can hand the same handle back and name the artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeupTarget {
+    pub session_id: String,
+    pub artifact_kind: WakeupArtifactKind,
+    pub artifact_id: String,
+}
+
+/// An armed wake-up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionWakeup {
+    /// The session that is waiting, and will be resumed.
+    pub session_id: String,
+    pub mode: WakeupMode,
+    pub targets: Vec<WakeupTarget>,
+    /// When (ms) to wake the session with the targets' current state even if
+    /// the condition has not been met. `None` for no check-in.
+    pub check_in_at: Option<i64>,
+    /// When (ms) the wake-up was armed. With `session_id` it identifies this
+    /// arming: a replacement is armed later.
+    pub created_at: i64,
+}
+
+/// What [`Store::arm_session_wakeup_unless`] did.
+#[derive(Debug, Clone)]
+pub struct WakeupArming {
+    /// Whether the wake-up is now armed. `false` when the condition already
+    /// held: nothing is armed, and an earlier wake-up for the session is
+    /// gone.
+    pub armed: bool,
+    /// The target sessions as the transaction read them, in the order of the
+    /// wake-up's targets; `None` for one that no longer exists. What the
+    /// decision was made on, so the caller reports the same state.
+    pub targets: Vec<Option<Session>>,
+}
+
+/// An armed wake-up with everything its evaluation reads, from one read
+/// snapshot.
+#[derive(Debug, Clone)]
+pub struct WakeupSnapshot {
+    pub wakeup: SessionWakeup,
+    /// The waiting session. `None` only if it was deleted with foreign keys
+    /// unenforced, which the store never runs with.
+    pub session: Option<Session>,
+    /// The target sessions, in the order of the wake-up's targets; `None`
+    /// for one that no longer exists.
+    pub targets: Vec<Option<Session>>,
+    /// Whether the waiting session has a follow-up message that has not been
+    /// sent yet (queued, or claimed and on its way).
+    pub has_queued_message: bool,
+    /// When (ms) the follow-up that is on its way was claimed for sending:
+    /// the latest claim among the session's `sending` messages. `None` when
+    /// none is being sent.
+    pub message_claimed_at: Option<i64>,
+}
+
+const WAKEUP_COLUMNS: &str = "session_id, mode, targets, check_in_at, created_at";
+
+impl Store {
+    /// Arm `wakeup`, replacing the session's earlier one, unless `satisfied`
+    /// says its condition already holds.
+    ///
+    /// The target rows are read and the wake-up written in one transaction on
+    /// the write connection, which every status writer of this process also
+    /// takes, and the transaction takes the database's write lock at its
+    /// start, which keeps another Staged process out. So no target can change
+    /// status between the read `satisfied` judges and the write: a target
+    /// that ends during the call either ended before the read, and is seen
+    /// by it, or ends after the row is armed, and is seen by the service's
+    /// next evaluation.
+    ///
+    /// `satisfied` gets the target sessions in the order of
+    /// `wakeup.targets`. It runs with the write connection held, so it must
+    /// not call the store. `Ok(true)` arms nothing and removes the session's
+    /// earlier wake-up, since the caller asked to replace it and has its
+    /// answer; `Ok(false)` arms the row; `Err` leaves everything as it was.
+    ///
+    /// A wake-up with no targets is refused: clearing is
+    /// [`Self::delete_session_wakeup`].
+    pub fn arm_session_wakeup_unless(
+        &self,
+        wakeup: &SessionWakeup,
+        satisfied: impl FnOnce(&[Option<Session>]) -> Result<bool, StoreError>,
+    ) -> Result<WakeupArming, StoreError> {
+        if wakeup.targets.is_empty() {
+            return Err(StoreError(
+                "A wake-up needs at least one session to wait on".to_string(),
+            ));
+        }
+        let targets_json = serde_json::to_string(&wakeup.targets)
+            .map_err(|e| StoreError(format!("Failed to serialize wake-up targets: {e}")))?;
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let waiting_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+            params![wakeup.session_id],
+            |row| row.get(0),
+        )?;
+        if !waiting_exists {
+            return Err(StoreError(format!(
+                "Session not found: {}",
+                wakeup.session_id
+            )));
+        }
+        let targets = read_targets(&tx, &wakeup.targets)?;
+        let armed = !satisfied(&targets)?;
+        if armed {
+            tx.execute(
+                "INSERT INTO session_wakeups (session_id, mode, targets, check_in_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                     mode = excluded.mode,
+                     targets = excluded.targets,
+                     check_in_at = excluded.check_in_at,
+                     created_at = excluded.created_at",
+                params![
+                    wakeup.session_id,
+                    wakeup.mode.as_str(),
+                    targets_json,
+                    wakeup.check_in_at,
+                    wakeup.created_at,
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM session_wakeups WHERE session_id = ?1",
+                params![wakeup.session_id],
+            )?;
+        }
+        tx.commit()?;
+        self.status_signal.raise();
+        Ok(WakeupArming { armed, targets })
+    }
+
+    /// The session's armed wake-up, if it has one.
+    pub fn get_session_wakeup(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SessionWakeup>, StoreError> {
+        let conn = self.read_conn();
+        get_wakeup(&conn, session_id)
+    }
+
+    /// Every armed wake-up, oldest first.
+    pub fn list_session_wakeups(&self) -> Result<Vec<SessionWakeup>, StoreError> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {WAKEUP_COLUMNS} FROM session_wakeups ORDER BY created_at ASC, session_id ASC"
+        ))?;
+        let wakeups = stmt
+            .query_map([], row_to_wakeup)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(wakeups)
+    }
+
+    /// The session's armed wake-up with its session, its targets and whether
+    /// a follow-up is queued for it, all as of one moment. `None` when the
+    /// session has no armed wake-up.
+    pub fn session_wakeup_snapshot(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<WakeupSnapshot>, StoreError> {
+        let conn = self.read_conn();
+        let Some(wakeup) = get_wakeup(&conn, session_id)? else {
+            return Ok(None);
+        };
+        let session = Self::get_session_with_conn(&conn, session_id)?;
+        let targets = read_targets(&conn, &wakeup.targets)?;
+        let unsent = Self::list_queued_session_messages_with_conn(&conn, session_id)?;
+        let message_claimed_at = unsent
+            .iter()
+            .filter(|message| message.status == QueuedSessionMessageStatus::Sending)
+            .filter_map(|message| message.claimed_at)
+            .max();
+        Ok(Some(WakeupSnapshot {
+            wakeup,
+            session,
+            targets,
+            has_queued_message: !unsent.is_empty(),
+            message_claimed_at,
+        }))
+    }
+
+    /// Move the session's check-in to `not_before` (ms) if it is due sooner.
+    /// Returns whether it was moved. A wake-up with no check-in keeps none,
+    /// and one that is due later is left alone, so this never brings a
+    /// check-in forward.
+    pub fn defer_session_wakeup_check_in(
+        &self,
+        session_id: &str,
+        not_before: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE session_wakeups SET check_in_at = ?2
+             WHERE session_id = ?1 AND check_in_at < ?2",
+            params![session_id, not_before],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Claim the session for the resume that delivers its wake-up: the
+    /// `running` write of [`Self::transition_to_running_clearing_agent_id`],
+    /// made only if the row is still `completed` and the wake-up armed at
+    /// `armed_at` is still there. Returns whether the row was claimed.
+    ///
+    /// A delivery decides from a snapshot and claims afterwards. The plain
+    /// claim takes any row that is not running, so what happened in between
+    /// would be lost on it: a run that ended `cancelled` or `error` since
+    /// would be woken although its wake-up is to be removed, and a "Stop
+    /// waiting" that removed the wake-up would be answered with the turn it
+    /// was meant to prevent. Here both are part of the one statement that
+    /// claims.
+    pub fn transition_to_running_for_wakeup(
+        &self,
+        id: &str,
+        agent_id_to_clear: Option<&str>,
+        armed_at: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            &format!(
+                "{RESUME_CLAIM_UPDATE}
+                 WHERE id = ?4 AND status = 'completed'
+                   AND EXISTS (
+                       SELECT 1 FROM session_wakeups
+                       WHERE session_id = ?4 AND created_at = ?5
+                   )"
+            ),
+            params![
+                now_timestamp(),
+                std::process::id(),
+                agent_id_to_clear,
+                id,
+                armed_at
+            ],
+        )?;
+        Ok(self.mark_session_status_written(id, rows))
+    }
+
+    /// Remove the session's armed wake-up, whichever arming it is. Returns
+    /// whether there was one.
+    pub fn delete_session_wakeup(&self, session_id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "DELETE FROM session_wakeups WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        if rows > 0 {
+            self.status_signal.raise();
+        }
+        Ok(rows > 0)
+    }
+
+    /// Remove the session's armed wake-up if it is still the arming the
+    /// caller read, the one armed at `created_at`. Returns whether it was
+    /// removed.
+    ///
+    /// The service's delete after it has delivered a wake-up, or given up on
+    /// one. A session that was woken by another Staged process in the
+    /// meantime and has armed a new wake-up keeps that one.
+    pub fn delete_session_wakeup_armed_at(
+        &self,
+        session_id: &str,
+        created_at: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "DELETE FROM session_wakeups WHERE session_id = ?1 AND created_at = ?2",
+            params![session_id, created_at],
+        )?;
+        if rows > 0 {
+            self.status_signal.raise();
+        }
+        Ok(rows > 0)
+    }
+}
+
+fn get_wakeup(conn: &Connection, session_id: &str) -> Result<Option<SessionWakeup>, StoreError> {
+    conn.query_row(
+        &format!("SELECT {WAKEUP_COLUMNS} FROM session_wakeups WHERE session_id = ?1"),
+        params![session_id],
+        row_to_wakeup,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn read_targets(
+    conn: &Connection,
+    targets: &[WakeupTarget],
+) -> Result<Vec<Option<Session>>, StoreError> {
+    targets
+        .iter()
+        .map(|target| Store::get_session_with_conn(conn, &target.session_id))
+        .collect()
+}
+
+/// A row whose mode or targets cannot be read is a row this build cannot
+/// act on. It reads as waiting on nothing in `all` mode rather than failing
+/// the list, so one bad row does not stop every other wake-up; the service
+/// drops a wake-up with no targets.
+fn row_to_wakeup(row: &rusqlite::Row) -> rusqlite::Result<SessionWakeup> {
+    let session_id: String = row.get(0)?;
+    let mode_str: String = row.get(1)?;
+    let targets_json: String = row.get(2)?;
+    let mode = WakeupMode::parse(&mode_str).unwrap_or_else(|| {
+        log::warn!("Wake-up for session {session_id} has an unknown mode: {mode_str}");
+        WakeupMode::All
+    });
+    let targets = serde_json::from_str(&targets_json).unwrap_or_else(|e| {
+        log::warn!("Wake-up for session {session_id} has unreadable targets: {e}");
+        Vec::new()
+    });
+    Ok(SessionWakeup {
+        session_id,
+        mode,
+        targets,
+        check_in_at: row.get(3)?,
+        created_at: row.get(4)?,
+    })
+}

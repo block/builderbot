@@ -48,6 +48,7 @@ mod startup_restart;
 pub(crate) use disconnect::may_still_run_on_workstation;
 pub(crate) mod remote_note_watchdog;
 pub(crate) mod taken_over_note;
+mod woken_note;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -2329,6 +2330,11 @@ pub fn start_session(
             let mut agent_session_id = config.agent_session_id.clone();
             let mut repair_attempts = 0;
             let mut note_followup_attempts = 0;
+            // A run Staged started to deliver a wake-up owes its note a
+            // revision, and so does one that carries such a turn on after it
+            // was cut short (`woken_note::run_owes_woken_note`).
+            let woken_run =
+                woken_note::run_owes_woken_note(&store, &config.session_id, &config.prompt);
             let mut include_images = true;
             let mut startup_restarts = startup_restart::StartupRestarts::default();
 
@@ -2698,19 +2704,29 @@ pub fn start_session(
                         // wasn't posted, it didn't happen. A note that
                         // already has a stored body gets none: the turn was
                         // a chat answer, and the hooks keep the note as it
-                        // is (`note_write_followup_due`).
-                        if is_note_session
-                            && note_write_followup_due(
+                        // is. Nor does a session that armed a wake-up: it
+                        // ended its turn to wait, and writes its note when
+                        // it is woken. The run that wakes it is asked even
+                        // with a body stored: that body is the note from
+                        // before the wait (`woken_note::turn_followup`).
+                        let followup = if is_note_session {
+                            woken_note::turn_followup(
+                                &store,
+                                &config.session_id,
                                 note_turn_delivered(
                                     &store,
                                     &config.session_id,
                                     turn_start_message_id,
                                     &note_slot,
                                 ),
-                                stored_note_has_body(&store, &config.session_id),
+                                woken_run,
                                 note_followup_attempts,
+                                note_draft_path().as_deref(),
                             )
-                        {
+                        } else {
+                            None
+                        };
+                        if let Some(followup) = followup {
                             note_followup_attempts += 1;
                             let Some(stored_id) =
                                 stored_agent_session_id(&store, &config.session_id)?
@@ -2728,8 +2744,6 @@ pub fn start_session(
                                  agent to call it now",
                                 config.session_id
                             );
-                            let followup =
-                                note_write_followup_prompt(note_draft_path().as_deref());
                             store
                                 .add_session_message(
                                     &config.session_id,
@@ -3581,18 +3595,46 @@ fn finish_session_run(
     // be dropped the way one on a finished turn is: the deregister reads it
     // out and ends the row as `cancelled`, announcing that and moving the
     // branch queue along in place of the `paused` event and drain below.
+    //
+    // A terminal row has nothing left to stop, but the deregister still
+    // reads out whether the user asked for the run to stop, for the wake-up
+    // (see `late_stop::end_finished_run`).
+    //
+    // Either way the run is over and the registry no longer holds the
+    // session: a wake-up it armed is settled against how the run ended. A
+    // Stop or a failure removes it, by the wake-up service's own rule; one
+    // that stays armed is evaluated now that a resume can be claimed. The
+    // Stop is passed along because the row does not always record it: a
+    // turn that was already over when the Stop arrived stays `completed`.
+    // Before the terminal status event, so a client that hears the session
+    // stopped has already heard that it is no longer waiting.
     if transitioned && rate_limit_recovery.is_some() {
-        if late_stop::deregister_paused_run(
+        let stopped = late_stop::deregister_paused_run(
             &store_for_status,
             &registry,
             &app_handle,
             &session_id_for_status,
             registration,
-        ) {
+        );
+        // When it stays paused, whatever cancel the entry held was a quit's,
+        // or was aimed at a turn a Resume has since replaced.
+        crate::session_wakeups::run_ended(
+            &store_for_status,
+            &app_handle,
+            &session_id_for_status,
+            stopped,
+        );
+        if stopped {
             return;
         }
     } else {
-        registry.deregister(&session_id_for_status, registration);
+        late_stop::end_finished_run(
+            &store_for_status,
+            &registry,
+            &app_handle,
+            &session_id_for_status,
+            registration,
+        );
     }
 
     // Parse and persist pr/push outcomes and emit the pr-created /
@@ -4144,15 +4186,20 @@ impl std::fmt::Display for AgentRunError {
 const NOTE_WRITE_FOLLOWUP_MAX_ATTEMPTS: u32 = 1;
 
 /// Whether a note session's completed turn is followed by the automatic
-/// prompt asking for the note ([`note_write_followup_prompt`]).
+/// prompt asking for the note ([`note_write_followup_prompt`], or
+/// [`woken_note_followup_prompt`] for a run a wake-up started).
 ///
-/// The follow-up exists so that an empty note is not stored. It is therefore
-/// sent only when all three hold:
+/// The follow-up exists so that an empty note is not stored, and so that a
+/// note written while waiting is not left standing as the result. It is
+/// therefore sent only when all four hold:
 ///
 /// - the turn delivered no note (`turn_delivered`, see
 ///   [`note_turn_delivered`]);
 /// - the note has no stored body yet (`stored_note_has_body`, see
-///   [`stored_note_has_body`]);
+///   [`stored_note_has_body`]), or the run was started by a wake-up
+///   (`woken_run`, see `session_wakeups::message::is_wake_up_message`);
+/// - the session has no wake-up armed (`wakeup_armed`, see
+///   `session_wakeups::is_armed`);
 /// - the run has an attempt left (`attempts_used` against
 ///   [`NOTE_WRITE_FOLLOWUP_MAX_ATTEMPTS`]).
 ///
@@ -4162,12 +4209,33 @@ const NOTE_WRITE_FOLLOWUP_MAX_ATTEMPTS: u32 = 1;
 /// which is what lets the chat pane offer to ask for the note to be updated.
 /// Forcing a republish there would cost an agent turn and restamp a note
 /// that did not change.
+///
+/// A run a wake-up started is the exception. The body its note has is the
+/// one the session published before it ended its turn to wait, which says
+/// the work is still going. The wake-up is what was to replace it, and
+/// nobody is watching the turn: left alone, the hooks would keep "still
+/// running, results to follow" as the session's result. So that run owes a
+/// `write_note` whatever is stored, unless it armed another wake-up and is
+/// waiting again.
+///
+/// A session with a wake-up armed ended its turn in order to wait for the
+/// sessions it started, and Staged starts its next turn when they end. The
+/// prompt asks it to publish a note so far first; one that did not has
+/// nothing to report yet, and the follow-up would only have it write "still
+/// waiting" in a turn nobody asked for. The note stays empty until the
+/// wake-up's turn, whose message asks for it. A call that found the sessions
+/// already ended armed nothing, so that turn is asked as usual.
 fn note_write_followup_due(
     turn_delivered: bool,
     stored_note_has_body: bool,
+    wakeup_armed: bool,
+    woken_run: bool,
     attempts_used: u32,
 ) -> bool {
-    !turn_delivered && !stored_note_has_body && attempts_used < NOTE_WRITE_FOLLOWUP_MAX_ATTEMPTS
+    !turn_delivered
+        && (!stored_note_has_body || woken_run)
+        && !wakeup_armed
+        && attempts_used < NOTE_WRITE_FOLLOWUP_MAX_ATTEMPTS
 }
 
 /// Follow-up prompt for a note session whose turn ended without delivering
@@ -4197,6 +4265,44 @@ Your turn ended without delivering a note, so no note was saved. {NOTE_TOOL_UNAV
 instead. Reply with {NOTE_SEPARATOR_FALLBACK_FORMAT}. If you already wrote the note into your \
 note draft file, use its contents as the note: the file has that shape, the `# ` title line and \
 then the body. Do not create commits or change other files.\n\
+\n\
+{next_steps}\n\
+</action>"
+            )
+        }
+    }
+}
+
+/// Follow-up prompt for a run a wake-up started whose turn ended without a
+/// `write_note` call on a note that already has a body: the note the
+/// session published before it began to wait ([`note_write_followup_due`]).
+/// The same two forms as [`note_write_followup_prompt`]; what differs is
+/// what the agent is told happened, since a note was saved, just not this
+/// turn's. The draft was seeded with the stored note when the run began, so
+/// it is asked to bring that up to date, not to write one.
+fn woken_note_followup_prompt(note_draft_path: Option<&str>) -> String {
+    match note_draft_path {
+        Some(path) => format!(
+            "<action>\n\
+Staged started this turn with the wake-up you asked for, and the turn ended without a \
+`write_note` call, so this session's note still reads as it did while you were waiting. Bring the \
+draft at `{path}` up to date with what you now know (the full note in markdown: the title as a \
+`# ` heading on the first line, then the body), saying which sessions are still running if any \
+are, then call the `write_note` tool with `suggested_next_steps` (an object with nullable \
+`suggestedNextCommitStep` and `suggestedNextNoteStep`); it publishes the draft file as the note. \
+If the draft already says all of it, publish it as it is. Your assistant text is not saved — only \
+the tool call is. Do not create commits or change other files.\n\
+</action>"
+        ),
+        None => {
+            let next_steps = note_separator_fallback_next_steps();
+            format!(
+                "<action>\n\
+Staged started this turn with the wake-up you asked for, and the turn ended without delivering a \
+note, so this session's note still reads as it did while you were waiting. \
+{NOTE_TOOL_UNAVAILABLE} instead. Reply with {NOTE_SEPARATOR_FALLBACK_FORMAT}: the whole note, \
+brought up to date with what you now know, saying which sessions are still running if any are. \
+Do not create commits or change other files.\n\
 \n\
 {next_steps}\n\
 </action>"
@@ -10229,6 +10335,7 @@ mod tests {
     mod taken_over_note;
     mod unread_run_end;
     mod usage_limit_details;
+    mod woken_note;
     use super::*;
     use crate::git::strip_git_env;
     use std::cell::RefCell;
@@ -11020,6 +11127,8 @@ mod tests {
         let prompts = [
             note_write_followup_prompt(Some(draft)),
             note_write_followup_prompt(None),
+            woken_note_followup_prompt(Some(draft)),
+            woken_note_followup_prompt(None),
             build_pikchr_correction_prompt(
                 &error,
                 PikchrErrorOrigin::SubmittedNote,

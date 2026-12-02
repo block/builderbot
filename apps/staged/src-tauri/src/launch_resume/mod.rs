@@ -20,12 +20,17 @@
 //! newest `updated_at` it saw as an internal preferences value, and later
 //! launches only look past that. A row the user resumes by hand and loses to
 //! a later quit is newer again and is offered afresh.
+//!
+//! - [`answer`] says whether a session the quit ended may still be restarted
+//!   here, for the wake-up service, which must not take such a row as ended.
 
+pub(crate) mod answer;
 pub(crate) mod plan;
 pub(crate) mod run;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -37,6 +42,7 @@ use crate::session_commands::project_active_session;
 use crate::session_runner::SessionRegistry;
 use crate::store::{Session, Store};
 
+pub(crate) use answer::AnswerGate;
 use plan::{action_for, classify_candidate, CandidateKind};
 
 /// Preferences-store key holding the `updated_at` through which interrupted
@@ -112,6 +118,18 @@ pub struct LaunchResumeState {
     /// offer names a session of theirs or of their project; kicked when the
     /// offer is answered (see [`kick_deferred_pushes_at_launch`]).
     deferred_push_holds: Mutex<Vec<String>>,
+    /// This process's copy of the handled marker: what detection read from
+    /// the preferences file, moved on when the offer is answered. See
+    /// [`answer`].
+    handled_through: Mutex<i64>,
+    /// The sessions an answer is restarting, from before the marker is
+    /// recorded until the run is over, counted because two answers can name
+    /// the same session. See [`answer`].
+    restarting: Mutex<HashMap<String, usize>>,
+    /// The time (ms) until which the offer and its restarts hold a wake-up's
+    /// check-in back: [`answer::CHECK_IN_HOLD_CAP_MS`] after detection. Zero
+    /// before detection, when there is nothing to hold one back for.
+    check_ins_held_until: Mutex<i64>,
 }
 
 impl LaunchResumeState {
@@ -131,7 +149,64 @@ impl LaunchResumeState {
     /// first answer, so `run_launch_resume` ignores them.
     pub(crate) fn take_handled(&self) -> Option<i64> {
         *self.offer.lock().unwrap() = None;
-        self.offered_through.lock().unwrap().take()
+        let through = self.offered_through.lock().unwrap().take();
+        if let Some(through) = through {
+            self.note_handled_through(through);
+        }
+        through
+    }
+
+    /// Move this process's copy of the handled marker on to `through`. It
+    /// never moves back.
+    fn note_handled_through(&self, through: i64) {
+        let mut handled = self.handled_through.lock().unwrap();
+        *handled = (*handled).max(through);
+    }
+
+    /// Record that an answer is about to restart `session_ids`. Called before
+    /// the answer's marker is taken, so there is no moment at which a chosen
+    /// row is neither newer than the marker nor listed here.
+    pub(crate) fn begin_restart(&self, session_ids: &[String]) {
+        let mut restarting = self.restarting.lock().unwrap();
+        for session_id in session_ids {
+            *restarting.entry(session_id.clone()).or_insert(0) += 1;
+        }
+    }
+
+    /// The run [`Self::begin_restart`] announced is over, whatever it did
+    /// with each session.
+    pub(crate) fn finish_restart(&self, session_ids: &[String]) {
+        let mut restarting = self.restarting.lock().unwrap();
+        for session_id in session_ids {
+            if let Some(count) = restarting.get_mut(session_id) {
+                *count -= 1;
+                if *count == 0 {
+                    restarting.remove(session_id);
+                }
+            }
+        }
+    }
+
+    /// The launch-resume facts right now (see [`answer`]).
+    /// `handled_through_on_disk` is the marker as the preferences file holds
+    /// it, which another Staged process answering its own offer may have
+    /// moved past this process's copy; the later of the two counts.
+    pub(crate) fn answer_gate(&self, handled_through_on_disk: i64) -> AnswerGate {
+        // Read first. An answer lists what it restarts before it clears the
+        // offer, so a session it chose is covered by the open offer read
+        // here or by the restarting set read below, never by neither.
+        let offer_pending = self.offer.lock().unwrap().is_some();
+        let handled_through = (*self.handled_through.lock().unwrap()).max(handled_through_on_disk);
+        let restarting = self
+            .restarting
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        AnswerGate::new(handled_through, restarting)
+            .with_offer_pending(offer_pending)
+            .holding_check_ins_until(*self.check_ins_held_until.lock().unwrap())
     }
 
     /// The branches whose deferred push waits on the offer, taken once.
@@ -168,6 +243,55 @@ fn read_handled_through() -> i64 {
     serde_json::from_str::<serde_json::Value>(&contents)
         .map(|json| handled_through_from_preferences(&json))
         .unwrap_or(0)
+}
+
+/// The launch-resume facts right now, for a caller that holds the app handle
+/// (see [`answer`]). Reads the preferences file; with no managed state (a
+/// mock app) the file's marker is all there is.
+pub(crate) fn answer_gate<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) -> AnswerGate {
+    let on_disk = read_handled_through();
+    match app_handle.try_state::<LaunchResumeState>() {
+        Some(state) => state.answer_gate(on_disk),
+        None => AnswerGate::new(on_disk, []),
+    }
+}
+
+/// The first step of an answer to the offer, before anything is restarted:
+/// list `session_ids` as restarting, tell the wake-up service they are about
+/// to run again, then clear the offer. Returns the marker to record, as
+/// [`LaunchResumeState::take_handled`] does. The caller owes a
+/// [`LaunchResumeState::finish_restart`] for the same ids.
+///
+/// In that order. The restarting set comes first so that a chosen row is
+/// never neither newer than the marker nor listed (see [`answer`]). The
+/// wake-up service is told while the offer is still open: an overdue
+/// check-in is held for exactly as long as the offer is, and one that was
+/// let go before its time had been moved would be delivered in between.
+pub(crate) fn begin_answer<R: tauri::Runtime>(
+    app_handle: &tauri::AppHandle<R>,
+    store: Option<&Store>,
+    session_ids: &[String],
+) -> Option<i64> {
+    let state = app_handle.state::<LaunchResumeState>();
+    state.begin_restart(session_ids);
+    if let Some(store) = store {
+        crate::session_wakeups::sessions_restarting(store, app_handle, session_ids);
+    }
+    state.take_handled()
+}
+
+/// Clears an answer's restarting set when its run is over, however it ends.
+struct RestartingGuard {
+    app_handle: tauri::AppHandle,
+    session_ids: Vec<String>,
+}
+
+impl Drop for RestartingGuard {
+    fn drop(&mut self) {
+        if let Some(state) = self.app_handle.try_state::<LaunchResumeState>() {
+            state.finish_restart(&self.session_ids);
+        }
+    }
 }
 
 fn write_handled_through(app_handle: &tauri::AppHandle, value: i64) -> Result<(), String> {
@@ -251,7 +375,11 @@ pub(crate) fn build_recovery(
 /// already carry the quit's reason.
 pub(crate) fn detect_at_launch<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>, store: &Store) {
     let state = app_handle.state::<LaunchResumeState>();
-    match build_recovery(store, read_handled_through()) {
+    let handled_through = read_handled_through();
+    state.note_handled_through(handled_through);
+    *state.check_ins_held_until.lock().unwrap() =
+        crate::store::now_timestamp() + answer::CHECK_IN_HOLD_CAP_MS;
+    match build_recovery(store, handled_through) {
         Ok(Some((recovery, newest))) => {
             log::info!(
                 "[launch_resume] {} repo and {} project session(s) were interrupted by the last quit",
@@ -352,6 +480,13 @@ pub fn get_interrupted_sessions(
 /// and `run_launch_resume` ignores rows that are no longer terminal with the
 /// quit's reason.
 ///
+/// The chosen sessions are listed as restarting from before the marker is
+/// recorded until the run is over ([`begin_answer`]), and the store's session
+/// status signal is raised once the answer has been carried out: a dismissal,
+/// or a session the run left as it was, writes no status, and a wake-up
+/// waiting on one of those rows would otherwise only notice at its next
+/// periodic evaluation.
+///
 /// Runs on the blocking pool: recording the marker saves the preferences
 /// file, which as a synchronous command held the main thread. The store
 /// handle is looked up inline but only checked where the run needs it, so a
@@ -371,7 +506,12 @@ pub async fn resume_interrupted_sessions(
     let action_registry = Arc::clone(&action_registry);
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_handle.state::<LaunchResumeState>();
-        if let Some(through) = state.take_handled() {
+        let handled = begin_answer(&app_handle, store.as_deref().ok(), &session_ids);
+        let restarting = RestartingGuard {
+            app_handle: app_handle.clone(),
+            session_ids: session_ids.clone(),
+        };
+        if let Some(through) = handled {
             if let Err(e) = write_handled_through(&app_handle, through) {
                 log::warn!("[launch_resume] could not record the handled marker: {e}");
             }
@@ -382,6 +522,10 @@ pub async fn resume_interrupted_sessions(
         let held_deferred_pushes = state.take_deferred_push_holds();
         if session_ids.is_empty() {
             kick_held_deferred_pushes(&app_handle, held_deferred_pushes);
+            drop(restarting);
+            if let Ok(store) = &store {
+                store.session_status_signal().raise();
+            }
             return Ok(());
         }
         let deps = run::ResumeDeps {
@@ -392,7 +536,10 @@ pub async fn resume_interrupted_sessions(
             app_handle: app_handle.clone(),
         };
         tauri::async_runtime::spawn(async move {
+            let store = Arc::clone(&deps.store);
             let summary = run::run_launch_resume(deps, session_ids).await;
+            drop(restarting);
+            store.session_status_signal().raise();
             kick_held_deferred_pushes(&app_handle, held_deferred_pushes);
             if let Some(state) = app_handle.try_state::<LaunchResumeState>() {
                 *state.last_run.lock().unwrap() = Some(summary);

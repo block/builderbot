@@ -19,6 +19,7 @@
   import AlertTriangle from '@lucide/svelte/icons/alert-triangle';
   import Clock from '@lucide/svelte/icons/clock';
   import GitBranch from '@lucide/svelte/icons/git-branch';
+  import Hourglass from '@lucide/svelte/icons/hourglass';
   import GitMerge from '@lucide/svelte/icons/git-merge';
   import ChevronsDown from '@lucide/svelte/icons/chevrons-down';
   import CloudOff from '@lucide/svelte/icons/cloud-off';
@@ -37,6 +38,7 @@
     | 'note'
     | 'generating-note'
     | 'queued-note'
+    | 'waiting-note'
     | 'failed-note'
     | 'review'
     | 'generating-review'
@@ -70,9 +72,10 @@
     tertiaryMeta?: string;
     badges?: TimelineBadge[];
     /**
-     * In-flight repo sessions this row's session spawned. Rendered in place of
-     * `secondaryMeta` — distinct from `badges`, which counts comments/warnings
-     * on a finished artifact.
+     * In-flight repo sessions this row's session spawned. Rendered after
+     * `secondaryMeta`, which a running row leaves empty for them and a
+     * finished row uses to say what they are to it — distinct from `badges`,
+     * which counts comments/warnings on a finished artifact.
      */
     childSessionBadges?: ChildSessionBadgeProps[];
     /** Opens a child's chat; receives the child's session id. */
@@ -185,8 +188,13 @@
     type === 'note' ||
       type === 'generating-note' ||
       type === 'queued-note' ||
+      type === 'waiting-note' ||
       type === 'failed-note'
   );
+  // A project session that ended its turn to wait on repo sessions before it
+  // wrote its note. Nothing is running in it and nothing failed: it is not
+  // pending (no spinner, no dimming) and there is no note to open yet.
+  let isWaiting = $derived(type === 'waiting-note');
   let isReview = $derived(
     type === 'review' ||
       type === 'generating-review' ||
@@ -360,7 +368,10 @@
         class:commit-icon={type === 'commit' ||
           type === 'pending-commit' ||
           type === 'queued-commit'}
-        class:note-icon={type === 'note' || type === 'generating-note' || type === 'queued-note'}
+        class:note-icon={type === 'note' ||
+          type === 'generating-note' ||
+          type === 'queued-note' ||
+          type === 'waiting-note'}
         class:review-icon={type === 'review' ||
           type === 'generating-review' ||
           type === 'queued-review'}
@@ -375,6 +386,8 @@
           <CloudOff size={12} />
         {:else if isPending}
           <Spinner size={12} />
+        {:else if isWaiting}
+          <Hourglass size={12} />
         {:else if isFailed}
           <AlertTriangle size={12} />
         {:else if type === 'git-warning'}
@@ -427,7 +440,7 @@
         {:else}
           <span
             class="timeline-title"
-            class:skeleton-title={isPending}
+            class:skeleton-title={isPending || isWaiting}
             class:failed-title={isFailed}>{title}</span
           >
         {/if}
@@ -438,6 +451,9 @@
           >
             {#if meta}
               <span class="meta-item">{meta}</span>
+            {/if}
+            {#if secondaryMeta}
+              <span class="meta-item meta-sha" class:failed-meta={isFailed}>{secondaryMeta}</span>
             {/if}
             {#if childSessionBadges}
               {#each childSessionBadges as childBadge (childBadge.key)}
@@ -451,9 +467,6 @@
                     : undefined}
                 />
               {/each}
-            {/if}
-            {#if secondaryMeta}
-              <span class="meta-item meta-sha" class:failed-meta={isFailed}>{secondaryMeta}</span>
             {/if}
             {#if tertiaryMeta}
               <span class="meta-item">{tertiaryMeta}</span>

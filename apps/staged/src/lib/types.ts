@@ -1372,18 +1372,21 @@ export interface ActiveSessionInfo {
 /**
  * One in-flight repo session spawned by a project session: the branch it
  * works on and the title the branch timeline would give it. Queued children
- * are returned alongside running ones. Backs the badges shown under a running
- * project session's timeline row.
+ * are returned alongside running ones. Backs the badges shown under a project
+ * session's timeline row: while it runs, while it waits on a wake-up, and
+ * after it has finished with children still going.
  */
 export interface ChildSessionInfo {
   sessionId: string;
   /** One of `'commit'`, `'note'`, `'review'`. */
   sessionType: string;
   /**
-   * The only statuses the query returns. `disconnected` is a Blox child that
-   * lost its connection and may still be running remotely.
+   * The only statuses the query returns: the ones a session has not ended
+   * in. `disconnected` is a Blox child that lost its connection and may still
+   * be running remotely. `paused` is one parked by a rate limit or a lost
+   * network, which resumes by itself or waits for a manual resume.
    */
-  status: 'queued' | 'running' | 'disconnected';
+  status: 'queued' | 'running' | 'disconnected' | 'paused';
   /**
    * The child's title as the branch timeline would show it, resolved by the
    * backend with the branch timeline's own rules: a commit's ACP title else
@@ -1492,6 +1495,40 @@ export interface SessionBackgroundHoldPayload extends SessionBackgroundHoldSnaps
   sessionId: string;
   branchId?: string | null;
   projectId?: string | null;
+}
+
+/**
+ * A session's wake-up, as `get_session_wakeup` answers it: whether Staged
+ * will start a new turn in the session when the repo sessions it named have
+ * ended. Mirrors `SessionWakeupState` in
+ * `src-tauri/src/session_wakeups/changed.rs`.
+ *
+ * Waiting is not a `SessionStatus`. The session is `completed`, and this is
+ * reported beside it, as the background hold is beside `running`. The cleared
+ * value (`armed: false`, no mode, no targets) is the answer for a session
+ * with no wake-up, so there is no not-found case.
+ */
+export interface SessionWakeup {
+  armed: boolean;
+  /** Whether every named session has to end, or the first; `null` when not armed. */
+  mode: 'all' | 'any' | null;
+  /** The sessions waited on, by session id; empty when not armed. */
+  targetSessionIds: string[];
+  /** When (ms) the session is woken even if they have not ended. */
+  checkInAt: number | null;
+  /** When (ms) the wake-up was armed. */
+  armedAt: number | null;
+}
+
+/**
+ * Payload emitted by the `session-wakeup-changed` event when a session's
+ * wake-up is armed, replaced, cleared, cancelled, delivered or removed: the
+ * wake-up as it is now, plus the routing context clients filter on.
+ */
+export interface SessionWakeupPayload extends SessionWakeup {
+  sessionId: string;
+  /** The project whose note the session writes, when it is a project session. */
+  projectId: string | null;
 }
 
 /**

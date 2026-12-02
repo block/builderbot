@@ -66,6 +66,7 @@ import type {
   SessionPoll,
   SessionPollRequest,
   SessionReconcileEvent,
+  SessionWakeup,
   StagedctlLinkOutcome,
   StagedctlShownLink,
   StoreIncompatibility,
@@ -1581,7 +1582,8 @@ export function getActiveSessions(): Promise<ActiveSessionInfo[]> {
 /**
  * The in-flight repo sessions a project session spawned, in start order:
  * queued children included, since the branch queue holds all but one of a
- * burst of `start_repo_session` calls at the same repo.
+ * burst of `start_repo_session` calls at the same repo, and paused ones,
+ * which have not ended either.
  */
 export function listChildSessions(parentSessionId: string): Promise<ChildSessionInfo[]> {
   return invokeCommand('list_child_sessions', { parentSessionId });
@@ -1800,6 +1802,25 @@ export function getSessionReconcileStates(): Promise<SessionReconcileEvent[]> {
  */
 export function stopSessionAsyncTask(sessionId: string, taskId: string): Promise<boolean> {
   return invokeCommand('stop_session_async_task', { sessionId, taskId });
+}
+
+/**
+ * The session's wake-up right now. `session-wakeup-changed` is emitted on
+ * change, so a client that starts listening while a session is already
+ * waiting (a reloaded window, a project opened later) asks for what it
+ * missed. Answers the cleared value for a session with no wake-up.
+ */
+export function getSessionWakeup(sessionId: string): Promise<SessionWakeup> {
+  return invokeCommand('get_session_wakeup', { sessionId });
+}
+
+/**
+ * Stop the session waiting: remove its wake-up without waking it. Resolves
+ * to whether it had one. The repo sessions it was waiting on keep running,
+ * and the session stays as its last turn left it.
+ */
+export function cancelSessionWakeup(sessionId: string): Promise<boolean> {
+  return invokeCommand('cancel_session_wakeup', { sessionId });
 }
 
 /**

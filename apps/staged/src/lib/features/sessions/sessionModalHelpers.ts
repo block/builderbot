@@ -391,13 +391,77 @@ function rateLimitAutoRecovery(
   return recovery as RateLimitAutoRecovery;
 }
 
-/** Tags wrapping injected context blocks in prompts/messages (rendered as collapsed cards). */
-export const XML_BLOCK_TAGS = ['action', 'branch-history', 'launch-context', 'pikchr-grammar'];
+/**
+ * Tags wrapping injected context blocks in prompts/messages (rendered as
+ * collapsed cards). `wake-up` is the whole of the message Staged sends a
+ * project session it wakes when the repo sessions it waited on have ended
+ * (`WAKE_UP_TAG` in `src-tauri/src/session_wakeups/message.rs`).
+ */
+export const XML_BLOCK_TAGS = [
+  'action',
+  'branch-history',
+  'launch-context',
+  'pikchr-grammar',
+  'wake-up',
+] as const;
+
+export type XmlBlockTag = (typeof XML_BLOCK_TAGS)[number];
+
+/** The title of each tag's context card. */
+const XML_BLOCK_LABELS: Record<XmlBlockTag, string> = {
+  action: 'Action instructions',
+  'branch-history': 'Branch history',
+  'launch-context': 'Launch context',
+  'pikchr-grammar': 'Pikchr grammar',
+  'wake-up': 'Woken by Staged',
+};
 
 const TAG_ALTERNATION = XML_BLOCK_TAGS.join('|');
 
 /** Pattern matching XML-tagged context blocks embedded in prompts/messages. */
 const XML_BLOCK_PATTERN = new RegExp(`<(${TAG_ALTERNATION})>[\\s\\S]*?</\\1>`, 'g');
+
+/** The same, capturing each block's body. */
+const XML_BLOCK_BODY_PATTERN = `<(${TAG_ALTERNATION})>([\\s\\S]*?)</\\1>`;
+
+/** One piece of a message: text somebody typed, or a tagged context block. */
+export type XmlContentSegment =
+  | { type: 'text'; text: string }
+  | { type: 'xml-block'; tag: XmlBlockTag; label: string; content: string };
+
+/**
+ * Split a message into its typed text and its tagged context blocks, in
+ * order. Text is trimmed and empty text is dropped, so a message that is
+ * nothing but blocks (the `wake-up` message, a Pikchr correction) yields no
+ * text segment and the chat renders its cards with no bubble under them.
+ */
+export function parseXmlBlockSegments(content: string): XmlContentSegment[] {
+  const segments: XmlContentSegment[] = [];
+  const tagPattern = new RegExp(XML_BLOCK_BODY_PATTERN, 'g');
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = tagPattern.exec(content)) !== null) {
+    if (match.index > lastIndex) {
+      const text = content.slice(lastIndex, match.index).trim();
+      if (text) segments.push({ type: 'text', text });
+    }
+    const tag = match[1] as XmlBlockTag;
+    segments.push({
+      type: 'xml-block',
+      tag,
+      label: XML_BLOCK_LABELS[tag],
+      content: match[2].trim(),
+    });
+    lastIndex = match.index + match[0].length;
+  }
+
+  if (lastIndex < content.length) {
+    const text = content.slice(lastIndex).trim();
+    if (text) segments.push({ type: 'text', text });
+  }
+  return segments;
+}
 
 const XML_OPEN_TAG_PATTERN = new RegExp(`<(${TAG_ALTERNATION})>`);
 

@@ -2,11 +2,13 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   foldSnippetsIntoPrompt,
   formatToolDisplay,
+  hasXmlBlocks,
   insertedText,
   isAwaitingRemoteNote,
   isStoringRemoteNote,
   makePathsRelative,
   newestUserMessageId,
+  parseXmlBlockSegments,
   reconnectedOutcomeMessage,
   REMOTE_NOTE_POLL_SUFFIX,
   REMOTE_NOTE_UNACKNOWLEDGED_STOP_MARKER,
@@ -18,6 +20,7 @@ import {
   sessionErrorMessage,
   sessionEndNoticeKind,
   snippetLabel,
+  stripXmlTags,
 } from './sessionModalHelpers';
 import { formatPauseTime } from '../timeline/sessionFailureCopy';
 import {
@@ -728,5 +731,98 @@ describe('sessionEndNoticeKind', () => {
         errorMessage: polling,
       })
     ).toBe(null);
+  });
+});
+
+/**
+ * The message Staged starts a woken session's turn with, shaped as
+ * `session_wakeups/message.rs` builds it: one `<wake-up>` block and nothing
+ * outside it.
+ */
+const WAKE_UP_MESSAGE = [
+  '<wake-up>',
+  'Staged started this turn because every repo session you asked to be woken for has ended. Nobody typed this message.',
+  '',
+  'The repo sessions, as they are now:',
+  '- `rs_1` (commit in block/builderbot): completed, result: #commit:0a1b2c3',
+  '- `rs_2` (note in block/builderbot): error, error: agent exited <unexpectedly>',
+  '',
+  "To read a session's full result, call `wait_for_repo_session` with its handle.",
+  '</wake-up>',
+].join('\n');
+
+describe('parseXmlBlockSegments', () => {
+  it('returns a message with no tagged block as one trimmed text segment', () => {
+    expect(parseXmlBlockSegments('  Tighten the intro\n')).toEqual([
+      { type: 'text', text: 'Tighten the intro' },
+    ]);
+    expect(parseXmlBlockSegments('   ')).toEqual([]);
+  });
+
+  it('splits the blocks Staged wrapped around a prompt from the text typed after them', () => {
+    expect(
+      parseXmlBlockSegments(
+        '<action>\nThe user is requesting a note.\n</action>\n\n' +
+          '<branch-history>\nEarlier sessions…\n</branch-history>\n\n' +
+          'Summarise the cache layer'
+      )
+    ).toEqual([
+      {
+        type: 'xml-block',
+        tag: 'action',
+        label: 'Action instructions',
+        content: 'The user is requesting a note.',
+      },
+      {
+        type: 'xml-block',
+        tag: 'branch-history',
+        label: 'Branch history',
+        content: 'Earlier sessions…',
+      },
+      { type: 'text', text: 'Summarise the cache layer' },
+    ]);
+  });
+
+  it('labels each kind of block as itself', () => {
+    const labels = (content: string) =>
+      parseXmlBlockSegments(content).map((segment) =>
+        segment.type === 'xml-block' ? segment.label : null
+      );
+    expect(labels('<launch-context>\nx\n</launch-context>')).toEqual(['Launch context']);
+    expect(labels('<wake-up>\nx\n</wake-up>')).toEqual(['Woken by Staged']);
+  });
+
+  it('reads the wake-up message as one card and no typed text', () => {
+    const segments = parseXmlBlockSegments(WAKE_UP_MESSAGE);
+    expect(segments).toHaveLength(1);
+    const [card] = segments;
+    expect(card).toMatchObject({ type: 'xml-block', tag: 'wake-up', label: 'Woken by Staged' });
+    // The whole body, including a line with angle brackets of its own.
+    expect(card.type === 'xml-block' && card.content).toBe(
+      WAKE_UP_MESSAGE.slice('<wake-up>\n'.length, -'\n</wake-up>'.length)
+    );
+    // No text segment is what leaves the chat with no user bubble to draw.
+    expect(segments.some((segment) => segment.type === 'text')).toBe(false);
+  });
+
+  it('keeps what the user typed when it follows a wake-up block', () => {
+    expect(parseXmlBlockSegments(`${WAKE_UP_MESSAGE}\n\nAlso check the lint job`).at(-1)).toEqual({
+      type: 'text',
+      text: 'Also check the lint job',
+    });
+  });
+});
+
+describe('the wake-up block in display text', () => {
+  it('counts as a tagged block', () => {
+    expect(hasXmlBlocks(WAKE_UP_MESSAGE)).toBe(true);
+    expect(hasXmlBlocks('wake-up the session')).toBe(false);
+  });
+
+  it('is stripped from a title or subtitle, leaving nothing of a message that is all block', () => {
+    expect(stripXmlTags(WAKE_UP_MESSAGE)).toBe('');
+    expect(stripXmlTags(`${WAKE_UP_MESSAGE}\n\nAlso check the lint job`)).toBe(
+      'Also check the lint job'
+    );
   });
 });

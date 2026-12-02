@@ -5,13 +5,14 @@ use std::time::Duration;
 use tauri::Manager;
 
 use super::plan::{
-    action_for, classify_candidate, plan_launch_resume, CandidateKind, LaunchAction,
-    LaunchCandidate, PROJECT_NEVER_STARTED_REASON, PROJECT_SESSION_RESUME_PROMPT,
-    PR_NOT_CREATED_REASON, REBASE_CUT_OFF_REASON, REBASE_NOT_STARTED_REASON, SQUASH_CUT_OFF_REASON,
+    action_for, classify_candidate, plan_launch_resume, project_session_resume_prompt,
+    CandidateKind, LaunchAction, LaunchCandidate, PROJECT_NEVER_STARTED_REASON,
+    PROJECT_SESSION_RESUME_PROMPT, PROJECT_SESSION_WAITING_RESUME_PROMPT, PR_NOT_CREATED_REASON,
+    REBASE_CUT_OFF_REASON, REBASE_NOT_STARTED_REASON, SQUASH_CUT_OFF_REASON,
     SQUASH_NOT_STARTED_REASON,
 };
 use super::run::{run_project_phase, run_repo_phase, wait_until_settled, PhaseOutcome};
-use super::{build_recovery, handled_through_from_preferences, LaunchResumeState};
+use super::{build_recovery, handled_through_from_preferences, AnswerGate, LaunchResumeState};
 use crate::session_commands::{
     claim_startable_queued_sessions, queued_start_kind, resume_pre_head_within, ClaimedResume,
     QueuedStartKind,
@@ -401,12 +402,91 @@ fn the_drain_never_starts_a_requeued_pipeline_row_it_cannot_schedule() {
     );
 }
 
+/// Both texts a resumed project session can get.
+const PROJECT_RESUME_PROMPTS: [&str; 2] = [
+    PROJECT_SESSION_RESUME_PROMPT,
+    PROJECT_SESSION_WAITING_RESUME_PROMPT,
+];
+
 /// A resumed project session may continue an `app_quit` repo session only
 /// toward that session's own goal, never to hand it the next piece of work.
 #[test]
 fn project_resume_prompt_scopes_continue_to_the_sessions_own_goal() {
-    assert!(PROJECT_SESSION_RESUME_PROMPT
-        .contains("with `continue_repo_session` to finish its own goal, or started again"));
+    for prompt in PROJECT_RESUME_PROMPTS {
+        assert!(prompt
+            .contains("with `continue_repo_session` to finish its own goal, or started again"));
+    }
+}
+
+/// A resumed project session is pointed at the wake-up for sessions that
+/// will not end soon.
+#[test]
+fn project_resume_prompt_sends_long_waits_to_the_wake_up_tool() {
+    for prompt in PROJECT_RESUME_PROMPTS {
+        assert!(
+            prompt.contains("check any handle you were waiting on with `wait_for_repo_session`")
+        );
+        assert!(prompt.contains(
+            "call `wake_when_repo_sessions_end` with their handles and end your turn instead of \
+             waiting in a loop"
+        ));
+        assert!(!prompt.contains("call `wait_for_repo_session` again"));
+    }
+}
+
+/// What a resumed project session is told about a wake-up it asked for
+/// earlier is what the store says, not an assumption. The turn the quit
+/// interrupted may be the one a wake-up started, and that wake-up was removed
+/// when it was delivered: told that it "is still in place", the session
+/// could end its turn with nothing armed.
+#[test]
+fn project_resume_prompt_says_whether_a_wake_up_is_still_armed() {
+    let (store, _project, branch) = store_with_branch();
+    let parent = Session::new_running("Coordinate the work", Path::new("/tmp"));
+    store.create_session(&parent).unwrap();
+    let child = Session::new_running("Do the work", Path::new("/tmp"))
+        .with_branch(&branch.id)
+        .with_parent_session(&parent.id);
+    store.create_session(&child).unwrap();
+
+    // Nothing armed: the woken turn itself was interrupted, or the session
+    // never asked.
+    let unarmed = project_session_resume_prompt(&store, &parent.id);
+    assert_eq!(unarmed, PROJECT_SESSION_RESUME_PROMPT);
+    assert!(unarmed.contains("No wake-up is in place for this session now"));
+    assert!(unarmed.contains("ask again before you end your turn"));
+    assert!(!unarmed.contains("is still in place"));
+
+    // Armed in the interrupted turn: it survived the quit.
+    let wakeup = store::SessionWakeup {
+        session_id: parent.id.clone(),
+        mode: store::WakeupMode::All,
+        targets: vec![store::WakeupTarget {
+            session_id: child.id.clone(),
+            artifact_kind: store::WakeupArtifactKind::Note,
+            artifact_id: "note".to_string(),
+        }],
+        check_in_at: None,
+        created_at: 1_000,
+    };
+    assert!(
+        store
+            .arm_session_wakeup_unless(&wakeup, |_| Ok(false))
+            .unwrap()
+            .armed
+    );
+    let armed = project_session_resume_prompt(&store, &parent.id);
+    assert_eq!(armed, PROJECT_SESSION_WAITING_RESUME_PROMPT);
+    assert!(armed.contains("The wake-up you asked for before Staged was closed is still in place"));
+    assert!(armed.contains("calling the tool again replaces it"));
+    assert!(!armed.contains("No wake-up is in place"));
+
+    // Delivered or removed since: back to the first text.
+    assert!(store.delete_session_wakeup(&parent.id).unwrap());
+    assert_eq!(
+        project_session_resume_prompt(&store, &parent.id),
+        PROJECT_SESSION_RESUME_PROMPT
+    );
 }
 
 /// Repo sessions come first, grouped by branch in `created_at` order; project
@@ -1237,7 +1317,10 @@ async fn project_phase_resumes_only_sessions_with_a_conversation() {
     );
     assert!(plan.repo.is_empty());
 
-    let outcome = run_project_phase(&store, &registry, &plan.project, no_op_resume).await;
+    let outcome = run_project_phase(&store, &registry, &plan.project, |_claim, _prompt| {
+        std::future::ready(Ok(()))
+    })
+    .await;
     assert_eq!(outcome.resumed, vec![resumable.id.clone()]);
     assert_eq!(
         outcome.skipped,
@@ -1251,4 +1334,164 @@ async fn project_phase_resumes_only_sessions_with_a_conversation() {
         status_of(&store, &never_started.id),
         SessionStatus::Cancelled
     );
+}
+
+/// The phase resumes each project session on the text that is true for it:
+/// one with a wake-up armed is told it is still in place, one with none that
+/// none is. `project_session_resume_prompt` is tested on its own above; this
+/// is the phase using it, for the session it has just claimed. With the
+/// plain prompt for every session, the first one here would be told to ask
+/// again for a wake-up it still has, and the reverse mistake would let a
+/// session end its turn with nothing armed.
+#[tokio::test]
+async fn project_phase_resumes_each_session_on_the_prompt_that_is_true_for_it() {
+    let (store, project, branch) = store_with_branch();
+    let registry = Arc::new(SessionRegistry::new());
+
+    let waiting = interrupted_project_session(&store, &project.id, 100, Some("acp-1"));
+    let plain = interrupted_project_session(&store, &project.id, 200, Some("acp-2"));
+    let child = Session::new_running("Do the work", Path::new("/tmp"))
+        .with_branch(&branch.id)
+        .with_parent_session(&waiting.id);
+    store.create_session(&child).unwrap();
+    let wakeup = store::SessionWakeup {
+        session_id: waiting.id.clone(),
+        mode: store::WakeupMode::All,
+        targets: vec![store::WakeupTarget {
+            session_id: child.id.clone(),
+            artifact_kind: store::WakeupArtifactKind::Note,
+            artifact_id: "note".to_string(),
+        }],
+        check_in_at: None,
+        created_at: 1_000,
+    };
+    assert!(
+        store
+            .arm_session_wakeup_unless(&wakeup, |_| Ok(false))
+            .unwrap()
+            .armed
+    );
+
+    let plan = plan_launch_resume(
+        [&waiting, &plain]
+            .iter()
+            .map(|s| {
+                super::plan::classify_candidate(
+                    &store,
+                    store.get_session(&s.id).unwrap().as_ref().unwrap(),
+                )
+            })
+            .collect(),
+    );
+    let resumed_on = std::sync::Mutex::new(Vec::new());
+    let outcome = run_project_phase(&store, &registry, &plan.project, |claim, prompt| {
+        // Claimed by the time the prompt is chosen: no wake-up can be
+        // delivered to the session between the two.
+        assert_eq!(status_of(&store, &claim.session.id), SessionStatus::Running);
+        resumed_on.lock().unwrap().push((claim.session.id, prompt));
+        std::future::ready(Ok(()))
+    })
+    .await;
+
+    assert_eq!(outcome.resumed, vec![waiting.id.clone(), plain.id.clone()]);
+    assert_eq!(
+        resumed_on.into_inner().unwrap(),
+        vec![
+            (waiting.id, PROJECT_SESSION_WAITING_RESUME_PROMPT),
+            (plain.id, PROJECT_SESSION_RESUME_PROMPT),
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The answer gate
+// ---------------------------------------------------------------------------
+
+/// Only a branch session the quit ended can be waiting for an answer.
+#[test]
+fn only_a_quit_ended_branch_session_awaits_an_answer() {
+    let (store, _project, branch) = store_with_branch();
+    let nothing_answered = AnswerGate::new(0, []);
+
+    let quit_ended = interrupted_commit(&store, &branch.id, 10, Some("acp-1"));
+    let row = store.get_session(&quit_ended.id).unwrap().unwrap();
+    assert!(nothing_answered.awaits_answer(&row));
+    assert!(!AnswerGate::all_answered().awaits_answer(&row));
+
+    // Ended by anything else, the row is what it says.
+    let stopped = Session::new_running("commit", Path::new("/tmp")).with_branch(&branch.id);
+    store.create_session(&stopped).unwrap();
+    assert!(store
+        .transition_from_running(
+            &stopped.id,
+            SessionStatus::Cancelled,
+            None,
+            Some(&CompletionReason::Interrupted),
+        )
+        .unwrap());
+    let row = store.get_session(&stopped.id).unwrap().unwrap();
+    assert!(!nothing_answered.awaits_answer(&row));
+
+    // A quit-ended row off any branch is never offered by its branch.
+    let project_session = Session::new_running("project", Path::new("/tmp"));
+    store.create_session(&project_session).unwrap();
+    end_with_app_quit(&store, &project_session.id, SessionStatus::Cancelled);
+    let row = store.get_session(&project_session.id).unwrap().unwrap();
+    assert!(!nothing_answered.awaits_answer(&row));
+}
+
+/// Answering moves this process's marker whether or not the preferences
+/// file could be saved, and the later of the two markers counts.
+#[test]
+fn answering_the_offer_moves_the_gate_s_marker() {
+    let app = mock_app();
+    app.manage(LaunchResumeState::default());
+    let (store, _project, branch) = store_with_branch();
+    let session = interrupted_commit(&store, &branch.id, 10, Some("acp-1"));
+    let row = store.get_session(&session.id).unwrap().unwrap();
+    let state = app.state::<LaunchResumeState>();
+
+    super::detect_at_launch(app.handle(), &store);
+    // The offer is open: the row is newer than anything handled.
+    assert!(state.answer_gate(0).awaits_answer(&row));
+    // Another Staged process answered an offer that covered the row, and
+    // the file says so.
+    assert!(!state.answer_gate(row.updated_at).awaits_answer(&row));
+
+    let marker = state.take_handled().expect("the marker");
+    assert_eq!(marker, row.updated_at);
+    assert!(!state.answer_gate(0).awaits_answer(&row));
+
+    // A row a later quit ends is in the next offer, not this one.
+    let mut later = row.clone();
+    later.updated_at = marker + 1;
+    assert!(state.answer_gate(0).awaits_answer(&later));
+}
+
+/// A session an answer is restarting awaits that restart from before the
+/// marker moves until the run is over, counted across overlapping answers.
+#[test]
+fn a_session_being_restarted_awaits_until_the_run_is_over() {
+    let (store, _project, branch) = store_with_branch();
+    let session = interrupted_commit(&store, &branch.id, 10, Some("acp-1"));
+    let row = store.get_session(&session.id).unwrap().unwrap();
+    let state = LaunchResumeState::default();
+    let ids = vec![session.id.clone()];
+    // The marker as an answered offer leaves it.
+    let handled = row.updated_at;
+    let awaits = || state.answer_gate(handled).awaits_answer(&row);
+
+    assert!(!awaits());
+    state.begin_restart(&ids);
+    assert!(awaits());
+    // A second answer (two windows) names the same session.
+    state.begin_restart(&ids);
+    state.finish_restart(&ids);
+    assert!(awaits());
+    state.finish_restart(&ids);
+    assert!(!awaits());
+    // A run that finishes without having been announced changes nothing.
+    state.finish_restart(&ids);
+    state.finish_restart(&["never-announced".to_string()]);
+    assert!(!awaits());
 }

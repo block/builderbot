@@ -209,6 +209,9 @@ impl Store {
         }
         tx.commit()?;
         self.mark_session_queue(&message.session_id);
+        // A queued follow-up holds the session's wake-up back
+        // (`session_wakeups::evaluate`); with it gone the wake-up may be due.
+        self.status_signal.raise();
         Ok(true)
     }
 

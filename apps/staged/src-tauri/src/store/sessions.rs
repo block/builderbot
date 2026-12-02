@@ -28,15 +28,16 @@ pub(super) fn qualified_session_columns(alias: &str) -> String {
 }
 
 /// An in-flight session spawned by another session: the branch it works on
-/// and the title the branch timeline would give it. `status` is `"queued"` or
-/// `"running"`.
+/// and the title the branch timeline would give it. `status` is `"queued"`,
+/// `"running"`, `"disconnected"` or `"paused"`.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChildSessionInfo {
     pub session_id: String,
     /// One of `"commit"`, `"note"`, `"review"`.
     pub session_type: String,
-    /// `"queued"` or `"running"` — the only two statuses the query returns.
+    /// `"queued"`, `"running"`, `"disconnected"` or `"paused"`: the statuses
+    /// the query returns, which are the ones a session has not ended in.
     pub status: String,
     /// The child's title as the branch timeline would show it, resolved by
     /// the same rules ([`super::pending_commit_subject`],
@@ -59,6 +60,28 @@ pub fn session_actor_id(actor: &str) -> Option<&str> {
         .strip_prefix(SESSION_ACTOR_PREFIX)
         .filter(|id| !id.is_empty())
 }
+
+/// The write a resume claims a stopped session with, up to its `WHERE`: the
+/// row becomes `running` under this process, with what the last turn left
+/// on it cleared. `?1` is now, `?2` this process, `?3` the temporary
+/// `agent_id` marker to clear (or NULL) and `?4` the session. Shared so that
+/// every claim writes the same row and only what it is conditional on
+/// differs ([`Store::transition_to_running_clearing_agent_id`],
+/// `Store::transition_to_running_for_wakeup`).
+pub(super) const RESUME_CLAIM_UPDATE: &str = "UPDATE sessions
+     SET status = 'running',
+         error_message = NULL,
+         completion_reason = NULL,
+         provider_metadata = NULL,
+         rate_limit_resets_at = NULL,
+         rate_limit_kind = NULL,
+         updated_at = ?1,
+         owner_pid = ?2,
+         agent_id = CASE
+             WHEN ?3 IS NOT NULL AND agent_id = ?3 THEN NULL
+             ELSE agent_id
+         END,
+         blox_command_id = NULL";
 
 impl Store {
     /// The session at the top of the chain of sessions that started
@@ -207,7 +230,7 @@ impl Store {
              WHERE id = ?5",
             params![status.as_str(), error_msg, completion_reason.map(|r| r.as_str()), now_timestamp(), id],
         )?;
-        self.mark_session_written(id, rows);
+        self.mark_session_status_written(id, rows);
         Ok(())
     }
 
@@ -258,7 +281,7 @@ impl Store {
             ),
             params![new_status.as_str(), error_msg, completion_reason.map(|r| r.as_str()), now_timestamp(), id],
         )?;
-        Ok(self.mark_session_written(id, rows))
+        Ok(self.mark_session_status_written(id, rows))
     }
 
     /// Finish a detached-recovery claim: move a row that is
@@ -296,7 +319,7 @@ impl Store {
                 CompletionReason::Detached.as_str()
             ],
         )?;
-        Ok(self.mark_session_written(id, rows))
+        Ok(self.mark_session_status_written(id, rows))
     }
 
     /// [`Self::finish_detached_recovery`] for exactly the `error`/`detached`
@@ -346,7 +369,7 @@ impl Store {
                 observed_error_message,
             ],
         )?;
-        Ok(self.mark_session_written(id, rows).then_some(now))
+        Ok(self.mark_session_status_written(id, rows).then_some(now))
     }
 
     /// [`Self::transition_from_running`] for exactly the `running` row the
@@ -379,7 +402,7 @@ impl Store {
              WHERE id = ?5 AND status = 'running' AND updated_at = ?6",
             params![new_status.as_str(), error_msg, completion_reason.map(|r| r.as_str()), now_timestamp(), id, observed_updated_at],
         )?;
-        Ok(self.mark_session_written(id, rows))
+        Ok(self.mark_session_status_written(id, rows))
     }
 
     /// Pause a running session after the provider reports a retryable rate or usage limit.
@@ -445,7 +468,7 @@ impl Store {
              WHERE id = ?6 AND status = 'running'",
             params![error_message, rate_limit_resets_at, rate_limit_kind, merged_json, now_timestamp(), id],
         )?;
-        Ok(self.mark_session_written(id, rows))
+        Ok(self.mark_session_status_written(id, rows))
     }
 
     /// Transition session status only if the row is still active *and ours*:
@@ -486,7 +509,7 @@ impl Store {
              WHERE id = ?5 AND (status = 'queued' OR (status = 'running' AND owner_pid = ?6))",
             params![new_status.as_str(), error_msg, completion_reason.map(|r| r.as_str()), now_timestamp(), id, owner_pid],
         )?;
-        Ok(self.mark_session_written(id, rows))
+        Ok(self.mark_session_status_written(id, rows))
     }
 
     /// Take over a `running` row whose owner process is gone, making this
@@ -535,7 +558,7 @@ impl Store {
              WHERE id = ?5 AND status = 'queued'",
             params![new_status.as_str(), error_msg, completion_reason.map(|r| r.as_str()), now_timestamp(), id],
         )?;
-        Ok(self.mark_session_written(id, rows))
+        Ok(self.mark_session_status_written(id, rows))
     }
 
     /// Settle a `disconnected` row, if it is still exactly the row the
@@ -570,7 +593,7 @@ impl Store {
              WHERE id = ?5 AND status = 'disconnected' AND updated_at = ?6",
             params![new_status.as_str(), error_msg, completion_reason.map(|r| r.as_str()), now_timestamp(), id, observed_updated_at],
         )?;
-        Ok(self.mark_session_written(id, rows))
+        Ok(self.mark_session_status_written(id, rows))
     }
 
     /// Claim a `disconnected` row for this process, as `running`, to follow
@@ -592,7 +615,7 @@ impl Store {
              WHERE id = ?3 AND status = 'disconnected' AND updated_at = ?4",
             params![now_timestamp(), std::process::id(), id, observed_updated_at],
         )?;
-        Ok(self.mark_session_written(id, rows))
+        Ok(self.mark_session_status_written(id, rows))
     }
 
     /// Atomically claim a queued session for execution by this process.
@@ -608,7 +631,7 @@ impl Store {
              WHERE id = ?3 AND status = 'queued'",
             params![now_timestamp(), std::process::id(), id],
         )?;
-        Ok(self.mark_session_written(id, rows))
+        Ok(self.mark_session_status_written(id, rows))
     }
 
     /// Atomically transition a session to `Running`, but only if it is NOT
@@ -642,24 +665,13 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let conn = self.conn.lock().unwrap();
         let rows = conn.execute(
-            "UPDATE sessions
-             SET status = 'running',
-                 error_message = NULL,
-                 completion_reason = NULL,
-                 provider_metadata = NULL,
-                 rate_limit_resets_at = NULL,
-                 rate_limit_kind = NULL,
-                 updated_at = ?1,
-                 owner_pid = ?2,
-                 agent_id = CASE
-                     WHEN ?3 IS NOT NULL AND agent_id = ?3 THEN NULL
-                     ELSE agent_id
-                 END,
-                 blox_command_id = NULL
-             WHERE id = ?4 AND status NOT IN ('running', 'disconnected')",
+            &format!(
+                "{RESUME_CLAIM_UPDATE}
+                 WHERE id = ?4 AND status NOT IN ('running', 'disconnected')"
+            ),
             params![now_timestamp(), std::process::id(), agent_id_to_clear, id],
         )?;
-        Ok(self.mark_session_written(id, rows))
+        Ok(self.mark_session_status_written(id, rows))
     }
 
     /// Put a branch session the last app quit ended back on its branch queue.
@@ -685,7 +697,7 @@ impl Store {
                AND branch_id IS NOT NULL",
             params![now_timestamp(), id],
         )?;
-        Ok(self.mark_session_written(id, rows))
+        Ok(self.mark_session_status_written(id, rows))
     }
 
     /// Atomically claim a rate-limited paused session for auto-resume,
@@ -714,7 +726,7 @@ impl Store {
              WHERE id = ?4 AND status = 'paused' AND completion_reason = 'rate_limited'",
             params![provider_metadata_json, now_timestamp(), std::process::id(), id],
         )?;
-        Ok(self.mark_session_written(id, rows))
+        Ok(self.mark_session_status_written(id, rows))
     }
 
     /// Sessions an app quit (or a crash, recovered at the next launch) ended
@@ -944,8 +956,8 @@ impl Store {
     }
 
     /// List the in-flight sessions spawned by `parent_session_id` — queued,
-    /// running, or disconnected with a remote turn possibly still going —
-    /// oldest first, projected to the repo they are working in.
+    /// running, disconnected with a remote turn possibly still going, or
+    /// paused — oldest first, projected to the repo they are working in.
     ///
     /// Children are found through their artifact (commit / note / review)
     /// rather than `sessions.branch_id`. Both are stamped on the queued row
@@ -962,6 +974,12 @@ impl Store {
     /// calls at one repo has all but one of them waiting — a queued child is
     /// still work the parent depends on, and dropping it made those
     /// dependencies invisible. `status` tells the caller which is which.
+    ///
+    /// Paused children are included for the same reason. A session parked by
+    /// a rate limit or a lost network has not ended: it resumes by itself or
+    /// waits for a manual resume, and a wake-up armed on it does not fire
+    /// until it does (`session_wakeups::evaluate::target_ended`). Without it
+    /// a parent waiting on one paused child would show nothing in flight.
     ///
     /// Each child yields exactly one row even if it somehow acquires several
     /// artifacts: callers key UI elements by `session_id`, so a duplicate
@@ -992,7 +1010,8 @@ impl Store {
              LEFT JOIN notes n ON n.session_id = s.id
              LEFT JOIN reviews r ON r.session_id = s.id
              JOIN branches b ON b.id = COALESCE(c.branch_id, n.branch_id, r.branch_id)
-             WHERE s.parent_session_id = ?1 AND s.status IN ('queued', 'running', 'disconnected')
+             WHERE s.parent_session_id = ?1
+               AND s.status IN ('queued', 'running', 'disconnected', 'paused')
              GROUP BY s.id
              ORDER BY s.created_at ASC, s.rowid ASC",
         )?;
@@ -1439,9 +1458,14 @@ impl Store {
     pub fn delete_session(&self, id: &str) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap();
         let tool_images = Self::tool_image_rows(&conn);
-        conn.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
+        let rows = conn.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
         let dropped_tool_images = Self::tool_image_rows(&conn) != tool_images;
         drop(conn);
+        // A deleted session has ended as far as anything waiting on it is
+        // concerned (see `session_signal`).
+        if rows > 0 {
+            self.status_signal.raise();
+        }
         if dropped_tool_images {
             self.remove_tool_images_after_delete();
         }

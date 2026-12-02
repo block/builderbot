@@ -592,10 +592,10 @@ fn slow_job_report(
 }
 
 impl Store {
-    /// A store sharing this one's connections and change and session feeds,
-    /// for the writer thread to run jobs against. It has no queue of its
-    /// own: a job that queues another write runs it in place, which is
-    /// already its turn.
+    /// A store sharing this one's connections, its change and session feeds
+    /// and its status signal, for the writer thread to run jobs against. It
+    /// has no queue of its own: a job that queues another write runs it in
+    /// place, which is already its turn.
     fn writer_view(&self) -> Store {
         self.view(true)
     }
@@ -609,6 +609,7 @@ impl Store {
             readers: Arc::clone(&self.readers),
             change_tx: self.change_tx.clone(),
             session_feed: self.session_feed.clone(),
+            status_signal: Arc::clone(&self.status_signal),
             writes: OnceLock::new(),
             is_writer_view,
             tool_image_dir: self.tool_image_dir.clone(),

@@ -39,14 +39,14 @@ use super::files::{self, ControlTransport};
 /// the sessions it starts (`sessions.started_by`) and the projects it
 /// creates (`projects.created_by`).
 ///
-/// The actor is consulted for three decisions. A grant confined to one
-/// project also reaches the projects its actor created, which are found by
-/// comparing [`Actor::started_by`] with `projects.created_by` (see
-/// `web_server/control_scope.rs`). `open_project` moves the user's window,
-/// so the scope table refuses it to a [`Session`](Self::Session) whatever
-/// its scope. And a session is held to a limit on the projects it creates
-/// (`project_commands::control`). Every other decision is the scope and
-/// access alone.
+/// The actor is consulted for three decisions, and none of them widens or
+/// narrows which projects a grant reaches. `open_project` moves the user's
+/// window, so the scope table refuses it to a [`Session`](Self::Session)
+/// whatever its scope. `create_project` is refused to an
+/// [`App`](Self::App) approved for one project (both in
+/// `web_server/control_scope.rs`). And a session is held to a limit on the
+/// projects it creates (`project_commands::control`). Every other decision
+/// is the scope and access alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Actor {
     /// A session this instance spawned. `epoch` is the registry
@@ -89,10 +89,10 @@ pub(crate) struct SpawnedSession {
 /// Which projects a grant reaches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Scope {
-    /// One project, plus the projects the grant's [`Actor`] created:
-    /// commands addressing any other project's ids are refused ahead of the
-    /// dispatch arm, and listing commands return only the rows of the
-    /// projects within that reach.
+    /// One project and no other, held by a connected app the user approved
+    /// with `--project`: commands addressing any other project's ids are
+    /// refused ahead of the dispatch arm, and listing commands return only
+    /// that project's rows.
     Project(String),
     /// Every project: a session's grant, and an approved class B grant
     /// without `--project`.
@@ -509,7 +509,8 @@ pub(crate) struct SessionGrantRequest {
     pub session_id: String,
     pub epoch: u64,
     /// The session's own project. It does not bound the grant, which
-    /// reaches every project; it is recorded on the [`SpawnedSession`].
+    /// reaches every project. It is copied to the [`SpawnedSession`], where
+    /// no decision reads it (see [`session_grant_applies`]).
     pub project_id: String,
     pub branch_id: Option<String>,
 }
@@ -518,10 +519,24 @@ pub(crate) struct SessionGrantRequest {
 /// (remote ones cannot reach the socket) that belong to a project.
 ///
 /// The project is not the grant's scope: a session's grant reaches every
-/// project. The condition dates from when the grant was confined to the
-/// session's own project and needed one to be confined to. It is kept so
-/// that the same sessions hold a credential as did then. A session with no
-/// project still gets none.
+/// project. Nor does anything else need it. Minting copies the project id
+/// to the session's [`SpawnedSession`], and the enrolment gate that reads
+/// those registrations asks for the session id alone. The condition dates
+/// from when the grant was confined to the session's own project and needed
+/// one to be confined to.
+///
+/// What it still does is decide who holds a credential. A local session
+/// has no project when the bare `start_session` command starts it (the
+/// hidden session launcher's command, and the web server's arm of the same
+/// name), and when a resume finds neither a project note nor a branch for
+/// it (`ResumePlan::config_project_id`): a follow-up to one of those, or to
+/// a diagram child sent without a branch id. Such a session gets no
+/// credential and no registered agent process, so the rule that a spawned
+/// session neither enrols as a connected app nor borrows one's grant (see
+/// `enrol`) does not see it either. Dropping the condition would hand it
+/// the reach every other session has. That widens who holds a credential,
+/// which is a decision of its own and has not been made, so the condition
+/// stays.
 ///
 /// What kind of session it is does not enter into it. A project session —
 /// the coordinator that writes a project note — runs locally in its project

@@ -3044,10 +3044,10 @@ pub fn start_session(
 
 /// The control credential a session start asks for, or `None` when it gets
 /// none: remote sessions (no path to the socket) and sessions with no
-/// project (the grant is not confined to one, but only project sessions
-/// have ever held one). The gate itself lives with the
-/// grants (`control_server::session_grant_applies`); this just reads the
-/// config.
+/// project (the grant is not confined to one, but only sessions that
+/// belong to a project have ever held one). The gate itself lives with the
+/// grants (`control_server::session_grant_applies`), which says which
+/// sessions those are; this just reads the config.
 ///
 /// A project session (`mcp_project_id` set) asks like any other local
 /// session: its grant reaches every project, and it has no branch. Every

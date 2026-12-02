@@ -604,12 +604,11 @@ fn a_scope_refusal_keeps_its_code_and_exit_4() {
     // every project and meets neither of the first two.
     for refusal in [
         // The note is in a project the credential does not reach.
-        "the note belongs to another project; this credential covers project p1 and the \
-         projects it created",
+        "the note belongs to another project; this credential covers project p1 only",
         // The destination is one, which the project list hid from this
         // caller but not from the app.
         "the destination is a project outside this credential's reach; this credential \
-         covers project p1 and the projects it created",
+         covers project p1 only",
         "move_note_to_project changes the app and this credential is read-only",
     ] {
         for (note, command) in [

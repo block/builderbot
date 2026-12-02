@@ -1209,12 +1209,11 @@ pub(crate) async fn dispatch(
         "list_projects" => {
             let store = get_store(store_mutex)?;
             // A control credential confined to one project sees only that
-            // project and the ones it created. A session's is not confined
-            // and sees them all.
+            // project. A session's is not confined and sees them all.
             let caller = caller.clone();
             blocking_json(move || -> Result<_, String> {
                 let projects = store.list_projects().map_err(|e| e.to_string())?;
-                let reach = control_scope::reach(&caller, &store)?;
+                let reach = control_scope::reach(&caller);
                 Ok(confine_projects(projects, &reach))
             })
             .await
@@ -1448,7 +1447,7 @@ pub(crate) async fn dispatch(
             let caller = caller.clone();
             blocking_json(move || -> Result<_, String> {
                 let state = store.get_tag_state().map_err(|e| e.to_string())?;
-                let reach = control_scope::reach(&caller, &store)?;
+                let reach = control_scope::reach(&caller);
                 let state = confine_tag_state(state, &reach);
                 Ok(state)
             })
@@ -3244,13 +3243,13 @@ pub(crate) async fn dispatch(
             let store = get_store(store_mutex)?;
             let registry = Arc::clone(session_registry);
             // A control credential confined to one project sees only the
-            // sessions of that project and of the ones it created. A
-            // session's is not confined and sees them all.
+            // sessions of that project. A session's is not confined and
+            // sees them all.
             let caller = caller.clone();
             blocking_json(move || -> Result<_, String> {
                 let sessions =
                     crate::session_commands::get_active_sessions_impl(&store, &registry)?;
-                let reach = control_scope::reach(&caller, &store)?;
+                let reach = control_scope::reach(&caller);
                 Ok(confine_active_sessions(sessions, &reach))
             })
             .await
@@ -4367,7 +4366,7 @@ mod tests {
             branch_id: None,
             access: Access::ReadWrite,
         });
-        let confined = confine_tag_state(state.clone(), &reach(&scoped, &store).unwrap());
+        let confined = confine_tag_state(state.clone(), &reach(&scoped));
         assert_eq!(confined.groups.len(), 1);
         assert!(
             confined.tags.iter().any(|tag| tag.id == q4.id),
@@ -4385,7 +4384,7 @@ mod tests {
         let all = DispatchCaller::Control(ControlGrant::test_all_projects());
         let session = DispatchCaller::Control(ControlGrant::for_session("s1".to_string(), 1, None));
         for unconfined in [all, session, DispatchCaller::Web] {
-            let reach = reach(&unconfined, &store).unwrap();
+            let reach = reach(&unconfined);
             assert_eq!(
                 confine_tag_state(state.clone(), &reach).assignments.len(),
                 3
@@ -4394,7 +4393,7 @@ mod tests {
 
         let arm = dispatch_arm_body(include_str!("web_server.rs"), "get_tag_state");
         assert!(
-            arm.contains("control_scope::reach(&caller, &store)")
+            arm.contains("control_scope::reach(&caller)")
                 && arm.contains("confine_tag_state(state, &reach)"),
             "the get_tag_state arm must confine assignments for control callers: {arm}"
         );
@@ -4415,7 +4414,7 @@ mod tests {
         ] {
             let arm = dispatch_arm_body(source, command);
             assert!(
-                arm.contains("control_scope::reach(&caller, &store)") && arm.contains(helper),
+                arm.contains("control_scope::reach(&caller)") && arm.contains(helper),
                 "the {command} arm must filter by the caller's reach: {arm}"
             );
         }
@@ -4927,8 +4926,8 @@ mod tests {
     /// A project made through the control server records who made it, and
     /// its request is checked in the app first, since no form checked it.
     /// A project made in the desktop window or a browser is the user's own:
-    /// it names no creator, so `projects.created_by` stays NULL and no
-    /// control credential reaches it by the creator rule.
+    /// it names no creator, so `projects.created_by` stays NULL and it
+    /// counts toward no session's limit.
     #[test]
     fn only_a_control_caller_creates_a_project_with_a_creator() {
         let arm = dispatch_arm_body(include_str!("web_server.rs"), "create_project");

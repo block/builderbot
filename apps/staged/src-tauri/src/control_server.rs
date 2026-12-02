@@ -40,8 +40,7 @@
 //! `web_server::dispatch` as `DispatchCaller::Control(grant)`, where a scope
 //! table confines it to its reach (and, for a read-only grant, to reads)
 //! ahead of the arm table. A grant scoped to one project reaches that
-//! project and the projects its actor created through this server, which
-//! each record their creator. Class A: a local session start mints a
+//! project and no other. Class A: a local session start mints a
 //! read-write grant for every project, the scope a connected app approved
 //! without `--project` holds, delivered through an owner-only per-session
 //! file (see [`grants`]), and revokes it when the run ends. The next run of

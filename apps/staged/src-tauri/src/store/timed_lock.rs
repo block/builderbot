@@ -37,8 +37,9 @@
 //! next acquisition, puts what it guards back in order, logs it, and
 //! carries on. The panic has already been reported where it happened.
 //!
-//! Nothing here logs while a lock is held: a log call can block for as long
-//! as the terminal it writes to, and would keep the connection that long.
+//! Nothing here logs while a lock is held: a log call writes to the log
+//! file, behind any other thread that is logging, and would keep the
+//! connection that long.
 //! A guard's own slow report is made after its release, and so is anything
 //! store code logged during the hold (see [`super::deferred_log`]).
 //!

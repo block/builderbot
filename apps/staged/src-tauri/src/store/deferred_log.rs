@@ -1,11 +1,12 @@
 //! Log lines from store code, never written while a connection is held.
 //!
-//! A log call can block: the logger writes each line to stdout on the
-//! calling thread, and a terminal that has stopped reading holds that write
-//! for as long as it likes. A call made with a store connection held keeps
-//! the connection for all of that time. One did: the slow-checkpoint
-//! warning, logged from inside the commit, held the write connection for 20
-//! minutes while every other write waited.
+//! A log call can block: the logger writes each line to the log file on the
+//! calling thread, behind any other thread that is logging. A call made
+//! with a store connection held keeps the connection for all of that time.
+//! One did, when the logger also wrote to stdout on the calling thread (see
+//! `crate::app_log`) and the terminal had stopped reading: the
+//! slow-checkpoint warning, logged from inside the commit, held the write
+//! connection for 20 minutes while every other write waited.
 //!
 //! So store code that can run under a connection logs through
 //! [`store_log!`] and not `log::warn!` and its kin. With no connection held

@@ -2810,6 +2810,8 @@ pub fn run() {
             // the agent and action child processes.
             tauri::RunEvent::Exit => {
                 app_lifecycle::shutdown_cleanup(app_handle);
+                // Every exit through this loop passes here last.
+                app_log::flush_terminal();
             }
             // Dock-icon click or `open -a Staged` on an app whose windows are
             // all hidden.

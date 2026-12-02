@@ -4154,7 +4154,8 @@ pub(crate) fn delete_session_impl<R: tauri::Runtime>(
 
     // A session that is landing its commits holds the branch's worktree
     // through this row: its run is stopped and puts the worktree back
-    // before the row goes and the branch is kicked.
+    // before the row goes and the branch is kicked. The commits kept for
+    // the session have their time counted again there, before the delete.
     crate::branches::independent_cleanup::delete_once_integration_has_settled(
         store,
         registry,

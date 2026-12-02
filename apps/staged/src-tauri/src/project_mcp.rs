@@ -580,13 +580,25 @@ impl ProjectToolsHandler {
         }
     }
 
+    /// The last thing the session's agent said, which is a finished
+    /// session's `output`.
+    ///
+    /// Staged writes rows of its own into a transcript in the agent's role:
+    /// where it kept work while landing an independent commit session's
+    /// commits, and that a config option fell back. They come after the
+    /// agent's last message, or stand alone in a landing that needed no
+    /// turn, and they are not the session's result, so they are stepped
+    /// over.
     fn last_assistant_output(store: &Store, session_id: &str) -> String {
         store
             .get_session_messages(session_id)
             .ok()
             .and_then(|msgs| {
                 msgs.into_iter()
-                    .rfind(|m| m.role == crate::store::MessageRole::Assistant)
+                    .rfind(|m| {
+                        m.role == crate::store::MessageRole::Assistant
+                            && !crate::agent::is_staged_authored_row(m)
+                    })
                     .map(|m| m.content)
             })
             .unwrap_or_default()

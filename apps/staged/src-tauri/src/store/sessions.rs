@@ -86,6 +86,20 @@ pub(super) const RESUME_CLAIM_UPDATE: &str = "UPDATE sessions
          END,
          blox_command_id = NULL";
 
+/// `provider_metadata` without the `staged.rateLimitAutoRecovery` fragment,
+/// as the value a `SET provider_metadata = …` writes: the retry bookkeeping
+/// of a rate-limit or network pause, dropped where the episode it counts
+/// has ended. The rest of the metadata is the provider's and stays, and
+/// metadata that is not JSON is left as it is.
+///
+/// Shared by the writes that end an episode without clearing the metadata:
+/// a turn that completes ([`Store::transition_from_running`]), an
+/// independent commit session's implementation that parks to wait for its
+/// branch, and a landing the user puts back on the queue
+/// (`independent_sessions.rs`).
+pub(super) const PROVIDER_METADATA_WITHOUT_AUTO_RECOVERY_SQL: &str =
+    "CASE WHEN json_valid(provider_metadata) THEN json_remove(provider_metadata, '$.staged.rateLimitAutoRecovery') ELSE provider_metadata END";
+
 impl Store {
     /// The session at the top of the chain of sessions that started
     /// `session_id`. Each step goes from a session to the one that started
@@ -274,7 +288,7 @@ impl Store {
             None
         };
         let provider_metadata_expr = if new_status == SessionStatus::Completed {
-            "CASE WHEN json_valid(provider_metadata) THEN json_remove(provider_metadata, '$.staged.rateLimitAutoRecovery') ELSE provider_metadata END"
+            PROVIDER_METADATA_WITHOUT_AUTO_RECOVERY_SQL
         } else {
             "provider_metadata"
         };

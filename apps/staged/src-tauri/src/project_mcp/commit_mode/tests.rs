@@ -18,8 +18,8 @@ use super::super::{
 use super::*;
 use crate::session_commands::independent_mode_refusal;
 use crate::store::{
-    Branch, Commit, IndependentPhase, Project, ProjectLocation, Session, SessionStatus, Workdir,
-    WorkspaceStatus,
+    Branch, Commit, IndependentPhase, MessageRole, Project, ProjectLocation, Session,
+    SessionStatus, Workdir, WorkspaceStatus,
 };
 
 fn local_branch() -> (Arc<Store>, Branch) {
@@ -538,6 +538,122 @@ fn the_wait_result_of_a_serial_session_has_no_phase() {
         ProjectToolsHandler::repo_session_payload(&store, "repo-session", &handle).unwrap();
     assert_eq!(payload["state"], "queued");
     assert!(payload.get("phase").is_none(), "{payload}");
+}
+
+// ---------------------------------------------------------------------------
+// The output in the wait result
+// ---------------------------------------------------------------------------
+
+/// An independent commit session that has ended, with what its agent said
+/// last, and the handle a caller waits on it with.
+fn ended_session_with_a_summary(
+    store: &Store,
+    branch: &Branch,
+    status: SessionStatus,
+) -> (Session, RepoSessionHandle) {
+    let session = Session::new_running("make the change", Path::new("/tmp/side"))
+        .with_branch(&branch.id)
+        .with_provider("claude")
+        .as_independent();
+    store.create_session(&session).unwrap();
+    let commit = Commit::new_pending(&branch.id).with_session(&session.id);
+    store.create_commit(&commit).unwrap();
+    store
+        .add_session_message(&session.id, MessageRole::User, "make the change")
+        .unwrap();
+    store
+        .add_session_message(
+            &session.id,
+            MessageRole::Assistant,
+            "Added the cache and its tests.",
+        )
+        .unwrap();
+    assert!(store
+        .transition_from_running(&session.id, status, Some("the landing failed"), None)
+        .unwrap());
+    let handle = RepoSessionHandle {
+        session_id: session.id.clone(),
+        artifact_kind: RepoArtifactKind::Commit,
+        artifact_id: commit.id.clone(),
+    };
+    (session, handle)
+}
+
+fn output(store: &Store, handle: &RepoSessionHandle) -> String {
+    let payload = ProjectToolsHandler::repo_session_payload(store, "repo-session", handle).unwrap();
+    payload["output"].as_str().expect("an output").to_string()
+}
+
+/// A finished session's `output` is the last thing its agent said. Staged
+/// writes notes of its own into the transcript in the agent's role: where
+/// it kept work while landing the session's commits, written after the
+/// agent's last message, or with no agent turn at all in a landing that
+/// needed none. The coordinator asked for the session's result, and still
+/// gets the agent's summary, for a landing that completed and for one that
+/// failed.
+#[test]
+fn the_wait_result_s_output_is_the_agents_last_message_not_a_note_from_staged() {
+    let (store, branch) = local_branch();
+    for status in [SessionStatus::Completed, SessionStatus::Error] {
+        let (session, handle) = ended_session_with_a_summary(&store, &branch, status.clone());
+        assert_eq!(output(&store, &handle), "Added the cache and its tests.");
+
+        // As `integration::settle::note_kept_work` writes it.
+        store
+            .add_authored_session_message_once(
+                &session.id,
+                MessageRole::Assistant,
+                "A note from Staged, not from the agent, about work it kept while landing \
+                 this session's commits.",
+                crate::agent::writer::KEPT_WORK_NOTE_EVENT,
+            )
+            .unwrap()
+            .expect("the note is written");
+        // And the other row Staged authors.
+        store
+            .add_authored_session_message(
+                &session.id,
+                MessageRole::Assistant,
+                "The model option fell back to the default.",
+                crate::agent::writer::CONFIG_OPTION_FALLBACK_EVENT,
+            )
+            .unwrap();
+
+        assert_eq!(
+            output(&store, &handle),
+            "Added the cache and its tests.",
+            "{status:?}"
+        );
+    }
+}
+
+/// A session whose transcript holds nothing from its agent has no output:
+/// a note from Staged does not stand in for one.
+#[test]
+fn a_note_from_staged_alone_is_not_an_output() {
+    let (store, branch) = local_branch();
+    let session = Session::new_running("make the change", Path::new("/tmp/side"))
+        .with_branch(&branch.id)
+        .as_independent();
+    store.create_session(&session).unwrap();
+    store
+        .add_authored_session_message_once(
+            &session.id,
+            MessageRole::Assistant,
+            "A note from Staged, not from the agent.",
+            crate::agent::writer::KEPT_WORK_NOTE_EVENT,
+        )
+        .unwrap();
+    assert!(store
+        .transition_from_running(&session.id, SessionStatus::Error, Some("failed"), None)
+        .unwrap());
+    let handle = RepoSessionHandle {
+        session_id: session.id.clone(),
+        artifact_kind: RepoArtifactKind::Commit,
+        artifact_id: "commit-artifact".to_string(),
+    };
+
+    assert_eq!(output(&store, &handle), "");
 }
 
 // ---------------------------------------------------------------------------

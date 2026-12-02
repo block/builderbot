@@ -12,10 +12,12 @@
 //! - **At the end of a run** ([`remove_side_worktree_after_run`]): the
 //!   run that landed the session's commits, and any run whose row was
 //!   deleted under it, leaves a worktree the rule no longer keeps.
-//! - **When a session row, or its pending commit, is deleted**
+//! - **When a session row, or its commit, is deleted**
 //!   ([`release_deleted_session`]), with its snapshot refs. A session that
 //!   is landing its commits is stopped and settled before its row goes
-//!   ([`delete_once_integration_has_settled`]).
+//!   ([`delete_once_integration_has_settled`]), and the time of the commits
+//!   kept for it is counted again before the row goes, not after
+//!   ([`renew_kept_refs_before_delete`]).
 //! - **When the branch is torn down** ([`release_branch_sessions`]), for
 //!   every session of the branch that still has one.
 //! - **At launch** ([`sweep_orphaned_side_worktrees`]): the directories a
@@ -93,6 +95,63 @@ pub(crate) fn remove_side_worktree_after_run(
             apply_lifetime_rule(store, side_worktree, session_id, &[])
         }
         None => SideWorktree::Absent,
+    }
+}
+
+/// Count the lifetime of the commits kept for `session` from now, before
+/// its row is deleted. Call it immediately before the delete, where the
+/// row is still there to keep them.
+///
+/// The sweep at launch ([`sweep_kept_refs_in`]) runs beside everything
+/// else, and lets go of an old kept ref the moment its row is gone. The
+/// release that follows a delete ([`release_deleted_session`]) counts the
+/// time again as well, but on a thread of its own, after the row has gone:
+/// a sweep that read the row in between would delete the ref the release
+/// was about to renew, and leave the commit with none. Done first, a sweep
+/// that finds the row gone finds the refs already renewed. A delete that
+/// then fails has only moved the time on refs its row goes on keeping.
+/// The landing does the same before its phase write.
+///
+/// A serial session has kept nothing.
+pub(crate) fn renew_kept_refs_before_delete(store: &Store, session: &store::Session) {
+    if session.independent_phase.is_none() {
+        return;
+    }
+    let worktrees = SessionWorktrees::of(store, session);
+    if let Some(repo) = worktrees.repo() {
+        start_kept_refs_lifetime(repo, &session.id);
+    }
+}
+
+/// The two worktrees a session's refs can be read through.
+struct SessionWorktrees<'a> {
+    /// The branch's own worktree, when it is there.
+    main: Option<PathBuf>,
+    /// The side worktree the session's working directory is in, whether or
+    /// not it is still there.
+    side: Option<&'a Path>,
+}
+
+impl<'a> SessionWorktrees<'a> {
+    fn of(store: &Store, session: &'a store::Session) -> Self {
+        let main = session
+            .branch_id
+            .as_deref()
+            .and_then(|branch_id| store.get_workdir_for_branch(branch_id).ok().flatten())
+            .map(|workdir| PathBuf::from(workdir.path))
+            .filter(|main_worktree| main_worktree.is_dir());
+        let side =
+            git::independent_worktree_containing(Path::new(&session.working_dir), &session.id);
+        Self { main, side }
+    }
+
+    /// Where the session's refs are read. They are the clone's, and any
+    /// worktree of it reads them. The branch's is asked first: it names the
+    /// clone as well, for a side worktree that no longer can.
+    fn repo(&self) -> Option<&Path> {
+        self.main
+            .as_deref()
+            .or(self.side.filter(|side| side.is_dir()))
     }
 }
 
@@ -252,25 +311,18 @@ pub(crate) fn release_deleted_session(
 /// The work of [`release_deleted_session`], for a session nothing is
 /// running.
 fn release_session_without_run(store: &Store, session: &store::Session) {
-    let side_worktree =
-        git::independent_worktree_containing(Path::new(&session.working_dir), &session.id);
-    // The refs are the clone's, and any worktree of it reads them. The
-    // branch's names the clone as well, for a side worktree that no longer
-    // can.
-    let main_worktree = session
-        .branch_id
-        .as_deref()
-        .and_then(|branch_id| store.get_workdir_for_branch(branch_id).ok().flatten())
-        .map(|workdir| PathBuf::from(workdir.path))
-        .filter(|main_worktree| main_worktree.is_dir());
-    let clone = main_worktree
+    let worktrees = SessionWorktrees::of(store, session);
+    let clone = worktrees
+        .main
         .as_deref()
         .and_then(|main_worktree| git::get_repo_root(main_worktree).ok())
         .map(PathBuf::from);
-    let repo = main_worktree
-        .as_deref()
-        .or(side_worktree.filter(|side| side.is_dir()));
-    release_session(&session.id, repo, side_worktree, clone.as_deref());
+    release_session(
+        &session.id,
+        worktrees.repo(),
+        worktrees.side,
+        clone.as_deref(),
+    );
 }
 
 /// Let go of what the branch's independent commit sessions hold outside

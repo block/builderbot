@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod deletes;
+
 use super::*;
 use crate::branches::create_independent_worktree;
 use crate::store::{CompletionReason, Session, SessionStatus};

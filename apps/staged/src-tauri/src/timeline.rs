@@ -1627,6 +1627,11 @@ pub(crate) fn delete_pending_commit_impl<R: tauri::Runtime>(
             )?
         }
         Some(sid) => {
+            // The store removes a session that is not running with its last
+            // artifact, so this delete can take the row as well.
+            if let Some(session) = session.as_ref() {
+                crate::branches::independent_cleanup::renew_kept_refs_before_delete(store, session);
+            }
             store.delete_commit(commit_id).map_err(|e| e.to_string())?;
             crate::session_commands::cancel_queued_session_of_deleted_artifact(
                 store, app_handle, sid,
@@ -1787,13 +1792,12 @@ pub(crate) async fn delete_commit_impl(
             // Clean up reviews created at or after this commit
             cleanup_reviews_after_commit(&store, &registry, &db_commit);
 
-            let _ = store.delete_commit(&db_commit.id);
-
-            if delete_session.unwrap_or(false) {
-                if let Some(sid) = db_commit.session_id {
-                    let _ = store.delete_session(&sid);
-                }
-            }
+            commit_delete::delete_commit_rows(
+                &store,
+                &registry,
+                &db_commit,
+                delete_session.unwrap_or(false),
+            );
         }
 
         Ok(())

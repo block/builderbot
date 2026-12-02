@@ -1763,6 +1763,123 @@ mod tests {
         assert_eq!(recovery_attempt(&store, &paused.id), 2);
     }
 
+    /// The queue's claim of `session_id`, which is next on `branch`.
+    fn queue_claims(store: &Arc<Store>, branch: &crate::store::Branch, session_id: &str) {
+        assert_eq!(
+            crate::session_commands::claim_startable_queued_sessions(store, &branch.id).unwrap(),
+            vec![session_id.to_string()]
+        );
+    }
+
+    fn has_recovery_state(store: &Store, session_id: &str) -> bool {
+        let session = store.get_session(session_id).unwrap().unwrap();
+        auto_recovery_from_metadata(session.provider_metadata.as_ref()).is_some()
+    }
+
+    /// The retries of a rate-limit episode are counted per turn that was
+    /// cut short: a turn that completes ends the episode. An implementation
+    /// that was paused, resumed by the scheduler and then finished has
+    /// completed its turn, though its row parks on the queue in place of
+    /// completing. Its landing is a new turn and counts from one: carried
+    /// over, the implementation's attempts would come off the landing's
+    /// own, and a first limit more than a day old would have the landing
+    /// give up at its first pause.
+    #[test]
+    fn a_landing_does_not_inherit_its_implementations_retry_count() {
+        use crate::store::{IndependentPhase, Project, SessionStatus};
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let project = Project::new("test-owner/test-repo");
+        store.create_project(&project).unwrap();
+        let branch = crate::store::Branch::new(&project.id, "feature", "main");
+        store.create_branch(&branch).unwrap();
+        let session = running_implementation(&store, &branch);
+        assert!(store
+            .set_session_independent_base_sha(
+                &session.id,
+                "1111111111111111111111111111111111111111"
+            )
+            .unwrap());
+
+        // Limited twice while implementing, and resumed each time.
+        for (at, attempt) in [(10_000, 1), (20_000, 2)] {
+            assert!(pause_for_rate_limit(
+                &store,
+                None,
+                &session.id,
+                Some("rate limit"),
+                None,
+                None,
+                at
+            )
+            .unwrap());
+            assert_eq!(recovery_attempt(&store, &session.id), attempt);
+            assert!(matches!(
+                claim_for_auto_resume(&store, &session.id).unwrap(),
+                AutoResumeClaim::Claimed(_)
+            ));
+            assert_eq!(recovery_attempt(&store, &session.id), attempt);
+        }
+
+        // Its turn ends with commits, and the queue starts its landing.
+        assert!(store
+            .park_independent_session_for_integration(&session.id)
+            .unwrap());
+        queue_claims(&store, &branch, &session.id);
+        let row = store.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(row.status, SessionStatus::Running);
+        assert_eq!(row.independent_phase, Some(IndependentPhase::Integrating));
+        assert!(
+            !has_recovery_state(&store, &session.id),
+            "the landing starts with the implementation's retries: {:?}",
+            row.provider_metadata
+        );
+
+        // The landing's first pause is its first.
+        pause_integration(&store, &session.id, 30_000);
+        assert_eq!(recovery_attempt(&store, &session.id), 1);
+    }
+
+    /// A Retry is the user's, and starts the count again, as a manual
+    /// resume of any other session does. Without that, a landing that had
+    /// given up on its retries would give up again at the first pause of
+    /// every attempt the user asked for.
+    #[test]
+    fn a_retry_of_a_landing_starts_its_retry_count_again() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let (branch, busy) = branch_with_running_session(&store);
+        let paused = paused_integration(&store, &branch, 10_000);
+        assert_eq!(recovery_attempt(&store, &paused.id), 1);
+        assert!(store
+            .transition_from_running(
+                &busy.id,
+                crate::store::SessionStatus::Completed,
+                None,
+                Some(&crate::store::CompletionReason::TurnComplete),
+            )
+            .unwrap());
+
+        // The user does not wait for the pause to clear.
+        assert!(store
+            .requeue_independent_session_for_integration(&paused.id)
+            .unwrap());
+        queue_claims(&store, &branch, &paused.id);
+        assert!(!has_recovery_state(&store, &paused.id));
+
+        pause_integration(&store, &paused.id, 20_000);
+        assert_eq!(recovery_attempt(&store, &paused.id), 1);
+
+        // The pause's own requeue is the same episode going on, and keeps
+        // counting.
+        match claim_for_auto_resume(&store, &paused.id).unwrap() {
+            AutoResumeClaim::Requeued { .. } => {}
+            _ => panic!("expected the paused integration to be re-queued"),
+        }
+        queue_claims(&store, &branch, &paused.id);
+        pause_integration(&store, &paused.id, 30_000);
+        assert_eq!(recovery_attempt(&store, &paused.id), 2);
+    }
+
     /// A Stop during the pause keeps the session: the automatic re-queue
     /// takes only a row that is still paused, and Retry is the user's.
     #[test]

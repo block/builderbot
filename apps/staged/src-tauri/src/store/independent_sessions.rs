@@ -52,6 +52,7 @@
 use rusqlite::params;
 
 use super::models::IndependentPhase;
+use super::sessions::PROVIDER_METADATA_WITHOUT_AUTO_RECOVERY_SQL;
 use super::{now_timestamp, Store, StoreError};
 
 impl Store {
@@ -191,16 +192,29 @@ impl Store {
     /// agent's session id is kept, because the queue resumes that
     /// conversation when the row reaches the head.
     ///
+    /// This write stands where a serial session's completion would, and it
+    /// ends the same thing: the implementation's turn finished, so a
+    /// rate-limit episode it was in is over. The retry bookkeeping of that
+    /// episode is dropped from the provider metadata, as
+    /// [`Self::transition_from_running`] drops it for a completed turn.
+    /// Left there, the queue's claim would carry it into the landing, which
+    /// would start with the implementation's attempts already counted and,
+    /// where the implementation's first limit was over a day earlier, give
+    /// up at its first pause.
+    ///
     /// Returns `false` if the row is not `running` in the implementing
     /// phase: it was stopped first, or is not an independent session.
     pub fn park_independent_session_for_integration(&self, id: &str) -> Result<bool, StoreError> {
         let conn = self.conn.lock().unwrap();
         let rows = conn.execute(
-            "UPDATE sessions
-             SET status = 'queued', independent_phase = ?1, owner_pid = NULL,
-                 error_message = NULL, completion_reason = NULL,
-                 rate_limit_resets_at = NULL, rate_limit_kind = NULL, updated_at = ?2
-             WHERE id = ?3 AND status = 'running' AND independent_phase = ?4",
+            &format!(
+                "UPDATE sessions
+                 SET status = 'queued', independent_phase = ?1, owner_pid = NULL,
+                     error_message = NULL, completion_reason = NULL,
+                     provider_metadata = {PROVIDER_METADATA_WITHOUT_AUTO_RECOVERY_SQL},
+                     rate_limit_resets_at = NULL, rate_limit_kind = NULL, updated_at = ?2
+                 WHERE id = ?3 AND status = 'running' AND independent_phase = ?4"
+            ),
             params![
                 IndependentPhase::AwaitingIntegration.as_str(),
                 now_timestamp(),
@@ -300,9 +314,17 @@ impl Store {
     /// [`IndependentPhase::Integrating`] to `queued` in the waiting phase.
     ///
     /// That covers a session stopped while it waited, one whose integration
-    /// was stopped or failed, and one whose pause has cleared. Like
+    /// was stopped or failed, and one that is paused. Like
     /// [`Self::transition_app_quit_to_queued`], it clears the owner, error
     /// and reason, and takes only a branch-scoped row.
+    ///
+    /// This is the requeue someone asked for (a Retry, a reply, the resume
+    /// at launch), not the one a pause's own timer makes, which is
+    /// [`Self::requeue_paused_independent_session_for_integration`]. So it
+    /// starts the landing's retry count again: the rate-limit bookkeeping is
+    /// dropped from the provider metadata, as a manual resume of any other
+    /// session clears it. Kept, a landing that had given up on its retries
+    /// would give up again at the first pause of every later attempt.
     ///
     /// Returns `false` for a row in any other state, including one that is
     /// already queued or running.
@@ -312,14 +334,17 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let conn = self.conn.lock().unwrap();
         let rows = conn.execute(
-            "UPDATE sessions
-             SET status = 'queued', independent_phase = ?1, owner_pid = NULL,
-                 error_message = NULL, completion_reason = NULL,
-                 rate_limit_resets_at = NULL, rate_limit_kind = NULL, updated_at = ?2
-             WHERE id = ?3
-               AND status IN ('cancelled', 'error', 'paused')
-               AND independent_phase IN (?1, ?4)
-               AND branch_id IS NOT NULL",
+            &format!(
+                "UPDATE sessions
+                 SET status = 'queued', independent_phase = ?1, owner_pid = NULL,
+                     error_message = NULL, completion_reason = NULL,
+                     provider_metadata = {PROVIDER_METADATA_WITHOUT_AUTO_RECOVERY_SQL},
+                     rate_limit_resets_at = NULL, rate_limit_kind = NULL, updated_at = ?2
+                 WHERE id = ?3
+                   AND status IN ('cancelled', 'error', 'paused')
+                   AND independent_phase IN (?1, ?4)
+                   AND branch_id IS NOT NULL"
+            ),
             params![
                 IndependentPhase::AwaitingIntegration.as_str(),
                 now_timestamp(),
@@ -341,8 +366,10 @@ impl Store {
     /// first: that one takes a `cancelled` row as well, because there the
     /// user asked for the retry.
     ///
-    /// `provider_metadata` is left as it is. It holds the pause's retry
-    /// bookkeeping, which the claim of the queued row carries over.
+    /// `provider_metadata` is left as it is, which is the one difference
+    /// between the two writes. It holds the pause's retry bookkeeping, which
+    /// the claim of the queued row carries over, so that the next pause of
+    /// the same episode counts as the next.
     ///
     /// Returns `false` if the row is no longer paused for a rate limit or a
     /// network failure, or is not waiting to integrate.

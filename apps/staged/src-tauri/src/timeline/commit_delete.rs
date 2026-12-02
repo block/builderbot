@@ -1,7 +1,7 @@
 //! Deleting a commit on a branch that has independent commit sessions.
 //!
 //! [`delete_commit`](super::delete_commit) was written for sessions that
-//! hold their branch from start to finish. Two things it took for granted
+//! hold their branch from start to finish. Three things it took for granted
 //! stop being true once a commit session implements beside the branch's
 //! other work and lands afterwards:
 //!
@@ -12,10 +12,19 @@
 //!   ([`reviewed_after_landing`]).
 //! - **Nothing else is writing in the branch's worktree.** A session that
 //!   is landing its commits is ([`ensure_no_integration_is_landing`]).
+//! - **The commit's session is over, and holds nothing outside its row.**
+//!   A session that was continued after it landed is at work again, or has
+//!   work waiting to land, in a side worktree of its own, and its one
+//!   commit row still names the earlier landing
+//!   ([`delete_commit_rows`]).
 //!
-//! Nothing here is stored: the rule reads the phase off the session's row
+//! Nothing here is stored: the rules read the phase off the session's row
 //! and the two timestamps a commit row already has.
 
+use std::sync::Arc;
+
+use crate::branches::independent_cleanup;
+use crate::session_runner::SessionRegistry;
 use crate::store::{Commit, IndependentPhase, Review, SessionStatus, Store};
 
 /// Whether `commit` is the commit of an independent commit session: one
@@ -83,6 +92,72 @@ pub(super) fn ensure_no_integration_is_landing(
         );
     }
     Ok(())
+}
+
+/// Delete the row of `commit`, which has been taken off its branch, and
+/// with `delete_session` its session's row. Best effort, as it always was:
+/// the branch has been reset by now, and a row that cannot be deleted is
+/// left on the timeline to be deleted again.
+///
+/// For the commit of a serial session that is all there is to it. An
+/// independent commit session that was continued after this commit landed
+/// has gone round again: its one commit row names this landing until the
+/// next one, and meanwhile the session is implementing in a new side
+/// worktree, or is stopped, failed or queued with work there that has yet
+/// to land. Its row goes here all the same, by the delete below or, for a
+/// row that is not running, by the store's own cleanup of a session whose
+/// last artifact went. So it is let go of as a deleted session is
+/// (`session_commands::delete_session_impl`,
+/// [`delete_pending_commit`](super::delete_pending_commit)):
+///
+/// - **A live run is stopped** when its row is deleted with the commit.
+///   It would otherwise work on in its side worktree with no row for
+///   anyone to see or stop it by.
+/// - **The commits kept for it have their time counted again before the
+///   row goes**, while the row still keeps them
+///   ([`independent_cleanup::renew_kept_refs_before_delete`]).
+/// - **Its side worktree and snapshot refs are released once the row is
+///   gone** ([`independent_cleanup::release_deleted_session`]), which
+///   leaves a run that is still stopping to remove the worktree when it
+///   ends. A row that outlived the commit keeps its worktree, which is the
+///   rule everywhere.
+///
+/// The caller holds the branch's launch lock and has refused a landing in
+/// progress under it ([`ensure_no_integration_is_landing`]), so no run is
+/// in the branch's worktree for this session and none can start: there is
+/// nothing to wait for, and
+/// [`independent_cleanup::delete_once_integration_has_settled`], which
+/// takes that lock itself, is not what deletes the row here.
+pub(super) fn delete_commit_rows(
+    store: &Arc<Store>,
+    registry: &SessionRegistry,
+    commit: &Commit,
+    delete_session: bool,
+) {
+    let independent = commit
+        .session_id
+        .as_deref()
+        .and_then(|session_id| store.get_session(session_id).ok().flatten())
+        .filter(|session| session.independent_phase.is_some());
+    if let Some(session) = independent.as_ref() {
+        if delete_session {
+            registry.cancel(&session.id);
+        }
+        independent_cleanup::renew_kept_refs_before_delete(store, session);
+    }
+
+    let _ = store.delete_commit(&commit.id);
+    if delete_session {
+        if let Some(session_id) = commit.session_id.as_deref() {
+            let _ = store.delete_session(session_id);
+        }
+    }
+
+    if let Some(session) = independent {
+        if matches!(store.get_session(&session.id), Ok(None)) {
+            independent_cleanup::release_deleted_session(store, registry, session);
+        }
+    }
 }
 
 #[cfg(test)]

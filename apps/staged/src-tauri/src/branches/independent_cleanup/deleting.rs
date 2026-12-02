@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::session_commands::branch_session_launch_lock_for;
 use crate::session_runner::SessionRegistry;
-use crate::store::{CompletionReason, IndependentPhase, SessionStatus, Store};
+use crate::store::{CompletionReason, IndependentPhase, Session, SessionStatus, Store};
 
 /// How long a delete waits for a stopped integration to put the branch's
 /// worktree back. Stopping the agent and the restore both take seconds
@@ -35,6 +35,11 @@ const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// `delete` runs under the branch's launch lock, which a claim takes to
 /// start a landing, so a session cannot begin to land between the check
 /// and the delete.
+///
+/// The commits kept for the session have their time counted again just
+/// before `delete` runs ([`super::renew_kept_refs_before_delete`]), while
+/// the row still keeps them, so that every delete that comes through here
+/// leaves refs the launch sweep will not take in the moment after.
 pub(crate) fn delete_once_integration_has_settled<T>(
     store: &Store,
     registry: &SessionRegistry,
@@ -61,7 +66,11 @@ pub(crate) fn delete_once_integration_has_settled_within<T>(
         let guard = lock
             .as_ref()
             .map(|lock| lock.lock().unwrap_or_else(|p| p.into_inner()));
-        if !is_live_integration(store, registry, session_id)? {
+        let session = store.get_session(session_id).map_err(|e| e.to_string())?;
+        if !is_live_integration(session.as_ref(), registry) {
+            if let Some(session) = session.as_ref() {
+                super::renew_kept_refs_before_delete(store, session);
+            }
             return delete();
         }
         drop(guard);
@@ -83,14 +92,10 @@ pub(crate) fn delete_once_integration_has_settled_within<T>(
 /// Whether a run of this process holds the branch's worktree for
 /// `session_id`'s integration: the row is `running` in the integrating
 /// phase and something here owns it.
-fn is_live_integration(
-    store: &Store,
-    registry: &SessionRegistry,
-    session_id: &str,
-) -> Result<bool, String> {
-    let session = store.get_session(session_id).map_err(|e| e.to_string())?;
-    Ok(session.is_some_and(|session| {
+fn is_live_integration(session: Option<&Session>, registry: &SessionRegistry) -> bool {
+    session.is_some_and(|session| {
         session.status == SessionStatus::Running
             && session.independent_phase == Some(IndependentPhase::Integrating)
-    }) && registry.is_live(session_id))
+            && registry.is_live(&session.id)
+    })
 }

@@ -261,7 +261,10 @@ fn is_hidden_acp_metadata(message: &SessionMessage) -> bool {
 /// it on `session/load`, so it must not become a replay boundary: the match
 /// cursor advances only past boundaries the replay reproduces, and one that can
 /// never match would stall it for the rest of the session.
-fn is_staged_authored_row(message: &SessionMessage) -> bool {
+///
+/// It is not something the agent said either, so a reader that wants the
+/// agent's own words steps over it too (`project_mcp`'s `output`).
+pub(crate) fn is_staged_authored_row(message: &SessionMessage) -> bool {
     matches!(
         message.acp.acp_event_kind.as_deref(),
         Some(writer::CONFIG_OPTION_FALLBACK_EVENT | writer::KEPT_WORK_NOTE_EVENT)

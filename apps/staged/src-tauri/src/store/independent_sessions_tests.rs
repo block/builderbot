@@ -729,6 +729,123 @@ fn requeue_refuses_rows_with_no_integration_to_retry() {
         .unwrap());
 }
 
+/// Provider metadata with a rate-limit episode's retry bookkeeping in it,
+/// beside things that are not Staged's to drop.
+fn metadata_with_retry_bookkeeping() -> serde_json::Value {
+    serde_json::json!({
+        "staged": {
+            "rateLimitAutoRecovery": { "attempt": 3, "firstLimitedAt": 1 },
+            "kept": true,
+        },
+        "sessionId": "provider-session",
+    })
+}
+
+/// The same metadata once the episode is over.
+fn metadata_without_retry_bookkeeping() -> serde_json::Value {
+    serde_json::json!({ "staged": { "kept": true }, "sessionId": "provider-session" })
+}
+
+/// Parking is what an implementation's turn does in place of completing,
+/// and a completed turn ends its rate-limit episode. The bookkeeping goes
+/// from the parked row, so the landing does not start with the
+/// implementation's attempts counted against it; the rest of the provider's
+/// metadata stays.
+#[test]
+fn park_ends_the_implementations_rate_limit_episode() {
+    let f = fixture();
+    let session = f.implementing();
+    f.store
+        .merge_session_provider_metadata(&session.id, &metadata_with_retry_bookkeeping())
+        .unwrap();
+
+    assert!(f
+        .store
+        .park_independent_session_for_integration(&session.id)
+        .unwrap());
+
+    assert_eq!(
+        f.session(&session.id).provider_metadata,
+        Some(metadata_without_retry_bookkeeping())
+    );
+
+    // A row with no metadata, and one whose metadata is not JSON, park as
+    // they are.
+    let bare = f.implementing();
+    assert!(f
+        .store
+        .park_independent_session_for_integration(&bare.id)
+        .unwrap());
+    assert_eq!(f.session(&bare.id).provider_metadata, None);
+    let opaque = f.implementing();
+    f.store
+        .hold_connection()
+        .execute(
+            "UPDATE sessions SET provider_metadata = 'not json' WHERE id = ?1",
+            params![opaque.id],
+        )
+        .unwrap();
+    assert!(f
+        .store
+        .park_independent_session_for_integration(&opaque.id)
+        .unwrap());
+    let stored: String = f
+        .store
+        .hold_connection()
+        .query_row(
+            "SELECT provider_metadata FROM sessions WHERE id = ?1",
+            params![opaque.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, "not json");
+}
+
+/// A requeue someone asked for starts the landing's retry count again, as a
+/// manual resume of any other session does: a landing that had used up its
+/// retries would otherwise give up at the first pause of every attempt
+/// after it. It does so however the row ended, a pause included, since the
+/// user resuming a paused landing is not the pause's own timer.
+#[test]
+fn a_requeue_that_was_asked_for_starts_the_retry_count_again() {
+    let f = fixture();
+    let stopped = f.integrating();
+    f.end(
+        &stopped.id,
+        SessionStatus::Cancelled,
+        CompletionReason::Interrupted,
+    );
+    let failed = f.integrating();
+    f.end(&failed.id, SessionStatus::Error, CompletionReason::Unknown);
+    let paused = f.integrating();
+    assert!(f
+        .store
+        .return_independent_session_to_awaiting_integration(&paused.id)
+        .unwrap());
+    assert!(f
+        .store
+        .transition_running_to_rate_limited(&paused.id, Some("limit"), None, None)
+        .unwrap());
+
+    for id in [&stopped.id, &failed.id, &paused.id] {
+        f.store
+            .merge_session_provider_metadata(id, &metadata_with_retry_bookkeeping())
+            .unwrap();
+
+        assert!(f
+            .store
+            .requeue_independent_session_for_integration(id)
+            .unwrap());
+
+        assert_eq!(
+            f.session(id).provider_metadata,
+            Some(metadata_without_retry_bookkeeping()),
+            "{:?}",
+            f.session(id).status
+        );
+    }
+}
+
 /// The automatic resume's requeue takes only a row that is still paused
 /// for a rate limit or a network failure. A Stop that ended the pause first
 /// keeps its `cancelled`, and the pause's retry bookkeeping stays on the

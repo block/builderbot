@@ -39,14 +39,14 @@ use super::files::{self, ControlTransport};
 /// the sessions it starts (`sessions.started_by`) and the projects it
 /// creates (`projects.created_by`).
 ///
-/// The actor is consulted for three decisions, and none of them widens or
-/// narrows which projects a grant reaches. `open_project` moves the user's
-/// window, so the scope table refuses it to a [`Session`](Self::Session)
-/// whatever its scope. `create_project` is refused to an
-/// [`App`](Self::App) approved for one project (both in
-/// `web_server/control_scope.rs`). And a session is held to a limit on the
-/// projects it creates (`project_commands::control`). Every other decision
-/// is the scope and access alone.
+/// The actor is consulted for two decisions, and neither widens or narrows
+/// which projects a grant reaches. `open_project` moves the user's window,
+/// so the scope table refuses it to a [`Session`](Self::Session) whatever
+/// its scope (`web_server/control_scope.rs`). And a session is held to a
+/// limit on the projects it creates (`project_commands::control`). Every
+/// other decision is the scope and access alone. That includes
+/// `create_project`, which the scope table refuses to any confined grant,
+/// whoever holds it: there the actor only picks the wording of the refusal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Actor {
     /// A session this instance spawned. `epoch` is the registry

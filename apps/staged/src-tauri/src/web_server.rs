@@ -1265,8 +1265,8 @@ pub(crate) async fn dispatch(
             blocking_store_json(move || store.list_project_repos(&project_id)).await
         }
         // Every project's repos in one reply. Not a control command: a
-        // control caller is confined to the projects in its reach, and reads
-        // them one at a time.
+        // control caller may be confined to one project, and reads projects
+        // one at a time.
         "list_project_repos_by_project" => {
             let store = get_store(store_mutex)?;
             blocking_json(move || {
@@ -4772,8 +4772,8 @@ mod tests {
     }
 
     /// The all-projects lists carry every project's rows, so they must stay
-    /// off the control surface, where a caller is confined to its own
-    /// projects: no scope rule means `check` refuses them, and the control
+    /// off the control surface, where a caller may be confined to one
+    /// project: no scope rule means `check` refuses them, and the control
     /// server's allowlist never lets them that far.
     #[test]
     fn all_projects_lists_are_not_control_commands() {

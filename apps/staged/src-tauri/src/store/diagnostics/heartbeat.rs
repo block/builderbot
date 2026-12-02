@@ -125,9 +125,17 @@ pub(in crate::store) struct Lateness {
     overdue: Duration,
 }
 
+/// What ends the heartbeat's part of a report. A wake is late when its
+/// thread waited for a CPU, and also when the OS held the sleep's timer
+/// back (App Nap, timer coalescing), which it can do to an app in the
+/// background however idle the machine is. The figures cannot tell the two
+/// apart, so the line says that they cover both.
+const TIMER_CAVEAT: &str = "a wake is late if it waited for a CPU or the OS held its timer back";
+
 /// "scheduling heartbeat over the last 5.8s: 41 wakes 100ms apart, up to
-/// 1.840s late, 2.100s late in total", and ", the next 0.412s overdue" when
-/// the sleep in progress has already run over.
+/// 1.840s late, 2.100s late in total", then ", the next 0.412s overdue"
+/// when the sleep in progress has already run over, then the caveat in
+/// brackets ([`TIMER_CAVEAT`]).
 impl fmt::Display for Lateness {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -144,7 +152,7 @@ impl fmt::Display for Lateness {
         if self.overdue >= OVERDUE_WORTH_SAYING {
             write!(f, ", the next {:.3}s overdue", self.overdue.as_secs_f64())?;
         }
-        Ok(())
+        write!(f, " ({TIMER_CAVEAT})")
     }
 }
 
@@ -235,7 +243,8 @@ mod tests {
         assert_eq!(
             lateness.to_string(),
             "scheduling heartbeat over the last 0.6s: 5 wakes 100ms apart, up to 0.000s late, \
-             0.000s late in total"
+             0.000s late in total (a wake is late if it waited for a CPU or the OS held its \
+             timer back)"
         );
     }
 
@@ -259,7 +268,8 @@ mod tests {
         assert_eq!(
             lateness.to_string(),
             "scheduling heartbeat over the last 2.9s: 3 wakes 100ms apart, up to 1.840s late, \
-             2.100s late in total, the next 0.412s overdue"
+             2.100s late in total, the next 0.412s overdue (a wake is late if it waited for a \
+             CPU or the OS held its timer back)"
         );
     }
 
@@ -270,7 +280,7 @@ mod tests {
         assert!(
             lateness
                 .to_string()
-                .contains(": 1 wake 100ms apart, up to 0.030s late, 0.030s late in total"),
+                .contains(": 1 wake 100ms apart, up to 0.030s late, 0.030s late in total ("),
             "{lateness}"
         );
     }
@@ -320,7 +330,8 @@ mod tests {
         assert_eq!(
             waiting.to_string(),
             "scheduling heartbeat over the last 1.7s: 0 wakes 100ms apart, up to 0.000s late, \
-             0.000s late in total, the next 1.700s overdue"
+             0.000s late in total, the next 1.700s overdue (a wake is late if it waited for a \
+             CPU or the OS held its timer back)"
         );
         // Not overdue yet, or by too little to say.
         let on_time = history.lateness(start + ms(100), start + ms(205));

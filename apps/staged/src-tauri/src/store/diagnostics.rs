@@ -253,6 +253,14 @@ mod tests {
             .rsplit_once("; scheduling heartbeat over the last ")
             .unwrap_or_else(|| panic!("no heartbeat: {context}"));
         assert!(lateness.contains(" 100ms apart, up to "), "{context}");
+        // With its caveat, so the lateness is not read as CPU starvation
+        // alone.
+        assert!(
+            context.ends_with(
+                " (a wake is late if it waited for a CPU or the OS held its timer back)"
+            ),
+            "{context}"
+        );
     }
 
     /// With the process's counters the context gives CPU time beside the

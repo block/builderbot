@@ -19,6 +19,20 @@ pub(super) const VISIBLE_MESSAGE_FILTER: &str = "NOT (content = '' AND acp_event
 /// button compares against.
 pub(super) const VISIBLE_ASSISTANT_FILTER: &str =
     "role = 'assistant' AND NOT (content = '' AND acp_event_kind IS NOT NULL)";
+/// The event kinds [`Store::add_authored_session_message`] accepts.
+///
+/// A reply the chat shows ([`VISIBLE_ASSISTANT_FILTER`]) has no event kind,
+/// which is the agent's text, or one of these, which is a notice Staged
+/// wrote. Every other assistant row with an event kind goes in with empty
+/// content ([`Store::add_acp_metadata_message_with_role`]) and never renders.
+/// (Tool rows gain an event kind and keep their content, and are not
+/// assistant rows.)
+///
+/// [`session_chat_activity_sql`] finds a session's newest reply by looking
+/// under no event kind and under each of these, so a kind missing from here
+/// would be a reply the chat button never hears of. That is why the insert
+/// refuses one.
+pub(super) const AUTHORED_EVENT_KINDS: [&str; 1] = ["config_option_fallback"];
 /// A row of the agent's own output for a turn: text, a tool call or its
 /// result, a plan, or the turn's response. Hidden rows tagged with an
 /// `acp_origin` and the rows a connection writes before it sends the prompt
@@ -183,6 +197,58 @@ fn transcript_message_from_row(row: &Row<'_>) -> rusqlite::Result<SessionMessage
     Ok(message)
 }
 
+/// [`Store::session_chat_activity`]. `?1` is the session id.
+///
+/// The timeline runs this once per note row, so it must not read the
+/// session. It used to: `MAX(created_at)` over the session's replies reads
+/// every row of the session to test it. Walking the session backwards by id
+/// until the first reply is no fix either. A reply's row is written when the
+/// reply starts and its `agent_message_chunk` rows follow it, so the newest
+/// reply sits behind every chunk of itself: thousands of rows for the reply
+/// that wrote a long note.
+///
+/// So the read goes through `idx_session_messages_acp_event`
+/// (`session_id, acp_event_kind`), where a session's rows are grouped by
+/// event kind and in id order within one. A reply has either no event kind
+/// (the agent's text) or one of [`AUTHORED_EVENT_KINDS`] (Staged's own
+/// notices). The statement takes the newest row by id under each, skipping
+/// the chunks and the rest of the hidden rows without reading them, and
+/// returns the later of those timestamps. Rows with no event kind also
+/// include user and tool rows, so the first walk passes whichever of those
+/// came after the last reply.
+///
+/// Newest by id, not by `created_at`: no index holds `created_at`, and id
+/// order is the order rows were written in. The two agree unless the system
+/// clock was set back between two replies of one session, since every row is
+/// stamped from the clock as it is inserted (see `session_chat_activity_tests.rs`
+/// for that case). Then this returns the newer reply's earlier stamp where
+/// `MAX(created_at)` returned the older reply's later one.
+pub(super) fn session_chat_activity_sql() -> String {
+    let newest_reply_under = |kind_term: String| {
+        format!(
+            "SELECT * FROM (
+               SELECT created_at FROM session_messages
+               WHERE session_id = ?1 AND {kind_term} AND {VISIBLE_ASSISTANT_FILTER}
+               ORDER BY id DESC LIMIT 1)"
+        )
+    };
+    let candidates = std::iter::once("acp_event_kind IS NULL".to_string())
+        .chain(
+            AUTHORED_EVENT_KINDS
+                .iter()
+                .map(|kind| format!("acp_event_kind = '{kind}'")),
+        )
+        .map(newest_reply_under)
+        .collect::<Vec<_>>()
+        .join("\n             UNION ALL\n             ");
+    format!(
+        "SELECT
+           (SELECT MAX(created_at) FROM (
+             {candidates})),
+           (SELECT chat_read_at FROM sessions WHERE id = ?1)"
+    )
+}
+
 impl Store {
     pub fn add_session_message(
         &self,
@@ -268,6 +334,9 @@ impl Store {
     /// it renders as ordinary transcript prose. The event kind is what lets
     /// replay-boundary construction tell it apart from text the agent actually
     /// produced — see `agent::replay_boundaries_from_messages`.
+    ///
+    /// `event_kind` must be one of [`AUTHORED_EVENT_KINDS`]; any other is an
+    /// error and nothing is written.
     pub fn add_authored_session_message(
         &self,
         session_id: &str,
@@ -275,6 +344,12 @@ impl Store {
         content: &str,
         event_kind: &str,
     ) -> Result<i64, StoreError> {
+        if !AUTHORED_EVENT_KINDS.contains(&event_kind) {
+            return Err(StoreError(format!(
+                "\"{event_kind}\" is not an authored event kind: add it to \
+                 AUTHORED_EVENT_KINDS so the chat button's read finds its rows"
+            )));
+        }
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO session_messages (session_id, role, content, created_at, acp_event_kind)
@@ -969,21 +1044,17 @@ impl Store {
     /// When a session's chat last got a reply it shows, and when the user last
     /// read it (`sessions.chat_read_at`): the inputs to a note row's chat
     /// button. Either is `None` when there is no such reply, or no read yet.
+    ///
+    /// The reply time is the newest reply's `created_at`, newest by id (see
+    /// [`session_chat_activity_sql`]).
     pub fn session_chat_activity(
         &self,
         session_id: &str,
     ) -> Result<(Option<i64>, Option<i64>), StoreError> {
         let conn = self.read_conn();
-        conn.query_row(
-            &format!(
-                "SELECT
-                   (SELECT MAX(created_at) FROM session_messages
-                    WHERE session_id = ?1 AND {VISIBLE_ASSISTANT_FILTER}),
-                   (SELECT chat_read_at FROM sessions WHERE id = ?1)"
-            ),
-            params![session_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+        conn.query_row(&session_chat_activity_sql(), params![session_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
         .map_err(Into::into)
     }
 

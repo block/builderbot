@@ -353,7 +353,7 @@ fn add_authored_session_message_marks_the_row() {
             &session.id,
             MessageRole::Assistant,
             "Resumed.",
-            "staged_notice",
+            super::messages::AUTHORED_EVENT_KINDS[0],
         )
         .unwrap();
 

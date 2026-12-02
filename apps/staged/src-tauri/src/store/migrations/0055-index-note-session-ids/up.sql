@@ -1,0 +1,48 @@
+-- The store is asked for the note or project note a session wrote by the
+-- session's id: by the session commands and the runner
+-- (`get_note_by_session`, `get_project_note_by_session`), by the 60 s sweep
+-- for hold-stopped sessions whose note is still empty
+-- (`hold_stopped_sessions_awaiting_note_sql`), and by the five
+-- `trg_cleanup_session_after_*_delete` triggers, which ask whether a session
+-- still has a note before deleting it.
+--
+-- Nothing indexed `session_id` in either table, so each of those read the
+-- whole table. On a busy machine that held a store reader for seconds, and
+-- once the write connection: a queued job ran the two lookups on the writer
+-- thread for 5.3 s with every queued write waiting behind it (log of
+-- 2026-12-01).
+--
+-- Measured on a copy-on-write clone of a 5.9 GB store (1,066 notes and 567
+-- project notes, all but 10 and 24 of them written by a session), pages read
+-- from the file by a fresh connection, about 10 of which are the schema:
+--
+--   note by session            883 -> 17
+--   project note by session    376 -> 14
+--   hold-stopped sweep       1,254 -> 19
+--   deleting one note        1,455 -> 225   (four notes, each rolled back)
+--
+-- The statements and the triggers are unchanged. Their plans are pinned by
+-- store/note_session_index_tests.rs.
+--
+-- What a delete still reads is mostly the triggers asking the same question
+-- of `commits`, `reviews` and `images`. Those three have no `session_id`
+-- index either (75, 35 and 190 pages on that store) and are left as they are
+-- here.
+--
+-- The indexes are not partial (`WHERE session_id IS NOT NULL`): nearly every
+-- row has a session, so that would save nothing.
+--
+-- Other statements that look a note up by its session gain the same way,
+-- `mark_session_chat_read` (on the write connection) and
+-- `get_project_id_for_session` among them. `list_active_child_sessions` joins
+-- `notes` on `session_id` and used to build a throwaway index over the table
+-- on every call; it now uses this one. The two statements that name a project
+-- or a parent note as well (`project_session_ids_in_flight`, and the child
+-- sessions read in `delete_project_note`) keep the index they had.
+--
+-- Building the two indexes reads both tables once, when the store is opened
+-- during launch, the first time a build with this migration runs: 0.06 s on
+-- the clone with the pages cached. They are small: 52 KB and 28 KB there.
+
+CREATE INDEX idx_notes_session ON notes(session_id);
+CREATE INDEX idx_project_notes_session ON project_notes(session_id);

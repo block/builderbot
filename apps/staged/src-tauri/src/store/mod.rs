@@ -68,9 +68,13 @@ mod images_tests;
 #[cfg(test)]
 mod migration_tests;
 #[cfg(test)]
+mod note_session_index_tests;
+#[cfg(test)]
 mod note_versions_tests;
 #[cfg(test)]
 mod read_lane_tests;
+#[cfg(test)]
+mod session_chat_activity_tests;
 #[cfg(test)]
 mod session_feed_tests;
 #[cfg(test)]

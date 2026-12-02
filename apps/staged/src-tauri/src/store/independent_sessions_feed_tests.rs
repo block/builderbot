@@ -18,6 +18,8 @@ use super::{SessionDirty, SessionFeed, Store};
 const BASE: &str = "1111111111111111111111111111111111111111";
 const NEW_BASE: &str = "2222222222222222222222222222222222222222";
 const LANDED: &str = "3333333333333333333333333333333333333333";
+/// The directory in a side worktree that a claim says its session runs in.
+const SIDE_DIR: &str = "/worktrees/projects/project-1/independent/session-1";
 
 struct Fixture {
     store: Store,
@@ -197,15 +199,40 @@ fn converting_a_queued_serial_session_marks_the_session() {
     // Read with another agent id: the row is not the one the caller judged.
     assert!(!f
         .store
-        .claim_queued_session_as_independent(&session.id, Some("agent-9"), "claude")
+        .claim_queued_session_as_independent(&session.id, Some("agent-9"), "claude", SIDE_DIR)
         .unwrap());
     assert_unmarked(&f.feed);
 
     assert!(f
         .store
-        .claim_queued_session_as_independent(&session.id, None, "claude")
+        .claim_queued_session_as_independent(&session.id, None, "claude", SIDE_DIR)
         .unwrap());
     assert_marked(&f.feed, &session, session_row());
+}
+
+/// The claim of a queued implementation writes the status and where the
+/// session will run, both of which a pane reads off the row.
+#[test]
+fn claiming_a_queued_implementation_marks_the_session() {
+    let f = fixture();
+    let session = Session::new_queued("work")
+        .with_branch(&f.branch.id)
+        .as_independent();
+    f.store.create_session(&session).unwrap();
+    f.feed.drain();
+
+    assert!(f
+        .store
+        .claim_queued_implementation(&session.id, SIDE_DIR)
+        .unwrap());
+    assert_marked(&f.feed, &session, session_row());
+
+    // A second claim finds the row `running` and writes nothing.
+    assert!(!f
+        .store
+        .claim_queued_implementation(&session.id, SIDE_DIR)
+        .unwrap());
+    assert_unmarked(&f.feed);
 }
 
 /// Each write is a compare-and-set. One that is refused wrote nothing, so
@@ -223,8 +250,9 @@ fn a_phase_write_that_is_refused_marks_nothing() {
 
     assert!(!store.set_session_independent_base_sha(id, BASE).unwrap());
     assert!(!store
-        .claim_queued_session_as_independent(id, Some("agent-1"), "claude")
+        .claim_queued_session_as_independent(id, Some("agent-1"), "claude", SIDE_DIR)
         .unwrap());
+    assert!(!store.claim_queued_implementation(id, SIDE_DIR).unwrap());
     assert!(!store.park_independent_session_for_integration(id).unwrap());
     assert!(!store.claim_independent_session_for_integration(id).unwrap());
     assert!(!store.mark_independent_session_integrated(id).unwrap());

@@ -8,8 +8,46 @@ use std::path::{Path, PathBuf};
 
 /// Get the standard worktree base directory via [`crate::paths::worktrees_dir`].
 fn worktree_base_dir() -> Result<PathBuf, GitError> {
+    #[cfg(test)]
+    if let Some(base) = seams::worktree_base_dir() {
+        return Ok(base);
+    }
     crate::paths::worktrees_dir()
         .ok_or_else(|| GitError::CommandFailed("Cannot determine data directory".to_string()))
+}
+
+/// What a test moves the worktree base directory with.
+#[cfg(test)]
+pub(crate) mod seams {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static WORKTREE_BASE_DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    /// While this is alive, the paths this module works out on the thread
+    /// that made it are under another directory than Staged's own.
+    pub(crate) struct WorktreesElsewhere(());
+
+    /// Lay out worktrees under `base` on this thread, so a test can make
+    /// one where the code under test says it is without writing where an
+    /// installed Staged keeps its own. A path worked out on another thread
+    /// is unaffected.
+    pub(crate) fn worktrees_under(base: &Path) -> WorktreesElsewhere {
+        WORKTREE_BASE_DIR.with(|slot| *slot.borrow_mut() = Some(base.to_path_buf()));
+        WorktreesElsewhere(())
+    }
+
+    impl Drop for WorktreesElsewhere {
+        fn drop(&mut self) {
+            WORKTREE_BASE_DIR.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    pub(super) fn worktree_base_dir() -> Option<PathBuf> {
+        WORKTREE_BASE_DIR.with(|slot| slot.borrow().clone())
+    }
 }
 
 fn sanitize_path_segment(raw: &str, fallback: &str) -> String {

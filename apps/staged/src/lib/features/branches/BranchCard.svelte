@@ -2343,8 +2343,10 @@
                   .then(() => loadTimeline())
                   .catch((e) => {
                     console.error('Failed to start queued session in parallel:', e);
-                    // The backend says why it refused, and has left the
-                    // session queued as it was.
+                    // The backend says why. A refusal has left the session
+                    // queued as it was. A start that failed after its claim
+                    // has not: the session is an independent one by then,
+                    // and ended as failed, which the reload shows.
                     toast.error('Start in parallel failed', {
                       description:
                         e instanceof Error

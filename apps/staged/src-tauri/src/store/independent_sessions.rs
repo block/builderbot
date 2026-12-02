@@ -97,6 +97,15 @@ impl Store {
     /// `provider` is the harness the caller checked can run an independent
     /// session, written here so that it is the one that runs.
     ///
+    /// `working_dir` is the directory in the session's side worktree that
+    /// its agent will run in. It is written here, before that worktree
+    /// exists, as an immediate independent start's insert writes it: the
+    /// row is `running` in the implementing phase from this write on, and a
+    /// Stop or a failure while the worktree is prepared leaves it at rest
+    /// there. What the row says of its worktree is then what a Resume is
+    /// decided by. It replaces whatever the row had, which for a serial
+    /// session is nothing or the branch's own worktree.
+    ///
     /// Returns `false` if the row is not such a session any more: it was
     /// claimed, cancelled, deleted or resumed since the caller read it, or
     /// is already an independent session.
@@ -105,11 +114,12 @@ impl Store {
         id: &str,
         expected_agent_id: Option<&str>,
         provider: &str,
+        working_dir: &str,
     ) -> Result<bool, StoreError> {
         let conn = self.conn.lock().unwrap();
         let rows = conn.execute(
             "UPDATE sessions
-             SET status = 'running', independent_phase = ?1, provider = ?2,
+             SET status = 'running', independent_phase = ?1, provider = ?2, working_dir = ?7,
                  error_message = NULL, completion_reason = NULL, provider_metadata = NULL,
                  rate_limit_resets_at = NULL, rate_limit_kind = NULL, updated_at = ?3,
                  owner_pid = ?4, blox_command_id = NULL
@@ -122,6 +132,52 @@ impl Store {
                 std::process::id(),
                 id,
                 expected_agent_id,
+                working_dir,
+            ],
+        )?;
+        Ok(self.mark_session_status_written(id, rows))
+    }
+
+    /// Claim a queued implementation, for this process: move a `queued` row
+    /// in [`IndependentPhase::Implementing`] to `running`, naming the
+    /// directory it will run in.
+    ///
+    /// This is [`Self::transition_queued_to_running`] for a session that
+    /// waited on the queue for a parallel slot, and it resets the same
+    /// fields. A row queued in this phase was inserted with no working
+    /// directory, since nothing resolves one for a queued row, and nothing
+    /// else writes it until the session's context has been built, which is
+    /// after its side worktree has been created and the branch's prerun
+    /// actions have run in it. `working_dir` is written in the claim so
+    /// that a row is never `running` in this phase without it: see
+    /// [`Self::claim_queued_session_as_independent`].
+    ///
+    /// A row that names a directory already keeps it. That is a session
+    /// which ran before and was put back on the queue, and the directory is
+    /// where it ran.
+    ///
+    /// Returns `false` if the row is not `queued` in the implementing
+    /// phase: it was cancelled or claimed since the caller read it.
+    pub fn claim_queued_implementation(
+        &self,
+        id: &str,
+        working_dir: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE sessions
+             SET status = 'running',
+                 working_dir = CASE WHEN working_dir = '' THEN ?1 ELSE working_dir END,
+                 error_message = NULL, completion_reason = NULL, provider_metadata = NULL,
+                 rate_limit_resets_at = NULL, rate_limit_kind = NULL, updated_at = ?2,
+                 owner_pid = ?3, blox_command_id = NULL
+             WHERE id = ?4 AND status = 'queued' AND independent_phase = ?5",
+            params![
+                working_dir,
+                now_timestamp(),
+                std::process::id(),
+                id,
+                IndependentPhase::Implementing.as_str(),
             ],
         )?;
         Ok(self.mark_session_status_written(id, rows))

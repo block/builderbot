@@ -298,6 +298,34 @@ pub(super) fn independent_session_working_dir(
     ))
 }
 
+/// [`independent_session_working_dir`] for a session of `branch_id`, as the
+/// text a row carries it in.
+///
+/// For the claims that put a row into the implementing phase without
+/// having inserted it there: the claim of an implementation that waited on
+/// the queue, and the conversion of a queued serial session. Both write it
+/// with the claim, so the row is never `running` in that phase without it
+/// (see [`missing_side_worktree_refusal`]). Store reads only.
+pub(super) fn implementation_working_dir(
+    store: &Store,
+    branch_id: &str,
+    session_id: &str,
+) -> Result<String, String> {
+    let branch = store
+        .get_branch(branch_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
+    let project = store
+        .get_project(&branch.project_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Project not found: {}", branch.project_id))?;
+    Ok(
+        independent_session_working_dir(store, &project, &branch, session_id)?
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
 /// Why an independent commit session that is still implementing cannot be
 /// continued where it stopped, when its side worktree is why: there is no
 /// directory to run its agent in, or not one that is ready for it.
@@ -308,33 +336,47 @@ pub(super) fn independent_session_working_dir(
 /// continued turn sends only what the user wrote, not the task the session
 /// was started with, and what a lost worktree held is gone with it.
 ///
-/// A session with no base whose directory is there was stopped while its
-/// worktree was being made. For a session continued after it landed that
-/// is a restart about to be taken back (`restart::give_up`), after which
-/// the session can be continued again; until then the directory may be
-/// half made, and a turn run in it would have no base to be landed from.
+/// A session with no base whose directory is there was stopped while git
+/// was still making its worktree. That passes: the start that was making
+/// it records the base once the worktree is whole
+/// ([`make_side_worktree`]), and the session can be continued from then.
+/// For a session continued after it landed it is a restart about to be
+/// taken back (`restart::give_up`), after which the session can be
+/// continued again. Until then the directory may be half made, and a turn
+/// run in it would have no base to be landed from.
+///
+/// The answer is read from the row's working directory, so every write
+/// that puts a row into this phase names it: the two inserts' immediate
+/// one, and the claims of a queued implementation and of a conversion
+/// (see [`implementation_working_dir`]). The one row without it is an
+/// implementation that was stopped while it still waited on the queue,
+/// which was never claimed. It has no worktree, and is told so without a
+/// path.
 pub(super) fn missing_side_worktree_refusal(session: &store::Session) -> Option<String> {
     if session.independent_phase != Some(store::IndependentPhase::Implementing) {
         return None;
     }
     let has_base = session.independent_base_sha.is_some();
+    // An empty path names no directory, so it is never on disk.
     let on_disk = Path::new(&session.working_dir).is_dir();
+    // The directory in question, where the row names one.
+    let at = match session.working_dir.as_str() {
+        "" => String::new(),
+        path => format!(" ({path})"),
+    };
     Some(match (has_base, on_disk) {
         (true, true) => return None,
         (false, false) => format!(
-            "the session's private worktree was never created ({}), so it has nothing to \
-             continue from; start a new session instead",
-            session.working_dir
+            "the session's private worktree was never created{at}, so it has nothing to \
+             continue from; start a new session instead"
         ),
         (false, true) => format!(
-            "the session's private worktree was still being prepared when it stopped ({}); \
-             try again in a moment, or start a new session instead",
-            session.working_dir
+            "the session's private worktree was still being prepared when it stopped{at}; \
+             try again in a moment, or start a new session instead"
         ),
         (true, false) => format!(
-            "the session's private worktree is gone ({}), and the work it held with it; start \
-             a new session instead",
-            session.working_dir
+            "the session's private worktree is gone{at}, and the work it held with it; start \
+             a new session instead"
         ),
     })
 }
@@ -382,8 +424,8 @@ pub(super) fn implementation_guidance(base_sha: &str) -> String {
 ///
 /// The worktree is left in place when the start does not go on. It belongs
 /// to the session row, and a stopped or failed session keeps it. Only a
-/// row deleted while git worked has its worktree removed here, because the
-/// delete had nothing to remove yet.
+/// row deleted while git worked has its worktree removed, because the
+/// delete had nothing to remove yet (see [`make_side_worktree`]).
 pub(super) async fn prepare_side_worktree(
     store: &Arc<Store>,
     app_handle: &tauri::AppHandle,
@@ -393,57 +435,9 @@ pub(super) async fn prepare_side_worktree(
     provider: Option<&str>,
 ) -> Result<Option<BranchSessionTarget>, String> {
     let branch = &target.branch;
-    let main_worktree = store
-        .get_workdir_for_branch(&branch.id)
-        .map_err(|e| e.to_string())?
-        .map(|workdir| PathBuf::from(workdir.path))
-        .ok_or_else(|| format!("No worktree for branch: {}", branch.id))?;
-    let side_worktree = git::independent_worktree_path_for(&branch.project_id, session_id)
-        .map_err(|e| e.to_string())?;
-
-    let created = {
-        let main_worktree = main_worktree.clone();
-        let side_worktree = side_worktree.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            crate::branches::create_independent_worktree(&main_worktree, &side_worktree)
-        })
-        .await
-        .map_err(|e| format!("Worktree creation task failed: {e}"))??
-    };
-
-    if !branch_session_start_still_owned(store, session_id, start_agent_id)? {
-        log::info!(
-            "Session {session_id} was stopped, resumed, or deleted while its worktree was \
-             created; not starting an agent"
-        );
-        if store
-            .get_session(session_id)
-            .map_err(|e| e.to_string())?
-            .is_none()
-        {
-            let removed = tauri::async_runtime::spawn_blocking(move || {
-                crate::branches::remove_independent_worktree(&main_worktree, &side_worktree)
-            })
-            .await;
-            if !matches!(removed, Ok(Ok(()))) {
-                log::warn!(
-                    "Could not remove the worktree of deleted session {session_id}: {removed:?}"
-                );
-            }
-        }
+    let Some(created) = make_side_worktree(store, branch, session_id, start_agent_id).await? else {
         return Ok(None);
-    }
-
-    // The start of the range the session lands later. Recorded before the
-    // agent can commit, and only while the row is still implementing.
-    if !store
-        .set_session_independent_base_sha(session_id, &created.base_sha)
-        .map_err(|e| e.to_string())?
-    {
-        return Err(format!(
-            "Session {session_id} is no longer an independent session that is implementing"
-        ));
-    }
+    };
 
     // A fresh checkout has no installed dependencies. A failure here is the
     // agent's to work around, as it is for the branch's own setup.
@@ -476,6 +470,97 @@ pub(super) async fn prepare_side_worktree(
         ),
         independent_base_sha: Some(created.base_sha),
     }))
+}
+
+/// The first part of [`prepare_side_worktree`], which needs no app handle:
+/// create the side worktree at the branch's tip and record that commit on
+/// the row as the session's base.
+///
+/// `None` means the row stopped being this start's while git worked, so
+/// the start does not go on. What becomes of the worktree then depends on
+/// the row:
+///
+/// - Deleted: the worktree is removed. The delete found nothing to remove.
+/// - Ended, and still carrying this start's marker: a Stop took it. The
+///   worktree is whole and belongs to the session, so its base is recorded
+///   all the same, on the row at rest. Without it the row would say for
+///   good that its worktree was still being prepared, and every Resume
+///   would be refused over a worktree that is ready
+///   ([`missing_side_worktree_refusal`]).
+/// - Anything else is another turn's row by now, and is left alone.
+pub(super) async fn make_side_worktree(
+    store: &Arc<Store>,
+    branch: &store::Branch,
+    session_id: &str,
+    start_agent_id: &str,
+) -> Result<Option<crate::branches::IndependentWorktree>, String> {
+    let main_worktree = store
+        .get_workdir_for_branch(&branch.id)
+        .map_err(|e| e.to_string())?
+        .map(|workdir| PathBuf::from(workdir.path))
+        .ok_or_else(|| format!("No worktree for branch: {}", branch.id))?;
+    let side_worktree = git::independent_worktree_path_for(&branch.project_id, session_id)
+        .map_err(|e| e.to_string())?;
+
+    let created = {
+        let main_worktree = main_worktree.clone();
+        let side_worktree = side_worktree.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::branches::create_independent_worktree(&main_worktree, &side_worktree)
+        })
+        .await
+        .map_err(|e| format!("Worktree creation task failed: {e}"))??
+    };
+
+    if !branch_session_start_still_owned(store, session_id, start_agent_id)? {
+        log::info!(
+            "Session {session_id} was stopped, resumed, or deleted while its worktree was \
+             created; not starting an agent"
+        );
+        match store.get_session(session_id).map_err(|e| e.to_string())? {
+            None => {
+                let removed = tauri::async_runtime::spawn_blocking(move || {
+                    crate::branches::remove_independent_worktree(&main_worktree, &side_worktree)
+                })
+                .await;
+                if !matches!(removed, Ok(Ok(()))) {
+                    log::warn!(
+                        "Could not remove the worktree of deleted session {session_id}: \
+                         {removed:?}"
+                    );
+                }
+            }
+            Some(row) if row.agent_id.as_deref() == Some(start_agent_id) => {
+                // Only while the row is still implementing, and it is not
+                // an error when it is not: the start is over either way.
+                match store.set_session_independent_base_sha(session_id, &created.base_sha) {
+                    Ok(true) => log::info!(
+                        "Session {session_id} was stopped while its worktree was created; \
+                         the worktree is ready for a Resume"
+                    ),
+                    Ok(false) => {}
+                    Err(e) => {
+                        log::warn!("Could not record the base of stopped session {session_id}: {e}")
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+        return Ok(None);
+    }
+
+    // The start of the range the session lands later. Recorded before the
+    // agent can commit, and only while the row is still implementing.
+    if !store
+        .set_session_independent_base_sha(session_id, &created.base_sha)
+        .map_err(|e| e.to_string())?
+    {
+        return Err(format!(
+            "Session {session_id} is no longer an independent session that is implementing"
+        ));
+    }
+
+    Ok(Some(created))
 }
 
 /// Start a queued independent session's implementation: claim the row, and
@@ -582,5 +667,7 @@ pub(super) async fn start_queued_implementation(
     Ok(QueuedSessionStart::Started)
 }
 
+#[cfg(test)]
+mod early_end_tests;
 #[cfg(test)]
 mod tests;

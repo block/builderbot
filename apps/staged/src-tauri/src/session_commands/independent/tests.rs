@@ -149,7 +149,9 @@ impl Fixture {
     }
 }
 
-fn mock_app_with(kicker: &Arc<BranchQueueKicker>) -> tauri::App<tauri::test::MockRuntime> {
+pub(super) fn mock_app_with(
+    kicker: &Arc<BranchQueueKicker>,
+) -> tauri::App<tauri::test::MockRuntime> {
     let app = tauri::test::mock_builder()
         .build(tauri::test::mock_context(tauri::test::noop_assets()))
         .expect("failed to build mock app");
@@ -1099,20 +1101,40 @@ fn the_side_worktree_is_made_by_the_second_phase_before_its_context() {
 }
 
 /// In the worktree's preparation the base is recorded before the prerun
-/// actions run, and only on a row that is still this start's.
+/// actions run, and after the row has been read again: on the row that is
+/// still this start's, where the start then goes on, or on one a Stop
+/// ended in the meantime, where it does not.
 #[test]
 fn the_base_is_recorded_before_anything_runs_in_the_side_worktree() {
-    let body = function_body(
-        include_str!("../independent.rs"),
-        "async fn prepare_side_worktree(",
-    );
-    let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle}"));
+    let source = include_str!("../independent.rs");
 
+    let prepare = function_body(source, "async fn prepare_side_worktree(");
+    let made = prepare.find("make_side_worktree(").expect("the worktree");
+    let prerun = prepare
+        .find("run_prerun_actions_in_independent_worktree(")
+        .expect("the prerun actions");
+    assert!(made < prerun);
+    // A start that is not going on runs nothing in the worktree.
+    assert!(prepare[made..prerun].contains("return Ok(None);"));
+
+    let make = function_body(source, "async fn make_side_worktree(");
+    let at = |needle: &str| make.find(needle).unwrap_or_else(|| panic!("{needle}"));
     let created = at("create_independent_worktree(");
     let owned = at("branch_session_start_still_owned(store, session_id, start_agent_id)?");
-    let base = at(".set_session_independent_base_sha(");
-    let prerun = at("run_prerun_actions_in_independent_worktree(");
-    assert!(created < owned && owned < base && base < prerun);
+    let stopped = at("row.agent_id.as_deref() == Some(start_agent_id)");
+    let not_going_on = at("return Ok(None);");
+    let base = make
+        .rfind(".set_session_independent_base_sha(")
+        .expect("the base");
+    assert!(created < owned && owned < stopped && stopped < not_going_on && not_going_on < base);
+    // The stopped row's base is the only write between the check and the
+    // way out, and it is the same commit.
+    assert_eq!(
+        make[owned..not_going_on]
+            .matches(".set_session_independent_base_sha(session_id, &created.base_sha)")
+            .count(),
+        1
+    );
 }
 
 /// A queued implementation is started by its own path, never by the one
@@ -1216,6 +1238,24 @@ fn continuing_without_a_side_worktree_says_what_became_of_it() {
         missing_side_worktree_refusal(&stopped_implementation(&there, None, None)).unwrap();
     assert!(unready.contains("still being prepared"), "{unready}");
     assert!(unready.contains("try again in a moment"), "{unready}");
+    // An implementation stopped while it still waited on the queue was
+    // never claimed, so its row names no directory. It is told it has no
+    // worktree, without an empty pair of brackets where the path would be.
+    let never_claimed =
+        missing_side_worktree_refusal(&stopped_implementation(Path::new(""), None, None)).unwrap();
+    assert_eq!(
+        never_claimed,
+        "the session's private worktree was never created, so it has nothing to continue \
+         from; start a new session instead"
+    );
+    // Whatever such a row says of a base, no text has the empty path.
+    let no_path =
+        missing_side_worktree_refusal(&stopped_implementation(Path::new(""), Some(BASE), None))
+            .unwrap();
+    assert!(
+        no_path.contains("private worktree is gone, and"),
+        "{no_path}"
+    );
     // Past its implementation the session does not run in place at all,
     // and a serial session has no side worktree.
     let mut waiting = stopped_implementation(missing, Some(BASE), Some("conversation-1"));

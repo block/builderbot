@@ -23,7 +23,7 @@ use std::collections::HashSet;
 
 use super::{
     branch_session_launch_lock_for, branch_session_start_waits_for_provisioning,
-    branch_worktree_operation_in_flight, BranchSessionType, QueuedSessionStartMode,
+    branch_worktree_operation_in_flight, independent, BranchSessionType, QueuedSessionStartMode,
 };
 use crate::store::{self, Store};
 
@@ -679,6 +679,15 @@ pub(super) fn queued_start_allowed(
 /// write, so it is never seen `running` in the waiting phase. Every other
 /// row, an independent implementation included, keeps whatever phase it has.
 ///
+/// A queued implementation is given the directory it will run in, in its
+/// side worktree, in the same write
+/// (`Store::claim_queued_implementation`). The row is `running` from here
+/// until that worktree has been created and prepared, and a Stop or a
+/// failure in that time must leave a row that says where its worktree is:
+/// a Resume is decided by it (`independent::missing_side_worktree_refusal`).
+/// The directory is worked out before the write, so a branch it cannot be
+/// worked out for is an `Err` that has claimed nothing.
+///
 /// That claim clears the row's provider metadata, as a claim for a fresh
 /// turn does. One thing in it belongs to the session and not to a turn: the
 /// retry bookkeeping of an integration a provider limit or the network
@@ -688,9 +697,17 @@ pub(super) fn queued_start_allowed(
 /// Returns `false` when the row was no longer queued.
 pub(super) fn claim_queued_session_row(
     store: &Store,
+    branch_id: &str,
     session: &store::Session,
 ) -> Result<bool, String> {
     match session.independent_phase {
+        Some(store::IndependentPhase::Implementing) => {
+            let working_dir =
+                independent::implementation_working_dir(store, branch_id, &session.id)?;
+            store
+                .claim_queued_implementation(&session.id, &working_dir)
+                .map_err(|e| e.to_string())
+        }
         Some(store::IndependentPhase::AwaitingIntegration) => {
             let claimed = store
                 .claim_independent_session_for_integration(&session.id)

@@ -93,6 +93,9 @@ pub use state::{
 pub use types::*;
 pub use upstream::{upstream_branch_name, upstream_branch_name_with};
 pub(crate) use worktree::force_delete_branch;
+/// For tests that make a worktree where Staged's layout puts it.
+#[cfg(test)]
+pub(crate) use worktree::seams as worktree_seams;
 pub use worktree::{
     branch_exists, can_run_hooks_on_request, create_detached_worktree,
     create_detached_worktree_without_hooks, create_worktree, create_worktree_at_path,

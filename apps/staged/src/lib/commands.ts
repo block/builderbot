@@ -1972,7 +1972,9 @@ export function startQueuedSessionNow(branchId: string, sessionId: string): Prom
  *  in a worktree of its own, beside the branch's other work ("Start in
  *  parallel"). Rejects with the reason when the session is no longer a queued
  *  commit session that has never started, or the branch or its agent cannot
- *  run it in parallel right now; the session is then left as it was. */
+ *  run it in parallel right now; the session is then left as it was. Also
+ *  rejects when the start fails after the session was claimed: it has been
+ *  converted by then, and is left as a failed independent session. */
 export function startQueuedSessionInParallel(branchId: string, sessionId: string): Promise<void> {
   return invokeCommand('start_queued_session_in_parallel', {
     branchId,

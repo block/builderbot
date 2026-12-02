@@ -10,6 +10,8 @@ use super::Store;
 
 const BASE: &str = "1111111111111111111111111111111111111111";
 const NEW_BASE: &str = "2222222222222222222222222222222222222222";
+/// The directory in a side worktree that a claim says its session runs in.
+const SIDE_DIR: &str = "/worktrees/projects/project-1/independent/session-1";
 
 struct Fixture {
     store: Store,
@@ -1562,7 +1564,12 @@ fn assert_not_converted(f: &Fixture, session: &Session) {
     let before = f.session(&session.id);
     assert!(!f
         .store
-        .claim_queued_session_as_independent(&session.id, before.agent_id.as_deref(), "claude")
+        .claim_queued_session_as_independent(
+            &session.id,
+            before.agent_id.as_deref(),
+            "claude",
+            SIDE_DIR
+        )
         .unwrap());
     assert_eq!(
         format!("{:?}", f.session(&session.id)),
@@ -1582,7 +1589,7 @@ fn converting_moves_a_queued_serial_row_to_running_and_implementing_together() {
 
     assert!(f
         .store
-        .claim_queued_session_as_independent(&session.id, None, "claude")
+        .claim_queued_session_as_independent(&session.id, None, "claude", SIDE_DIR)
         .unwrap());
 
     let claimed = f.session(&session.id);
@@ -1598,6 +1605,10 @@ fn converting_moves_a_queued_serial_row_to_running_and_implementing_together() {
         "a new turn starts without the last one's metadata"
     );
     assert_eq!(claimed.independent_base_sha, None);
+    assert_eq!(
+        claimed.working_dir, SIDE_DIR,
+        "it says where it will work from the write that makes it `running` there"
+    );
     assert_eq!(claimed.agent_id, None);
     assert_eq!(claimed.prompt, "work");
     assert_eq!(claimed.created_at, 1000, "it keeps its place in the order");
@@ -1613,7 +1624,7 @@ fn converting_moves_a_queued_serial_row_to_running_and_implementing_together() {
     // Only one claim wins.
     assert!(!f
         .store
-        .claim_queued_session_as_independent(&session.id, None, "claude")
+        .claim_queued_session_as_independent(&session.id, None, "claude", SIDE_DIR)
         .unwrap());
 }
 
@@ -1629,9 +1640,145 @@ fn converting_pins_the_provider_it_is_given() {
 
     assert!(f
         .store
-        .claim_queued_session_as_independent(&session.id, None, "goose")
+        .claim_queued_session_as_independent(&session.id, None, "goose", SIDE_DIR)
         .unwrap());
     assert_eq!(f.session(&session.id).provider.as_deref(), Some("goose"));
+}
+
+/// A serial session that an immediate start inserted, and that came back
+/// to the queue before it reached its agent, names the branch's own
+/// worktree. The conversion replaces that: the session never works there.
+#[test]
+fn converting_replaces_the_directory_a_serial_row_named() {
+    let f = fixture();
+    let mut session = Session::new_queued("work")
+        .with_branch(&f.branch.id)
+        .with_agent("pending-1");
+    session.working_dir = "/worktrees/feature".to_string();
+    f.store.create_session(&session).unwrap();
+
+    assert!(f
+        .store
+        .claim_queued_session_as_independent(&session.id, Some("pending-1"), "claude", SIDE_DIR)
+        .unwrap());
+    assert_eq!(f.session(&session.id).working_dir, SIDE_DIR);
+}
+
+// ── Claiming a queued implementation ────────────────────────────────────────
+
+/// A session that waits on the queue for a parallel slot is queued with no
+/// working directory. The claim that makes it `running` names it, so the
+/// row is never `running` in the implementing phase without one.
+#[test]
+fn claiming_a_queued_implementation_names_where_it_will_run() {
+    let f = fixture();
+    let session = Session::new_queued("work")
+        .with_branch(&f.branch.id)
+        .as_independent();
+    f.store.create_session(&session).unwrap();
+    f.store
+        .merge_session_provider_metadata(&session.id, &serde_json::json!({ "stale": true }))
+        .unwrap();
+    f.backdate(&session.id);
+    assert_eq!(f.session(&session.id).working_dir, "");
+
+    assert!(f
+        .store
+        .claim_queued_implementation(&session.id, SIDE_DIR)
+        .unwrap());
+
+    let claimed = f.session(&session.id);
+    assert_eq!(claimed.status, SessionStatus::Running);
+    assert_eq!(
+        claimed.independent_phase,
+        Some(IndependentPhase::Implementing)
+    );
+    assert_eq!(claimed.working_dir, SIDE_DIR);
+    assert_eq!(claimed.independent_base_sha, None);
+    assert_eq!(claimed.owner_pid, Some(std::process::id()));
+    assert_eq!(
+        claimed.provider_metadata, None,
+        "a new turn starts without the last one's metadata"
+    );
+    assert_eq!(claimed.prompt, "work");
+    assert_eq!(claimed.created_at, 1000, "it keeps its place in the order");
+    assert!(claimed.updated_at > 2000);
+
+    // Only one claim wins.
+    assert!(!f
+        .store
+        .claim_queued_implementation(&session.id, "/elsewhere")
+        .unwrap());
+    assert_eq!(f.session(&session.id).working_dir, SIDE_DIR);
+}
+
+/// A session that ran before and was put back on the queue keeps the
+/// directory it ran in.
+#[test]
+fn claiming_a_queued_implementation_keeps_a_directory_the_row_names() {
+    let f = fixture();
+    let session = f.implementing();
+    f.store
+        .hold_connection()
+        .execute(
+            "UPDATE sessions SET status = 'queued' WHERE id = ?1",
+            params![session.id],
+        )
+        .unwrap();
+
+    assert!(f
+        .store
+        .claim_queued_implementation(&session.id, SIDE_DIR)
+        .unwrap());
+    let claimed = f.session(&session.id);
+    assert_eq!(claimed.status, SessionStatus::Running);
+    assert_eq!(claimed.working_dir, "/tmp/side");
+}
+
+/// It takes a row that is `queued` in the implementing phase and no other,
+/// and a row it refuses is left as it was.
+#[test]
+fn claiming_a_queued_implementation_refuses_every_other_row() {
+    let f = fixture();
+    let refused = |session: &Session| {
+        let before = f.session(&session.id);
+        assert!(!f
+            .store
+            .claim_queued_implementation(&session.id, SIDE_DIR)
+            .unwrap());
+        assert_eq!(
+            format!("{:?}", f.session(&session.id)),
+            format!("{before:?}"),
+            "the row is as it was"
+        );
+    };
+
+    // A serial session on the queue: the ordinary claim's, or a conversion's.
+    refused(&serial_queued(&f));
+    // Already at work, and past its implementation.
+    refused(&f.implementing());
+    refused(&f.awaiting_integration());
+    refused(&f.integrating());
+    refused(&f.integrated());
+    // Stopped while it waited.
+    let stopped = Session::new_queued("work")
+        .with_branch(&f.branch.id)
+        .as_independent();
+    f.store.create_session(&stopped).unwrap();
+    f.store
+        .update_session_status(
+            &stopped.id,
+            SessionStatus::Cancelled,
+            None,
+            Some(&CompletionReason::Interrupted),
+        )
+        .unwrap();
+    refused(&stopped);
+
+    assert!(!f
+        .store
+        .claim_queued_implementation("no-such-session", SIDE_DIR)
+        .unwrap());
 }
 
 #[test]
@@ -1687,7 +1834,7 @@ fn converting_refuses_rows_that_are_not_a_queued_serial_session() {
     // A row that is not there.
     assert!(!f
         .store
-        .claim_queued_session_as_independent("no-such-session", None, "claude")
+        .claim_queued_session_as_independent("no-such-session", None, "claude", SIDE_DIR)
         .unwrap());
     assert_eq!(
         f.store
@@ -1717,7 +1864,7 @@ fn converting_takes_the_row_only_with_the_agent_id_it_was_read_with() {
     assert_eq!(before.status, SessionStatus::Queued);
     assert!(!f
         .store
-        .claim_queued_session_as_independent(&requeued.id, None, "claude")
+        .claim_queued_session_as_independent(&requeued.id, None, "claude", SIDE_DIR)
         .unwrap());
     assert_eq!(
         format!("{:?}", f.session(&requeued.id)),
@@ -1728,7 +1875,7 @@ fn converting_takes_the_row_only_with_the_agent_id_it_was_read_with() {
     let fresh = serial_queued(&f);
     assert!(!f
         .store
-        .claim_queued_session_as_independent(&fresh.id, Some("pending-1"), "claude")
+        .claim_queued_session_as_independent(&fresh.id, Some("pending-1"), "claude", SIDE_DIR)
         .unwrap());
     f.store
         .set_agent_session_id(&fresh.id, "pending-2")
@@ -1736,7 +1883,7 @@ fn converting_takes_the_row_only_with_the_agent_id_it_was_read_with() {
     f.backdate(&fresh.id);
     assert!(!f
         .store
-        .claim_queued_session_as_independent(&fresh.id, Some("pending-1"), "claude")
+        .claim_queued_session_as_independent(&fresh.id, Some("pending-1"), "claude", SIDE_DIR)
         .unwrap());
     let stored = f.session(&fresh.id);
     assert_eq!(stored.status, SessionStatus::Queued);
@@ -1746,7 +1893,7 @@ fn converting_takes_the_row_only_with_the_agent_id_it_was_read_with() {
     // Read as it is.
     assert!(f
         .store
-        .claim_queued_session_as_independent(&fresh.id, Some("pending-2"), "claude")
+        .claim_queued_session_as_independent(&fresh.id, Some("pending-2"), "claude", SIDE_DIR)
         .unwrap());
     assert_eq!(
         f.session(&fresh.id).agent_id.as_deref(),

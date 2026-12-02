@@ -4631,7 +4631,7 @@ impl QueuedSessionClaim {
             return Ok(QueuedSessionStart::Blocked);
         }
 
-        let claimed = claim_queued_session_row(store, &session)?;
+        let claimed = claim_queued_session_row(store, &self.branch_id, &session)?;
         Ok(if claimed {
             QueuedSessionStart::Started
         } else {
@@ -7157,7 +7157,7 @@ pub(crate) fn claim_startable_queued_sessions(
             if !startable {
                 break;
             }
-            if claim_queued_session_row(store, session)? {
+            if claim_queued_session_row(store, branch_id, session)? {
                 active.insert(schedule.kind);
                 claimed.push(session.id.clone());
             }

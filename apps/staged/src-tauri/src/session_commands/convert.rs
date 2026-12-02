@@ -207,7 +207,8 @@ pub(super) fn prepare_conversion(
             provider: provider.clone(),
         },
     );
-    // The row as the claim will leave it, for the start that follows.
+    // The provider and the phase the claim will leave on the row, for the
+    // start that follows. The claim also writes where the session works.
     session.provider = Some(provider.clone());
     session.independent_phase = Some(store::IndependentPhase::Implementing);
     Ok(PreparedConversion {
@@ -248,11 +249,15 @@ pub(super) fn claim_conversion(
     }
     ensure_branch_can_start_an_implementation(store, branch_id)?;
 
+    // Where the session will work, written with the phase: the row is
+    // `running` there from this write on, before its worktree exists.
+    let working_dir = independent::implementation_working_dir(store, branch_id, session_id)?;
     let claimed = store
         .claim_queued_session_as_independent(
             session_id,
             conversion.expected_agent_id.as_deref(),
             &conversion.provider,
+            &working_dir,
         )
         .map_err(|e| e.to_string())?;
     if claimed {
@@ -266,7 +271,11 @@ pub(super) fn claim_conversion(
 /// it now, beside whatever its branch is doing.
 ///
 /// Every refusal is an error with the reason, and leaves the session as it
-/// was: a serial session, queued in its place.
+/// was: a serial session, queued in its place. An error is not always a
+/// refusal. A start that fails after the claim (the row could not be
+/// marked as this start's) has converted the session already, and ends it
+/// as a failed independent session in the implementing phase, with the
+/// reason on its row as well.
 ///
 /// Runs on its own task, as "Start now" does and for the same reason: it
 /// claims the row, and the request future asking for it may be dropped at

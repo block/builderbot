@@ -2,6 +2,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+use super::deferred_log::store_log;
 use super::messages::VISIBLE_ASSISTANT_FILTER;
 use super::models::{
     AcpConfigSelection, CompletionReason, PipelineExecution, Session, SessionStatus,
@@ -1624,25 +1625,29 @@ impl Store {
         Ok(())
     }
 
+    // Runs under the connection the row is read on, so it logs through
+    // `store_log!` (see `deferred_log.rs`).
     fn row_to_session(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         let status_str: String = row.get(2)?;
         let reason_str: Option<String> = row.get(7)?;
         let provider_metadata_json: Option<String> = row.get(8)?;
         let provider_metadata = provider_metadata_json.as_deref().and_then(|s| {
             serde_json::from_str(s)
-                .map_err(|e| log::warn!("Failed to deserialize provider metadata JSON: {e}"))
+                .map_err(|e| store_log!(Warn, "Failed to deserialize provider metadata JSON: {e}"))
                 .ok()
         });
         let pipeline_json: Option<String> = row.get(14)?;
         let acp_config_selection_json: Option<String> = row.get(15)?;
         let pipeline = pipeline_json.as_deref().and_then(|s| {
             serde_json::from_str(s)
-                .map_err(|e| log::warn!("Failed to deserialize pipeline JSON: {e}"))
+                .map_err(|e| store_log!(Warn, "Failed to deserialize pipeline JSON: {e}"))
                 .ok()
         });
         let acp_config_selection = acp_config_selection_json.as_deref().and_then(|s| {
             serde_json::from_str(s)
-                .map_err(|e| log::warn!("Failed to deserialize ACP config selection JSON: {e}"))
+                .map_err(|e| {
+                    store_log!(Warn, "Failed to deserialize ACP config selection JSON: {e}");
+                })
                 .ok()
         });
         let status = SessionStatus::parse(&status_str).unwrap_or(SessionStatus::Error);

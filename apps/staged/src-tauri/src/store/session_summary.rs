@@ -14,6 +14,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
+use super::deferred_log::store_log;
 use super::messages::{parse_image_ids, VISIBLE_MESSAGE_FILTER};
 use super::models::{MessageRole, PipelineExecution, SessionStatus};
 use super::{Store, StoreError};
@@ -119,7 +120,7 @@ impl Store {
             working_dir: Some(working_dir),
             pipeline: pipeline_json.as_deref().and_then(|json| {
                 serde_json::from_str(json)
-                    .map_err(|e| log::warn!("Failed to deserialize pipeline JSON: {e}"))
+                    .map_err(|e| store_log!(Warn, "Failed to deserialize pipeline JSON: {e}"))
                     .ok()
             }),
             opening_prompt_id: None,

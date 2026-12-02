@@ -21,6 +21,7 @@ mod branches;
 mod commits;
 mod connections;
 mod control_grants;
+mod deferred_log;
 mod diagnostics;
 pub mod images;
 mod messages;

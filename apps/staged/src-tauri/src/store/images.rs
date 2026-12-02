@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::{params, OptionalExtension};
 
+use super::deferred_log::store_log;
 use super::models::{Image, ImageDimensions};
 use super::{Store, StoreChange, StoreError};
 
@@ -763,7 +764,9 @@ pub fn remove_image_files(project_id: &str, image_id: &str, filename: &str) {
     for path in paths {
         if let Err(e) = std::fs::remove_file(&path) {
             if e.kind() != std::io::ErrorKind::NotFound {
-                log::warn!("Failed to remove image file {}: {e}", path.display());
+                // `cleanup_pending_images` calls this under the write
+                // connection.
+                store_log!(Warn, "Failed to remove image file {}: {e}", path.display());
             }
         }
     }

@@ -89,12 +89,12 @@ start another project session beside itself in its own project:
 `scope_denied`). Project sessions are not queued, so one that could start
 copies of itself would have nothing to slow it, and its MCP tools are how
 it starts work in that project. The limit is on the caller and not on the
-project: the user, a connected app or a repo session can start further
-project sessions there, and a project with more than one is not in a
-broken state. It should start a further project session only in a project
-it created, and only when the task calls for a coordinator there. That is
-allowed, and so is everything else in its own project that the credential
-covers. A repo session is not held to this limit.
+project: project sessions started by others may be running there, and a
+project with more than one is not in a broken state. A project session
+should itself start a further project session only in a project it created,
+and only when the task calls for a coordinator there. That is allowed, and
+so is everything else in its own project that its credential covers. A repo
+session is not held to this limit.
 
 ## Discover, don't memorize
 

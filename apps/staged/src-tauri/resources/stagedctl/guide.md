@@ -23,10 +23,8 @@ A project session also has MCP tools for its project's repositories
 (`start_repo_session` and its follow-up tools, `add_project_repo`), and
 those stay the way to do that work: a repo session started through them
 can be waited on, continued and cancelled by the project session, and its
-note can attach to the project note. It cannot start another project
-session beside itself in its own project with `stagedctl`; see "The
-boundary for spawned sessions" below. Otherwise, use `stagedctl` there for
-what those tools do not cover.
+note can attach to the project note. Use `stagedctl` there for what those
+tools do not cover.
 
 Outside a Staged-spawned session (a terminal, a script, an agent the user
 started themselves) there is no `$STAGEDCTL_LOCK`. Run
@@ -83,18 +81,11 @@ be caught. If a task genuinely needs access beyond this session's project
 and the projects it created, say so in your output and let the user run
 `stagedctl connect` from their own terminal.
 
-A project session has one more limit. It cannot use its own credential to
-start another project session beside itself in its own project:
-`stagedctl session start` without `--repo` is refused there (exit 4,
-`scope_denied`). Project sessions are not queued, so one that could start
-copies of itself would have nothing to slow it, and its MCP tools are how
-it starts work in that project. The limit is on the caller and not on the
-project: project sessions started by others may be running there, and a
-project with more than one is not in a broken state. A project session
-should itself start a further project session only in a project it created,
-and only when the task calls for a coordinator there. That is allowed, and
-so is everything else in its own project that its credential covers. A repo
-session is not held to this limit.
+A project session's credential is held to this boundary and to nothing
+narrower. It may start further project sessions (`stagedctl session start`
+without `--repo`) in its own project or in a project it created, as a repo
+session's credential may. Project sessions are not queued, so each one
+started runs at once, alongside any already running.
 
 ## Discover, don't memorize
 

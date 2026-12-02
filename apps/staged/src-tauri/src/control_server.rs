@@ -1658,11 +1658,11 @@ mod tests {
     ///
     /// This pins the receiving side, which is the same code for every
     /// session grant; `session_runner/tests/control_grant.rs` is where a
-    /// project session failing to get a credential would show. What is
-    /// specific to a coordinator holding one is decided here on purpose:
-    /// it may not start another project session beside itself in its own
-    /// project, it may start one in a project it created, and it may cancel
-    /// its own session, as any session may.
+    /// project session failing to get a credential would show. Three cases
+    /// a coordinator holding one raises are decided here on purpose: it may
+    /// start a project session in its own project, as a repo session there
+    /// may; it may start one in a project it created; and it may cancel its
+    /// own session, as any session may.
     #[tokio::test]
     async fn a_project_sessions_credential_is_accepted_within_its_project() {
         use crate::store::{Branch, Project, ProjectNote, Session, Store};
@@ -1763,7 +1763,11 @@ mod tests {
             ("create_project", json!({ "name": "delta" })),
             // Its own session, by its own id: allowed, as for any session.
             ("cancel_session", json!({ "sessionId": coordinator.id })),
-            // A project session in a project it created.
+            // A project session in its own project, and in one it created.
+            (
+                "start_project_session",
+                json!({ "projectId": own.id, "prompt": "go" }),
+            ),
             (
                 "start_project_session",
                 json!({ "projectId": created.id, "prompt": "go" }),
@@ -1773,28 +1777,9 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{cmd} within the project was refused: {e}"));
         }
 
-        // The one thing in its own project it is refused: another project
-        // session beside itself there. The refusal says where to go instead.
-        let err = check_with_store(
-            "start_project_session",
-            &json!({ "projectId": own.id, "prompt": "go" }),
-            &grant,
-            &store,
-        )
-        .expect_err("a project session must not start another in its own project");
-        assert!(
-            err.starts_with(crate::web_server::SCOPE_DENIED_PREFIX),
-            "{err}"
-        );
-        assert!(
-            err.contains("may not start another beside itself in its own project")
-                && err.contains("MCP tools")
-                && err.contains("`start_repo_session`"),
-            "{err}"
-        );
         // A repo session in the same project holds the same grant but for
-        // its actor and branch, and is not refused: the rule is the
-        // coordinator's alone.
+        // its actor and branch, and the table decides the same start the
+        // same way for it.
         let repo_session = Session::new_running("repo", &dir).with_branch(&own_branch.id);
         store.create_session(&repo_session).unwrap();
         let repo_grant = ControlGrant {
@@ -1811,7 +1796,7 @@ mod tests {
             &repo_grant,
             &store,
         )
-        .expect("a repo session's grant is decided as before");
+        .expect("a repo session's grant starts one in its own project too");
         for (cmd, args) in [
             ("get_project_timeline", json!({ "projectId": other.id })),
             (

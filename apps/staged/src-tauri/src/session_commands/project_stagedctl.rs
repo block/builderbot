@@ -9,32 +9,20 @@
 //! would. A repo session started through them is one the project session
 //! can wait on, continue and cancel, and a `child_note` it writes attaches
 //! to the project note. So the prompt says which to reach for.
-//!
-//! It also says what the CLI will not do for it. A project session may not
-//! start another project session beside itself in its own project with its
-//! own credential: the app refuses that (`web_server::control_scope`,
-//! `ScopeKey::ProjectSessionStart`), and the prompt says so ahead of the
-//! attempt. The prompt, the refusal, the bundled guide and
-//! `stagedctl session start --help` state that one rule, and none of them
-//! says a project has a single project session: others can start more.
 
 /// Follows the shared stagedctl paragraph in a project session's prompt.
 /// Like that paragraph it names no stagedctl verb: the CLI's own help is the
 /// reference, and a verb spelled here would go stale against it.
 ///
-/// The closing sentence leaves stagedctl everything the MCP tools do not
-/// cover. The two before it take one thing back out, so that it is not read
-/// as an invitation: another project session beside this one in this
-/// project, which the app refuses whatever the prompt says.
+/// It is guidance about which surface fits the project's own repositories
+/// and no limit on the CLI: the closing sentence leaves stagedctl everything
+/// the MCP tools do not cover, a further project session included.
 const PROJECT_SESSION_STAGEDCTL_GUIDANCE: &str = "In this project session the MCP tools above \
 remain the way to work in this project's repositories: use `start_repo_session` and its \
 follow-up tools for repo work and `add_project_repo` to add a repository, not their stagedctl \
 equivalents. A session started through stagedctl has no `repo_session_id` for those tools, and \
-a note it writes is not attached to this project note. Do not use stagedctl to start another \
-project session in this project: you are a project session here, and the app refuses that \
-start when it is made with this session's credential. Start a project session through \
-stagedctl only in a project this session created, and only when the task calls for one. \
-Otherwise, use stagedctl for what the MCP tools do not cover.";
+a note it writes is not attached to this project note. Use stagedctl for what the MCP tools do \
+not cover.";
 
 /// A project session's instructions with the stagedctl guidance after them,
 /// or unchanged when the session cannot run the CLI (`None`: the control
@@ -149,41 +137,30 @@ mod tests {
         }
     }
 
-    /// The paragraph does not invite a project session to start another in
-    /// its own project. It says not to and that the app refuses it, names a
-    /// project the session created as the one place to start one, and only
-    /// then leaves stagedctl the rest.
+    /// The paragraph is guidance about which tool fits the project's own
+    /// repositories, and it ends there: it leaves stagedctl the rest without
+    /// a prohibition, since the app allows a project session whatever it
+    /// allows a repo session in the same project.
     #[test]
-    fn the_project_paragraph_steers_away_from_starting_another_project_session() {
+    fn the_project_paragraph_leaves_stagedctl_the_rest_without_a_prohibition() {
         let own = PROJECT_SESSION_STAGEDCTL_GUIDANCE;
-        let refusal = own
-            .find("Do not use stagedctl to start another project session in this project")
-            .expect("the steer away from another project session beside this one");
         assert!(own.contains(
-            "you are a project session here, and the app refuses that start when it is made \
-             with this session's credential."
+            "A session started through stagedctl has no `repo_session_id` for those tools, and \
+             a note it writes is not attached to this project note."
         ));
-        // The project may hold other project sessions; the paragraph does
-        // not call this one the only one. "beside you started" read first
-        // as "beside what you started".
-        for implied in ["its project session", "a second one", "beside you"] {
-            assert!(!own.contains(implied), "{implied:?} in: {own}");
+        assert!(own.ends_with("Use stagedctl for what the MCP tools do not cover."));
+        for gone in ["Do not", "refuses", "only in a project", "Otherwise"] {
+            assert!(!own.contains(gone), "{gone:?} in: {own}");
         }
-        let created = own
-            .find("only in a project this session created")
-            .expect("where a project session may be started");
-        let rest = own
-            .find("Otherwise, use stagedctl for what the MCP tools do not cover.")
-            .expect("the closing sentence, qualified");
-        assert!(refusal < created && created < rest, "{own}");
-        assert!(own.ends_with("the MCP tools do not cover."));
     }
 
     /// The bundled guide, which every session's prompt names, says the same
     /// as the paragraph and the scope table: who holds a credential in a
-    /// remote project, and where a project session may start another.
+    /// remote project, which tools fit the project's own repositories, and
+    /// that a project session may start further project sessions, which are
+    /// not queued.
     #[test]
-    fn the_guide_says_who_holds_a_credential_and_where_a_project_session_starts_one() {
+    fn the_guide_says_who_holds_a_credential_and_that_a_project_session_may_start_one() {
         let guide = include_str!("../../resources/stagedctl/guide.md");
         // One paragraph per line of thought, whatever the wrapping.
         let flat = guide.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -191,19 +168,14 @@ mod tests {
             "The repo sessions of a remote project run on the project's workspace, where they \
              cannot reach the app, and receive no credential.",
             "in a remote project the project session is the only session that holds one",
-            "It cannot start another project session beside itself in its own project with \
-             `stagedctl`",
-            "It cannot use its own credential to start another project session beside itself \
-             in its own project",
-            "`stagedctl session start` without `--repo` is refused there (exit 4, `scope_denied`)",
-            "The limit is on the caller and not on the project: project sessions started by \
-             others may be running there, and a project with more than one is not in a broken \
-             state.",
-            "A project session should itself start a further project session only in a project \
-             it created, and only when the task calls for a coordinator there. That is allowed, \
-             and so is everything else in its own project that its credential covers.",
-            "A repo session is not held to this limit.",
             "those stay the way to do that work",
+            "its note can attach to the project note. Use `stagedctl` there for what those \
+             tools do not cover.",
+            "A project session's credential is held to this boundary and to nothing narrower.",
+            "It may start further project sessions (`stagedctl session start` without `--repo`) \
+             in its own project or in a project it created, as a repo session's credential may.",
+            "Project sessions are not queued, so each one started runs at once, alongside any \
+             already running.",
         ] {
             assert!(flat.contains(expected), "the guide lacks {expected:?}");
         }
@@ -211,14 +183,18 @@ mod tests {
             !flat.contains("with the same reach"),
             "the guide still presents a project session's credential as parity"
         );
-        assert!(
-            !flat.contains("the project already has its project session"),
-            "the guide still reads as if a project has exactly one project session"
-        );
-        assert!(
-            !flat.contains("can start further project sessions there"),
-            "the guide still lists who else can start a project session in the project"
-        );
+        // The limit on a project session starting another in its own project
+        // is gone, in every wording the guide gave it.
+        for gone in [
+            "It cannot start another project session",
+            "It cannot use its own credential",
+            "is refused there",
+            "has one more limit",
+            "should itself start a further project session only",
+            "not held to this limit",
+        ] {
+            assert!(!flat.contains(gone), "the guide still says {gone:?}");
+        }
     }
 
     /// The resume half of the regression: a follow-up, a resume and an

@@ -102,35 +102,12 @@
 //! the source already tracks, which `add_project_repo` would let the same
 //! credential attach.
 //!
-//! # Starting a project session
-//!
-//! `start_project_session` ([`ScopeKey::ProjectSessionStart`]) is a
-//! `projectId` command with one refusal inside the caller's reach: a project
-//! session, the coordinator that writes a project note, may not start
-//! another project session beside itself in its own project with its own
-//! credential. Project sessions are never queued and each one holds this
-//! same credential, so without the refusal a coordinator could start copies
-//! of itself in its project with nothing to slow them. Its MCP tools are how
-//! it starts work there, and the repo sessions they start go through the
-//! branch queue.
-//!
-//! The refusal is that narrow. It is a rule about the caller and not a count
-//! of the project's project sessions: the user, a connected app and a repo
-//! session can each start more of them in the same project, and a project
-//! with several is in no broken state. The caller is a project session when
-//! a project note names its session, which is the row that makes it one (see
-//! [`is_project_session`]). Its own project is the one its credential is
-//! scoped to. A project it created is still open to it, as is any project to
-//! a repo session's credential or a connected app's, which are decided as
-//! they were before this rule.
-//!
 //! # Table shape
 //!
-//! Two commands are decided by who holds the grant as well as by its scope.
-//! `open_project` raises a window and switches the project it shows, which
-//! is the user's to ask for: a connected app's grant covering the project
-//! may, a session's credential may not, even for its own project.
-//! `start_project_session` is the other (see above).
+//! `open_project` is the one command decided by who holds the grant as well
+//! as by its scope. It raises a window and switches the project it shows,
+//! which is the user's to ask for: a connected app's grant covering the
+//! project may, a session's credential may not, even for its own project.
 //!
 //! This is a table iterated with `find`, not a `match`, on purpose: the
 //! dispatch parity tests locate `dispatch`'s arm table by its `match` over
@@ -178,10 +155,6 @@ pub(crate) enum ScopeKey {
     CreateTag,
     /// An edit to the shared tag catalog: only an unconfined grant.
     Unconfined,
-    /// `start_project_session`'s `projectId`: [`ScopeKey::ProjectArg`], and
-    /// a project session is refused its own project, so a coordinator cannot
-    /// start another beside itself. A project it created stays open to it.
-    ProjectSessionStart,
     /// `open_project`'s `projectId`, from a connected app only: a session's
     /// credential is refused, so an agent cannot pull the user's window to
     /// its project.
@@ -226,7 +199,7 @@ pub(crate) const CONTROL_SCOPE: &[(&str, ScopeKey, Access)] = &[
     ),
     (
         "start_project_session",
-        ScopeKey::ProjectSessionStart,
+        ScopeKey::ProjectArg,
         Access::ReadWrite,
     ),
     ("get_session", ScopeKey::SessionArg, Access::ReadOnly),
@@ -383,12 +356,6 @@ pub(crate) fn check_with_store(
         ScopeKey::ProjectArg => {
             let project_id: String = arg(args, "projectId")?;
             require_in_scope(store, grant, &project_id, &elsewhere("project"))?;
-            require_images_in_scope(store, args, grant)
-        }
-        ScopeKey::ProjectSessionStart => {
-            let project_id: String = arg(args, "projectId")?;
-            require_in_scope(store, grant, &project_id, &elsewhere("project"))?;
-            refuse_project_session_self_start(cmd, store, grant, &project_id)?;
             require_images_in_scope(store, args, grant)
         }
         ScopeKey::NewProject => match (&grant.actor, scope) {
@@ -580,68 +547,6 @@ fn require_in_scope(
         return Ok(());
     }
     Err(denied(format!("{refusal}; {}", covers(allowed))))
-}
-
-/// The one refusal inside a caller's reach: a project session starting
-/// another project session beside itself in its own project, with its own
-/// credential (see the module docs). Run after [`require_in_scope`], so
-/// `project_id` is one the grant reaches.
-///
-/// It applies to a session's credential, addressing the project that
-/// credential is scoped to, when the session is a project session. Anything
-/// else passes without a read: a connected app, and a project the session
-/// created. A repo session addressing its own project costs the one-row
-/// read that finds it is not a project session, and passes as before.
-///
-/// The message describes the caller and not the project. Other project
-/// sessions may be running in the same project, so it does not say the
-/// project has one, or that this would be its second.
-fn refuse_project_session_self_start(
-    cmd: &str,
-    store: &Store,
-    grant: &ControlGrant,
-    project_id: &str,
-) -> Result<(), String> {
-    let Actor::Session { session_id, .. } = &grant.actor else {
-        return Ok(());
-    };
-    if grant.project_scope() != Some(project_id) {
-        return Ok(());
-    }
-    if !is_project_session(store, session_id)? {
-        return Ok(());
-    }
-    Err(denied(format!(
-        "{cmd} would start another project session in project {project_id} beside this \
-         credential's session ({session_id}), which is a project session there; a project \
-         session may not start another beside itself in its own project with its own \
-         credential. Use this session's MCP tools there instead: \
-         `start_repo_session` and its follow-up tools start and follow work in the project's \
-         repositories, and `add_project_repo` adds a repository"
-    )))
-}
-
-/// Whether `session_id` is a project session: the coordinator that writes a
-/// project note. The note that names the session is what makes it one. The
-/// stub is written before the session's first run starts, a resume finds the
-/// session's project through it, and deleting it cancels the session. Nothing
-/// else links a project note to a session, so a repo session is never
-/// mistaken for one.
-///
-/// The two ways the answer can fail go in opposite directions. After the
-/// user deletes the project note it is `false` although the run may still be
-/// alive: `note_commands::delete_project_note_impl` removes the row first
-/// and cancels the session after it, and the credential lasts until the run
-/// ends. Until then the refusal fails open, and the session can start a
-/// project session in what was its own project. Only the user opens that
-/// window, since no command in this table deletes a note, and it closes
-/// with the run, so it is left as it is. A store error is returned as the
-/// command's error, so there the refusal fails closed.
-fn is_project_session(store: &Store, session_id: &str) -> Result<bool, String> {
-    store
-        .get_project_note_by_session(session_id)
-        .map(|note| note.is_some())
-        .map_err(|e| e.to_string())
 }
 
 /// The project of each `imageIds` entry, for the two start commands: an
@@ -1893,71 +1798,63 @@ mod tests {
         json!({ "projectId": project_id, "prompt": "go" })
     }
 
-    /// The self-start: a project session's credential may not start another
-    /// project session in its own project, on any run of that session. The
-    /// refusal is a scope refusal and names the MCP tools to use instead.
+    /// A project session's credential starts a project session in its own
+    /// project, on any run of that session, exactly as a repo session's does
+    /// there. The table decides `start_project_session` by the grant's reach
+    /// and the images alone, and does not ask what kind of session holds the
+    /// grant. A connected app's grant, confined or not, is decided the same.
     #[test]
-    fn a_project_session_may_not_start_another_in_its_own_project() {
+    fn a_project_session_starts_one_in_its_own_project_as_a_repo_session_does() {
         let f = fixture();
         let coordinator = project_session_in(&f, &f.project_a);
+        let args = start_project_session_in(&f.project_a);
+
         for epoch in [1, 2] {
-            let g = session_grant(&coordinator, epoch, &f.project_a);
-            let result = check_with_store(
-                "start_project_session",
-                &start_project_session_in(&f.project_a),
-                &g,
-                &f.store,
+            let project_session = session_grant(&coordinator, epoch, &f.project_a);
+            let repo_session = session_grant(&f.session_a, epoch, &f.project_a);
+            assert_eq!(
+                check_with_store("start_project_session", &args, &project_session, &f.store),
+                Ok(()),
+                "a project session's grant, run {epoch}"
             );
-            let err = result.clone().unwrap_err();
-            assert_denied(
-                result,
-                "a project session may not start another beside itself in its own project with \
-                 its own credential",
+            assert_eq!(
+                check_with_store("start_project_session", &args, &repo_session, &f.store),
+                Ok(()),
+                "a repo session's grant, run {epoch}"
             );
-            // The project may hold other project sessions, so the refusal
-            // does not count them or call the caller the only one.
-            for implied in ["a second project session", "the project session of"] {
-                assert!(!err.contains(implied), "{implied:?} in: {err}");
-            }
-            for needle in [
-                f.project_a.as_str(),
-                coordinator.as_str(),
-                "MCP tools",
-                "`start_repo_session`",
-                "`add_project_repo`",
-            ] {
-                assert!(err.contains(needle), "expected {needle:?} in: {err}");
-            }
+        }
+        for g in [
+            &app_grant("g1", &f.project_a),
+            &ControlGrant::test_all_projects(),
+        ] {
+            check_with_store("start_project_session", &args, g, &f.store)
+                .unwrap_or_else(|e| panic!("{:?}: {e}", g.actor));
         }
     }
 
-    /// The refusal takes nothing else from a project session: a project it
-    /// created is still open to it, the rest of its own project is as it
-    /// was, and a project out of reach is refused in the usual words.
+    /// The rest of a project session's reach is a session grant's: a project
+    /// it created, whether or not that project has a project session of its
+    /// own, and its own project's other commands. A project out of reach is
+    /// refused in the usual words, for it and for a project session there.
     #[test]
-    fn a_project_session_may_still_start_one_in_a_project_it_created() {
+    fn a_project_session_starts_one_in_a_project_it_created_and_nowhere_out_of_reach() {
         let f = fixture();
         let coordinator = project_session_in(&f, &f.project_a);
         let g = session_grant(&coordinator, 1, &f.project_a);
         let made = create_project_by(&f, "made", &format!("session:{coordinator}"));
 
-        check_with_store(
-            "start_project_session",
-            &start_project_session_in(&made.project),
-            &g,
-            &f.store,
-        )
-        .expect("a project the project session created");
-        // A second coordinator in the created project is not the caller's
-        // own project either, so a project note there changes nothing.
-        project_session_in(&f, &made.project);
-        check_with_store(
-            "start_project_session",
-            &start_project_session_in(&made.project),
-            &g,
-            &f.store,
-        )
-        .expect("a created project that already has a project session");
+        for coordinated in [false, true] {
+            if coordinated {
+                project_session_in(&f, &made.project);
+            }
+            check_with_store(
+                "start_project_session",
+                &start_project_session_in(&made.project),
+                &g,
+                &f.store,
+            )
+            .unwrap_or_else(|e| panic!("a created project (coordinated: {coordinated}): {e}"));
+        }
 
         for (cmd, args) in [
             ("get_project_timeline", json!({ "projectId": f.project_a })),
@@ -1982,35 +1879,11 @@ mod tests {
             ),
             "another project",
         );
-    }
-
-    /// Every other caller is decided as before the rule. A repo session's
-    /// credential starts a project session in its own project, whether or
-    /// not that project has a project session, and so does a connected
-    /// app's, confined or not.
-    #[test]
-    fn the_self_start_refusal_applies_to_project_sessions_only() {
-        let f = fixture();
-        let args = start_project_session_in(&f.project_a);
-        let repo_session = session_grant(&f.session_a, 1, &f.project_a);
-        let app = app_grant("g1", &f.project_a);
-
-        for coordinated in [false, true] {
-            if coordinated {
-                project_session_in(&f, &f.project_a);
-            }
-            for g in [&repo_session, &app, &ControlGrant::test_all_projects()] {
-                check_with_store("start_project_session", &args, g, &f.store)
-                    .unwrap_or_else(|e| panic!("{:?} (coordinated: {coordinated}): {e}", g.actor));
-            }
-        }
-        // A project session elsewhere is refused for being out of reach, as
-        // any session there is, and not by this rule.
         let elsewhere = project_session_in(&f, &f.project_b);
         assert_denied(
             check_with_store(
                 "start_project_session",
-                &args,
+                &start_project_session_in(&f.project_a),
                 &session_grant(&elsewhere, 1, &f.project_b),
                 &f.store,
             ),
@@ -2018,27 +1891,12 @@ mod tests {
         );
     }
 
-    /// The refusal fails open once the user deletes the project note: no
-    /// note names the session any more, while its credential lasts until
-    /// the run ends. Pinned so the direction is deliberate.
+    /// A project session's start in its own project is held to the same
+    /// argument and image checks as any `projectId` command with images: a
+    /// missing argument is a plain command error, and an image from a
+    /// project out of reach is refused, there and in a created project.
     #[test]
-    fn the_self_start_refusal_fails_open_once_the_project_note_is_deleted() {
-        let f = fixture();
-        let coordinator = project_session_in(&f, &f.project_a);
-        let g = session_grant(&coordinator, 1, &f.project_a);
-        let args = start_project_session_in(&f.project_a);
-        let start = || check_with_store("start_project_session", &args, &g, &f.store);
-        assert_denied(start(), "may not start another");
-
-        let note = f.store.get_project_note_by_session(&coordinator).unwrap();
-        f.store.delete_project_note(&note.unwrap().id).unwrap();
-        start().expect("the former own project, once the note is gone");
-    }
-
-    /// The refusal comes after the reach test and ahead of the image check,
-    /// and a missing argument is still a plain command error.
-    #[test]
-    fn the_self_start_refusal_keeps_the_argument_and_reach_checks_first() {
+    fn a_project_sessions_start_keeps_the_argument_and_image_checks() {
         let f = fixture();
         let coordinator = project_session_in(&f, &f.project_a);
         let g = session_grant(&coordinator, 1, &f.project_a);
@@ -2048,26 +1906,18 @@ mod tests {
             err.contains("missing argument: projectId") && !err.starts_with(SCOPE_DENIED_PREFIX),
             "{err}"
         );
-        assert_denied(
-            check_with_store(
-                "start_project_session",
-                &json!({ "projectId": f.project_a, "imageIds": [f.image_b] }),
-                &g,
-                &f.store,
-            ),
-            "may not start another",
-        );
-        // In a created project the image check still runs.
         let made = create_project_by(&f, "made", &format!("session:{coordinator}"));
-        assert_denied(
-            check_with_store(
-                "start_project_session",
-                &json!({ "projectId": made.project, "imageIds": [f.image_b] }),
-                &g,
-                &f.store,
-            ),
-            "image",
-        );
+        for project in [&f.project_a, &made.project] {
+            assert_denied(
+                check_with_store(
+                    "start_project_session",
+                    &json!({ "projectId": project, "imageIds": [f.image_b] }),
+                    &g,
+                    &f.store,
+                ),
+                "image",
+            );
+        }
     }
 
     /// A confined credential is no longer confined to one project, so no

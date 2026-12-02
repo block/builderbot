@@ -605,10 +605,6 @@ a code review. Without --repo, starts a project-level session, which
 researches across the whole project, writes a project note, and may fan
 work out into the project's repos; --type is not allowed there.
 
-A project-level session cannot start another one in its own project:
-the app refuses it (exit 4, `scope_denied`), and the session's MCP tools
-are how it starts work there. It can start one in a project it created.
-
 Prints the new session id and the artifact's hashtag reference. Follow up
 with `stagedctl session wait <sessionId>` to block until it finishes.
 

@@ -39,15 +39,12 @@ use super::files::{self, ControlTransport};
 /// the sessions it starts (`sessions.started_by`) and the projects it
 /// creates (`projects.created_by`).
 ///
-/// The actor is consulted for three authorization decisions. A grant
-/// confined to one project also reaches the projects its actor created,
-/// which are found by comparing [`Actor::started_by`] with
-/// `projects.created_by` (see `web_server/control_scope.rs`). `open_project`
-/// moves the user's window, so the scope table refuses it to a
-/// [`Session`](Self::Session) whatever its scope. And a session that is a
-/// project session, which the table finds through the project note naming
-/// its id, is refused another project session beside itself in its own
-/// project. Every other decision is the scope and access alone.
+/// The actor is consulted for two authorization decisions. A grant confined
+/// to one project also reaches the projects its actor created, which are
+/// found by comparing [`Actor::started_by`] with `projects.created_by` (see
+/// `web_server/control_scope.rs`). And `open_project` moves the user's
+/// window, so the scope table refuses it to a [`Session`](Self::Session)
+/// whatever its scope. Every other decision is the scope and access alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Actor {
     /// A session this instance spawned. `epoch` is the registry
@@ -519,9 +516,9 @@ pub(crate) struct SessionGrantRequest {
 /// stagedctl it can do through the project session alone. That is intended.
 ///
 /// What the grant then allows is the scope table's to say
-/// (`web_server::control_scope`), including the one refusal that is a
-/// project session's alone: starting another project session beside itself
-/// in its own project.
+/// (`web_server::control_scope`), and the table does not ask which kind of
+/// session holds it: a project session's grant starts a project session in
+/// its own project, as a repo session's does.
 pub(crate) fn session_grant_applies(
     workspace_name: Option<&str>,
     project_id: Option<&str>,

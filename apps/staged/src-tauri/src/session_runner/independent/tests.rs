@@ -423,7 +423,10 @@ fn record_run_end_body() -> &'static str {
 /// which must not link the side worktree's `HEAD`. Parking is decided
 /// after the late-Stop check and written where the terminal write would
 /// be. The announcement and the kick wait for the registry entry to go, so
-/// a drain that claims the parked row registers under a free id. And
+/// a drain that claims the parked row registers under a free id. The entry
+/// goes in one of two `late_stop` steps, whichever the run's end takes
+/// (a parked row is not paused, so it takes `end_finished_run`), and each
+/// deregisters before it does anything else. And
 /// `finish_session_run` returns there: a parked session has no completion
 /// side effects, no terminal event, and no follow-up message drained,
 /// since a resume would take the row out of the queue it has just joined.
@@ -445,15 +448,32 @@ fn finish_session_run_parks_in_place_of_the_terminal_write_and_then_stops() {
     let parked = recorded_at("independent::park_for_integration(");
     let terminal_write = recorded_at(".transition_from_running(");
     let record = at("run_end::record_run_end(");
-    let deregistered = at("registry.deregister(");
+    let paused_deregistered = at("late_stop::deregister_paused_run(");
+    let deregistered = at("late_stop::end_finished_run(");
     let announced = at("independent::announce_parked(");
     let terminal_event = at("emit_status(");
 
     assert!(phase_read < hooks && hooks < turn_end);
     assert!(turn_end < mark_finished && mark_finished < decided);
     assert!(decided < parked && parked < terminal_write);
-    assert!(record < deregistered);
+    assert!(record < paused_deregistered && paused_deregistered < deregistered);
     assert!(deregistered < announced && announced < terminal_event);
+
+    // Each step takes the entry out of the registry first.
+    let late_stop = include_str!("../late_stop.rs");
+    let step = |start: &str| {
+        let step = &late_stop[late_stop.find(start).expect(start)..];
+        &step[..step.find("\n}\n").expect("end of the step")]
+    };
+    let finished = step("pub(super) fn end_finished_run<");
+    let entry_gone = finished
+        .find("deregister_finished_run(")
+        .expect("end_finished_run deregisters");
+    assert!(entry_gone < finished.find("run_ended(").expect("run_ended"));
+    assert!(step("pub(super) fn deregister_finished_run(")
+        .contains(".deregister_reporting_cancellation_of(session_id, epoch)"));
+    assert!(step("pub(super) fn deregister_paused_run<")
+        .contains(".deregister_reporting_cancellation_of(session_id, epoch)"));
 
     let after_announce = &body[announced..];
     let returned = after_announce

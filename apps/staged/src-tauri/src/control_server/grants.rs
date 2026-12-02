@@ -46,8 +46,8 @@ use super::files::{self, ControlTransport};
 /// moves the user's window, so the scope table refuses it to a
 /// [`Session`](Self::Session) whatever its scope. And a session that is a
 /// project session, which the table finds through the project note naming
-/// its id, is refused a second project session in its own project. Every
-/// other decision is the scope and access alone.
+/// its id, is refused another project session beside itself in its own
+/// project. Every other decision is the scope and access alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Actor {
     /// A session this instance spawned. `epoch` is the registry
@@ -520,7 +520,8 @@ pub(crate) struct SessionGrantRequest {
 ///
 /// What the grant then allows is the scope table's to say
 /// (`web_server::control_scope`), including the one refusal that is a
-/// project session's alone: a second project session in its own project.
+/// project session's alone: starting another project session beside itself
+/// in its own project.
 pub(crate) fn session_grant_applies(
     workspace_name: Option<&str>,
     project_id: Option<&str>,

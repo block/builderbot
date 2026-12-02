@@ -107,14 +107,18 @@
 //! `start_project_session` ([`ScopeKey::ProjectSessionStart`]) is a
 //! `projectId` command with one refusal inside the caller's reach: a project
 //! session, the coordinator that writes a project note, may not start
-//! another project session in its own project. Project sessions are never
-//! queued and each one holds this same credential, so without the refusal a
-//! coordinator could start copies of itself in its project with nothing to
-//! slow them. Its MCP tools are how it starts work there, and the repo
-//! sessions they start go through the branch queue.
+//! another project session beside itself in its own project with its own
+//! credential. Project sessions are never queued and each one holds this
+//! same credential, so without the refusal a coordinator could start copies
+//! of itself in its project with nothing to slow them. Its MCP tools are how
+//! it starts work there, and the repo sessions they start go through the
+//! branch queue.
 //!
-//! The refusal is that narrow. The caller is a project session when a
-//! project note names its session, which is the row that makes it one (see
+//! The refusal is that narrow. It is a rule about the caller and not a count
+//! of the project's project sessions: the user, a connected app and a repo
+//! session can each start more of them in the same project, and a project
+//! with several is in no broken state. The caller is a project session when
+//! a project note names its session, which is the row that makes it one (see
 //! [`is_project_session`]). Its own project is the one its credential is
 //! scoped to. A project it created is still open to it, as is any project to
 //! a repo session's credential or a connected app's, which are decided as
@@ -384,7 +388,7 @@ pub(crate) fn check_with_store(
         ScopeKey::ProjectSessionStart => {
             let project_id: String = arg(args, "projectId")?;
             require_in_scope(store, grant, &project_id, &elsewhere("project"))?;
-            refuse_second_project_session(cmd, store, grant, &project_id)?;
+            refuse_project_session_self_start(cmd, store, grant, &project_id)?;
             require_images_in_scope(store, args, grant)
         }
         ScopeKey::NewProject => match (&grant.actor, scope) {
@@ -579,15 +583,20 @@ fn require_in_scope(
 }
 
 /// The one refusal inside a caller's reach: a project session starting
-/// another project session in its own project (see the module docs). Run
-/// after [`require_in_scope`], so `project_id` is one the grant reaches.
+/// another project session beside itself in its own project, with its own
+/// credential (see the module docs). Run after [`require_in_scope`], so
+/// `project_id` is one the grant reaches.
 ///
 /// It applies to a session's credential, addressing the project that
 /// credential is scoped to, when the session is a project session. Anything
 /// else passes without a read: a connected app, and a project the session
 /// created. A repo session addressing its own project costs the one-row
 /// read that finds it is not a project session, and passes as before.
-fn refuse_second_project_session(
+///
+/// The message describes the caller and not the project. Other project
+/// sessions may be running in the same project, so it does not say the
+/// project has one, or that this would be its second.
+fn refuse_project_session_self_start(
     cmd: &str,
     store: &Store,
     grant: &ControlGrant,
@@ -603,9 +612,10 @@ fn refuse_second_project_session(
         return Ok(());
     }
     Err(denied(format!(
-        "{cmd} would start a second project session in project {project_id}, which this \
-         credential's session ({session_id}) is the project session of; a project session may \
-         not start another in its own project. Use this session's MCP tools there instead: \
+        "{cmd} would start another project session in project {project_id} beside this \
+         credential's session ({session_id}), which is a project session there; a project \
+         session may not start another beside itself in its own project with its own \
+         credential. Use this session's MCP tools there instead: \
          `start_repo_session` and its follow-up tools start and follow work in the project's \
          repositories, and `add_project_repo` adds a repository"
     )))
@@ -614,9 +624,19 @@ fn refuse_second_project_session(
 /// Whether `session_id` is a project session: the coordinator that writes a
 /// project note. The note that names the session is what makes it one. The
 /// stub is written before the session's first run starts, a resume finds the
-/// session's project through it, and deleting it ends the session. Nothing
+/// session's project through it, and deleting it cancels the session. Nothing
 /// else links a project note to a session, so a repo session is never
 /// mistaken for one.
+///
+/// The two ways the answer can fail go in opposite directions. After the
+/// user deletes the project note it is `false` although the run may still be
+/// alive: `note_commands::delete_project_note_impl` removes the row first
+/// and cancels the session after it, and the credential lasts until the run
+/// ends. Until then the refusal fails open, and the session can start a
+/// project session in what was its own project. Only the user opens that
+/// window, since no command in this table deletes a note, and it closes
+/// with the run, so it is left as it is. A store error is returned as the
+/// command's error, so there the refusal fails closed.
 fn is_project_session(store: &Store, session_id: &str) -> Result<bool, String> {
     store
         .get_project_note_by_session(session_id)
@@ -1891,8 +1911,14 @@ mod tests {
             let err = result.clone().unwrap_err();
             assert_denied(
                 result,
-                "a project session may not start another in its own project",
+                "a project session may not start another beside itself in its own project with \
+                 its own credential",
             );
+            // The project may hold other project sessions, so the refusal
+            // does not count them or call the caller the only one.
+            for implied in ["a second project session", "the project session of"] {
+                assert!(!err.contains(implied), "{implied:?} in: {err}");
+            }
             for needle in [
                 f.project_a.as_str(),
                 coordinator.as_str(),
@@ -1990,6 +2016,23 @@ mod tests {
             ),
             "another project",
         );
+    }
+
+    /// The refusal fails open once the user deletes the project note: no
+    /// note names the session any more, while its credential lasts until
+    /// the run ends. Pinned so the direction is deliberate.
+    #[test]
+    fn the_self_start_refusal_fails_open_once_the_project_note_is_deleted() {
+        let f = fixture();
+        let coordinator = project_session_in(&f, &f.project_a);
+        let g = session_grant(&coordinator, 1, &f.project_a);
+        let args = start_project_session_in(&f.project_a);
+        let start = || check_with_store("start_project_session", &args, &g, &f.store);
+        assert_denied(start(), "may not start another");
+
+        let note = f.store.get_project_note_by_session(&coordinator).unwrap();
+        f.store.delete_project_note(&note.unwrap().id).unwrap();
+        start().expect("the former own project, once the note is gone");
     }
 
     /// The refusal comes after the reach test and ahead of the image check,

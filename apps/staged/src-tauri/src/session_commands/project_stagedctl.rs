@@ -11,9 +11,12 @@
 //! to the project note. So the prompt says which to reach for.
 //!
 //! It also says what the CLI will not do for it. A project session may not
-//! start another project session in its own project: the app refuses that
-//! (`web_server::control_scope`, `ScopeKey::ProjectSessionStart`), and the
-//! prompt says so ahead of the attempt.
+//! start another project session beside itself in its own project with its
+//! own credential: the app refuses that (`web_server::control_scope`,
+//! `ScopeKey::ProjectSessionStart`), and the prompt says so ahead of the
+//! attempt. The prompt, the refusal, the bundled guide and
+//! `stagedctl session start --help` state that one rule, and none of them
+//! says a project has a single project session: others can start more.
 
 /// Follows the shared stagedctl paragraph in a project session's prompt.
 /// Like that paragraph it names no stagedctl verb: the CLI's own help is the
@@ -21,17 +24,17 @@
 ///
 /// The closing sentence leaves stagedctl everything the MCP tools do not
 /// cover. The two before it take one thing back out, so that it is not read
-/// as an invitation: a second project session in this project, which the
-/// app refuses whatever the prompt says.
+/// as an invitation: another project session beside this one in this
+/// project, which the app refuses whatever the prompt says.
 const PROJECT_SESSION_STAGEDCTL_GUIDANCE: &str = "In this project session the MCP tools above \
 remain the way to work in this project's repositories: use `start_repo_session` and its \
 follow-up tools for repo work and `add_project_repo` to add a repository, not their stagedctl \
 equivalents. A session started through stagedctl has no `repo_session_id` for those tools, and \
 a note it writes is not attached to this project note. Do not use stagedctl to start another \
-project session in this project: you are its project session, and the app refuses a second one \
-started with this session's credential. Start a project session through stagedctl only in a \
-project this session created, and only when the task calls for one. Otherwise, use stagedctl \
-for what the MCP tools do not cover.";
+project session in this project: you are a project session here, and the app refuses another \
+one beside you started with this session's credential. Start a project session through \
+stagedctl only in a project this session created, and only when the task calls for one. \
+Otherwise, use stagedctl for what the MCP tools do not cover.";
 
 /// A project session's instructions with the stagedctl guidance after them,
 /// or unchanged when the session cannot run the CLI (`None`: the control
@@ -151,12 +154,19 @@ mod tests {
     /// project the session created as the one place to start one, and only
     /// then leaves stagedctl the rest.
     #[test]
-    fn the_project_paragraph_steers_away_from_a_second_project_session() {
+    fn the_project_paragraph_steers_away_from_starting_another_project_session() {
         let own = PROJECT_SESSION_STAGEDCTL_GUIDANCE;
         let refusal = own
             .find("Do not use stagedctl to start another project session in this project")
-            .expect("the steer away from a second project session");
-        assert!(own.contains("the app refuses a second one"));
+            .expect("the steer away from another project session beside this one");
+        assert!(own.contains(
+            "the app refuses another one beside you started with this session's credential"
+        ));
+        // The project may hold other project sessions; the paragraph does
+        // not call this one the only one.
+        for implied in ["its project session", "a second one"] {
+            assert!(!own.contains(implied), "{implied:?} in: {own}");
+        }
         let created = own
             .find("only in a project this session created")
             .expect("where a project session may be started");
@@ -179,8 +189,13 @@ mod tests {
             "The repo sessions of a remote project run on the project's workspace, where they \
              cannot reach the app, and receive no credential.",
             "in a remote project the project session is the only session that holds one",
-            "It cannot start another project session in its own project",
+            "It cannot start another project session beside itself in its own project with \
+             `stagedctl`",
+            "It cannot use its own credential to start another project session beside itself \
+             in its own project",
             "`stagedctl session start` without `--repo` is refused there (exit 4, `scope_denied`)",
+            "The limit is on the caller and not on the project: the user, a connected app or a \
+             repo session can start further project sessions there",
             "It should start a further project session only in a project it created, and only \
              when the task calls for a coordinator there.",
             "A repo session is not held to this limit.",
@@ -191,6 +206,10 @@ mod tests {
         assert!(
             !flat.contains("with the same reach"),
             "the guide still presents a project session's credential as parity"
+        );
+        assert!(
+            !flat.contains("the project already has its project session"),
+            "the guide still reads as if a project has exactly one project session"
         );
     }
 

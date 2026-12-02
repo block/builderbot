@@ -1660,9 +1660,9 @@ mod tests {
     /// session grant; `session_runner/tests/control_grant.rs` is where a
     /// project session failing to get a credential would show. What is
     /// specific to a coordinator holding one is decided here on purpose:
-    /// it may not start another project session in its own project, it may
-    /// start one in a project it created, and it may cancel its own
-    /// session, as any session may.
+    /// it may not start another project session beside itself in its own
+    /// project, it may start one in a project it created, and it may cancel
+    /// its own session, as any session may.
     #[tokio::test]
     async fn a_project_sessions_credential_is_accepted_within_its_project() {
         use crate::store::{Branch, Project, ProjectNote, Session, Store};
@@ -1773,8 +1773,8 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{cmd} within the project was refused: {e}"));
         }
 
-        // The one thing in its own project it is refused: a second project
-        // session there. The refusal says where to go instead.
+        // The one thing in its own project it is refused: another project
+        // session beside itself there. The refusal says where to go instead.
         let err = check_with_store(
             "start_project_session",
             &json!({ "projectId": own.id, "prompt": "go" }),
@@ -1787,7 +1787,7 @@ mod tests {
             "{err}"
         );
         assert!(
-            err.contains("may not start another in its own project")
+            err.contains("may not start another beside itself in its own project")
                 && err.contains("MCP tools")
                 && err.contains("`start_repo_session`"),
             "{err}"

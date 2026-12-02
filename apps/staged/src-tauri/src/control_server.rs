@@ -1676,11 +1676,6 @@ mod tests {
         store.create_branch(&other_branch).unwrap();
         let elsewhere = Session::new_running("elsewhere", &dir).with_branch(&other_branch.id);
         store.create_session(&elsewhere).unwrap();
-        // A project the coordinator created, recorded as `create_project`
-        // records it: under the actor string, which carries no epoch.
-        let created =
-            Project::named("gamma").with_created_by(&format!("session:{}", coordinator.id));
-        store.create_project(&created).unwrap();
 
         let root = private_tempdir();
         let instance = files::instance_dir_path(root.path(), 4242);
@@ -1756,22 +1751,19 @@ mod tests {
             ("create_project", json!({ "name": "delta" })),
             // Its own session, by its own id: allowed, as for any session.
             ("cancel_session", json!({ "sessionId": coordinator.id })),
-            // A project session in its own project, and in one it created.
+            // A further project session in its own project.
             (
                 "start_project_session",
                 json!({ "projectId": own.id, "prompt": "go" }),
-            ),
-            (
-                "start_project_session",
-                json!({ "projectId": created.id, "prompt": "go" }),
             ),
         ] {
             check_with_store(cmd, &args, &grant, &store)
                 .unwrap_or_else(|e| panic!("{cmd} within the project was refused: {e}"));
         }
-        // A project that is not the session's and that it did not create:
-        // the user's, with another session running in it. And the shared
-        // tag catalog, which takes an unconfined grant.
+        // A project that is not the session's: the user's, with another
+        // session running in it. Who created a project plays no part in
+        // reach, so there is no third kind to try. And the shared tag
+        // catalog, which takes an unconfined grant.
         for (cmd, args) in [
             ("get_project_timeline", json!({ "projectId": other.id })),
             ("list_project_notes", json!({ "projectId": other.id })),

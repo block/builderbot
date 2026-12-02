@@ -79,6 +79,9 @@ unless the user's request says otherwise:
 - Do not edit the tag catalog (`stagedctl tag create|edit|move`,
   `stagedctl tag group …`). Every project shares it.
 
+The app does not enforce these defaults. The credential can do all three,
+so keeping to them is up to you.
+
 The user's request overrides each default. When it asks for work in
 another project, for a session to be cancelled or for a catalog change, do
 that. The user's request is what this session was asked to do: its prompt
@@ -98,14 +101,15 @@ project is named: `stagedctl project open` (see "Showing a project in the
 app"), `stagedctl connect` and `disconnect`, and holding more than a fixed
 number of created projects (see "Safety invariant").
 
-The app enforces this where it can see it: `stagedctl connect` and
+The rule against obtaining another credential is one the app does
+enforce, where it can see the attempt: `stagedctl connect` and
 `disconnect`, and reconnects to a connected-app grant, are refused (exit 4,
 `scope_denied`) when the caller presents a session credential *or* when the
 calling process is traceable to a running session's agent process. Be
 clear about what that is: processes running as the same user are not a hard
-security boundary, so this is a strong default and an honest attribution,
-not a sandbox. The rule stands regardless of whether a given attempt would
-be caught.
+security boundary, so the refusal is a strong default and an honest
+attribution, not a sandbox. The rule stands regardless of whether a given
+attempt would be caught.
 
 A project session's credential is held to this boundary and to nothing
 narrower. It may start further project sessions (`stagedctl session start`

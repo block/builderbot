@@ -42,13 +42,15 @@
 //! # Creating a project
 //!
 //! `create_project` ([`ScopeKey::NewProject`]) names no project to compare,
-//! so the decision is the access level and who is asking. A session may
-//! create one, and so may a connected app approved for every project. A
-//! connected app approved for one project may not: the user's consent named
-//! that project. The arm stamps the new project with the caller's actor
-//! string and holds a session to a limit on how many it may hold
-//! (`project_commands::control`). The limit is counted from that stamp. It
-//! guards against a runaway agent and has nothing to do with reach.
+//! so the decision is the access level and whether the credential is
+//! confined. A session may create one, and so may a connected app approved
+//! for every project: both hold an unconfined credential. A confined one may
+//! not, whoever holds it. The one minted is a connected app approved for one
+//! project, and the user's consent named that project. The arm stamps the
+//! new project with the caller's actor string and holds a session to a limit
+//! on how many it may hold (`project_commands::control`). The limit is
+//! counted from that stamp. It guards against a runaway agent and has
+//! nothing to do with reach.
 //! `add_project_repo` is an ordinary `projectId` command, so a session may
 //! add repos to any project.
 //!
@@ -146,9 +148,10 @@ pub(crate) enum ScopeKey {
     ResultFilter,
     /// A `projectId` argument.
     ProjectArg,
-    /// `create_project`: no project exists to compare. Any session may, and
-    /// any connected app approved for every project. A connected app
-    /// approved for one project may not.
+    /// `create_project`: no project exists to compare. An unconfined grant
+    /// may: any session's, and a connected app's approved for every project.
+    /// A confined grant may not, which is a connected app approved for one
+    /// project.
     NewProject,
     /// A `branchId` argument; the branch's project.
     BranchArg,
@@ -361,13 +364,23 @@ pub(crate) fn check_with_store(
             require_in_scope(grant, &project_id, &elsewhere("project"))?;
             require_images_in_scope(store, args, grant)
         }
-        ScopeKey::NewProject => match (&grant.actor, scope) {
-            (Actor::App { .. }, Some(allowed)) => Err(denied(format!(
-                "{cmd} needs a connected app approved for every project; this one was \
-                 approved for project {allowed} only. Reconnect without --project to create \
-                 projects"
-            ))),
-            _ => Ok(()),
+        // Decided by the scope alone, whoever holds it, so that no project
+        // can name a confined credential as its creator. The actor only
+        // picks the wording: a connected app is told how to get a credential
+        // that may create.
+        ScopeKey::NewProject => match scope {
+            Some(allowed) => Err(denied(match &grant.actor {
+                Actor::App { .. } => format!(
+                    "{cmd} needs a connected app approved for every project; this one was \
+                     approved for project {allowed} only. Reconnect without --project to \
+                     create projects"
+                ),
+                Actor::Session { .. } => format!(
+                    "{cmd} needs a credential for every project; {}",
+                    covers(allowed)
+                ),
+            })),
+            None => Ok(()),
         },
         ScopeKey::BranchArg => {
             let branch_id: String = arg(args, "branchId")?;
@@ -456,7 +469,7 @@ pub(crate) fn check_with_store(
                 let project_id = branch_project(store, &note.branch_id)?;
                 require_in_scope(grant, &project_id, &elsewhere("note"))?;
                 require_in_scope(grant, &target_project_id, DESTINATION_OUT_OF_REACH)?;
-                require_note_media_in_scope(store, grant, &project_id, "the note", &note.content)?;
+                require_note_media_in_scope(store, grant, "the note", &note.content)?;
             }
             Ok(())
         }
@@ -471,13 +484,7 @@ pub(crate) fn check_with_store(
                 let project_id = &note.project_id;
                 require_in_scope(grant, project_id, &elsewhere("project note"))?;
                 require_in_scope(grant, &target_project_id, DESTINATION_OUT_OF_REACH)?;
-                require_note_media_in_scope(
-                    store,
-                    grant,
-                    project_id,
-                    "the project note",
-                    &note.content,
-                )?;
+                require_note_media_in_scope(store, grant, "the project note", &note.content)?;
                 if *with_children {
                     for child in store
                         .list_child_notes(&note.id)
@@ -486,7 +493,6 @@ pub(crate) fn check_with_store(
                         require_note_media_in_scope(
                             store,
                             grant,
-                            project_id,
                             &format!("its child note #note:{}", child.id),
                             &child.content,
                         )?;
@@ -567,8 +573,9 @@ fn require_images_in_scope(
 /// The project of each stored image or video `content` embeds, for the note
 /// transfers: the transfer puts every one of them in the destination, so
 /// media from a project outside the grant's reach cannot ride along in a
-/// note's body. `content` is the body of `whose` ("the note"), a note in
-/// `home_project_id`, which the caller has been found to reach.
+/// note's body. `content` is the body of `whose` ("the note"). Media of the
+/// note's own project passes with the rest: the caller has been found to
+/// reach that project, and a confined grant reaches no other.
 ///
 /// A reference with no row is passed over. The transfer leaves it as it is
 /// and carries nothing for it. A row whose file is gone is not passed over,
@@ -577,7 +584,6 @@ fn require_images_in_scope(
 fn require_note_media_in_scope(
     store: &Store,
     grant: &ControlGrant,
-    home_project_id: &str,
     whose: &str,
     content: &str,
 ) -> Result<(), String> {
@@ -591,9 +597,6 @@ fn require_note_media_in_scope(
         let Some(image) = store.get_image(&media_id).map_err(|e| e.to_string())? else {
             continue;
         };
-        if image.project_id == home_project_id {
-            continue;
-        }
         require_in_scope(
             grant,
             &image.project_id,
@@ -1640,6 +1643,34 @@ mod tests {
             ),
             "approved for every project",
         );
+    }
+
+    /// The refusal goes by the scope and not by who holds it, which is what
+    /// keeps a confined credential from being any project's creator. A
+    /// session start mints every project ([`session_credential`]), so a
+    /// session confined to one is built by hand here.
+    #[test]
+    fn create_project_is_refused_to_a_confined_grant_whoever_holds_it() {
+        let f = fixture();
+        let confined_session = ControlGrant {
+            scope: Scope::Project(f.project_a.clone()),
+            ..session_credential("caller")
+        };
+        assert!(matches!(confined_session.actor, Actor::Session { .. }));
+        let result = check_with_store(
+            "create_project",
+            &json!({ "name": "gamma" }),
+            &confined_session,
+            &f.store,
+        );
+        assert_denied(result.clone(), "needs a credential for every project");
+        assert_denied(
+            result.clone(),
+            &format!("covers project {} only", f.project_a),
+        );
+        // A session cannot connect, so it is not told to reconnect.
+        let refusal = result.unwrap_err();
+        assert!(!refusal.contains("Reconnect"), "{refusal}");
     }
 
     #[test]

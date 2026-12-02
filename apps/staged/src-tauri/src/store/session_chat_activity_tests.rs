@@ -484,3 +484,53 @@ fn test_an_update_that_cannot_hide_a_reply_from_the_read_is_written() {
 fn test_the_writers_notice_kind_is_an_authored_kind() {
     assert!(AUTHORED_EVENT_KINDS.contains(&crate::agent::writer::CONFIG_OPTION_FALLBACK_EVENT));
 }
+
+/// So is the kind of the note that says where kept work is, which an
+/// independent commit session's landing writes through the once-only insert.
+/// That insert holds to the list as the plain one does: the note is found by
+/// the read, a repeat adds nothing, and an unlisted kind is refused with
+/// nothing written.
+#[test]
+fn test_the_once_only_insert_takes_authored_kinds_only() {
+    let kept_work = crate::agent::writer::KEPT_WORK_NOTE_EVENT;
+    assert!(AUTHORED_EVENT_KINDS.contains(&kept_work));
+
+    let (store, session) = store_with_session();
+    let note = store
+        .add_authored_session_message_once(
+            &session.id,
+            MessageRole::Assistant,
+            "Kept work is here.",
+            kept_work,
+        )
+        .unwrap()
+        .expect("the first write inserts the row");
+    set_created_at(&store, note, 7_000);
+    assert_eq!(last_reply_at(&store, &session), Some(7_000));
+    assert_eq!(
+        store
+            .add_authored_session_message_once(
+                &session.id,
+                MessageRole::Assistant,
+                "Kept work is here.",
+                kept_work,
+            )
+            .unwrap(),
+        None
+    );
+
+    let error = store
+        .add_authored_session_message_once(
+            &session.id,
+            MessageRole::Assistant,
+            "Notice.",
+            "some_new_notice",
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("AUTHORED_EVENT_KINDS"),
+        "{error}"
+    );
+    assert_eq!(store.get_session_messages(&session.id).unwrap().len(), 1);
+    assert_eq!(replies_the_read_cannot_find(&store, &session), 0);
+}

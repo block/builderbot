@@ -5,7 +5,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use super::deferred_log::store_log;
 use super::messages::VISIBLE_ASSISTANT_FILTER;
 use super::models::{
-    AcpConfigSelection, CompletionReason, PipelineExecution, Session, SessionStatus,
+    AcpConfigSelection, CompletionReason, IndependentPhase, PipelineExecution, Session,
+    SessionStatus,
 };
 use super::session_status_sql;
 use super::{now_timestamp, Store, StoreChange, StoreError};
@@ -16,7 +17,8 @@ use super::{now_timestamp, Store, StoreChange, StoreError};
 pub(super) const SESSION_COLUMNS: &str = "id, prompt, status, working_dir, provider, agent_id,
     error_message, completion_reason, provider_metadata, rate_limit_resets_at, rate_limit_kind,
     created_at, updated_at, owner_pid, pipeline, acp_config_selection, acp_title, branch_id,
-    completion_effects_at, parent_session_id, pre_head_sha, blox_command_id, started_by";
+    completion_effects_at, parent_session_id, pre_head_sha, blox_command_id, started_by,
+    independent_phase, independent_base_sha";
 
 /// [`SESSION_COLUMNS`], each qualified with a table alias, for queries that
 /// join `sessions` with another table carrying an `id`.
@@ -83,6 +85,20 @@ pub(super) const RESUME_CLAIM_UPDATE: &str = "UPDATE sessions
              ELSE agent_id
          END,
          blox_command_id = NULL";
+
+/// `provider_metadata` without the `staged.rateLimitAutoRecovery` fragment,
+/// as the value a `SET provider_metadata = …` writes: the retry bookkeeping
+/// of a rate-limit or network pause, dropped where the episode it counts
+/// has ended. The rest of the metadata is the provider's and stays, and
+/// metadata that is not JSON is left as it is.
+///
+/// Shared by the writes that end an episode without clearing the metadata:
+/// a turn that completes ([`Store::transition_from_running`]), an
+/// independent commit session's implementation that parks to wait for its
+/// branch, and a landing the user puts back on the queue
+/// (`independent_sessions.rs`).
+pub(super) const PROVIDER_METADATA_WITHOUT_AUTO_RECOVERY_SQL: &str =
+    "CASE WHEN json_valid(provider_metadata) THEN json_remove(provider_metadata, '$.staged.rateLimitAutoRecovery') ELSE provider_metadata END";
 
 impl Store {
     /// The session at the top of the chain of sessions that started
@@ -154,8 +170,8 @@ impl Store {
         let acp_config_selection_json =
             serialize_acp_config_selection(session.acp_config_selection.as_ref())?;
         conn.execute(
-            "INSERT INTO sessions (id, prompt, status, working_dir, provider, agent_id, error_message, completion_reason, provider_metadata, rate_limit_resets_at, rate_limit_kind, created_at, updated_at, owner_pid, pipeline, acp_config_selection, acp_title, branch_id, completion_effects_at, parent_session_id, pre_head_sha, blox_command_id, started_by)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+            "INSERT INTO sessions (id, prompt, status, working_dir, provider, agent_id, error_message, completion_reason, provider_metadata, rate_limit_resets_at, rate_limit_kind, created_at, updated_at, owner_pid, pipeline, acp_config_selection, acp_title, branch_id, completion_effects_at, parent_session_id, pre_head_sha, blox_command_id, started_by, independent_phase, independent_base_sha)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
             params![
                 session.id,
                 session.prompt,
@@ -180,6 +196,8 @@ impl Store {
                 session.pre_head_sha,
                 session.blox_command_id,
                 session.started_by,
+                session.independent_phase.map(|phase| phase.as_str()),
+                session.independent_base_sha,
             ],
         )?;
         self.mark_session_written(&session.id, 1);
@@ -270,7 +288,7 @@ impl Store {
             None
         };
         let provider_metadata_expr = if new_status == SessionStatus::Completed {
-            "CASE WHEN json_valid(provider_metadata) THEN json_remove(provider_metadata, '$.staged.rateLimitAutoRecovery') ELSE provider_metadata END"
+            PROVIDER_METADATA_WITHOUT_AUTO_RECOVERY_SQL
         } else {
             "provider_metadata"
         };
@@ -673,6 +691,37 @@ impl Store {
             params![now_timestamp(), std::process::id(), agent_id_to_clear, id],
         )?;
         Ok(self.mark_session_status_written(id, rows))
+    }
+
+    /// Stamp a temporary startup marker on a row a queued claim has just made
+    /// `running`, so the start can go on behind the claim the way an
+    /// immediate start does behind its insert.
+    ///
+    /// The marker is what [`Self::prepare_immediate_branch_session`] compares
+    /// before it stores the full prompt, and what a Stop followed by a Resume
+    /// clears (see [`Self::transition_to_running_clearing_agent_id`]), so a
+    /// start that was abandoned cannot write over the turn that replaced it.
+    ///
+    /// `expected_agent_id` is the `agent_id` the caller read off the queued
+    /// row: nothing for a fresh one, or the marker a start the last quit
+    /// interrupted left behind. Returns `false` when the row is no longer
+    /// `running` with that value, which means it is no longer this start's.
+    ///
+    /// Leaves `updated_at` alone: the claim has just stamped it, and the
+    /// stranded-session sweep compares it.
+    pub fn mark_claimed_session_start(
+        &self,
+        id: &str,
+        expected_agent_id: Option<&str>,
+        start_marker: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE sessions SET agent_id = ?1
+             WHERE id = ?2 AND status = 'running' AND agent_id IS ?3",
+            params![start_marker, id, expected_agent_id],
+        )?;
+        Ok(rows > 0)
     }
 
     /// Put a branch session the last app quit ended back on its branch queue.
@@ -1314,6 +1363,127 @@ impl Store {
         Ok(count > 0)
     }
 
+    /// The branch's queued sessions that wait for its own worktree, oldest
+    /// first: [`Self::get_queued_sessions_for_branch`] without the
+    /// independent commit sessions still waiting to implement.
+    ///
+    /// Those wait for a parallel slot and then work in a side worktree, so
+    /// they are not in line for the branch's worktree and nothing that is
+    /// has to wait behind them. A session waiting to integrate is included:
+    /// it is queued for the worktree like any serial session.
+    pub fn get_queued_sessions_for_branch_worktree(
+        &self,
+        branch_id: &str,
+    ) -> Result<Vec<Session>, StoreError> {
+        self.get_sessions_for_branch_where(
+            branch_id,
+            "status = 'queued' AND independent_phase IS NOT 'implementing'",
+        )
+    }
+
+    /// Whether a session is at work in the branch's own worktree:
+    /// [`Self::has_running_session_for_branch`] without the independent
+    /// commit sessions implementing in side worktrees.
+    ///
+    /// For callers that ask whether the branch's worktree is in use (a push,
+    /// a pull, a rebase, a paused session about to resume there). Callers
+    /// that ask whether anything at all is running on the branch (a deferred
+    /// push, a teardown) use the unfiltered query.
+    ///
+    /// `IS NOT`, not `!=`: the phase is NULL for a serial session, and a
+    /// comparison with NULL is not true.
+    pub fn has_running_session_in_branch_worktree(
+        &self,
+        branch_id: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.read_conn();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sessions
+             WHERE status IN ('running', 'disconnected') AND branch_id = ?1
+               AND independent_phase IS NOT 'implementing'",
+            params![branch_id],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// How many independent commit sessions are implementing on the branch
+    /// right now: `running` (or `disconnected`) in
+    /// [`IndependentPhase::Implementing`]. What the parallel cap counts.
+    ///
+    /// A queued session in that phase is waiting for a slot and a stopped
+    /// one has given its slot up, so neither is counted.
+    pub fn count_implementing_sessions_for_branch(
+        &self,
+        branch_id: &str,
+    ) -> Result<usize, StoreError> {
+        let conn = self.read_conn();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sessions
+             WHERE status IN ('running', 'disconnected') AND branch_id = ?1
+               AND independent_phase = ?2",
+            params![branch_id, IndependentPhase::Implementing.as_str()],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// The branch's independent commit sessions whose commits are not on the
+    /// branch yet, oldest first: every session with a phase other than
+    /// [`IndependentPhase::Integrated`], whatever its status.
+    ///
+    /// These are the sessions that have a side worktree. A stopped or failed
+    /// one keeps its worktree so that it can be continued or retried, and so
+    /// does one that finished without a commit, which is why the status is
+    /// not part of the question.
+    pub fn get_unlanded_independent_sessions_for_branch(
+        &self,
+        branch_id: &str,
+    ) -> Result<Vec<Session>, StoreError> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SESSION_COLUMNS}
+             FROM sessions
+             WHERE branch_id = ?1
+               AND independent_phase IS NOT NULL AND independent_phase != ?2
+             ORDER BY created_at ASC",
+        ))?;
+        let sessions = stmt
+            .query_map(
+                params![branch_id, IndependentPhase::Integrated.as_str()],
+                Self::row_to_session,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(sessions)
+    }
+
+    /// The independent commit sessions a quit left in
+    /// [`IndependentPhase::Integrating`] with no run, oldest first: the rows
+    /// there that an app quit ended (`cancelled` or `error`, with
+    /// [`CompletionReason::AppQuit`]), and any that are `queued`, which no
+    /// write produces and nothing can start.
+    ///
+    /// A row a Stop or a failure left in that phase is not one of them: its
+    /// run ended it while Staged was up. Nor is a `running` row, which a
+    /// run owns or the dead-owner recovery ends.
+    pub fn get_independent_sessions_interrupted_integrating(
+        &self,
+    ) -> Result<Vec<Session>, StoreError> {
+        let conn = self.read_conn();
+        let mut stmt =
+            conn.prepare(&session_status_sql::independent_sessions_interrupted_integrating_sql())?;
+        let sessions = stmt
+            .query_map(
+                params![
+                    IndependentPhase::Integrating.as_str(),
+                    CompletionReason::AppQuit.as_str(),
+                ],
+                Self::row_to_session,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(sessions)
+    }
+
     /// The project's own sessions in flight, oldest first.
     ///
     /// Project-note sessions have no `branch_id` and reach the project only
@@ -1657,6 +1827,14 @@ impl Store {
             completion_reason.as_ref(),
             provider_metadata.as_ref(),
         );
+        let independent_phase_str: Option<String> = row.get(23)?;
+        let independent_phase = independent_phase_str.as_deref().and_then(|s| {
+            let phase = IndependentPhase::parse(s);
+            if phase.is_none() {
+                store_log!(Warn, "Unknown independent session phase: {s}");
+            }
+            phase
+        });
         Ok(Session {
             id: row.get(0)?,
             prompt: row.get(1)?,
@@ -1682,6 +1860,8 @@ impl Store {
             pre_head_sha: row.get(20)?,
             blox_command_id: row.get(21)?,
             started_by: row.get(22)?,
+            independent_phase,
+            independent_base_sha: row.get(24)?,
         })
     }
 }

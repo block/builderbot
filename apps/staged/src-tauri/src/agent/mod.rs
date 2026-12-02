@@ -261,8 +261,14 @@ fn is_hidden_acp_metadata(message: &SessionMessage) -> bool {
 /// it on `session/load`, so it must not become a replay boundary: the match
 /// cursor advances only past boundaries the replay reproduces, and one that can
 /// never match would stall it for the rest of the session.
-fn is_staged_authored_row(message: &SessionMessage) -> bool {
-    message.acp.acp_event_kind.as_deref() == Some(writer::CONFIG_OPTION_FALLBACK_EVENT)
+///
+/// It is not something the agent said either, so a reader that wants the
+/// agent's own words steps over it too (`project_mcp`'s `output`).
+pub(crate) fn is_staged_authored_row(message: &SessionMessage) -> bool {
+    matches!(
+        message.acp.acp_event_kind.as_deref(),
+        Some(writer::CONFIG_OPTION_FALLBACK_EVENT | writer::KEPT_WORK_NOTE_EVENT)
+    )
 }
 
 fn is_acp_message_chunk_with_id(message: &SessionMessage) -> bool {
@@ -428,6 +434,31 @@ mod tests {
                  claude-fable-5-1[1m] (Fable).",
                 AcpMessageMetadata {
                     acp_event_kind: Some(writer::CONFIG_OPTION_FALLBACK_EVENT.to_string()),
+                    ..Default::default()
+                },
+            ),
+            message(3, MessageRole::Assistant, "done", Default::default()),
+        ]);
+
+        assert_eq!(boundaries.len(), 2);
+        assert_eq!(boundaries[0].role, "user");
+        assert_eq!(boundaries[1].content, "done");
+    }
+
+    /// The same for the note that says where Staged kept work it took out
+    /// of the branch worktree: it sits in the transcript between two of the
+    /// agent's turns, and the turn after it has to load the conversation.
+    #[test]
+    fn replay_boundaries_skip_staged_authored_kept_work_notes() {
+        let boundaries = replay_boundaries_from_messages(vec![
+            message(1, MessageRole::User, "do the thing", Default::default()),
+            message(
+                2,
+                MessageRole::Assistant,
+                "A note from Staged, not from the agent, about work it kept while landing \
+                 this session's commits.",
+                AcpMessageMetadata {
+                    acp_event_kind: Some(writer::KEPT_WORK_NOTE_EVENT.to_string()),
                     ..Default::default()
                 },
             ),

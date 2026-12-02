@@ -93,6 +93,52 @@ async fn deferred_push_waits_for_the_branchs_running_session() {
     assert_eq!(fire(&store, &branch.id).await, (false, vec![]));
 }
 
+/// "Push after current work" waits for parallel sessions as well: one
+/// implementing in a side worktree has commits the push is meant to include,
+/// and so has one waiting for its turn to integrate.
+#[tokio::test]
+async fn deferred_push_waits_for_a_parallel_session_until_it_has_landed() {
+    let (store, branch) = setup_branch_store();
+    let session = store::Session::new_running("parallel", Path::new("/tmp/staged-test-side"))
+        .with_branch(&branch.id)
+        .with_agent("agent-parallel")
+        .as_independent();
+    store.create_session(&session).unwrap();
+    store
+        .create_commit(&store::Commit::new_pending(&branch.id).with_session(&session.id))
+        .unwrap();
+    // A push asked for now would go ahead; it is the deferred one that waits.
+    assert_eq!(
+        crate::prs::branch_work_in_flight(&store, &branch.id).unwrap(),
+        crate::prs::BranchWorkInFlight::None
+    );
+
+    arm(&store, &branch.id, PUSH).await;
+    assert_eq!(fire(&store, &branch.id).await, (false, vec![]));
+
+    // Implemented, and queued to integrate.
+    assert!(store
+        .park_independent_session_for_integration(&session.id)
+        .unwrap());
+    assert_eq!(fire(&store, &branch.id).await, (false, vec![]));
+
+    // Integrating.
+    assert!(store
+        .claim_independent_session_for_integration(&session.id)
+        .unwrap());
+    assert_eq!(fire(&store, &branch.id).await, (false, vec![]));
+    assert!(
+        deferred_push_of(&store, &branch.id).is_some(),
+        "still armed"
+    );
+
+    assert!(store
+        .mark_independent_session_integrated(&session.id)
+        .unwrap());
+    end_session(&store, &session.id);
+    assert_eq!(fire(&store, &branch.id).await, (true, vec![PUSH]));
+}
+
 /// (b) A running project-note session holds the push too — the branch
 /// queries cannot see it — and each of the four variants fires as armed,
 /// exactly once, when the project goes idle.

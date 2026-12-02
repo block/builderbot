@@ -413,7 +413,8 @@ fn a_completed_run_that_cannot_read_its_outbox_is_parked_for_the_sweep() {
     assert_eq!(
         turn_artifact_hooks(
             terminal_state_completed_successfully(status, &reason),
-            &reason
+            &reason,
+            false
         ),
         TurnArtifactHooks::Skip,
         "no empty note is stored"

@@ -73,6 +73,11 @@ fn find_known_agent_binary(agent: &KnownAgent) -> Option<PathBuf> {
 pub struct AcpProviderInfo {
     pub id: String,
     pub label: String,
+    /// Whether a commit session run by this provider may be an independent
+    /// one (see [`supports_independent_sessions`]). Carried here so a client
+    /// that offers the mode reads the list this crate keeps, not a copy.
+    #[serde(rename = "supportsIndependentSessions")]
+    pub supports_independent_sessions: bool,
 }
 
 /// Scan the system for all known ACP agents that are installed.
@@ -93,6 +98,7 @@ pub fn discover_providers() -> Vec<AcpProviderInfo> {
             .map(|(agent, _)| AcpProviderInfo {
                 id: agent.id.to_string(),
                 label: agent.label.to_string(),
+                supports_independent_sessions: supports_independent_sessions(agent.id),
             })
             .collect()
     })
@@ -111,6 +117,24 @@ pub fn find_acp_agent_by_id(provider_id: &str) -> Option<AcpAgent> {
             })
         })
 }
+
+/// Whether a commit session run by `provider_id` may be an independent one:
+/// implemented in a side worktree of its own, then landed by a turn that runs
+/// there and writes in the branch's worktree and the clone's git directory.
+///
+/// A harness is listed once the two-directory test has passed against it
+/// (`driver/tests/real_bridge/two_directories.rs`, which records each run),
+/// with the access [`crate::AcpDriver::with_additional_directories`] and
+/// [`crate::integration_session_mode`] give it. One that has not been run,
+/// or did not pass, is left off and its commit sessions stay serial.
+pub fn supports_independent_sessions(provider_id: &str) -> bool {
+    INDEPENDENT_SESSION_PROVIDERS.contains(&provider_id)
+}
+
+/// See [`supports_independent_sessions`]. Pi is not installed where the
+/// test was run, and Amp's CLI did not answer a prompt there, so neither
+/// has been run.
+pub(crate) const INDEPENDENT_SESSION_PROVIDERS: &[&str] = &["claude", "codex", "goose"];
 
 /// Return the CLI command names of all known agents (for error messages).
 pub fn known_agent_commands() -> Vec<&'static str> {
@@ -331,6 +355,32 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    /// A client offers the independent mode from this flag, so it has to
+    /// go out under the name the client reads and agree with the list.
+    #[test]
+    fn provider_info_reports_independent_session_support() {
+        use super::{supports_independent_sessions, AcpProviderInfo, KNOWN_AGENTS};
+
+        for agent in KNOWN_AGENTS {
+            let info = AcpProviderInfo {
+                id: agent.id.to_string(),
+                label: agent.label.to_string(),
+                supports_independent_sessions: supports_independent_sessions(agent.id),
+            };
+            let json = serde_json::to_value(&info).unwrap();
+            assert_eq!(
+                json["supportsIndependentSessions"],
+                supports_independent_sessions(agent.id),
+                "{}",
+                agent.id
+            );
+        }
+        assert!(supports_independent_sessions("claude"));
+        assert!(!KNOWN_AGENTS
+            .iter()
+            .all(|agent| supports_independent_sessions(agent.id)));
     }
 
     #[test]

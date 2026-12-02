@@ -3,6 +3,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type {
   BranchTimeline as BranchTimelineData,
   CommitTimelineItem,
+  IndependentPhase,
   NoteTimelineItem,
   ReviewTimelineItem,
 } from '../../types';
@@ -13,6 +14,11 @@ import type {
  * a manual resume reads "Resume", like any session that ended. The answer is
  * the row's `willAutoResume`, sent by the backend with each commit, note and
  * review.
+ *
+ * An independent commit session keeps that promise only where its button is
+ * a Resume. One that paused while landing is not resumed where it stopped:
+ * its button puts it back on the branch's queue and reads "Retry
+ * integration", whether or not the scheduler will do the same by itself.
  */
 
 vi.mock('./TimelineRow.svelte', () => import('../sessions/testStubs/TimelineRowStub.svelte'));
@@ -33,7 +39,11 @@ vi.mock('./liveSessionHints', async (importOriginal) => ({
 
 import BranchTimeline from './BranchTimeline.svelte';
 
-type Paused = { sessionId: string; willAutoResume?: boolean };
+type Paused = {
+  sessionId: string;
+  willAutoResume?: boolean;
+  independentPhase?: IndependentPhase;
+};
 
 /** The session fields of a row whose session paused on the network. */
 function paused({ sessionId, willAutoResume }: Paused) {
@@ -58,6 +68,7 @@ function pendingCommit(row: Paused): CommitTimelineItem {
     sortTimestamp: 1_000,
     order: 0,
     isOwnCommit: true,
+    independentPhase: row.independentPhase ?? null,
     ...paused(row),
   } as CommitTimelineItem;
 }
@@ -167,4 +178,44 @@ describe('BranchTimeline Resume label on a paused row', () => {
       expect(resumeLabel('unknown')).toBe('Resume');
     });
   }
+
+  it('keeps the promise on an independent commit paused while implementing', async () => {
+    await mountTimeline({
+      commits: [
+        pendingCommit({
+          sessionId: 'waiting',
+          willAutoResume: true,
+          independentPhase: 'implementing',
+        }),
+        pendingCommit({
+          sessionId: 'manual',
+          willAutoResume: false,
+          independentPhase: 'implementing',
+        }),
+      ],
+    });
+
+    expect(resumeLabel('waiting')).toBe('Resume now');
+    expect(resumeLabel('manual')).toBe('Resume');
+  });
+
+  it('reads "Retry integration" on an independent commit paused while landing', async () => {
+    await mountTimeline({
+      commits: [
+        pendingCommit({
+          sessionId: 'waiting',
+          willAutoResume: true,
+          independentPhase: 'awaiting_integration',
+        }),
+        pendingCommit({
+          sessionId: 'manual',
+          willAutoResume: false,
+          independentPhase: 'awaiting_integration',
+        }),
+      ],
+    });
+
+    expect(resumeLabel('waiting')).toBe('Retry integration');
+    expect(resumeLabel('manual')).toBe('Retry integration');
+  });
 });

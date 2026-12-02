@@ -51,6 +51,8 @@ fn config(session_id: &str) -> SessionConfig {
         expose_pikchr_tools: false,
         parent_project_note_id: None,
         background_hold: None,
+        commit_dir: None,
+        integration: None,
     }
 }
 

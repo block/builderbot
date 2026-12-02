@@ -8,6 +8,7 @@
 //! and emits a `git-state-updated` event that the frontend merges into the
 //! existing timeline.
 
+mod commit_delete;
 mod git_state_follow_up;
 
 use crate::blox::ExecMode;
@@ -249,6 +250,9 @@ fn parse_commit_lines(
                 completion_reason: resolved.completion_reason,
                 session_error_message: resolved.error_message,
                 pipeline_kind: None,
+                independent_phase: resolved.independent_phase,
+                session_provider: None,
+                resumes_conversation: false,
                 rate_limit_resets_at: resolved.rate_limit_resets_at,
                 rate_limit_kind: resolved.rate_limit_kind,
                 will_auto_resume: resolved.will_auto_resume,
@@ -290,6 +294,9 @@ fn map_local_commits(
                 completion_reason: resolved.completion_reason,
                 session_error_message: resolved.error_message,
                 pipeline_kind: None,
+                independent_phase: resolved.independent_phase,
+                session_provider: None,
+                resumes_conversation: false,
                 rate_limit_resets_at: resolved.rate_limit_resets_at,
                 rate_limit_kind: resolved.rate_limit_kind,
                 will_auto_resume: resolved.will_auto_resume,
@@ -574,6 +581,16 @@ fn build_branch_timeline(store: &Arc<Store>, branch_id: &str) -> Result<BranchTi
                 .session_id
                 .as_deref()
                 .and_then(|sid| store.get_session(sid).ok().flatten());
+            // A queued row with a conversation is one launch resume put back
+            // on the queue: when its turn comes it carries on in the
+            // branch's worktree, where a fresh row starts from its prompt.
+            let resumes_conversation = session.as_ref().is_some_and(|session| {
+                session.status == crate::store::SessionStatus::Queued
+                    && matches!(
+                        crate::session_commands::queued_start_kind(session),
+                        crate::session_commands::QueuedStartKind::Resume { .. }
+                    )
+            });
 
             commits.push(CommitTimelineItem {
                 id: Some(dc.id.clone()),
@@ -593,6 +610,9 @@ fn build_branch_timeline(store: &Arc<Store>, branch_id: &str) -> Result<BranchTi
                 completion_reason: resolved.completion_reason,
                 session_error_message: resolved.error_message,
                 pipeline_kind: session.and_then(|s| s.pipeline).and_then(|p| p.kind),
+                independent_phase: resolved.independent_phase,
+                session_provider: resolved.provider,
+                resumes_conversation,
                 rate_limit_resets_at: resolved.rate_limit_resets_at,
                 rate_limit_kind: resolved.rate_limit_kind,
                 will_auto_resume: resolved.will_auto_resume,
@@ -723,6 +743,7 @@ fn build_branch_timeline(store: &Arc<Store>, branch_id: &str) -> Result<BranchTi
         reviews,
         images,
         git_state,
+        independent_implement_cap: crate::session_commands::INDEPENDENT_IMPLEMENT_CAP,
     })
 }
 
@@ -1423,6 +1444,12 @@ pub(crate) fn discard_worktree_changes_impl(
 /// Cancel and delete any reviews (auto or manual) created at or after a commit's
 /// `created_at` timestamp.  If a review has an active session, the session is
 /// cancelled via the registry and then deleted.
+///
+/// That timestamp is when the commit's session started, which stands in for
+/// when the commit landed: a serial session holds its branch from one to the
+/// other, so no review of anything else falls in between. The commit of an
+/// independent session is the exception; see
+/// [`commit_delete::reviewed_after_landing`].
 pub(crate) fn cleanup_reviews_after_commit(
     store: &Arc<Store>,
     registry: &session_runner::SessionRegistry,
@@ -1430,15 +1457,19 @@ pub(crate) fn cleanup_reviews_after_commit(
 ) {
     // Only clean up reviews for commits that actually landed (have a SHA).
     // Pending/failed commits without a SHA never produced a reviewable diff.
-    if commit.sha.is_none() {
+    let Some(sha) = commit.sha.as_deref() else {
         return;
-    }
+    };
 
     let reviews = match store.find_reviews_created_since(&commit.branch_id, commit.created_at) {
         Ok(r) => r,
         Err(_) => return,
     };
+    let landed_in_parallel = commit_delete::commit_of_independent_session(store, commit);
     for review in reviews {
+        if landed_in_parallel && !commit_delete::reviewed_after_landing(&review, commit, sha) {
+            continue;
+        }
         if let Some(ref sid) = review.session_id {
             registry.cancel(sid);
             let _ = store.delete_session(sid);
@@ -1568,24 +1599,60 @@ pub(crate) fn delete_pending_commit_impl<R: tauri::Runtime>(
     // Clean up reviews created at or after this commit
     cleanup_reviews_after_commit(store, registry, &commit);
 
-    store.delete_commit(commit_id).map_err(|e| e.to_string())?;
+    // Read before the commit goes: the store removes a session that is not
+    // running with its last artifact.
+    let session = commit
+        .session_id
+        .as_deref()
+        .and_then(|sid| store.get_session(sid).ok().flatten());
 
     // As in `delete_note_impl`: a kept session is cancelled if queued, a
     // failed delete is reported, and the branch is kicked either way.
     let session_outcome = match commit.session_id.as_deref() {
-        Some(sid) if delete_session => store
-            .delete_session(sid)
-            .map_err(|e| format!("Failed to delete session {sid} of commit {commit_id}: {e}")),
-        Some(sid) => crate::session_commands::cancel_queued_session_of_deleted_artifact(
-            store, app_handle, sid,
-        ),
-        None => Ok(()),
+        // A session that is landing this commit holds the branch's worktree
+        // through its row. Its run is stopped and puts the worktree back
+        // before anything is deleted, so the kick below starts the
+        // branch's next session in a worktree that is settled.
+        Some(sid) if delete_session => {
+            crate::branches::independent_cleanup::delete_once_integration_has_settled(
+                store,
+                registry,
+                sid,
+                || {
+                    store.delete_commit(commit_id).map_err(|e| e.to_string())?;
+                    Ok(store.delete_session(sid).map_err(|e| {
+                        format!("Failed to delete session {sid} of commit {commit_id}: {e}")
+                    }))
+                },
+            )?
+        }
+        Some(sid) => {
+            // The store removes a session that is not running with its last
+            // artifact, so this delete can take the row as well.
+            if let Some(session) = session.as_ref() {
+                crate::branches::independent_cleanup::renew_kept_refs_before_delete(store, session);
+            }
+            store.delete_commit(commit_id).map_err(|e| e.to_string())?;
+            crate::session_commands::cancel_queued_session_of_deleted_artifact(
+                store, app_handle, sid,
+            )
+        }
+        None => {
+            store.delete_commit(commit_id).map_err(|e| e.to_string())?;
+            Ok(())
+        }
     };
     crate::session_queue::kick(
         app_handle,
         &commit.branch_id,
         crate::session_queue::KickSource::ArtifactDeleted,
     );
+    // The side worktree of an independent commit session held the commit
+    // this was to become. With the pending commit gone it has nothing to
+    // land, whether or not its row was kept.
+    if let Some(session) = session {
+        crate::branches::independent_cleanup::release_deleted_session(store, registry, session);
+    }
 
     session_outcome
 }
@@ -1621,6 +1688,18 @@ pub(crate) async fn delete_commit_impl(
             .get_branch(&branch_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
+
+        // For a local branch, held from the check for a landing in progress
+        // until the rows are gone, so that none starts under the reset or
+        // has its row deleted from under it. A remote branch has no
+        // independent sessions.
+        let launch_lock = branch
+            .workspace_name
+            .is_none()
+            .then(|| crate::session_commands::branch_session_launch_lock_for(&branch_id));
+        let _launching = launch_lock
+            .as_ref()
+            .map(|lock| lock.lock().unwrap_or_else(|p| p.into_inner()));
 
         if let Some(ref ws_name) = branch.workspace_name {
             // Remote branch: use blox::ws_exec with a single atomic shell command
@@ -1684,6 +1763,8 @@ pub(crate) async fn delete_commit_impl(
 
             let worktree = Path::new(&workdir.path);
 
+            commit_delete::ensure_no_integration_is_landing(&store, &branch_id)?;
+
             // Verify the commit is the current HEAD
             let head_sha = git::get_head_sha(worktree).map_err(|e| e.to_string())?;
             if !head_sha.starts_with(&commit_sha)
@@ -1711,13 +1792,12 @@ pub(crate) async fn delete_commit_impl(
             // Clean up reviews created at or after this commit
             cleanup_reviews_after_commit(&store, &registry, &db_commit);
 
-            let _ = store.delete_commit(&db_commit.id);
-
-            if delete_session.unwrap_or(false) {
-                if let Some(sid) = db_commit.session_id {
-                    let _ = store.delete_session(&sid);
-                }
-            }
+            commit_delete::delete_commit_rows(
+                &store,
+                &registry,
+                &db_commit,
+                delete_session.unwrap_or(false),
+            );
         }
 
         Ok(())
@@ -2146,6 +2226,174 @@ mod tests {
         };
         assert_eq!(kind_of(&rebase_commit.id), Some(PipelineKind::Rebase));
         assert_eq!(kind_of(&plain_commit.id), None);
+    }
+
+    /// The row of an independent commit session carries the session's phase:
+    /// the same `queued` or `running` status reads differently in each one,
+    /// and the client's queue rules leave an implementing session out of the
+    /// branch worktree's count. The timeline carries the cap on those
+    /// sessions too, so the client mirrors it without a number of its own.
+    #[test]
+    fn build_branch_timeline_commit_carries_independent_phase_and_cap() {
+        use crate::store::IndependentPhase;
+
+        let (repo, _visible_sha, _stale_sha) = repo_with_visible_and_stale_commit();
+        let (store, branch) = store_with_branch(&repo);
+
+        let implementing = Session::new_running("add a cache", Path::new("/tmp")).as_independent();
+        let mut waiting = Session::new_queued("add an index").as_independent();
+        waiting.independent_phase = Some(IndependentPhase::AwaitingIntegration);
+        let serial = running_session(&store, "add more tests", None);
+        store.create_session(&implementing).unwrap();
+        store.create_session(&waiting).unwrap();
+        let implementing_commit = Commit::new_pending(&branch.id).with_session(&implementing.id);
+        let waiting_commit = Commit::new_pending(&branch.id).with_session(&waiting.id);
+        let serial_commit = Commit::new_pending(&branch.id).with_session(&serial.id);
+        for commit in [&implementing_commit, &waiting_commit, &serial_commit] {
+            store.create_commit(commit).unwrap();
+        }
+
+        let timeline = build_branch_timeline(&store, &branch.id).unwrap();
+
+        let row = |commit_id: &str| {
+            timeline
+                .commits
+                .iter()
+                .find(|c| c.id.as_deref() == Some(commit_id))
+                .unwrap()
+        };
+        assert_eq!(
+            row(&implementing_commit.id).independent_phase,
+            Some(IndependentPhase::Implementing)
+        );
+        assert_eq!(
+            row(&waiting_commit.id).independent_phase,
+            Some(IndependentPhase::AwaitingIntegration)
+        );
+        assert_eq!(row(&serial_commit.id).independent_phase, None);
+        // Git-backed rows on the branch have no session here, so no phase.
+        assert!(timeline
+            .commits
+            .iter()
+            .filter(|c| c.session_id.is_none())
+            .all(|c| c.independent_phase.is_none()));
+
+        // On the wire: the phase in the store's spelling, and absent for a
+        // serial session, so existing rows serialise as they did.
+        let json = serde_json::to_value(&timeline).unwrap();
+        let wire_row = |commit_id: &str| {
+            json["commits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == commit_id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            wire_row(&implementing_commit.id)["independentPhase"],
+            "implementing"
+        );
+        assert_eq!(
+            wire_row(&waiting_commit.id)["independentPhase"],
+            "awaiting_integration"
+        );
+        assert!(wire_row(&serial_commit.id)
+            .get("independentPhase")
+            .is_none());
+        assert_eq!(
+            json["independentImplementCap"],
+            crate::session_commands::INDEPENDENT_IMPLEMENT_CAP
+        );
+    }
+
+    /// A pending commit row says which agent its session is set to run on,
+    /// and whether a queued one has a conversation to resume. The client
+    /// reads both to offer "Start in parallel" only where the backend would
+    /// take it: the mode depends on the agent, and a session launch resume
+    /// put back on the queue has already worked in the branch's worktree.
+    #[test]
+    fn build_branch_timeline_pending_commit_carries_provider_and_resume() {
+        let (repo, _visible_sha, _stale_sha) = repo_with_visible_and_stale_commit();
+        let (store, branch) = store_with_branch(&repo);
+
+        let fresh = Session::new_queued("add a cache").with_branch(&branch.id);
+        let on_codex = Session::new_queued("add an index")
+            .with_branch(&branch.id)
+            .with_provider("codex");
+        // An immediate start's placeholder is not a conversation.
+        let placeholder = Session::new_queued("add a queue")
+            .with_branch(&branch.id)
+            .with_agent(&format!(
+                "{}1",
+                crate::session_commands::PENDING_BRANCH_START_AGENT_ID_PREFIX
+            ));
+        // Ran, cut short by a quit, and re-queued with its conversation.
+        let requeued = Session::new_running("add more tests", Path::new("/tmp"))
+            .with_branch(&branch.id)
+            .with_agent("acp-live");
+        // The same conversation, at work: only a queued row waits to resume.
+        let running = Session::new_running("add a log", Path::new("/tmp"))
+            .with_branch(&branch.id)
+            .with_agent("acp-busy");
+        let sessions = [&fresh, &on_codex, &placeholder, &requeued, &running];
+        let commits: Vec<Commit> = sessions
+            .iter()
+            .map(|session| {
+                store.create_session(session).unwrap();
+                let commit = Commit::new_pending(&branch.id).with_session(&session.id);
+                store.create_commit(&commit).unwrap();
+                commit
+            })
+            .collect();
+        assert!(store
+            .transition_from_running(
+                &requeued.id,
+                crate::store::SessionStatus::Cancelled,
+                None,
+                Some(&crate::store::CompletionReason::AppQuit),
+            )
+            .unwrap());
+        assert!(store.transition_app_quit_to_queued(&requeued.id).unwrap());
+
+        let timeline = build_branch_timeline(&store, &branch.id).unwrap();
+
+        let row = |index: usize| {
+            timeline
+                .commits
+                .iter()
+                .find(|c| c.id.as_deref() == Some(commits[index].id.as_str()))
+                .unwrap()
+        };
+        let resumes: Vec<bool> = (0..sessions.len())
+            .map(|index| row(index).resumes_conversation)
+            .collect();
+        assert_eq!(resumes, [false, false, false, true, false]);
+        assert_eq!(row(0).session_provider, None);
+        assert_eq!(row(1).session_provider.as_deref(), Some("codex"));
+        // Git-backed rows carry neither.
+        assert!(timeline
+            .commits
+            .iter()
+            .filter(|c| c.session_id.is_none())
+            .all(|c| c.session_provider.is_none() && !c.resumes_conversation));
+
+        // On the wire: absent unless set, so existing rows serialise as
+        // they did.
+        let json = serde_json::to_value(&timeline).unwrap();
+        let wire_row = |index: usize| {
+            json["commits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == commits[index].id.as_str())
+                .unwrap()
+                .clone()
+        };
+        assert!(wire_row(0).get("sessionProvider").is_none());
+        assert!(wire_row(0).get("resumesConversation").is_none());
+        assert_eq!(wire_row(1)["sessionProvider"], "codex");
+        assert_eq!(wire_row(3)["resumesConversation"], true);
     }
 
     #[test]
@@ -2680,6 +2928,9 @@ mod tests {
             completion_reason: None,
             session_error_message: None,
             pipeline_kind: None,
+            independent_phase: None,
+            session_provider: None,
+            resumes_conversation: false,
             rate_limit_resets_at: None,
             rate_limit_kind: None,
             will_auto_resume: false,

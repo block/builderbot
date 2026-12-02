@@ -31,7 +31,8 @@ use crate::store::Store;
 /// Whether the session's connection wrote a user row for the message before
 /// it answered with `outcome`. Only a message that reached the agent over
 /// the live connection has one. A resume's row is written by
-/// `start_session`, and a refused or blocked delivery writes none (an
+/// `start_session`, a message queued for an integration is stored as that
+/// session's follow-up, and a refused or blocked delivery writes none (an
 /// unacknowledged steer included: its late answer persists nothing).
 pub(super) fn connection_wrote_user_row(outcome: &ContinueOutcome) -> bool {
     match outcome {
@@ -40,6 +41,7 @@ pub(super) fn connection_wrote_user_row(outcome: &ContinueOutcome) -> bool {
         | ContinueOutcome::StartedNewTurn => true,
         ContinueOutcome::Resumed
         | ContinueOutcome::RejectedQueued
+        | ContinueOutcome::QueuedForIntegration
         | ContinueOutcome::Blocked { .. }
         | ContinueOutcome::NotResumable { .. }
         | ContinueOutcome::NotRunning { .. } => false,
@@ -141,6 +143,9 @@ mod tests {
                 match route {
                     ContinueRoute::Delivered(outcome) => (outcome, rows),
                     ContinueRoute::Resume(_) => panic!("a running session is not resumed"),
+                    ContinueRoute::QueueForIntegration(_) => {
+                        panic!("a running session is not queued to land")
+                    }
                 }
             })
         }

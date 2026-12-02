@@ -600,6 +600,11 @@ fn project_session_running(store: &Store, project_id: &str) -> Result<bool, Stri
 
 /// A running session blocks the transfer; queued ones don't — they wait
 /// for it (see `session_queue`), and start at the destination.
+///
+/// An independent commit session whose commits are not on the branch yet
+/// blocks it in any status, queued and stopped included: its side worktree
+/// is under the local project directory, the session's working directory
+/// names it, and the transfer carries neither.
 fn session_blockers(store: &Store, branch: &Branch, row: &mut RepoPreflight) -> Result<(), String> {
     if store
         .has_running_session_for_branch(&branch.id)
@@ -609,6 +614,20 @@ fn session_blockers(store: &Store, branch: &Branch, row: &mut RepoPreflight) -> 
             "session_running",
             format!(
                 "A session is running on {}; stop it or let it finish first.",
+                branch.branch_name
+            ),
+        ));
+    }
+    if !store
+        .get_unlanded_independent_sessions_for_branch(&branch.id)
+        .map_err(|e| e.to_string())?
+        .is_empty()
+    {
+        row.blockers.push(TransferIssue::new(
+            "independent_session_unlanded",
+            format!(
+                "A parallel session on {} has work that is not on the branch yet; let it land \
+                 or delete it first.",
                 branch.branch_name
             ),
         ));

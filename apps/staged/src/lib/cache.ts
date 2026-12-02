@@ -17,7 +17,7 @@ import { invokeCommand, isTauri } from './transport';
  * uses this layer under Tauri), so a `BranchTimeline` shape change needs a
  * bump even when nothing else cached has changed.
  */
-export const CACHE_SCHEMA_VERSION = 3;
+export const CACHE_SCHEMA_VERSION = 4;
 const CACHE_SWEEP_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**

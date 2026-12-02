@@ -40,9 +40,13 @@ pub(crate) mod attachments;
 mod connection_turn;
 mod disconnect;
 mod failed_run;
+mod independent;
+pub(crate) mod integration;
 mod late_stop;
 mod network_failure;
 pub(crate) mod reconcile;
+mod run_end;
+mod second_directory;
 mod startup_restart;
 
 pub(crate) use disconnect::may_still_run_on_workstation;
@@ -1285,6 +1289,30 @@ pub struct SessionConfig {
     /// which every construction site derives this from and which is now `Some`
     /// unless overridden.
     pub background_hold: Option<acp_client::BackgroundHoldConfig>,
+    /// The checkout this run is expected to commit into, when that is not
+    /// `working_dir`: post-completion hooks read the commit the run made
+    /// from here. `None`, which is every run but an integration turn,
+    /// means the working directory. Not stored: derived when the turn
+    /// starts.
+    pub commit_dir: Option<PathBuf>,
+    /// Set for the run that lands an independent commit session: what the
+    /// end of the run needs to check the branch's worktree, or to put it
+    /// back (see [`integration`]).
+    ///
+    /// It is also the only way a run is given directories outside
+    /// `working_dir`: the harness is told about the branch's own worktree
+    /// and the clone's git directory, and switched to the session mode it
+    /// needs for them, for a run that has a turn and for no other (see
+    /// [`second_directory`]). Only [`integration`] can build one, so every
+    /// other start writes `None` here and stays in its working directory.
+    pub integration: Option<integration::IntegrationTurn>,
+}
+
+impl SessionConfig {
+    /// The checkout whose `HEAD` says what this run committed.
+    fn commit_dir(&self) -> &std::path::Path {
+        self.commit_dir.as_deref().unwrap_or(&self.working_dir)
+    }
 }
 
 /// What a start request did with the session it was handed.
@@ -1943,7 +1971,15 @@ pub fn start_session(
                         .as_ref()
                         .map(|lease| lease.agent_process_observer()),
                 )
-                .with_background_hold(config.background_hold.clone())
+                .with_background_hold(config.background_hold.clone());
+            // A run that writes in a second directory is the only one whose
+            // harness hears of it, and only for this run.
+            let driver = match second_directory::access_for(&config, resolved_provider_id.as_deref())
+            {
+                Some(access) => access.grant(driver),
+                None => driver,
+            };
+            let driver = driver
                 // Publish the hold so the UI can show "waiting on background
                 // task (N)" — the session stays `running` throughout, so this
                 // is a sub-state of running, not a terminal status.
@@ -3017,6 +3053,7 @@ pub fn start_session(
             return;
         }
 
+        let store_after_run = Arc::clone(&store_for_status);
         finish_session_run(
             &config,
             result,
@@ -3036,6 +3073,15 @@ pub fn start_session(
             lost_remote_note_agent
                 .map(OutboxSettlement::AgentLost)
                 .or(unread_settlement),
+        );
+        // Last, with the row's terminal state written and the agent gone:
+        // an independent commit session that landed, that was continued
+        // after it landed and left nothing to land, or whose row was
+        // deleted while it ran, gives up its side worktree here.
+        crate::branches::independent_cleanup::remove_side_worktree_after_run(
+            &store_after_run,
+            &config.working_dir,
+            &config.session_id,
         );
     });
 
@@ -3500,111 +3546,43 @@ fn finish_session_run(
         error_msg
     };
 
-    let completed_successfully =
-        terminal_state_completed_successfully(new_status, &completion_reason);
-
-    // Run post-completion hooks before transitioning status.
-    // These detect artifacts produced by the session (commits, notes).
-    //
-    // `result` only materializes once the connection *settles* (the agent
-    // is torn down) — under a background hold that is quiescence or the
-    // hold cap, not the prompt resolving — so a commit made by an
-    // out-of-turn background continuation is visible to these hooks.
-    //
-    // A note collected from the workstation outbox that the hooks could not
-    // store stays there: see `RunEndForOutbox::collected_note_unstored`.
-    let note_collected_from_outbox = note_submission
-        .as_ref()
-        .is_some_and(|submission| submission.source == NoteSubmissionSource::Outbox);
-    // Whether that note is fit to store. One that is, on a row that does not
-    // complete, is never handed to the hooks: see
-    // `RunEndForOutbox::collected_note_hooks_skipped`.
-    let collected_note_is_valid = note_submission.as_ref().is_some_and(|submission| {
-        submission.source == NoteSubmissionSource::Outbox
-            && crate::pikchr_validation::validate_pikchr_blocks(&submission.body)
-                .into_iter()
-                .next()
-                .is_none()
-    });
-    let hooks = detect_turn_artifacts(
-        config,
+    // Settle an integration turn, run the post-completion hooks, fold in a
+    // Stop that landed meanwhile, and write the row out of `running`, in
+    // that order (see `run_end`). The registry entry stays in place until
+    // the deregister below.
+    let rate_limit_scheduler = {
+        use tauri::Manager;
+        app_handle.try_state::<Arc<crate::rate_limit_scheduler::RateLimitScheduler>>()
+    };
+    let run_end::RecordedRunEnd {
+        status: new_status,
+        error: error_msg,
+        completion_reason,
+        rate_limit_recovery,
         completed_successfully,
-        &completion_reason,
-        &store_for_status,
+        parks_for_integration,
+        transitioned,
+        collected_note_unstored,
+        collected_note_hooks_skipped,
+    } = run_end::record_run_end(
+        config,
+        (
+            new_status,
+            error_msg,
+            completion_reason,
+            rate_limit_recovery,
+        ),
         turn_start_message_id,
+        cancel_requested,
+        cancel_token,
+        registration,
+        &store_for_status,
+        &registry,
+        rate_limit_scheduler
+            .as_deref()
+            .map(|scheduler| &**scheduler),
         note_submission,
     );
-    let collected_note_unstored =
-        note_collected_from_outbox && hooks.is_some_and(|hooks| !hooks.note_stored);
-    let collected_note_hooks_skipped = collected_note_is_valid && hooks.is_none();
-
-    // The registry entry is still in place during the hooks, so a Stop
-    // that lands while they run fires this token: `cancel` answers `true`
-    // and `cancel_session_impl` writes nothing, leaving this thread to
-    // record it. (It used to find the entry already gone and write
-    // `cancelled` straight to the row; same outcome, different writer.)
-    // Only a Stop *newer* than the match above counts — one it already
-    // saw may have been folded into `completed` deliberately, see
-    // `completed_turn_survives_late_cancel`.
-    //
-    // It replaces the whole decision, the rate-limit recovery included: the
-    // write below pauses the row exactly when the recovery is still set, so
-    // a Stop that kept it would be announced as `cancelled` and stored as
-    // `paused`, for the scheduler to restart.
-    let late_stop_reason = (!cancel_requested && cancel_token.is_cancelled()).then(|| {
-        log::info!("Session {session_id_for_status} cancelled during its post-completion hooks");
-        registry
-            .cancellation_completion_reason(&session_id_for_status)
-            .unwrap_or(CompletionReason::Interrupted)
-    });
-    let (new_status, error_msg, completion_reason, rate_limit_recovery) =
-        late_stop::terminal_decision_after_late_stop(
-            (
-                new_status,
-                error_msg,
-                completion_reason,
-                rate_limit_recovery,
-            ),
-            late_stop_reason,
-        );
-
-    // Decided: from here the entry is a finished turn's, and a Resume that
-    // wins the row between the write below and the deregister must not
-    // inherit a Stop that was aimed at this turn (see `mark_finished`).
-    registry.mark_finished(&session_id_for_status, registration);
-    let status_enum = SessionStatus::parse(new_status).unwrap();
-    let transitioned = if let Some(recovery) = rate_limit_recovery.as_ref() {
-        // Status flip and retry bookkeeping land in one write, so a
-        // scheduler tick can never see a paused row without bookkeeping
-        // and double-count the attempt.
-        use tauri::Manager;
-        let rate_limit_scheduler =
-            app_handle.try_state::<Arc<crate::rate_limit_scheduler::RateLimitScheduler>>();
-        crate::rate_limit_scheduler::pause_for_rate_limit(
-            &store_for_status,
-            rate_limit_scheduler
-                .as_deref()
-                .map(|scheduler| &**scheduler),
-            &session_id_for_status,
-            error_msg.as_deref(),
-            recovery.resets_at.as_deref(),
-            recovery.kind.as_deref(),
-            crate::store::now_timestamp(),
-        )
-        .unwrap_or_else(|e| {
-            log::warn!("Failed to pause rate-limited session {session_id_for_status}: {e}");
-            false
-        })
-    } else {
-        store_for_status
-            .transition_from_running(
-                &session_id_for_status,
-                status_enum.clone(),
-                error_msg.as_deref(),
-                Some(&completion_reason),
-            )
-            .unwrap_or(false)
-    };
 
     // Deregister only now that the terminal state is written: a `running`
     // row this process owns with no registry entry is what the
@@ -3658,6 +3636,21 @@ fn finish_session_run(
             &session_id_for_status,
             registration,
         );
+    }
+
+    // A parked session is `queued`, not ended, so none of what follows a
+    // terminal state applies: its announcement is `queued`, and a follow-up
+    // message the user queued stays queued, because a resume would take the
+    // row out of the queue it has just joined. The branch is kicked for the
+    // parallel slot the session gave up and for the row it put on the queue.
+    if parks_for_integration && transitioned {
+        independent::announce_parked(
+            &app_handle,
+            &session_id_for_status,
+            config.branch_id.clone(),
+            config.project_id.clone(),
+        );
+        return;
     }
 
     // Parse and persist pr/push outcomes and emit the pr-created /
@@ -5347,6 +5340,8 @@ pub fn start_pipeline_session(
                     // project note for a `child_note` outcome to attach to.
                     parent_project_note_id: None,
                     background_hold: crate::session_commands::default_background_hold(),
+                    commit_dir: None,
+                    integration: None,
                 };
                 let handoff = start_session(
                     ai_config,
@@ -7043,9 +7038,24 @@ fn recover_dead_session<R: tauri::Runtime>(
     } else {
         (SessionStatus::Error, Some(CompletionReason::AppQuit))
     };
+    // An integration that died with its owner left the branch's worktree
+    // wherever its turn had got to. It is put back before the row is
+    // ended, while the row still keeps the branch's queue from starting
+    // anything there.
+    let interrupted_integration = integration::restore_before_ending(store, session);
+    let error = interrupted_integration
+        .as_ref()
+        .and_then(|integration| integration.recovered.attention());
     let transitioned = store
-        .transition_from_running(&session.id, status.clone(), None, reason.as_ref())
+        .transition_from_running(&session.id, status.clone(), error, reason.as_ref())
         .unwrap_or(false);
+    if interrupted_integration.is_some() {
+        // Never recorded as landed: its turn was not seen to end. It waits
+        // for the branch again.
+        integration::wait_for_branch_again(store, &session.id);
+    }
+    let error = error.map(str::to_string);
+    drop(interrupted_integration);
     if transitioned {
         log::info!(
             "Recovered session {} whose owner process {:?} is gone",
@@ -7073,7 +7083,7 @@ fn recover_dead_session<R: tauri::Runtime>(
         app_handle,
         &session.id,
         status.as_str(),
-        None,
+        error,
         reason.as_ref(),
         None,
         recovered_branch_id.clone(),
@@ -9497,15 +9507,33 @@ enum TurnArtifactHooks {
     /// re-captures `pre_head_sha`, so no later turn would link it. Its notes
     /// and pr/push output are a cut-off turn's, so they are not extracted.
     CommitOnly,
+    /// The turn completed in an independent commit session's side worktree:
+    /// run the hooks without commit detection. The commits it made are not
+    /// on the branch, so the session's `commits` row is left as it is
+    /// (pending, or naming what an earlier round landed), and
+    /// what the turn left decides whether the session parks for integration
+    /// (see [`independent`]).
+    Implementation,
     /// Nothing the turn left is trusted as its result.
     Skip,
 }
 
+/// `implementing` says the session is an independent commit session still
+/// in its implementing phase, read off its row as the turn ends.
 fn turn_artifact_hooks(
     completed_successfully: bool,
     completion_reason: &CompletionReason,
+    implementing: bool,
 ) -> TurnArtifactHooks {
-    if completed_successfully {
+    if implementing {
+        // Whatever the turn's end, `HEAD` of a side worktree is never
+        // linked to the branch's commit row.
+        if completed_successfully {
+            TurnArtifactHooks::Implementation
+        } else {
+            TurnArtifactHooks::Skip
+        }
+    } else if completed_successfully {
         TurnArtifactHooks::All
     } else if *completion_reason == CompletionReason::RemoteAgentLost {
         TurnArtifactHooks::CommitOnly
@@ -9517,10 +9545,16 @@ fn turn_artifact_hooks(
 /// Run the post-completion hooks a turn that has reached its terminal state
 /// calls for (see [`turn_artifact_hooks`]). Returns what the full hooks got
 /// done, `None` when they did not run.
+///
+/// The commit a turn made is read from the checkout it was expected to
+/// commit into ([`SessionConfig::commit_dir`]): the working directory,
+/// except for the turn that lands an independent commit session, which
+/// runs in the session's side worktree and commits in the branch's.
 fn detect_turn_artifacts(
     config: &SessionConfig,
     completed_successfully: bool,
     completion_reason: &CompletionReason,
+    implementing: bool,
     store: &Arc<Store>,
     turn_start_message_id: i64,
     note_submission: Option<NoteSubmission>,
@@ -9529,11 +9563,22 @@ fn detect_turn_artifacts(
         .remote_working_dir
         .as_deref()
         .and_then(|dir| dir.to_str());
-    match turn_artifact_hooks(completed_successfully, completion_reason) {
+    match turn_artifact_hooks(completed_successfully, completion_reason, implementing) {
         TurnArtifactHooks::All => Some(run_post_completion_hooks(
             &config.session_id,
-            &config.working_dir,
+            config.commit_dir(),
             config.pre_head_sha.as_deref(),
+            config.workspace_name.as_deref(),
+            remote_working_dir,
+            store,
+            turn_start_message_id,
+            note_submission,
+        )),
+        // No pre-run HEAD is what turns commit detection off.
+        TurnArtifactHooks::Implementation => Some(run_post_completion_hooks(
+            &config.session_id,
+            config.commit_dir(),
+            None,
             config.workspace_name.as_deref(),
             remote_working_dir,
             store,
@@ -9543,7 +9588,7 @@ fn detect_turn_artifacts(
         TurnArtifactHooks::CommitOnly => {
             detect_session_commit(
                 &config.session_id,
-                &config.working_dir,
+                config.commit_dir(),
                 config.pre_head_sha.as_deref(),
                 config.workspace_name.as_deref(),
                 remote_working_dir,
@@ -10799,11 +10844,11 @@ mod tests {
     #[test]
     fn only_a_remote_agent_lost_turn_links_its_commit_without_completing() {
         assert_eq!(
-            turn_artifact_hooks(true, &CompletionReason::TurnComplete),
+            turn_artifact_hooks(true, &CompletionReason::TurnComplete, false),
             TurnArtifactHooks::All
         );
         assert_eq!(
-            turn_artifact_hooks(false, &CompletionReason::RemoteAgentLost),
+            turn_artifact_hooks(false, &CompletionReason::RemoteAgentLost, false),
             TurnArtifactHooks::CommitOnly
         );
         for reason in [
@@ -10813,7 +10858,7 @@ mod tests {
             CompletionReason::Unknown,
         ] {
             assert_eq!(
-                turn_artifact_hooks(false, &reason),
+                turn_artifact_hooks(false, &reason, false),
                 TurnArtifactHooks::Skip,
                 "{reason:?}"
             );

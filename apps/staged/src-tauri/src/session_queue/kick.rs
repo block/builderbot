@@ -61,6 +61,21 @@ pub(crate) enum KickSource {
     /// A rate-limited session paused on the branch and is waiting to
     /// auto-resume; its queued work must not wait with it.
     RateLimitRecovery,
+    /// An independent commit session finished implementing and went back on
+    /// the queue to integrate: a parallel slot is free, and the branch has a
+    /// row to land.
+    IndependentParked,
+    /// An independent commit session whose integration was stopped, failed
+    /// or was paused went back on the queue to integrate again.
+    IntegrationRequeued,
+    /// An independent commit session was put on the queue by a caller that
+    /// does not start it: a parallel slot may be free for it now.
+    IndependentQueued,
+    /// A serial commit session that was waiting on the queue was turned
+    /// into an independent one and started ("Start in parallel"). It has
+    /// left the line for the branch's worktree, so a row that was held
+    /// behind it there may be able to start.
+    ConvertedToIndependent,
 }
 
 impl KickSource {
@@ -86,6 +101,10 @@ impl KickSource {
             Self::TransferFailed => "transfer failed",
             Self::ProjectSessionEnded => "project session ended",
             Self::RateLimitRecovery => "rate limit recovery",
+            Self::IndependentParked => "independent session parked",
+            Self::IntegrationRequeued => "integration requeued",
+            Self::IndependentQueued => "independent session queued",
+            Self::ConvertedToIndependent => "converted to independent",
         }
     }
 }

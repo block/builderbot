@@ -607,7 +607,7 @@ fn the_queue_is_held_not_drained_behind_a_start_that_could_not_check_out() {
     assert_before(
         "drain_branch_queue",
         drain,
-        "kicker.start_attempts().is_held(&branch_id, &session.id)\n                && hold_queue_behind_sibling_session(",
+        "kicker.start_attempts().is_held(&branch_id, &session.id)\n                    && hold_queue_behind_sibling_session(",
         "start_queued_session_for_branch(",
     );
     // The hold tells the user why the row waits, once per cause, names a

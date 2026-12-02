@@ -3,7 +3,7 @@
 //! runner.
 
 use crate::session_commands::{project_active_session, resumable_agent_session_id};
-use crate::store::{PipelineKind, Session, Store};
+use crate::store::{IndependentPhase, PipelineKind, Session, Store};
 
 /// The next user turn a resumed repo session gets. Resume is SDK-native
 /// (`load_session` restores the conversation), so this only has to say what
@@ -96,6 +96,15 @@ pub(crate) const SQUASH_NOT_STARTED_REASON: &str =
 pub(crate) const PR_NOT_CREATED_REASON: &str =
     "cut off before the pull request was created; create it again";
 
+/// An independent commit session whose commits had landed when the quit
+/// came: all that was left of its run was bookkeeping, and its side
+/// worktree is gone. So had one that was being continued after it landed
+/// and had no new worktree yet, which the launch has put back as landed
+/// (`session_commands::abandon_interrupted_restarts`). Continuing either
+/// starts it in a new worktree, which is the user's to ask for.
+pub(crate) const INTEGRATED_REASON: &str =
+    "its commits had already landed on the branch; continue it to work on from there";
+
 /// What kind of row a candidate is, as far as launch resume cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CandidateKind {
@@ -127,6 +136,9 @@ pub(crate) struct LaunchCandidate {
     /// queue, or `None` when re-queueing it is a safe restart
     /// ([`restart_blocked_reason`]). Not consulted for a row that resumes.
     pub(crate) restart_blocked: Option<&'static str>,
+    /// Where an independent commit session was in its life
+    /// (`store::IndependentPhase`); `None` for every other session.
+    pub(crate) independent_phase: Option<IndependentPhase>,
 }
 
 /// What launch resume does with one row.
@@ -140,6 +152,13 @@ pub(crate) enum LaunchAction {
     /// resumes its conversation in turn — see
     /// `session_commands::QueuedStartKind`.)
     Requeue,
+    /// For an independent commit session that had implemented and not
+    /// landed: back on its branch's queue in the phase that waits for the
+    /// branch. The drain lands it from the branch's tip when its turn
+    /// comes, with the conversation it implemented in. It is never resumed
+    /// where it stopped: the branch's worktree was put back when the
+    /// integration was cut off.
+    RequeueToLand,
     /// Left as it is, with the reason shown to the user.
     Skip { reason: &'static str },
 }
@@ -148,7 +167,9 @@ impl LaunchAction {
     /// The wire spelling shown in the dialog.
     pub(crate) fn as_str(&self) -> &'static str {
         match self {
-            LaunchAction::Resume => "resume",
+            // Landing continues the session's conversation, so it reads as
+            // a resume, not as starting over.
+            LaunchAction::Resume | LaunchAction::RequeueToLand => "resume",
             LaunchAction::Requeue => "restart",
             LaunchAction::Skip { .. } => "manual",
         }
@@ -202,6 +223,7 @@ pub(crate) fn classify_candidate(store: &Store, session: &Session) -> LaunchCand
         kind,
         agent_resumable: resumable_agent_session_id(session.agent_id.as_deref()).is_some(),
         restart_blocked: restart_blocked_reason(store, session),
+        independent_phase: session.independent_phase,
     }
 }
 
@@ -264,7 +286,33 @@ pub(crate) fn restart_blocked_reason(store: &Store, session: &Session) -> Option
 }
 
 /// Decide the action for one candidate.
+///
+/// An independent commit session is decided by its phase first:
+///
+/// - **Implementing** is like any commit session. With a conversation it
+///   resumes in its side worktree, which a stopped session keeps; without
+///   one it never reached its agent, and the re-queued row starts over,
+///   worktree included.
+/// - **Waiting to integrate, or integrating** goes back on the queue to
+///   land ([`LaunchAction::RequeueToLand`]). The launch has already put
+///   the branch's worktree back for an integration the quit cut off
+///   (`session_runner::integration::recover_interrupted_integrations`).
+/// - **Integrated** is left alone: nothing of it was left to run. It can
+///   be continued, which starts it over in a new side worktree.
 pub(crate) fn action_for(candidate: &LaunchCandidate) -> LaunchAction {
+    if candidate.kind == CandidateKind::Repo {
+        match candidate.independent_phase {
+            Some(IndependentPhase::AwaitingIntegration | IndependentPhase::Integrating) => {
+                return LaunchAction::RequeueToLand;
+            }
+            Some(IndependentPhase::Integrated) => {
+                return LaunchAction::Skip {
+                    reason: INTEGRATED_REASON,
+                };
+            }
+            Some(IndependentPhase::Implementing) | None => {}
+        }
+    }
     match candidate.kind {
         CandidateKind::Repo if candidate.agent_resumable => LaunchAction::Resume,
         CandidateKind::Repo => match candidate.restart_blocked {

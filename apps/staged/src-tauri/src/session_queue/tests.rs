@@ -393,6 +393,114 @@ async fn cancelling_an_unregistered_running_row_kicks_its_branch() {
     assert_eq!(status_of(&store, &note.id), Some(SessionStatus::Running));
 }
 
+/// An independent commit session's implementation, at work in a side
+/// worktree (`Running`) or waiting for a parallel slot (`Queued`).
+fn implementation_session(store: &Store, branch_id: &str, status: SessionStatus) -> Session {
+    let session = session(branch_id, "parallel", status).as_independent();
+    store.create_session(&session).unwrap();
+    let commit = store::Commit::new_pending(branch_id).with_session(&session.id);
+    store.create_commit(&commit).unwrap();
+    session
+}
+
+/// Fill the branch's parallel slots with running implementations.
+fn fill_parallel_slots(store: &Store, branch_id: &str) -> Vec<Session> {
+    let mut running = Vec::new();
+    while crate::session_commands::independent_implement_slot_free(store, branch_id).unwrap() {
+        running.push(implementation_session(
+            store,
+            branch_id,
+            SessionStatus::Running,
+        ));
+    }
+    assert!(!running.is_empty());
+    running
+}
+
+/// A parallel slot is only refilled by a drain. Stopping an implementation
+/// frees its slot, and the Stop's kick is what starts the implementation
+/// that was queued for one, on a branch whose own worktree stays busy
+/// throughout.
+#[tokio::test]
+async fn stopping_an_implementation_starts_the_one_queued_for_its_slot() {
+    let (store, branch) = store_with_branch();
+    let (serial, _) = commit_session(&store, &branch.id, SessionStatus::Running);
+    let running = fill_parallel_slots(&store, &branch.id);
+    let waiting = implementation_session(&store, &branch.id, SessionStatus::Queued);
+
+    let kicker = claiming_kicker(&store);
+    let app = app_with_kicker(&kicker);
+    kicker.kick(&branch.id, KickSource::Startup);
+    kicker.wait_until_idle().await;
+    assert_eq!(status_of(&store, &waiting.id), Some(SessionStatus::Queued));
+
+    let registry = SessionRegistry::new();
+    let slot = Mutex::new(Some(Arc::clone(&store)));
+    crate::session_commands::cancel_session_impl(&registry, &slot, app.handle(), &running[0].id)
+        .unwrap();
+
+    assert_eq!(
+        kicker.kicked().last(),
+        Some(&(branch.id.clone(), KickSource::CancelFallback))
+    );
+    kicker.wait_until_idle().await;
+    assert_eq!(
+        status_of(&store, &running[0].id),
+        Some(SessionStatus::Cancelled)
+    );
+    let started = store.get_session(&waiting.id).unwrap().unwrap();
+    assert_eq!(started.status, SessionStatus::Running);
+    assert_eq!(
+        started.independent_phase,
+        Some(store::IndependentPhase::Implementing)
+    );
+    assert_eq!(status_of(&store, &serial.id), Some(SessionStatus::Running));
+}
+
+/// The same for an implementation that ends on its own: one that made no
+/// commit completes, one that failed errors, and the terminal-state kick
+/// either sends starts the next queued implementation.
+#[tokio::test]
+async fn an_implementation_that_ends_starts_the_one_queued_for_its_slot() {
+    for ended_as in [SessionStatus::Completed, SessionStatus::Error] {
+        let (store, branch) = store_with_branch();
+        let running = fill_parallel_slots(&store, &branch.id);
+        let waiting = implementation_session(&store, &branch.id, SessionStatus::Queued);
+        let behind = implementation_session(&store, &branch.id, SessionStatus::Queued);
+
+        let kicker = claiming_kicker(&store);
+        let app = app_with_kicker(&kicker);
+
+        assert!(store
+            .transition_from_running(&running[0].id, ended_as.clone(), None, None)
+            .unwrap());
+        super::kick(app.handle(), &branch.id, KickSource::TerminalState);
+        kicker.wait_until_idle().await;
+
+        // One slot came free, so one queued implementation started: the
+        // older one.
+        assert_eq!(
+            status_of(&store, &waiting.id),
+            Some(SessionStatus::Running),
+            "{ended_as:?}"
+        );
+        assert_eq!(
+            status_of(&store, &behind.id),
+            Some(SessionStatus::Queued),
+            "{ended_as:?}"
+        );
+        // The ended session keeps its phase: it never had commits to land.
+        assert_eq!(
+            store
+                .get_session(&running[0].id)
+                .unwrap()
+                .unwrap()
+                .independent_phase,
+            Some(store::IndependentPhase::Implementing)
+        );
+    }
+}
+
 /// A queued commit is the FIFO barrier in front of everything queued after
 /// it. Deleting it used to leave the notes behind it waiting for a client's
 /// follow-up drain; the backend now starts them itself.

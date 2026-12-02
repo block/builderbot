@@ -369,7 +369,8 @@ fn a_reattached_turn_answered_as_cancelled_still_stores_its_published_note() {
     assert_eq!(
         turn_artifact_hooks(
             terminal_state_completed_successfully(status, &reason),
-            &reason
+            &reason,
+            false
         ),
         TurnArtifactHooks::All
     );
@@ -441,7 +442,8 @@ fn a_reattached_turn_answered_as_cancelled_rejects_a_note_with_a_broken_diagram(
     assert_eq!(
         turn_artifact_hooks(
             terminal_state_completed_successfully(status, &reason),
-            &reason
+            &reason,
+            false
         ),
         TurnArtifactHooks::Skip,
         "the broken note never reaches the hooks"

@@ -25,6 +25,7 @@ mod control_grants;
 mod deferred_log;
 mod diagnostics;
 pub mod images;
+mod independent_sessions;
 mod messages;
 mod migrations;
 mod note_transfer;
@@ -67,6 +68,10 @@ mod write_queue;
 #[cfg(test)]
 mod images_tests;
 #[cfg(test)]
+mod independent_sessions_feed_tests;
+#[cfg(test)]
+mod independent_sessions_tests;
+#[cfg(test)]
 mod migration_tests;
 #[cfg(test)]
 mod note_session_index_tests;
@@ -101,7 +106,7 @@ mod tool_image_settle_tests;
 pub use blocking::{store_blocking, store_blocking_background};
 pub use branch_move::{BranchMove, RepoPlacement, WorkdirMove};
 pub use control_grants::{renewed_expiry, ControlGrantRecord, CONTROL_GRANT_LIFETIME_MS};
-pub use messages::{TranscriptWindow, CONFIG_OPTION_FALLBACK_EVENT};
+pub use messages::{TranscriptWindow, CONFIG_OPTION_FALLBACK_EVENT, KEPT_WORK_NOTE_EVENT};
 pub use models::*;
 pub use note_transfer::{no_media_retargeted, ChildNoteMove, MediaRetarget};
 pub use project_activity::ProjectActivity;
@@ -362,6 +367,9 @@ pub struct ResolvedSession {
     pub provider: Option<String>,
     /// Latest ACP-provided session title, if the agent pushed one.
     pub acp_title: Option<String>,
+    /// Where an independent commit session is in its life; `None` for every
+    /// other session.
+    pub independent_phase: Option<IndependentPhase>,
 }
 
 // =============================================================================
@@ -613,6 +621,7 @@ impl Store {
                     will_auto_resume: session.as_ref().is_some_and(|s| s.will_auto_resume),
                     provider: session.as_ref().and_then(|s| s.provider.clone()),
                     acp_title: session.as_ref().and_then(|s| s.acp_title.clone()),
+                    independent_phase: session.as_ref().and_then(|s| s.independent_phase),
                 }
             }
             None => ResolvedSession::default(),

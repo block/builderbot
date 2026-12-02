@@ -51,6 +51,7 @@
     Comment,
     CommentActionContext,
     CommentSessionState,
+    CommitMode,
     CommitTimelineItem,
     HashtagItem,
     SessionStatus,
@@ -592,6 +593,7 @@
     imageIds: string[];
     provider?: string;
     acpConfigSelection?: AcpConfigSelection | null;
+    commitMode?: CommitMode;
   }) {
     showNewSessionModal = false;
     // Capture (and clear) the origin comment before awaiting so a follow-up
@@ -614,6 +616,7 @@
       provider: data.provider,
       launchContext,
       acpConfigSelection: data.acpConfigSelection,
+      commitMode: data.commitMode,
       onTimelineRefresh: () => commands.invalidateBranchTimeline(branchId),
       errorTitle: `Unable to start ${data.mode} session`,
     });
@@ -1854,6 +1857,7 @@
       initialPrompt={newSessionPrefill}
       prefilled
       prefillSelection="last-line"
+      remote={isRemote}
       onClose={() => {
         showNewSessionModal = false;
         newSessionComment = null;

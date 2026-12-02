@@ -517,19 +517,48 @@ mod tests {
     /// into the decision before the write, the pause branch deregisters
     /// through `deregister_paused_run` after it, and that comes before the
     /// `paused` announcement it replaces.
+    ///
+    /// The decision and the write are in `run_end::record_run_end`, which
+    /// `finish_session_run` calls once, so the order is read in two parts:
+    /// inside that function, and around its call.
     #[test]
     fn finish_session_run_records_a_late_stop_on_both_sides_of_the_pause_write() {
-        let source = include_str!("../session_runner.rs");
-        let start = "fn finish_session_run(";
-        let body = &source[source.find(start).expect(start)..];
-        let body = &body[..body.find("\n}\n").expect("end of finish_session_run")];
-        let position = |needle: &str| {
+        fn body_of<'a>(source: &'a str, start: &str) -> &'a str {
+            let body = &source[source.find(start).expect(start)..];
+            &body[..body.find("\n}\n").expect("end of the function")]
+        }
+        fn position_in(body: &str, needle: &str) -> usize {
             body.find(needle)
-                .unwrap_or_else(|| panic!("`finish_session_run` must contain `{needle}`"))
-        };
+                .unwrap_or_else(|| panic!("the run's end must contain `{needle}`"))
+        }
+        let recorded = body_of(include_str!("run_end.rs"), "pub(super) fn record_run_end(");
+        let body = body_of(
+            include_str!("../session_runner.rs"),
+            "fn finish_session_run(",
+        );
+        let position = |needle: &str| position_in(body, needle);
 
-        let late_stop = position("late_stop::terminal_decision_after_late_stop(");
-        let pause_write = position("crate::rate_limit_scheduler::pause_for_rate_limit(");
+        // The runner's call, which goes through the integration's wrapper:
+        // `terminal_decision_after_late_stop`, plus the text an integration
+        // keeps for a worktree it left needing attention.
+        let late_stop = position_in(recorded, "integration::decision_after_late_stop(");
+        let wrapper = include_str!("integration/settle.rs");
+        let wrapper = &wrapper[wrapper
+            .find("fn decision_after_late_stop(")
+            .expect("fn decision_after_late_stop(")..];
+        assert!(
+            wrapper[..wrapper
+                .find("\n}\n")
+                .expect("end of decision_after_late_stop")]
+                .contains("late_stop::terminal_decision_after_late_stop(decided, late_stop)"),
+            "the wrapper must fold the late Stop into the decision"
+        );
+        let pause_write = position_in(
+            recorded,
+            "crate::rate_limit_scheduler::pause_for_rate_limit(",
+        );
+        assert_eq!(body.matches("run_end::record_run_end(").count(), 1);
+        let recorded_at = position("run_end::record_run_end(");
         let deregister = position("late_stop::deregister_paused_run(");
         let announce = position("emit_status(");
         assert!(
@@ -537,7 +566,7 @@ mod tests {
             "a late Stop must replace the decision before the pause write reads it"
         );
         assert!(
-            pause_write < deregister,
+            recorded_at < deregister,
             "the Stop is read out with the deregister that follows the pause write"
         );
         assert!(

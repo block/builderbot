@@ -8,7 +8,7 @@
 
 use rusqlite::{params, Connection, ToSql};
 
-use super::models::CompletionReason;
+use super::models::{CompletionReason, IndependentPhase};
 use super::session_status_sql as sql;
 use super::Store;
 
@@ -95,6 +95,37 @@ fn test_status_polls_query_plans_use_the_status_index() {
     let store = Store::in_memory().unwrap();
     let conn = store.conn.lock().unwrap();
     assert_status_reads_use_the_index(&conn);
+}
+
+/// The launch pass that looks for integrations a quit cut short reads the
+/// rows by status too, one search of the index for each half of its `OR`,
+/// and never the table from end to end.
+#[test]
+fn test_interrupted_integrations_query_plan_uses_the_status_index() {
+    let store = Store::in_memory().unwrap();
+    let conn = store.conn.lock().unwrap();
+    let plan = query_plan(
+        &conn,
+        &sql::independent_sessions_interrupted_integrating_sql(),
+        params![
+            IndependentPhase::Integrating.as_str(),
+            CompletionReason::AppQuit.as_str()
+        ],
+    );
+    assert!(
+        plan.contains("SEARCH sessions USING INDEX idx_sessions_status (status=?)"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains(
+            "SEARCH sessions USING INDEX idx_sessions_status (status=? AND completion_reason=?)"
+        ),
+        "{plan}"
+    );
+    assert!(
+        !plan.lines().any(|line| line.ends_with("SCAN sessions")),
+        "{plan}"
+    );
 }
 
 /// `completed` is nearly every row, so the branch's completed sessions must

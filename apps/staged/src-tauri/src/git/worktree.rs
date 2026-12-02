@@ -8,8 +8,46 @@ use std::path::{Path, PathBuf};
 
 /// Get the standard worktree base directory via [`crate::paths::worktrees_dir`].
 fn worktree_base_dir() -> Result<PathBuf, GitError> {
+    #[cfg(test)]
+    if let Some(base) = seams::worktree_base_dir() {
+        return Ok(base);
+    }
     crate::paths::worktrees_dir()
         .ok_or_else(|| GitError::CommandFailed("Cannot determine data directory".to_string()))
+}
+
+/// What a test moves the worktree base directory with.
+#[cfg(test)]
+pub(crate) mod seams {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static WORKTREE_BASE_DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    /// While this is alive, the paths this module works out on the thread
+    /// that made it are under another directory than Staged's own.
+    pub(crate) struct WorktreesElsewhere(());
+
+    /// Lay out worktrees under `base` on this thread, so a test can make
+    /// one where the code under test says it is without writing where an
+    /// installed Staged keeps its own. A path worked out on another thread
+    /// is unaffected.
+    pub(crate) fn worktrees_under(base: &Path) -> WorktreesElsewhere {
+        WORKTREE_BASE_DIR.with(|slot| *slot.borrow_mut() = Some(base.to_path_buf()));
+        WorktreesElsewhere(())
+    }
+
+    impl Drop for WorktreesElsewhere {
+        fn drop(&mut self) {
+            WORKTREE_BASE_DIR.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    pub(super) fn worktree_base_dir() -> Option<PathBuf> {
+        WORKTREE_BASE_DIR.with(|slot| slot.borrow().clone())
+    }
 }
 
 fn sanitize_path_segment(raw: &str, fallback: &str) -> String {
@@ -93,6 +131,81 @@ pub fn project_worktree_root_for(project_id: &str) -> Result<PathBuf, GitError> 
     let base = worktree_base_dir()?;
     let project_segment = sanitize_path_segment(project_id, "project");
     Ok(base.join("projects").join(project_segment))
+}
+
+/// The directory that holds a project's independent-session side worktrees.
+/// Format: `<worktrees_dir>/projects/<project-id>/independent/`
+///
+/// It sits beside the project's branch worktrees, so a side worktree never
+/// shows up as untracked files inside one.
+pub fn independent_worktree_root_for(project_id: &str) -> Result<PathBuf, GitError> {
+    Ok(project_worktree_root_for(project_id)?.join(INDEPENDENT_WORKTREES_DIR))
+}
+
+/// The side worktree of an independent commit session.
+/// Format: `<worktrees_dir>/projects/<project-id>/independent/<session-id>/`
+///
+/// The directory is named by the session id as it is, not a sanitized form
+/// of it: the name is what ties a directory found on disk back to its
+/// session row, and it is the name git gives the worktree internally, which
+/// has to be unique in the clone. An id that could not be a directory name
+/// of its own is refused.
+pub fn independent_worktree_path_for(
+    project_id: &str,
+    session_id: &str,
+) -> Result<PathBuf, GitError> {
+    if !is_plain_id_segment(session_id) {
+        return Err(GitError::InvalidPath(format!(
+            "session id cannot name a worktree directory: {session_id:?}"
+        )));
+    }
+    Ok(independent_worktree_root_for(project_id)?.join(session_id))
+}
+
+/// The side worktree of the independent commit session `session_id` that
+/// `working_dir` is in, or is. `None` for a directory that is not in one,
+/// which is every serial session's.
+///
+/// A session's working directory is its worktree plus the repository
+/// subpath it works in. For a caller that has that and not the project,
+/// such as the end of a run whose row has been deleted.
+///
+/// The worktree is told by its shape, `…/independent/<session-id>` (see
+/// [`independent_worktree_path_for`]): a directory named by the session's
+/// own id, in a folder for side worktrees. No other session's working
+/// directory has the id of this one in it.
+pub fn independent_worktree_containing<'a>(
+    working_dir: &'a Path,
+    session_id: &str,
+) -> Option<&'a Path> {
+    if !is_plain_id_segment(session_id) {
+        return None;
+    }
+    working_dir.ancestors().find(|candidate| {
+        let in_side_worktrees = candidate
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|folder| folder == INDEPENDENT_WORKTREES_DIR);
+        in_side_worktrees && candidate.file_name().is_some_and(|name| name == session_id)
+    })
+}
+
+/// `git worktree prune` in `clone`: forget the worktrees whose directories
+/// are gone. An entry git holds locked stays.
+pub fn prune_worktrees(clone: &Path) -> Result<(), GitError> {
+    cli::run(clone, &["worktree", "prune"]).map(|_| ())
+}
+
+const INDEPENDENT_WORKTREES_DIR: &str = "independent";
+
+/// Whether `id` can be used as it is for one path segment or one ref name
+/// component: letters, digits, `-` and `_`, which is what Staged's ids are
+/// made of.
+pub(super) fn is_plain_id_segment(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// Create a new worktree with a new branch.
@@ -244,6 +357,40 @@ pub fn create_detached_worktree_without_hooks(
         ],
         lfs_smudge_vars(skip_lfs_smudge),
     )?;
+
+    Ok(worktree_path.to_path_buf())
+}
+
+/// Add a worktree detached at `commit`, which `repo` must already hold,
+/// the way `git worktree add --detach` does: with the checkout's filters
+/// and hooks, `post-checkout` among them.
+///
+/// For a worktree that stays detached for its whole life, such as an
+/// independent session's side worktree. With no branch of its own there is
+/// nothing for a branch list to show or a bare `git push` to send, and
+/// `git checkout <branch>` in it fails for a branch another worktree has
+/// checked out. The commits made in it stay reachable through its `HEAD`
+/// for as long as the worktree exists.
+///
+/// [`create_detached_worktree_without_hooks`] is for a worktree that is
+/// put on a branch later, which is why it holds the hook back. Here the
+/// hook fires once, from the add, told what it is told of any new worktree.
+/// A hook that fails is the error, with the worktree left in place for the
+/// caller to remove ([`remove_worktree_keeping_branch`]).
+pub fn create_detached_worktree(
+    repo: &Path,
+    commit: &str,
+    worktree_path: &Path,
+) -> Result<PathBuf, GitError> {
+    ensure_worktree_parent_exists(worktree_path)?;
+    ensure_worktree_absent(worktree_path)?;
+
+    let worktree_str = worktree_path
+        .to_str()
+        .ok_or_else(|| GitError::InvalidPath(worktree_path.display().to_string()))?;
+
+    // git worktree add --detach <path> <commit>
+    cli::run(repo, &["worktree", "add", "--detach", worktree_str, commit])?;
 
     Ok(worktree_path.to_path_buf())
 }
@@ -471,6 +618,43 @@ pub fn remove_worktree(repo: &Path, worktree_path: &Path) -> Result<(), GitError
     }
 
     Ok(())
+}
+
+/// Remove a worktree without [`remove_worktree`]'s branch deletion: for a
+/// worktree whose branch is someone else's to decide about, such as one a
+/// project transfer added, and for one that has none, such as an independent
+/// session's detached side worktree. A directory git does not know as a
+/// worktree, such as an add that failed part way, goes too, and so does what
+/// a `git worktree add` killed part way leaves: an entry git keeps locked,
+/// with the reason `initializing`, which a plain removal refuses, a prune
+/// skips, and a later add at the path trips over. A path with nothing at it
+/// is fine.
+///
+/// A capture of the worktree's shell environment may still be running in
+/// it. Whatever its shell writes would stop the removal or bring the
+/// directory back after it, so the capture is waited out first and its
+/// result dropped. Nothing can stop it sooner.
+pub fn remove_worktree_keeping_branch(clone: &Path, worktree: &Path) -> Result<(), String> {
+    let Some(path) = worktree.to_str() else {
+        return Err(format!("not a UTF-8 path: {}", worktree.display()));
+    };
+    cli::wait_out_and_invalidate_shell_env(worktree);
+    // Forced twice: once past what the worktree holds, once past a lock.
+    // The only lock Staged's worktrees can carry is the one git holds for
+    // the length of the add.
+    let forced = ["worktree", "remove", "--force", "--force", path];
+    if cli::run(clone, &forced).is_ok() {
+        return Ok(());
+    }
+    let removed = if worktree.exists() {
+        std::fs::remove_dir_all(worktree).map_err(|e| format!("cannot remove {path}: {e}"))
+    } else {
+        Ok(())
+    };
+    // A prune leaves a locked entry be, whatever became of its directory.
+    let _ = cli::run(clone, &["worktree", "unlock", path]);
+    let _ = cli::run(clone, &["worktree", "prune"]);
+    removed
 }
 
 /// `git branch -D <branch>` as the last step of a teardown, so the branch
@@ -1850,5 +2034,130 @@ mod tests {
         assert!(!repo.path().join("staged-new.txt").exists());
         assert!(!repo.path().join("untracked.txt").exists());
         assert!(repo.run_git(&["status", "--porcelain"]).trim().is_empty());
+    }
+
+    #[test]
+    fn a_side_worktree_lives_under_the_projects_independent_folder_by_session_id() {
+        let session = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let path = independent_worktree_path_for("project-123", session).unwrap();
+
+        assert_eq!(path.file_name().and_then(|s| s.to_str()), Some(session));
+        let root = path.parent().unwrap();
+        assert_eq!(root, independent_worktree_root_for("project-123").unwrap());
+        assert_eq!(
+            root.file_name().and_then(|s| s.to_str()),
+            Some("independent")
+        );
+        // A sibling of the project's branch worktrees, inside none of them.
+        assert_eq!(
+            root.parent().unwrap(),
+            project_worktree_root_for("project-123").unwrap()
+        );
+    }
+
+    /// The directory name is the session id, so an id that is not a
+    /// directory name of its own has no path, where a sanitized one would
+    /// name a directory no session row matches.
+    #[test]
+    fn a_session_id_that_is_not_a_plain_name_has_no_side_worktree_path() {
+        for id in ["", ".", "..", "a/b", "a b", "../escape", "a\\b"] {
+            assert!(
+                matches!(
+                    independent_worktree_path_for("project-123", id),
+                    Err(GitError::InvalidPath(_))
+                ),
+                "{id:?}"
+            );
+        }
+    }
+
+    /// `post-checkout` fires once, from the add itself, and is told what
+    /// git tells it of any new worktree.
+    #[cfg(unix)]
+    #[test]
+    fn a_detached_worktree_is_at_its_commit_on_no_branch_and_fires_post_checkout_once() {
+        let repo = crate::test_utils::TempGitRepo::new();
+        repo.write_file("tracked.txt", "base\n");
+        let base = repo.commit("base");
+        repo.write_file("tracked.txt", "tip\n");
+        let tip = repo.commit("tip");
+
+        let root = crate::test_utils::TempDir::new("side-worktree");
+        let log = recording_post_checkout(&repo, root.path(), "");
+        let worktree = root.path().join("independent").join("session-1");
+
+        create_detached_worktree(repo.path(), &base, &worktree).unwrap();
+
+        assert_eq!(get_head_sha(&worktree).unwrap(), base);
+        assert_eq!(
+            cli::run(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .unwrap()
+                .trim(),
+            "HEAD",
+            "detached"
+        );
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("tracked.txt")).unwrap(),
+            "base\n"
+        );
+        let null = "0".repeat(base.len());
+        let real = std::fs::canonicalize(&worktree).unwrap();
+        assert_eq!(
+            logged(&log),
+            [format!("{null} {base} 1 {}", real.display())]
+        );
+
+        // A commit there moves nothing but the worktree's own HEAD.
+        std::fs::write(worktree.join("tracked.txt"), "side\n").unwrap();
+        crate::test_utils::run_git_in(&worktree, &["commit", "-qam", "side"]);
+        assert_ne!(get_head_sha(&worktree).unwrap(), base);
+        assert_eq!(get_head_sha(repo.path()).unwrap(), tip);
+        assert_eq!(
+            list_worktrees(repo.path())
+                .unwrap()
+                .into_iter()
+                .filter_map(|(_, branch)| branch)
+                .collect::<Vec<_>>(),
+            ["main"],
+            "no branch was made for it"
+        );
+
+        // A path that is taken is refused, and what is there stays.
+        assert!(create_detached_worktree(repo.path(), &tip, &worktree).is_err());
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("tracked.txt")).unwrap(),
+            "side\n"
+        );
+    }
+
+    /// The removal a side worktree goes through: nothing is left of it, no
+    /// branch is touched, and the same path can hold a worktree again.
+    #[test]
+    fn a_detached_worktree_is_removed_with_what_it_holds_and_its_path_is_free_again() {
+        let repo = crate::test_utils::TempGitRepo::new();
+        repo.write_file("tracked.txt", "base\n");
+        let base = repo.commit("base");
+        let root = crate::test_utils::TempDir::new("side-worktree");
+        let worktree = root.path().join("independent").join("session-1");
+        create_detached_worktree(repo.path(), &base, &worktree).unwrap();
+        // Uncommitted work and files git does not track: what a stopped
+        // session leaves, and what a plain `worktree remove` refuses over.
+        std::fs::write(worktree.join("tracked.txt"), "edited\n").unwrap();
+        std::fs::create_dir_all(worktree.join("node_modules/dep")).unwrap();
+        std::fs::write(worktree.join("node_modules/dep/index.js"), "").unwrap();
+
+        remove_worktree_keeping_branch(repo.path(), &worktree).unwrap();
+
+        assert!(!worktree.exists());
+        assert_eq!(list_worktrees(repo.path()).unwrap().len(), 1);
+        assert!(branch_exists(repo.path(), "main").unwrap());
+        // Gone already: nothing to do, and no error.
+        remove_worktree_keeping_branch(repo.path(), &worktree).unwrap();
+
+        create_detached_worktree(repo.path(), &base, &worktree).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("tracked.txt")).unwrap(),
+            "base\n"
+        );
     }
 }

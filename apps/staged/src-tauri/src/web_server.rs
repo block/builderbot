@@ -972,6 +972,18 @@ impl DispatchCaller {
             Self::Web => None,
         }
     }
+
+    /// Whether a commit session this caller asks to run independent runs
+    /// serially where that mode is unavailable (a remote branch, a harness
+    /// that cannot land from a side worktree), with the reason in the
+    /// response, instead of failing.
+    ///
+    /// The app's own clients read the branch and the agent before they
+    /// offer the mode, so a request that gets through anyway is refused.
+    /// A `stagedctl` caller names a repo and has neither to read.
+    pub(crate) fn runs_serially_where_independent_is_unavailable(&self) -> bool {
+        matches!(self, Self::Control(_))
+    }
 }
 
 /// Why a web (remote-browser) caller may not run `command`, or `None` if it
@@ -1832,6 +1844,9 @@ pub(crate) async fn dispatch(
                             completion_reason: None,
                             session_error_message: None,
                             pipeline_kind: None,
+                            independent_phase: None,
+                            session_provider: None,
+                            resumes_conversation: false,
                             rate_limit_resets_at: None,
                             rate_limit_kind: None,
                             will_auto_resume: false,
@@ -3432,6 +3447,8 @@ pub(crate) async fn dispatch(
                     expose_pikchr_tools: false,
                     parent_project_note_id: None,
                     background_hold: session_commands::default_background_hold(),
+                    commit_dir: None,
+                    integration: None,
                 },
                 store,
                 app_handle.clone(),
@@ -3582,6 +3599,7 @@ pub(crate) async fn dispatch(
             let branch_id: String = arg(&args, "branchId")?;
             let prompt: String = arg(&args, "prompt")?;
             let session_type: session_commands::BranchSessionType = arg(&args, "sessionType")?;
+            let commit_mode: Option<session_commands::CommitMode> = opt_arg(&args, "commitMode")?;
             let provider: Option<String> = opt_arg(&args, "provider")?;
             let image_ids: Option<Vec<String>> = opt_arg(&args, "imageIds")?;
             let launch_context: Option<session_commands::BranchSessionLaunchContext> =
@@ -3589,13 +3607,37 @@ pub(crate) async fn dispatch(
             let acp_config_selection: Option<store::AcpConfigSelection> =
                 opt_arg(&args, "acpConfigSelection")?;
 
-            let result = session_commands::start_or_queue_branch_session_for_store(
+            // The app's own clients do not offer the independent mode where
+            // it is unavailable, so for them asking anyway is an error. A
+            // control caller has nothing to tell it beforehand: its session
+            // runs serially there, and the response says so.
+            let (commit_mode, provider, serial_fallback_reason) =
+                if caller.runs_serially_where_independent_is_unavailable() {
+                    let resolved = session_commands::resolve_commit_mode_or_serial(
+                        Arc::clone(&store),
+                        branch_id.clone(),
+                        session_type.clone(),
+                        commit_mode,
+                        provider,
+                    )
+                    .await?;
+                    (
+                        Some(resolved.mode),
+                        resolved.provider,
+                        resolved.serial_fallback_reason,
+                    )
+                } else {
+                    (commit_mode, provider, None)
+                };
+
+            let mut result = session_commands::start_or_queue_branch_session_for_store(
                 store,
                 Arc::clone(session_registry),
                 app_handle.clone(),
                 branch_id,
                 prompt,
                 session_type,
+                commit_mode,
                 provider,
                 image_ids,
                 launch_context,
@@ -3603,6 +3645,7 @@ pub(crate) async fn dispatch(
                 caller.started_by(),
             )
             .await?;
+            result.serial_fallback_reason = serial_fallback_reason;
 
             Ok(serde_json::to_value(result).unwrap())
         }
@@ -3648,6 +3691,7 @@ pub(crate) async fn dispatch(
             let branch_id: String = arg(&args, "branchId")?;
             let prompt: String = arg(&args, "prompt")?;
             let session_type: session_commands::BranchSessionType = arg(&args, "sessionType")?;
+            let commit_mode: Option<session_commands::CommitMode> = opt_arg(&args, "commitMode")?;
             let provider: Option<String> = opt_arg(&args, "provider")?;
             let image_ids: Option<Vec<String>> = opt_arg(&args, "imageIds")?;
             let launch_context: Option<session_commands::BranchSessionLaunchContext> =
@@ -3655,7 +3699,8 @@ pub(crate) async fn dispatch(
             let acp_config_selection: Option<store::AcpConfigSelection> =
                 opt_arg(&args, "acpConfigSelection")?;
 
-            // A review without a provider discovers the installed agents.
+            // A review without a provider, and an independent commit
+            // session without one, discover the installed agents.
             let app_handle = app_handle.clone();
             blocking_json(move || {
                 session_commands::queue_branch_session_for_store(
@@ -3664,6 +3709,7 @@ pub(crate) async fn dispatch(
                     branch_id,
                     prompt,
                     session_type,
+                    commit_mode,
                     provider,
                     image_ids,
                     launch_context,
@@ -3689,6 +3735,26 @@ pub(crate) async fn dispatch(
             .await?;
 
             Ok(serde_json::to_value(result).unwrap())
+        }
+        "start_queued_session_in_parallel" => {
+            let store = get_store(store_mutex)?;
+            let branch_id: String = arg(&args, "branchId")?;
+            let session_id: String = arg(&args, "sessionId")?;
+            let provider: Option<String> = opt_arg(&args, "provider")?;
+
+            detached(
+                session_commands::start_queued_session_in_parallel_for_branch(
+                    store,
+                    Arc::clone(session_registry),
+                    app_handle.clone(),
+                    branch_id,
+                    session_id,
+                    provider,
+                ),
+            )
+            .await?;
+
+            Ok(Value::Null)
         }
         "cancel_session" => {
             let session_id: String = arg(&args, "sessionId")?;
@@ -4269,6 +4335,64 @@ mod tests {
     // -------------------------------------------------------------------
     // Caller identity: same-host-only commands are closed to web callers
     // -------------------------------------------------------------------
+
+    /// `commitMode` reaches the shared start bodies from both arms that
+    /// take it. A control caller (`stagedctl`) that asks for the
+    /// independent mode where it is unavailable gets a serial session and
+    /// the reason in the response; the app's own web client gets the error
+    /// the desktop commands give.
+    #[test]
+    fn start_arms_pass_the_commit_mode_and_only_control_callers_fall_back() {
+        use crate::control_server::{Access, Actor, ControlGrant, Scope};
+        let control = DispatchCaller::Control(ControlGrant {
+            actor: Actor::App {
+                grant_id: "g1".to_string(),
+                client: "agent".to_string(),
+            },
+            scope: Scope::AllProjects,
+            branch_id: None,
+            access: Access::ReadWrite,
+        });
+        assert!(control.runs_serially_where_independent_is_unavailable());
+        assert!(!DispatchCaller::Web.runs_serially_where_independent_is_unavailable());
+
+        let source = include_str!("web_server.rs");
+        let read_mode = "let commit_mode: Option<session_commands::CommitMode> = \
+                         opt_arg(&args, \"commitMode\")?;";
+        let (_, start_arm) = dispatch_arms(source)
+            .into_iter()
+            .find(|(patterns, _)| patterns.iter().any(|p| p == "start_branch_session"))
+            .expect("dispatch should have a `start_branch_session` arm");
+        assert!(start_arm.contains(read_mode), "{start_arm}");
+        // The fallback is decided before the start, for a control caller
+        // only, and its reason is put on the response afterwards.
+        let gate = start_arm
+            .find("if caller.runs_serially_where_independent_is_unavailable() {")
+            .expect("the fallback is the caller's");
+        let resolve = start_arm
+            .find("session_commands::resolve_commit_mode_or_serial(")
+            .expect("the fallback resolves the mode");
+        let start = start_arm
+            .find("session_commands::start_or_queue_branch_session_for_store(")
+            .expect("the arm starts the session");
+        let report = start_arm
+            .find("result.serial_fallback_reason = serial_fallback_reason;")
+            .expect("the response carries the reason");
+        assert!(gate < resolve && resolve < start && start < report);
+        assert!(start_arm.contains("(commit_mode, provider, None)"));
+        // What was resolved is what is started: the mode and the provider
+        // it was checked against.
+        let call = &start_arm[start..report];
+        assert!(call.contains("commit_mode,\n"), "{call}");
+        assert!(call.contains("provider,\n"), "{call}");
+
+        let queue_arm = dispatch_arm_body(source, "queue_branch_session");
+        assert!(queue_arm.contains(read_mode), "{queue_arm}");
+        let call = &queue_arm[queue_arm
+            .find("session_commands::queue_branch_session_for_store(")
+            .expect("the arm queues the session")..];
+        assert!(call.contains("commit_mode,\n"), "{call}");
+    }
 
     /// A control caller's grant names who is starting a session, and both
     /// start arms hand that name to the shared bodies so the row records it;
@@ -5247,6 +5371,7 @@ mod tests {
             "_pipeline_for_branch(",
             "pull_or_queue_branch_for_branch(",
             "start_queued_session_now_for_branch(",
+            "start_queued_session_in_parallel_for_branch(",
             "resume_session_for_store(",
             "resume_or_queue_session_for_store(",
             "start_project_session_for_store(",
@@ -5261,6 +5386,7 @@ mod tests {
             "pull_or_queue_branch",
             "resume_session",
             "start_queued_session_now",
+            "start_queued_session_in_parallel",
             "start_project_session",
             "push_branch",
             "rebase_branch",

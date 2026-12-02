@@ -185,6 +185,13 @@ pub(crate) enum BranchWorkInFlight {
 
 /// What the branch is busy with, if anything.
 ///
+/// "The branch" here is its own worktree, which is what a push, a pull, a
+/// rebase and a resumed session work in. An independent commit session that
+/// is still implementing has a side worktree to itself, so it is not counted,
+/// running or queued: a push must not queue behind work that is not in the
+/// worktree it reads, and nothing would kick the branch for it if it did. A
+/// session waiting to integrate is queued for the worktree and does count.
+///
 /// Callers must hold the branch launch lock: the answer is only meaningful for
 /// as long as no session can start or be enqueued underneath them.
 pub(crate) fn branch_work_in_flight(
@@ -192,13 +199,13 @@ pub(crate) fn branch_work_in_flight(
     branch_id: &str,
 ) -> Result<BranchWorkInFlight, String> {
     if store
-        .has_running_session_for_branch(branch_id)
+        .has_running_session_in_branch_worktree(branch_id)
         .map_err(|e| e.to_string())?
     {
         return Ok(BranchWorkInFlight::Running);
     }
     if !store
-        .get_queued_sessions_for_branch(branch_id)
+        .get_queued_sessions_for_branch_worktree(branch_id)
         .map_err(|e| e.to_string())?
         .is_empty()
     {

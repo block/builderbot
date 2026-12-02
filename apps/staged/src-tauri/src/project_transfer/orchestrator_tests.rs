@@ -1503,6 +1503,77 @@ fn preflight_counts_changes_and_reports_blockers_and_warnings() {
     assert_eq!(codes(&preflight.repos[0].blockers), vec!["session_running"]);
 }
 
+/// An independent commit session works in a side worktree under the local
+/// project directory. Until its commits are on the branch a transfer would
+/// strand them, so it is refused in every status, a stopped session and a
+/// queued one included; an ordinary queued session still goes with it.
+#[test]
+fn a_parallel_session_that_has_not_landed_blocks_the_transfer() {
+    use crate::store::SessionStatus;
+
+    let f = Fixture::new(&[(WIDGETS, "feature")]);
+    let queued = Session::new_queued("work").with_branch(&f.branches[0].id);
+    f.store.create_session(&queued).unwrap();
+    let preflight = f.preflight();
+    assert!(preflight.can_transfer, "{:?}", preflight.repos[0].blockers);
+
+    // Stopped while implementing: nothing is running.
+    let session = Session::new_running("parallel", Path::new("/tmp/side"))
+        .with_branch(&f.branches[0].id)
+        .with_agent("agent-1")
+        .as_independent();
+    f.store.create_session(&session).unwrap();
+    f.store
+        .update_session_status(&session.id, SessionStatus::Cancelled, None, None)
+        .unwrap();
+    let preflight = f.preflight();
+    assert!(!preflight.can_transfer);
+    assert_eq!(
+        codes(&preflight.repos[0].blockers),
+        vec!["independent_session_unlanded"]
+    );
+    let transfer = f.transfer(false);
+    let err = transfer.result.unwrap_err();
+    assert!(
+        err.contains("A parallel session on feature has work that is not on the branch yet"),
+        "{err}"
+    );
+    assert!(transfer.after_switch.is_none());
+
+    // Waiting to integrate: queued.
+    assert!(f.store.transition_to_running(&session.id).unwrap());
+    assert!(f
+        .store
+        .park_independent_session_for_integration(&session.id)
+        .unwrap());
+    assert_eq!(
+        codes(&f.preflight().repos[0].blockers),
+        vec!["independent_session_unlanded"]
+    );
+
+    // Integrating: running too, and both are reported.
+    assert!(f
+        .store
+        .claim_independent_session_for_integration(&session.id)
+        .unwrap());
+    assert_eq!(
+        codes(&f.preflight().repos[0].blockers),
+        vec!["session_running", "independent_session_unlanded"]
+    );
+
+    // Landed and ended: nothing of it is left outside the branch.
+    assert!(f
+        .store
+        .mark_independent_session_integrated(&session.id)
+        .unwrap());
+    assert!(f
+        .store
+        .transition_from_running(&session.id, SessionStatus::Completed, None, None)
+        .unwrap());
+    let preflight = f.preflight();
+    assert!(preflight.can_transfer, "{:?}", preflight.repos[0].blockers);
+}
+
 /// The preflight comes in steps: first the store's view with every checkout
 /// still to read, then the same once Blox has been asked, then each
 /// checkout's status and content parts as they land, in any order; the last

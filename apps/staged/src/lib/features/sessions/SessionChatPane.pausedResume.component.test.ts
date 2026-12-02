@@ -245,6 +245,49 @@ describe('SessionChatPane with a paused session', () => {
     expect(button('Resume now')).not.toBeNull();
   });
 
+  it('keeps the promise for an independent commit session paused while implementing', async () => {
+    sessionRow.current = row({
+      willAutoResume: true,
+      providerMetadata: WAITING,
+      independentPhase: 'implementing',
+    });
+    await mountPane();
+
+    expect(document.body.textContent).toContain(
+      'Paused: network unavailable. Resumes when the connection returns.'
+    );
+    expect(button('Resume now')).not.toBeNull();
+    expect(button('Retry integration')).toBeNull();
+  });
+
+  it('offers "Retry integration" for one paused while landing, promised or not', async () => {
+    // It is not resumed where it stopped: the button puts it back on its
+    // branch's queue to land, which is also what the scheduler does for it.
+    sessionRow.current = row({
+      willAutoResume: true,
+      providerMetadata: WAITING,
+      independentPhase: 'awaiting_integration',
+    });
+    await mountPane();
+
+    expect(button('Retry integration')).not.toBeNull();
+    expect(button('Resume now')).toBeNull();
+    expect(button('Resume')).toBeNull();
+  });
+
+  it('offers "Retry integration" for one paused while landing and left to the user', async () => {
+    sessionRow.current = row({
+      willAutoResume: false,
+      providerMetadata: MANUAL_ONLY,
+      independentPhase: 'awaiting_integration',
+    });
+    await mountPane();
+
+    expect(button('Retry integration')).not.toBeNull();
+    expect(button('Resume now')).toBeNull();
+    expect(button('Resume')).toBeNull();
+  });
+
   it('drops the promise when a status event ends the pause before the row arrives', async () => {
     sessionRow.current = row({ willAutoResume: true, providerMetadata: WAITING });
     await mountPane();

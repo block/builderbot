@@ -900,6 +900,18 @@ a code review. Without --repo, starts a project-level session, which
 researches across the whole project, writes a project note, and may fan
 work out into the project's repos; --type is not allowed there.
 
+Commit sessions on one branch run one at a time, in the order started.
+With --independent, a commit session implements its change in a private
+worktree, in parallel with the branch's other work, and then lands its
+commits on the branch in the order the sessions were started. Use it for a
+change that does not depend on other unfinished work on the branch and is
+unlikely to touch the same files. On a remote (Blox) branch, or with an
+agent that cannot land from a second worktree, the session runs serially
+instead and the output says so. The output's `mode:` line (`commitMode` in
+JSON) is the mode the app reported: `independent`, `serial`, or `unknown`
+when the app did not say, which is an app from before independent sessions
+that started a serial one.
+
 Prints the new session id and the artifact's hashtag reference. Follow up
 with `stagedctl session wait <sessionId>` to block until it finishes.")]
     Start {
@@ -920,6 +932,11 @@ with `stagedctl session wait <sessionId>` to block until it finishes.")]
         #[arg(long, value_name = "TYPE", value_enum)]
         r#type: Option<SessionType>,
 
+        /// Implement in a private worktree in parallel, then land in start
+        /// order (only with --type commit)
+        #[arg(long)]
+        independent: bool,
+
         /// The prompt for the agent
         #[arg(long, value_name = "TEXT")]
         prompt: String,
@@ -929,6 +946,13 @@ with `stagedctl session wait <sessionId>` to block until it finishes.")]
     #[command(long_about = "\
 Show one session: status (queued, running, disconnected, completed, error,
 cancelled), why it ended, its provider, prompt, and working directory.
+
+A commit session started with --independent also has a phase:
+implementing (in its private worktree; queued until it can start),
+awaiting_integration (implemented, and queued again for its turn to land
+on the branch), integrating (landing its commits), or integrated (landed).
+A landed session that is continued goes back to implementing, in a new
+private worktree at the branch's tip, and through the phases again.
 
 disconnected means Staged lost its connection to a remote (Blox) session
 mid-turn. It is not finished: the remote turn may still be running, and
@@ -947,6 +971,10 @@ suffixes in `timeline show`.")]
 Poll the app until the session reaches a terminal state: completed, error,
 or cancelled. Waiting continues through queued, running, and disconnected
 (a remote session whose connection dropped; its turn may still be running).
+A session started with --independent is queued a second time, after it has
+run, while it waits its turn to land on the branch; waiting continues
+through that as well, and ends once its commits have landed (or it
+finished without making any).
 
 Exit 0 when the session completes. Exits 1 with `session_error` or
 `session_cancelled` when it ends any other way, and with `wait_timeout`
@@ -1947,6 +1975,44 @@ mod tests {
             help.contains("=== stagedctl tag group list --help ==="),
             "{help}"
         );
+    }
+
+    /// `--independent` is a bare switch on `session start`, off unless given.
+    #[test]
+    fn session_start_parses_the_independent_switch() {
+        let start = |extra: &[&str]| {
+            let mut args = vec![
+                "stagedctl",
+                "session",
+                "start",
+                "p",
+                "--repo",
+                "o/r",
+                "--type",
+                "commit",
+                "--prompt",
+                "x",
+            ];
+            args.extend_from_slice(extra);
+            match Cli::try_parse_from(args).unwrap().command {
+                Noun::Session(SessionVerb::Start { independent, .. }) => independent,
+                other => panic!("unexpected parse: {other:?}"),
+            }
+        };
+        assert!(!start(&[]));
+        assert!(start(&["--independent"]));
+
+        // A switch, not an option: it takes no value.
+        assert!(Cli::try_parse_from([
+            "stagedctl",
+            "session",
+            "start",
+            "p",
+            "--prompt",
+            "x",
+            "--independent=yes",
+        ])
+        .is_err());
     }
 
     #[test]

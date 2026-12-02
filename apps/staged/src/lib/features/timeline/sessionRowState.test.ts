@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { RESUMABLE_REASONS, type CompletionReason, type SessionWakeup } from '../../types';
-import { canResumeRow, noteRowPhase, type SessionRowPhase } from './sessionRowState';
+import {
+  branchRowResumeOffer,
+  canResumeRow,
+  noteRowPhase,
+  type SessionRowPhase,
+} from './sessionRowState';
 
 const ALL_REASONS: CompletionReason[] = [
   'turn_complete',
@@ -119,5 +124,123 @@ describe('canResumeRow', () => {
   it('withholds Resume from a row with no session', () => {
     expect(canResumeRow(row({ sessionId: null }))).toBe(false);
     expect(canResumeRow(row({ sessionId: undefined }))).toBe(false);
+  });
+});
+
+describe('branchRowResumeOffer', () => {
+  type Row = Parameters<typeof branchRowResumeOffer>[0];
+  const row = (overrides: Partial<Row> = {}): Row => ({
+    sessionId: 's',
+    completionReason: 'crashed',
+    phase: 'failed',
+    ...overrides,
+  });
+  const idle = { worktreeSessionRunning: false, parallelSlotFree: true };
+  const busy = { worktreeSessionRunning: true, parallelSlotFree: true };
+  const full = { worktreeSessionRunning: false, parallelSlotFree: false };
+
+  it('resumes a serial session unless another session has the branch worktree', () => {
+    expect(branchRowResumeOffer(row(), idle)).toBe('resume');
+    expect(branchRowResumeOffer(row(), busy)).toBeNull();
+    // The parallel slots are nothing to a serial session.
+    expect(branchRowResumeOffer(row(), full)).toBe('resume');
+    expect(branchRowResumeOffer(row({ completionReason: 'turn_complete' }), idle)).toBeNull();
+  });
+
+  it('resumes a stopped implementation beside a busy branch, while a parallel slot is free', () => {
+    const implementing = row({ independentPhase: 'implementing' });
+    expect(branchRowResumeOffer(implementing, idle)).toBe('resume');
+    expect(branchRowResumeOffer(implementing, busy)).toBe('resume');
+    expect(branchRowResumeOffer(implementing, full)).toBeNull();
+    expect(
+      branchRowResumeOffer({ ...implementing, completionReason: 'turn_complete' }, idle)
+    ).toBeNull();
+  });
+
+  it('offers to retry a landing that stopped or failed, whatever the branch is doing', () => {
+    for (const independentPhase of ['awaiting_integration', 'integrating'] as const) {
+      for (const branch of [idle, busy, full]) {
+        expect(branchRowResumeOffer(row({ independentPhase }), branch)).toBe('retry-integration');
+      }
+    }
+  });
+
+  it('offers the retry for an ending Resume would not take', () => {
+    // A landing that did not pass its checks ends with its turn complete.
+    for (const completionReason of ALL_REASONS) {
+      expect(
+        branchRowResumeOffer(row({ independentPhase: 'integrating', completionReason }), busy),
+        completionReason
+      ).toBe('retry-integration');
+    }
+    expect(
+      branchRowResumeOffer(row({ independentPhase: 'integrating', completionReason: null }), busy)
+    ).toBe('retry-integration');
+  });
+
+  it('offers no retry while the landing is queued or running', () => {
+    for (const phase of ['queued', 'running'] satisfies SessionRowPhase[]) {
+      for (const independentPhase of ['awaiting_integration', 'integrating'] as const) {
+        expect(branchRowResumeOffer(row({ independentPhase, phase }), idle), phase).toBeNull();
+      }
+    }
+  });
+
+  it('offers the retry on a row that shows the commit of an earlier landing', () => {
+    // A session continued after it landed keeps the commit it landed first,
+    // so its row reads `done` while its second landing is stopped or failed.
+    for (const independentPhase of ['awaiting_integration', 'integrating'] as const) {
+      for (const branch of [idle, busy, full]) {
+        expect(
+          branchRowResumeOffer(
+            row({ independentPhase, phase: 'done', completionReason: 'turn_complete' }),
+            branch
+          )
+        ).toBe('retry-integration');
+      }
+    }
+  });
+
+  it('resumes a landed session into a parallel slot, not into the branch worktree', () => {
+    // Resuming it starts it over in a new worktree of its own.
+    const landed = row({
+      independentPhase: 'integrated',
+      phase: 'done',
+      completionReason: 'interrupted',
+    });
+    expect(branchRowResumeOffer(landed, idle)).toBe('resume');
+    expect(branchRowResumeOffer(landed, busy)).toBe('resume');
+    expect(branchRowResumeOffer(landed, full)).toBeNull();
+  });
+
+  it('offers nothing on a landed row whose session simply finished', () => {
+    const landed = row({ independentPhase: 'integrated', phase: 'done' });
+    for (const branch of [idle, busy, full]) {
+      expect(
+        branchRowResumeOffer({ ...landed, completionReason: 'turn_complete' }, branch)
+      ).toBeNull();
+    }
+    expect(branchRowResumeOffer({ ...landed, completionReason: 'hold_stopped' }, idle)).toBe(
+      'resume'
+    );
+  });
+
+  it('resumes a session implementing again like one implementing for the first time', () => {
+    // Its row shows the commit it landed before, so it reads `done`.
+    const again = row({
+      independentPhase: 'implementing',
+      phase: 'done',
+      completionReason: 'interrupted',
+    });
+    expect(branchRowResumeOffer(again, busy)).toBe('resume');
+    expect(branchRowResumeOffer(again, full)).toBeNull();
+  });
+
+  it('offers nothing for a row with no session or one being deleted', () => {
+    expect(branchRowResumeOffer(row({ sessionId: null }), idle)).toBeNull();
+    expect(branchRowResumeOffer(row({ deleting: true }), idle)).toBeNull();
+    expect(
+      branchRowResumeOffer(row({ independentPhase: 'integrating', deleting: true }), idle)
+    ).toBeNull();
   });
 });

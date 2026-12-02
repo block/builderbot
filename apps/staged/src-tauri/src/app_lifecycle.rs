@@ -827,11 +827,15 @@ fn sweep_active_sessions(app: &AppHandle, detached: &HashSet<String>) {
 /// The sweep itself: snapshot what we own, then CAS each row to cancelled —
 /// or to `disconnected` for a session in `detached`, whose turn is still
 /// running on its workstation. Returns how many rows it actually moved.
+///
+/// One kind of row is left `running`: an independent commit session that is
+/// landing its commits ([`holds_branch_worktree_past_quit`]).
 fn sweep_sessions(store: &Store, detached: &HashSet<String>) -> usize {
     let owner_pid = std::process::id();
 
     owned_active_sessions(store)
         .iter()
+        .filter(|session| !holds_branch_worktree_past_quit(session))
         .filter(|session| {
             let (status, reason) =
                 if session.status == SessionStatus::Running && detached.contains(&session.id) {
@@ -852,6 +856,26 @@ fn sweep_sessions(store: &Store, detached: &HashSet<String>) -> usize {
                 })
         })
         .count()
+}
+
+/// Whether the sweep leaves `session` `running` for the next launch to end.
+///
+/// An independent commit session still `running` in its integrating phase
+/// has a run that did not settle inside the quit's budget, so the branch's
+/// own worktree may be in the middle of its cherry-pick. The `running` row
+/// is what keeps everything else out of that worktree. Ended here, the row
+/// would give the worktree up before anything had put it back, and
+/// whichever Staged instance looked next could start the branch's next
+/// session on top of it.
+///
+/// Left as it is, the row is one whose owner is gone at the next launch,
+/// and the dead-owner recovery puts the worktree back before it ends the
+/// row (`session_runner::integration::restore_before_ending`), with the
+/// reason this sweep would have written. A run that does settle before the
+/// process exits writes its own end, as it would have.
+fn holds_branch_worktree_past_quit(session: &Session) -> bool {
+    session.status == SessionStatus::Running
+        && session.independent_phase == Some(crate::store::IndependentPhase::Integrating)
 }
 
 /// Running and queued sessions **this process owns**.
@@ -1371,6 +1395,40 @@ mod tests {
         assert_eq!(sweep_sessions(&store, &HashSet::new()), 2);
 
         for id in [&running.id, &queued.id] {
+            let session = store.get_session(id).unwrap().unwrap();
+            assert_eq!(session.status, SessionStatus::Cancelled);
+            assert_eq!(session.completion_reason, Some(CompletionReason::AppQuit));
+        }
+    }
+
+    /// An integration whose run did not settle inside the quit's budget may
+    /// have left the branch's worktree in the middle of its cherry-pick. Its
+    /// `running` row is what keeps the branch's next session out of that
+    /// worktree, so the sweep leaves it: the next launch finds its owner
+    /// gone and puts the worktree back before it ends the row. Ended here,
+    /// the row would free the branch over a worktree nothing had restored.
+    #[test]
+    fn sweep_leaves_a_running_integration_holding_its_branch() {
+        use crate::store::IndependentPhase;
+
+        let store = Store::in_memory().unwrap();
+        let mut integrating =
+            Session::new_running("integrating", Path::new("/tmp")).as_independent();
+        integrating.independent_phase = Some(IndependentPhase::Integrating);
+        store.create_session(&integrating).unwrap();
+        let implementing = Session::new_running("implementing", Path::new("/tmp")).as_independent();
+        store.create_session(&implementing).unwrap();
+        let serial = Session::new_running("serial", Path::new("/tmp"));
+        store.create_session(&serial).unwrap();
+
+        assert_eq!(sweep_sessions(&store, &HashSet::new()), 2);
+
+        let left = store.get_session(&integrating.id).unwrap().unwrap();
+        assert_eq!(left.status, SessionStatus::Running);
+        assert_eq!(left.independent_phase, Some(IndependentPhase::Integrating));
+        assert_eq!(left.owner_pid, Some(std::process::id()));
+        assert_eq!(left.completion_reason, None);
+        for id in [&implementing.id, &serial.id] {
             let session = store.get_session(id).unwrap().unwrap();
             assert_eq!(session.status, SessionStatus::Cancelled);
             assert_eq!(session.completion_reason, Some(CompletionReason::AppQuit));

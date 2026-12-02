@@ -30,9 +30,10 @@ pub use agent_client_protocol::schema::v1::{
 pub use driver::sched_state::{current as current_sched_state, SchedState};
 pub use driver::{
     agent_output_recorded, autoapprove_permission_decision, background_continuation_origin,
-    carry_config_value_hint, is_config_selection_unavailable_error, is_missing_mcp_transport_error,
-    is_remote_agent_detached_error, is_remote_agent_lost_error, is_remote_session_cut_off_error,
-    is_transport_loss_error, labeled_background_continuation_origin, recording_shows_held_work,
+    carry_config_value_hint, integration_session_mode, is_config_selection_unavailable_error,
+    is_missing_mcp_transport_error, is_remote_agent_detached_error, is_remote_agent_lost_error,
+    is_remote_session_cut_off_error, is_transport_loss_error,
+    labeled_background_continuation_origin, recording_shows_held_work, session_reload_settle_time,
     sole_config_value_family_match_in, strip_code_fences, strip_config_value_hint,
     AcpAuthenticationSelection, AcpDriver, AcpEventMetadata, AcpInitializeMetadata,
     AcpPermissionDecision, AcpPermissionOption, AcpPermissionOptionKind, AcpPermissionRequest,
@@ -49,5 +50,5 @@ pub use driver::{
 pub use simple::{run_acp_prompt, run_acp_prompt_with_interpreter_env_snapshot};
 pub use types::{
     discover_providers, find_acp_agent, find_acp_agent_by_id, find_command, known_agent_commands,
-    set_bundled_tools_dir, AcpAgent, AcpProviderInfo,
+    set_bundled_tools_dir, supports_independent_sessions, AcpAgent, AcpProviderInfo,
 };

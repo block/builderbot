@@ -14,7 +14,12 @@
     repoLabel     — optional repo label for display (githubRepo + subpath)
     initialPrompt — pre-fill the textarea (e.g. from a previous close)
     onClose       — called with { prompt, mode, imageIds } when dismissed
-    onSubmit      — called with { prompt, mode, imageIds, provider, acpConfigSelection } when submit is pressed
+    onSubmit      — called with { prompt, mode, imageIds, provider, acpConfigSelection, commitMode } when submit is pressed
+
+  A branch commit session can be asked to run in parallel (the "Run in
+  parallel" switch): it implements in a private worktree beside the branch's
+  other work and lands through the branch's queue. `commitMode` is
+  'independent' on such a submit and absent otherwise.
 -->
 <script lang="ts">
   import X from '@lucide/svelte/icons/x';
@@ -29,13 +34,17 @@
     AcpConfigSelection,
     Branch,
     BranchSessionType,
+    CommitMode,
     HashtagItem,
     Project,
     ProjectRepo,
   } from '../../types';
   import AcpConfigPicker from '../agents/AcpConfigPicker.svelte';
   import type { AcpConfigPickerSelection } from '../agents/acpConfigSelection';
+  import { agentState } from '../agents/agent.svelte';
   import ImageAttachment from './ImageAttachment.svelte';
+  import ParallelSessionSwitch from './ParallelSessionSwitch.svelte';
+  import { parallelUnavailableReason } from './parallelSession';
   import HashtagInput from './HashtagInput.svelte';
   import { buildBranchHashtagItems } from './hashtagItems';
   import {
@@ -84,8 +93,13 @@
     submitDisabledReason?: string | null;
     /** When true, the session will be queued rather than started immediately. */
     willQueue?: boolean;
-    /** Mode-aware queue state for callers that allow switching session types. */
-    willQueueForMode?: (mode: BranchSessionType) => boolean;
+    /**
+     * Mode-aware queue state for callers that allow switching session types.
+     * `commitMode` is 'independent' while the "Run in parallel" switch is on:
+     * such a session asks for a parallel slot, not for the branch's worktree,
+     * so it can start while the branch is busy.
+     */
+    willQueueForMode?: (mode: BranchSessionType, commitMode: CommitMode) => boolean;
     onClose: (draft: { prompt: string; mode: BranchSessionType; imageIds: string[] }) => void;
     onSubmit: (data: {
       prompt: string;
@@ -93,6 +107,8 @@
       imageIds: string[];
       provider?: string;
       acpConfigSelection?: AcpConfigSelection | null;
+      /** 'independent' when the session was asked to run in parallel; absent otherwise. */
+      commitMode?: CommitMode;
     }) => void;
     onDraftChange?: (
       draft: { prompt: string; mode: BranchSessionType; imageIds: string[] },
@@ -158,7 +174,23 @@
   let activeProjectId = $derived(branch?.projectId ?? project?.id ?? '');
   let activeBranchId = $derived(branch?.id ?? null);
   let activeWorkingDir = $derived(branch?.worktreePath ?? null);
-  let currentWillQueue = $derived(willQueueForMode?.(currentMode) ?? willQueue);
+  // "Run in parallel": only a commit session on a branch has the mode. The
+  // switch keeps what the user asked for across mode and agent changes; what
+  // is sent is that, where the mode is available.
+  let runInParallel = $state(false);
+  let parallelOffered = $derived(isCommit && !!branch);
+  let parallelUnavailable = $derived(
+    parallelUnavailableReason({
+      remote,
+      providerId: acpPickerSelection.providerId,
+      providers: agentState.providers,
+      providersLoaded: agentState.loaded,
+    })
+  );
+  let commitMode = $derived<CommitMode>(
+    parallelOffered && runInParallel && !parallelUnavailable ? 'independent' : 'serial'
+  );
+  let currentWillQueue = $derived(willQueueForMode?.(currentMode, commitMode) ?? willQueue);
   let canSubmit = $derived(
     !!activeProjectId &&
       !starting &&
@@ -576,6 +608,9 @@
       imageIds,
       provider: acpPickerSelection.providerId ?? undefined,
       acpConfigSelection: acpPickerSelection.acpConfigSelection,
+      // Read off `promptMode` like the prompt: mid mode-switch the submit is
+      // ignored above, so the two agree here.
+      commitMode: promptMode === 'commit' && commitMode === 'independent' ? commitMode : undefined,
     });
     // Close immediately; parent handles async start + optimistic timeline row.
     closed = true;
@@ -797,6 +832,14 @@
           {textSnippets}
           onRemoveSnippet={removeSnippet}
           onAttachClipboard={attachClipboardSnippet}
+        />
+      {/if}
+
+      {#if parallelOffered}
+        <ParallelSessionSwitch
+          bind:checked={runInParallel}
+          unavailableReason={parallelUnavailable}
+          disabled={starting}
         />
       {/if}
 

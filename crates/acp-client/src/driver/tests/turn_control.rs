@@ -786,6 +786,7 @@ where
                     None,
                     false,
                     None,
+                    &[],
                     &child_exited,
                     &mut prompt_rx,
                     &mut hold_control_rx,

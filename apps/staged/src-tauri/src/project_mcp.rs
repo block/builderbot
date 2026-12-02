@@ -15,7 +15,7 @@ use tauri::AppHandle;
 use crate::actions::{ActionExecutor, ActionRegistry};
 use crate::mcp_http_server::{run_blocking, serve_mcp, McpHttpServer};
 use crate::mcp_progress::send_progress_keepalives;
-use crate::session_commands::ContinueOutcome;
+use crate::session_commands::{CommitMode, ContinueOutcome};
 use crate::session_runner::SessionRegistry;
 use crate::store::{
     AcpConfigSelection, Branch, CompletionReason, MessageRole, ProjectRepo, Session,
@@ -23,9 +23,12 @@ use crate::store::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod commit_mode;
 mod wait;
 mod wake;
 pub(crate) mod wakeup_target;
+
+use commit_mode::RepoSessionCommitMode;
 
 /// What outcome the caller expects from a `start_repo_session` call.
 #[derive(Debug, Clone, Copy, serde::Deserialize, schemars::JsonSchema)]
@@ -81,16 +84,23 @@ fn build_repo_note_stub(
 /// The parent link is stamped here rather than per-outcome so all four
 /// outcomes are attributable to the project session that requested them —
 /// `parent_project_note_id` only ever covers `child_note`.
+///
+/// An independent commit session's row starts in the implementing phase,
+/// which is what has the queue start it beside the branch's other work.
 fn build_repo_session_stub(
     instructions: &str,
     branch_id: &str,
     parent_session_id: &str,
     provider: Option<&str>,
     acp_config_selection: Option<AcpConfigSelection>,
+    commit_mode: CommitMode,
 ) -> Session {
     let mut session = Session::new_queued(instructions)
         .with_branch(branch_id)
         .with_parent_session(parent_session_id);
+    if commit_mode == CommitMode::Independent {
+        session = session.as_independent();
+    }
     if let Some(provider) = provider {
         session = session.with_provider(provider);
     }
@@ -135,6 +145,21 @@ struct StartRepoSessionParams {
     ///   repo's branch. Produces a review with a confidence title and inline comments
     ///   anchored to the diff.
     pub expected_outcome: RepoSessionOutcome,
+    /// How a `"commit"` session runs beside the repository's other sessions.
+    /// Omit it for the default, `"serial"`: commit sessions in one repository
+    /// run one at a time, in the order started, each seeing the work before it.
+    ///
+    /// `"independent"` implements the change in a private worktree, in parallel
+    /// with the repository's other sessions, then lands its commits on the
+    /// branch in the order the sessions were started. Use it only for a change
+    /// that does not depend on other unfinished work in that repository and is
+    /// unlikely to touch the same files. A session that builds on another
+    /// session's output should wait for that session or stay serial.
+    ///
+    /// Only valid with `expected_outcome: "commit"`. Where it is not available
+    /// (a remote workspace, or an agent that cannot land from a second
+    /// worktree) the session runs serially and the result says so.
+    pub commit_mode: Option<RepoSessionCommitMode>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -278,17 +303,16 @@ impl ProjectToolsHandler {
         expected_outcome: RepoSessionOutcome,
         branch_id: &str,
         session_provider: Option<&str>,
+        acp_config_selection: Option<AcpConfigSelection>,
+        commit_mode: CommitMode,
     ) -> Result<(crate::store::Session, String, RepoArtifactKind), String> {
         let session = build_repo_session_stub(
             instructions,
             branch_id,
             &self.parent_session_id,
             session_provider,
-            inherited_acp_config_selection(
-                self.provider.as_deref(),
-                session_provider,
-                self.acp_config_selection.as_ref(),
-            ),
+            acp_config_selection,
+            commit_mode,
         );
         self.store
             .create_session(&session)
@@ -556,13 +580,25 @@ impl ProjectToolsHandler {
         }
     }
 
+    /// The last thing the session's agent said, which is a finished
+    /// session's `output`.
+    ///
+    /// Staged writes rows of its own into a transcript in the agent's role:
+    /// where it kept work while landing an independent commit session's
+    /// commits, and that a config option fell back. They come after the
+    /// agent's last message, or stand alone in a landing that needed no
+    /// turn, and they are not the session's result, so they are stepped
+    /// over.
     fn last_assistant_output(store: &Store, session_id: &str) -> String {
         store
             .get_session_messages(session_id)
             .ok()
             .and_then(|msgs| {
                 msgs.into_iter()
-                    .rfind(|m| m.role == crate::store::MessageRole::Assistant)
+                    .rfind(|m| {
+                        m.role == crate::store::MessageRole::Assistant
+                            && !crate::agent::is_staged_authored_row(m)
+                    })
                     .map(|m| m.content)
             })
             .unwrap_or_default()
@@ -673,6 +709,7 @@ impl ProjectToolsHandler {
             },
         });
 
+        commit_mode::describe_phase(&mut payload, &session);
         payload["activity"] = serde_json::json!(Self::repo_session_activity(store, &session)?);
 
         if state != "queued" {
@@ -882,20 +919,26 @@ impl ProjectToolsHandler {
 #[tool_router]
 impl ProjectToolsHandler {
     #[tool(
-        description = "Enqueue an agent session in one of the project's repositories and return immediately with an opaque `repo_session_id`. Set `expected_outcome`: prefer `\"child_note\"` for research/planning spawned by this project session (the note attaches to this project note and stays out of the repo's visible timeline), use `\"note_in_repo\"` for a detached note that should stand alone in the repo, `\"commit\"` for code changes and a signed-off conventional commit, or `\"code_review\"` for an AI code review of the changes on the repo's branch. Each repo session is a single artifact — one note, one commit, or one review — with one goal and one outcome, not an ongoing worker: start a new session for every new piece of work, even in the same repo and even when it follows directly from an earlier session — a next step, a follow-up note, another commit, a review of a commit, or applying review feedback as a new commit. Earlier notes and artifacts are already in the branch history of new sessions in the same repo; point to them with hashtag references such as `#note:<id>`, `#commit:<sha>`, and `#review:<id>`, so an earlier session does not need to be reused for its context. The `repo` + `subpath` combination must exactly match an entry already in the project."
+        description = "Enqueue an agent session in one of the project's repositories and return immediately with an opaque `repo_session_id`. Set `expected_outcome`: prefer `\"child_note\"` for research/planning spawned by this project session (the note attaches to this project note and stays out of the repo's visible timeline), use `\"note_in_repo\"` for a detached note that should stand alone in the repo, `\"commit\"` for code changes and a signed-off conventional commit, or `\"code_review\"` for an AI code review of the changes on the repo's branch. Each repo session is a single artifact — one note, one commit, or one review — with one goal and one outcome, not an ongoing worker: start a new session for every new piece of work, even in the same repo and even when it follows directly from an earlier session — a next step, a follow-up note, another commit, a review of a commit, or applying review feedback as a new commit. Earlier notes and artifacts are already in the branch history of new sessions in the same repo; point to them with hashtag references such as `#note:<id>`, `#commit:<sha>`, and `#review:<id>`, so an earlier session does not need to be reused for its context. Commit sessions in one repository run one at a time, in the order started; `commit_mode: \"independent\"` has a commit session implement in a private worktree in parallel with the others and then land its commits in start order, for a change that does not depend on other unfinished work in that repository and is unlikely to touch the same files. The `repo` + `subpath` combination must exactly match an entry already in the project."
     )]
     async fn start_repo_session(
         &self,
         Parameters(p): Parameters<StartRepoSessionParams>,
     ) -> String {
         log::debug!(
-            "[project_mcp] start_repo_session called: repo={:?} subpath={:?} expected_outcome={:?} provider={:?} instructions={:?}",
+            "[project_mcp] start_repo_session called: repo={:?} subpath={:?} expected_outcome={:?} commit_mode={:?} provider={:?} instructions={:?}",
             p.repo,
             p.subpath,
             p.expected_outcome,
+            p.commit_mode,
             self.provider,
             p.instructions,
         );
+        let requested_commit_mode =
+            match commit_mode::requested_commit_mode(&p.expected_outcome, p.commit_mode) {
+                Ok(requested) => requested,
+                Err(e) => return e,
+            };
         let (repo, subpath) = (p.repo.clone(), p.subpath.clone());
         let target = match self
             .blocking(move |handler| handler.resolve_repo_target(&repo, subpath.as_deref()))
@@ -928,16 +971,46 @@ impl ProjectToolsHandler {
             self.provider.clone()
         };
 
+        // An independent commit session needs a branch and an agent that can
+        // take it, and this call names neither, so where they cannot the
+        // session runs serially and the result says why. Decided before any
+        // row exists, like the review provider above. An independent session
+        // always carries the provider that was checked: where the project
+        // session has none, the one the repo session would run on anyway.
+        // The selection is inherited by what the project session's provider
+        // is, before a provider is filled in for an independent session:
+        // filling one in names the agent a session without one runs on
+        // anyway, so it changes nothing about whose selection this is.
+        let acp_config_selection = inherited_acp_config_selection(
+            self.provider.as_deref(),
+            session_provider.as_deref(),
+            self.acp_config_selection.as_ref(),
+        );
+        let commit_mode = match commit_mode::resolve(
+            &self.store,
+            &target.branch.id,
+            requested_commit_mode,
+            session_provider,
+        )
+        .await
+        {
+            Ok(resolved) => resolved,
+            Err(e) => return format!("Error: {e}"),
+        };
+
         let instructions = p.instructions.clone();
         let expected_outcome = p.expected_outcome;
         let branch_id = target.branch.id.clone();
+        let (row_provider, row_commit_mode) = (commit_mode.provider.clone(), commit_mode.mode);
         let (session, artifact_id, artifact_kind) = match self
             .blocking(move |handler| {
                 handler.create_repo_session_rows(
                     &instructions,
                     expected_outcome,
                     &branch_id,
-                    session_provider.as_deref(),
+                    row_provider.as_deref(),
+                    acp_config_selection,
+                    row_commit_mode,
                 )
             })
             .await
@@ -975,7 +1048,7 @@ impl ProjectToolsHandler {
             crate::session_queue::KickSource::Mcp,
         );
 
-        serde_json::json!({
+        let mut result = serde_json::json!({
             "repo_session_id": repo_session_id,
             "state": "queued",
             "artifact": {
@@ -990,12 +1063,13 @@ impl ProjectToolsHandler {
             "subpath": target.repo.subpath,
             "branch_id": target.branch.id,
             "message": start_repo_session_next_step(&repo_session_id),
-        })
-        .to_string()
+        });
+        commit_mode::describe_in_start_result(&mut result, requested_commit_mode, &commit_mode);
+        result.to_string()
     }
 
     #[tool(
-        description = "Wait for a repo session started by `start_repo_session`. Returns the current state and any available artifacts for the opaque `repo_session_id`; note content references attached images and videos by local file path. `wait_for_completion_seconds` defaults to 240. Use it when you expect the session to end within a few minutes, and to read the result of a session that has ended, for which it returns at once. A longer wait belongs to `wake_when_repo_sessions_end`, which lets you end your turn and be woken when the session ends: use that instead of waiting here more than a few times. Calls without an MCP progress token return within 30 seconds; repeat the wait if the session is still queued or running, disconnected (a remote session Staged lost its connection to; it may still be working), or paused with `will_auto_resume` true (its agent hit a provider limit or lost its network connection, and Staged will resume it by itself, so it needs no follow-up). A paused session with `will_auto_resume` false and a `manual_resume_reason` will not restart by itself, so the wait returns at once and repeating the wait changes nothing; the reason says what to do. `gave_up_retrying`: Staged retried and stopped, and found no tool call that may have been running when the turn stopped, so resume it with `continue_repo_session` once the limit or the connection has likely recovered, or tell the user. `tool_call_may_have_been_running`: the turn stopped while a tool call may have been running, and Staged held the session back because nothing records whether that call finished, stopped partway or never ran. Do not resume it blindly: tell the user it needs a manual resume, or resume it with `continue_repo_session` only after you have checked the state of its work yourself, and tell it what you found; if you cannot check, tell the user. `no_agent_session`: it has no agent conversation to resume, so `continue_repo_session` cannot restart it; tell the user, or cancel it and start a new repo session. With `will_auto_resume` false and no `manual_resume_reason`, Staged has not decided yet: repeat the wait. A `failed` session reports `completion_reason` and `error_message`; `remote_agent_lost` means its remote workspace agent died under it (the message names why, such as the workstation restarting), so work it left may be uncommitted on the workspace. A completed session has finished its one goal: follow up with `continue_repo_session` only to answer a question it ended on or to fix that outcome, and start a new repo session for whatever comes next."
+        description = "Wait for a repo session started by `start_repo_session`. Returns the current state and any available artifacts for the opaque `repo_session_id`; note content references attached images and videos by local file path. `wait_for_completion_seconds` defaults to 240. Use it when you expect the session to end within a few minutes, and to read the result of a session that has ended, for which it returns at once. A longer wait belongs to `wake_when_repo_sessions_end`, which lets you end your turn and be woken when the session ends: use that instead of waiting here more than a few times. Calls without an MCP progress token return within 30 seconds; repeat the wait if the session is still queued or running, disconnected (a remote session Staged lost its connection to; it may still be working), or paused with `will_auto_resume` true (its agent hit a provider limit or lost its network connection, and Staged will resume it by itself, so it needs no follow-up). A paused session with `will_auto_resume` false and a `manual_resume_reason` will not restart by itself, so the wait returns at once and repeating the wait changes nothing; the reason says what to do. `gave_up_retrying`: Staged retried and stopped, and found no tool call that may have been running when the turn stopped, so resume it with `continue_repo_session` once the limit or the connection has likely recovered, or tell the user. `tool_call_may_have_been_running`: the turn stopped while a tool call may have been running, and Staged held the session back because nothing records whether that call finished, stopped partway or never ran. Do not resume it blindly: tell the user it needs a manual resume, or resume it with `continue_repo_session` only after you have checked the state of its work yourself, and tell it what you found; if you cannot check, tell the user. `no_agent_session`: it has no agent conversation to resume, so `continue_repo_session` cannot restart it; tell the user, or cancel it and start a new repo session. With `will_auto_resume` false and no `manual_resume_reason`, Staged has not decided yet: repeat the wait. A `failed` session reports `completion_reason` and `error_message`; `remote_agent_lost` means its remote workspace agent died under it (the message names why, such as the workstation restarting), so work it left may be uncommitted on the workspace. A completed session has finished its one goal: follow up with `continue_repo_session` only to answer a question it ended on or to fix that outcome, and start a new repo session for whatever comes next. An independent commit session reports its phase, and is queued twice: first until it can start implementing, then again after it has run, while it waits its turn to land its commits on the branch (`awaiting_integration`). It has landed when it is completed in the `integrated` phase; completed while still `implementing` means it made no commit. A landed session that is continued goes through the phases again from `implementing`, and is back in `integrated` once it has landed what it committed then, or at once if it committed nothing."
     )]
     async fn wait_for_repo_session(
         &self,
@@ -1089,7 +1163,7 @@ impl ProjectToolsHandler {
     }
 
     #[tool(
-        description = "Send a follow-up message to a repo session started by `start_repo_session`, only to keep it on course toward the goal it already has: a correction mid-run, the answer to a question it raised, or a retry or fix of a failed, cancelled, or unsatisfactory result for that same outcome. Do not use it to hand the session new work: each repo session is one artifact with one goal, not an ongoing worker, so a next step, a follow-up note, another commit, a review of a commit, or applying review feedback as a new commit each needs a new `start_repo_session`, even in the same repo — earlier notes and artifacts are already in the branch history of new sessions in the same repo, where hashtag references can point to them. A running session receives the message within seconds without being stopped, so its work so far is kept; a completed, cancelled, failed, or paused session is resumed with the message as its next instruction. Do not resume a paused session that Staged held back because a tool call may have been running until the state of its work has been checked (see `wait_for_repo_session`). A session that has not started yet cannot take a message — wait for it to run, or cancel it and start a new one. When correcting or retrying the session's own goal and its work so far is still wanted, prefer this over cancelling and starting over. Returns the session's current state together with how the message was delivered, or why it was not. The activity's last user-message time is when the session's agent most recently received any user message — the original instructions included, not only this one — so to confirm this message landed, compare it with the time you made this call."
+        description = "Send a follow-up message to a repo session started by `start_repo_session`, only to keep it on course toward the goal it already has: a correction mid-run, the answer to a question it raised, or a retry or fix of a failed, cancelled, or unsatisfactory result for that same outcome. Do not use it to hand the session new work: each repo session is one artifact with one goal, not an ongoing worker, so a next step, a follow-up note, another commit, a review of a commit, or applying review feedback as a new commit each needs a new `start_repo_session`, even in the same repo — earlier notes and artifacts are already in the branch history of new sessions in the same repo, where hashtag references can point to them. A running session receives the message within seconds without being stopped, so its work so far is kept; a completed, cancelled, failed, or paused session is resumed with the message as its next instruction. Do not resume a paused session that Staged held back because a tool call may have been running until the state of its work has been checked (see `wait_for_repo_session`). A session that has not started yet cannot take a message — wait for it to run, or cancel it and start a new one. An independent commit session that has implemented and has yet to land its commits is different: a message for it is kept and goes with the request to land, and if its landing was stopped or failed it goes back on the queue to land again. One whose commits have landed is not resumed where it stopped either: it starts again in the same conversation, in a new private worktree at the branch's current tip, and what it commits then is landed like the first time. It needs one of the branch's parallel slots for that, so the message is not delivered while the branch already has its limit of sessions working in parallel. When correcting or retrying the session's own goal and its work so far is still wanted, prefer this over cancelling and starting over. Returns the session's current state together with how the message was delivered, or why it was not. The activity's last user-message time is when the session's agent most recently received any user message — the original instructions included, not only this one — so to confirm this message landed, compare it with the time you made this call."
     )]
     async fn continue_repo_session(
         &self,
@@ -1464,6 +1538,7 @@ mod tests {
         REPO_SESSION_ACTIVITY_PREVIEW_MAX_CHARS,
     };
     use crate::git::Span;
+    use crate::session_commands::CommitMode;
     use crate::session_runner::SessionRegistry;
     use crate::store::{
         AcpConfigSelection, AcpConfigValueSelection, Branch, MessageRole, Project, ProjectNote,
@@ -1623,7 +1698,9 @@ mod tests {
             &parent.id,
             Some("claude"),
             None,
+            CommitMode::Serial,
         );
+        assert_eq!(session.independent_phase, None);
         assert_eq!(
             session.parent_session_id.as_deref(),
             Some(parent.id.as_str())
@@ -1869,6 +1946,9 @@ mod tests {
         ));
         assert!(!wait.contains("only to fix that outcome"));
         assert!(wait.contains("start a new repo session for whatever comes next"));
+        assert!(wait.contains(
+            "A landed session that is continued goes through the phases again from `implementing`"
+        ));
         assert!(cancel.contains("Work toward a different goal gets a new repo session"));
     }
 
@@ -2089,6 +2169,14 @@ mod tests {
             "When correcting or retrying the session's own goal and its work so far is still wanted, prefer this over cancelling"
         ));
         assert!(description.contains("compare it with the time you made this call"));
+        // A landed independent session can be continued, and the agent is
+        // told what that does and what can hold it.
+        assert!(
+            description.contains("One whose commits have landed is not resumed where it stopped")
+        );
+        assert!(description.contains("in a new private worktree at the branch's current tip"));
+        assert!(description.contains("needs one of the branch's parallel slots"));
+        assert!(!description.contains("start a new session to continue"));
         assert!(!description.contains("its next step"));
         assert!(!description.contains("whenever the session's work so far is still wanted"));
         assert!(!description.contains("`delivery`"));

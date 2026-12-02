@@ -219,7 +219,48 @@ describe('browser-native command wrappers', () => {
       imageIds: ['image-1'],
       launchContext,
       acpConfigSelection,
+      commitMode: null,
     });
+  });
+
+  it('forwards the commit mode with every way of starting a branch session', async () => {
+    const invokeCommand = vi.fn().mockResolvedValue({
+      sessionId: 'session-1',
+      artifactId: 'commit-1',
+      sessionStatus: 'running',
+    });
+    vi.doMock('./transport', () => ({
+      invokeCommand,
+      isTauri: true,
+    }));
+
+    const { startBranchSession, startOrQueueBranchSession, queueBranchSession } =
+      await import('./commands');
+    const args = ['branch-1', 'Fix the bug', 'commit', 'claude'] as const;
+    const rest = [undefined, undefined, undefined, 'independent'] as const;
+
+    await startBranchSession(...args, ...rest);
+    await startOrQueueBranchSession(...args, ...rest);
+    await queueBranchSession(...args, ...rest);
+
+    for (const command of [
+      'start_branch_session',
+      'start_or_queue_branch_session',
+      'queue_branch_session',
+    ]) {
+      expect(invokeCommand).toHaveBeenCalledWith(
+        command,
+        expect.objectContaining({ sessionType: 'commit', commitMode: 'independent' })
+      );
+    }
+
+    // A serial start names no mode: the backend reads that as serial.
+    invokeCommand.mockClear();
+    await startBranchSession(...args);
+    expect(invokeCommand).toHaveBeenCalledWith(
+      'start_branch_session',
+      expect.objectContaining({ commitMode: null })
+    );
   });
 
   it('forwards provider and ACP config selection when explicitly queueing branch sessions', async () => {
@@ -259,6 +300,7 @@ describe('browser-native command wrappers', () => {
       imageIds: ['image-1'],
       launchContext,
       acpConfigSelection,
+      commitMode: null,
     });
   });
 
@@ -391,6 +433,24 @@ describe('browser-native command wrappers', () => {
     await startQueuedSessionNow('branch-1', 'session-1');
 
     expect(invokeCommand).toHaveBeenCalledWith('start_queued_session_now', {
+      branchId: 'branch-1',
+      sessionId: 'session-1',
+      provider: null,
+    });
+  });
+
+  it('asks the backend to convert and start a queued session in parallel', async () => {
+    const invokeCommand = vi.fn().mockResolvedValue(null);
+    vi.doMock('./transport', () => ({
+      invokeCommand,
+      isTauri: true,
+    }));
+
+    const { startQueuedSessionInParallel } = await import('./commands');
+
+    await startQueuedSessionInParallel('branch-1', 'session-1');
+
+    expect(invokeCommand).toHaveBeenCalledWith('start_queued_session_in_parallel', {
       branchId: 'branch-1',
       sessionId: 'session-1',
       provider: null,

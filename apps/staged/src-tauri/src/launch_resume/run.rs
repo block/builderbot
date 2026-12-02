@@ -84,7 +84,8 @@ fn read_interrupted(store: &Store, session_id: &str) -> Result<Option<Session>, 
         .filter(still_interrupted))
 }
 
-/// Flip the row back to `queued` and tell clients. The branch is kicked by
+/// Flip the row back to `queued` and tell clients, keeping its place in the
+/// queue (neither write touches `created_at`). The branch is kicked by
 /// the caller once every row of the phase is in place, so the drain reads
 /// the whole re-queued set in `created_at` order.
 fn requeue<R: tauri::Runtime>(
@@ -93,9 +94,15 @@ fn requeue<R: tauri::Runtime>(
     session: &Session,
     branch_id: Option<&str>,
 ) -> Result<bool, String> {
-    let requeued = store
-        .transition_app_quit_to_queued(&session.id)
-        .map_err(|e| e.to_string())?;
+    // An independent commit session that has yet to land goes back in the
+    // phase that waits for the branch, whichever of the two it was in: a
+    // `queued` row in the integrating phase is one nothing can start.
+    let requeued = if crate::session_commands::integrates_through_queue(session) {
+        store.requeue_independent_session_for_integration(&session.id)
+    } else {
+        store.transition_app_quit_to_queued(&session.id)
+    }
+    .map_err(|e| e.to_string())?;
     if requeued {
         let project_id = store.get_project_id_for_session(&session.id).ok().flatten();
         session_runner::emit_status(
@@ -161,7 +168,7 @@ where
                     .push((item.session_id.clone(), (*reason).to_string()));
                 continue;
             }
-            LaunchAction::Requeue => true,
+            LaunchAction::Requeue | LaunchAction::RequeueToLand => true,
             LaunchAction::Resume => match continue_resume_gate(store, registry, session.clone()) {
                 Ok(Ok(claim)) => match resume(claim).await {
                     Ok(()) => {
@@ -302,7 +309,7 @@ where
         };
         match &item.action {
             LaunchAction::Resume => {}
-            LaunchAction::Requeue => {
+            LaunchAction::Requeue | LaunchAction::RequeueToLand => {
                 // Never planned for a project session; left terminal if it
                 // ever were, since a project session has no queue.
                 outcome.skipped.push((

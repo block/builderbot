@@ -32,6 +32,7 @@ import type {
   BranchTimeline,
   ChildSessionInfo,
   Comment,
+  CommitMode,
   ControlAuthorizationRequest,
   ControlGrantSummary,
   DeferredPushResponse,
@@ -1506,6 +1507,12 @@ export function handleExternalLinkClick(e: MouseEvent): void {
 export interface AcpProviderInfo {
   id: string;
   label: string;
+  /**
+   * Whether a commit session run by this provider may be an independent one
+   * (Rust `acp_client::supports_independent_sessions`). The backend keeps the
+   * list; this is how the composer knows whether to offer "Run in parallel".
+   */
+  supportsIndependentSessions?: boolean;
 }
 
 export interface AcpConfigValueOption {
@@ -1699,12 +1706,18 @@ export function startSession(
 }
 
 /**
- * Rust `ResumeSessionOutcome`: the follow-up started a new turn, or the
+ * Rust `ResumeSessionOutcome`: the follow-up started a new turn; or the
  * session's project is being transferred and the backend held the message as
- * a queued follow-up it sends once the transfer completes.
+ * a queued follow-up it sends once the transfer completes; or the session is
+ * an independent commit session that has yet to land its commits, so it is
+ * on its branch's queue to land instead of running again where it stopped.
+ * Its `message` is the follow-up queued to go with the request to land, and
+ * null when the resume carried no message of the user's (a Resume button).
  */
 export type ResumeSessionOutcome =
-  { outcome: 'started' } | { outcome: 'queuedForTransfer'; message: QueuedSessionMessage };
+  | { outcome: 'started' }
+  | { outcome: 'queuedForTransfer'; message: QueuedSessionMessage }
+  | { outcome: 'queuedForIntegration'; message: QueuedSessionMessage | null };
 
 /** Send a follow-up message to an existing session.
  *  The backend uses the provider that originally created the session. */
@@ -1868,7 +1881,14 @@ export function deleteSession(sessionId: string): Promise<void> {
   return invokeCommand('delete_session', { sessionId });
 }
 
-/** Start a branch-scoped session (note or commit). */
+/**
+ * Start a branch-scoped session (note or commit).
+ *
+ * `commitMode: 'independent'` asks for a commit session that implements in a
+ * side worktree of its own. Here and in the two commands below it is refused,
+ * with the reason, for a note or review, on a remote branch, and for an agent
+ * that cannot work in a second directory.
+ */
 export function startBranchSession(
   branchId: string,
   prompt: string,
@@ -1876,7 +1896,8 @@ export function startBranchSession(
   provider?: string,
   imageIds?: string[],
   launchContext?: BranchSessionLaunchContext,
-  acpConfigSelection?: AcpConfigSelection
+  acpConfigSelection?: AcpConfigSelection,
+  commitMode?: CommitMode
 ): Promise<BranchSessionResponse> {
   return invokeCommand('start_branch_session', {
     branchId,
@@ -1886,6 +1907,7 @@ export function startBranchSession(
     imageIds: imageIds ?? null,
     launchContext: launchContext ?? null,
     acpConfigSelection: acpConfigSelection ?? null,
+    commitMode: commitMode ?? null,
   });
 }
 
@@ -1897,7 +1919,8 @@ export function startOrQueueBranchSession(
   provider?: string,
   imageIds?: string[],
   launchContext?: BranchSessionLaunchContext,
-  acpConfigSelection?: AcpConfigSelection
+  acpConfigSelection?: AcpConfigSelection,
+  commitMode?: CommitMode
 ): Promise<BranchSessionResponse> {
   return invokeCommand('start_or_queue_branch_session', {
     branchId,
@@ -1907,6 +1930,7 @@ export function startOrQueueBranchSession(
     imageIds: imageIds ?? null,
     launchContext: launchContext ?? null,
     acpConfigSelection: acpConfigSelection ?? null,
+    commitMode: commitMode ?? null,
   });
 }
 
@@ -1918,7 +1942,8 @@ export function queueBranchSession(
   provider?: string,
   imageIds?: string[],
   launchContext?: BranchSessionLaunchContext,
-  acpConfigSelection?: AcpConfigSelection
+  acpConfigSelection?: AcpConfigSelection,
+  commitMode?: CommitMode
 ): Promise<BranchSessionResponse> {
   return invokeCommand('queue_branch_session', {
     branchId,
@@ -1928,6 +1953,7 @@ export function queueBranchSession(
     imageIds: imageIds ?? null,
     launchContext: launchContext ?? null,
     acpConfigSelection: acpConfigSelection ?? null,
+    commitMode: commitMode ?? null,
   });
 }
 
@@ -1936,6 +1962,21 @@ export function queueBranchSession(
  *  the branch is still provisioning or something already holds its worktree. */
 export function startQueuedSessionNow(branchId: string, sessionId: string): Promise<boolean> {
   return invokeCommand('start_queued_session_now', {
+    branchId,
+    sessionId,
+    provider: null,
+  });
+}
+
+/** Turn one queued commit session into an independent one and start it now,
+ *  in a worktree of its own, beside the branch's other work ("Start in
+ *  parallel"). Rejects with the reason when the session is no longer a queued
+ *  commit session that has never started, or the branch or its agent cannot
+ *  run it in parallel right now; the session is then left as it was. Also
+ *  rejects when the start fails after the session was claimed: it has been
+ *  converted by then, and is left as a failed independent session. */
+export function startQueuedSessionInParallel(branchId: string, sessionId: string): Promise<void> {
+  return invokeCommand('start_queued_session_in_parallel', {
     branchId,
     sessionId,
     provider: null,

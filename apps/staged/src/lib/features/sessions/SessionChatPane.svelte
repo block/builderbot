@@ -232,6 +232,12 @@
   import { isImeKeydown } from '../../shared/imeKeydown';
   import { RESUME_PROMPT } from '../../shared/resumePrompt';
   import { resumeButtonLabel } from '../../shared/resumeLabel';
+  import { awaitsLanding, canRetryIntegration } from '../../shared/independentPhase';
+  import {
+    COMMITS_NOT_LANDED_NOTICE,
+    queuedCommitMeta,
+    RETRY_INTEGRATION_LABEL,
+  } from '../timeline/independentSessionCopy';
   import {
     displayRootKey,
     normalizeDisplayRoots,
@@ -764,6 +770,13 @@
    * the conversation it had.
    */
   let isQueued = $derived(session?.status === 'queued');
+  /**
+   * Queued to land the commits of an independent commit session. Unlike the
+   * other queued rows it takes a reply: the backend keeps the message for the
+   * landing and leaves the row where it is on the queue (see
+   * `queuedForIntegration` in sendMessage), so nothing starts ahead of it.
+   */
+  let isQueuedToLand = $derived(isQueued && awaitsLanding(session?.independentPhase));
   /**
    * The session's project is being transferred. A reply still goes: the
    * backend holds it as a queued follow-up and sends it once the project has
@@ -2195,14 +2208,15 @@
    * Why the composer cannot submit to the session (no row: loading, or the
    * load settled without one; or a row that takes no reply: disconnected, or
    * still queued), or `null`. The submit control is disabled while set, with
-   * a title saying which.
+   * a title saying which. A session queued to land is not blocked: its reply
+   * goes with the landing.
    */
   let composerBlock = $derived(
     composerSessionBlock({
       loading,
       hasSession: session !== null,
       disconnected: isDisconnected,
-      queued: isQueued,
+      queued: isQueued && !isQueuedToLand,
     })
   );
 
@@ -2314,6 +2328,14 @@
         case 'rejected_queued':
           sendError = 'The session has not started yet; queue the message instead.';
           break;
+        case 'queued_for_integration':
+          // Defensive, like `resumed`: the command answers `rejected_queued`
+          // or `not_running` for a session waiting to land, and the kind
+          // belongs to the shared MCP spelling. Should it ever arrive, the
+          // message is queued to go with the session's request to land.
+          session = { ...session, status: 'queued' };
+          await refreshQueuedMessages();
+          return true;
         case 'blocked':
           // The connection may have gone under the request: ask again before
           // offering "Send" next time. Now, since no frame need follow.
@@ -2390,6 +2412,14 @@
         // Held by the backend until the project's transfer completes; the
         // session is still idle, so there is no turn to show. The queue shows
         // the message, labelled as waiting for the transfer.
+        await refreshQueuedMessages();
+        return true;
+      }
+      if (outcome.outcome === 'queuedForIntegration') {
+        // An independent commit session that has yet to land its commits is
+        // not resumed where it stopped: it is on its branch's queue to land,
+        // and the message, if there was one, is queued to go with that.
+        session = { ...session, status: 'queued' };
         await refreshQueuedMessages();
         return true;
       }
@@ -2641,13 +2671,28 @@
     // A session waiting on the branch queue can hold a follow-up too (one
     // queued while it ran, before an app quit put the session back on the
     // queue). The backend would take it, resuming the session ahead of the
-    // queue, so it is refused here as the composer refuses a reply.
+    // queue, so it is refused here as the composer refuses a reply. A session
+    // queued to land holds its follow-up for the landing, and has no Send
+    // either: there is nothing to send it to before then.
     if (isQueued) return;
+    // Read before the send, which moves the session out of the state this
+    // describes.
+    const target = session?.id;
+    const landsThroughQueue = awaitsLanding(session?.independentPhase);
     queueActionIds = new Set(queueActionIds).add(id);
     beginComposerAction();
     try {
       await sendQueuedSessionMessage(id);
       await refreshQueuedMessages();
+      if (landsThroughQueue) {
+        // An independent commit session that has yet to land its commits is
+        // not sent the message on its own. The backend keeps it queued and
+        // puts the session on its branch's queue to land, which is when the
+        // message goes (see `queuedForIntegration` in sendMessage). No turn
+        // has started, so the pane says queued and nothing polls.
+        if (session && session.id === target) session = { ...session, status: 'queued' };
+        return;
+      }
       if (session) session = { ...session, status: 'running' };
       // The queued message starts a new turn — see sendMessage.
       clearBackgroundHold();
@@ -3741,6 +3786,15 @@
 
 <svelte:window onpaste={handleImagePaste} />
 
+<!-- The action of an ended session's notice: Resume, or for a session that
+     has yet to land its commits, "Retry integration". Both send the Resume
+     prompt; the backend decides what it means for the session. -->
+{#snippet resumeButton(label: string)}
+  <Button variant="outline" size="xs" onclick={() => sendMessage(RESUME_PROMPT)} disabled={sending}>
+    {label}
+  </Button>
+{/snippet}
+
 <!-- Lives here rather than in ToolCallCard because renderMarkdown closes over the
      pane's pikchr renderer state; passed to ToolCallCard as its diagram snippet. -->
 {#snippet pikchrDiagram(source: string)}
@@ -3792,8 +3846,14 @@
         <span>Waiting for response…</span>
       </div>
     {:else if grouped.length === 0 && isQueued && !session?.pipeline}
+      <!-- What the session's timeline row says: an independent commit
+           session names what it is queued for, unless a transfer holds it. -->
       <div class="center-state">
-        <span>{queuedLabel(transferring)}</span>
+        <span
+          >{transferring
+            ? queuedLabel(true)
+            : queuedCommitMeta(session?.independentPhase, queuedLabel(false))}</span
+        >
       </div>
     {:else if grouped.length === 0 && !session?.pipeline}
       <div class="center-state">
@@ -4159,36 +4219,44 @@
           {sessionEndMessage(session)}
         </Alert.Description>
         <Alert.Action>
-          <Button
-            variant="outline"
-            size="xs"
-            onclick={() => sendMessage(RESUME_PROMPT)}
-            disabled={sending}
-          >
-            Resume
-          </Button>
+          {@render resumeButton('Resume')}
         </Alert.Action>
       </Alert.Root>
     {:else if session && endNotice === 'error' && session.errorMessage}
       {@const authError = isAuthenticationError(session.errorMessage)}
+      <!-- A landing that did not pass its checks ends here: an error with its
+           turn complete, and the reason in the message. The commits are still
+           in the session's own worktree, so the alert offers to put the
+           session back on its branch's queue, as its timeline row does. -->
+      {@const retryIntegration = canRetryIntegration(session)}
       <Alert.Root variant="destructive" class="mt-3">
         <AlertCircle />
         <Alert.Description>{sessionErrorMessage(session.errorMessage)}</Alert.Description>
-        {#if authError}
+        {#if authError || retryIntegration}
           <Alert.Action>
-            <!-- `Log in` leads when it is offered: this failure came from the
-                 agent itself, and the Doctor panel behind `Fix` may well call the
-                 check passing (its probe can't see an expired token), so `Fix`
-                 is the fallback, not the answer. -->
-            <div class="auth-actions">
-              {#if login.canLogin}
-                <Button variant="default" size="xs" disabled={login.running} onclick={login.start}>
-                  {login.running ? 'Logging in…' : 'Log in'}
+            <div class="alert-actions">
+              {#if authError}
+                <!-- `Log in` leads when it is offered: this failure came from the
+                     agent itself, and the Doctor panel behind `Fix` may well call the
+                     check passing (its probe can't see an expired token), so `Fix`
+                     is the fallback, not the answer. -->
+                {#if login.canLogin}
+                  <Button
+                    variant="default"
+                    size="xs"
+                    disabled={login.running}
+                    onclick={login.start}
+                  >
+                    {login.running ? 'Logging in…' : 'Log in'}
+                  </Button>
+                {/if}
+                <Button variant="outline" size="xs" onclick={() => openSettings('doctor')}>
+                  Fix
                 </Button>
               {/if}
-              <Button variant="outline" size="xs" onclick={() => openSettings('doctor')}>
-                Fix
-              </Button>
+              {#if retryIntegration}
+                {@render resumeButton(RETRY_INTEGRATION_LABEL)}
+              {/if}
             </div>
           </Alert.Action>
         {/if}
@@ -4208,7 +4276,13 @@
         onStop={handleCancel}
       />
     {:else if session && session.status !== 'running' && session.status !== 'queued'}
-      {#if isResumableReason(session.completionReason)}
+      {@const resumable = isResumableReason(session.completionReason)}
+      <!-- A session that has yet to land its commits is not resumed where it
+           stopped: the button puts it back on its branch's queue to land
+           (see `queuedForIntegration` in sendMessage). That is offered for
+           any ending, as it is on the session's timeline row. -->
+      {@const retryIntegration = canRetryIntegration(session)}
+      {#if resumable || retryIntegration}
         {@const isRateLimited = session.completionReason === 'rate_limited'}
         {@const isWarning =
           isRateLimited ||
@@ -4219,17 +4293,14 @@
         <Alert.Root class="mt-3">
           <Info class={isWarning ? 'text-[var(--ui-warning)]' : 'text-[var(--text-muted)]'} />
           <Alert.Description>
-            {sessionEndMessage(session)}
+            {resumable ? sessionEndMessage(session) : COMMITS_NOT_LANDED_NOTICE}
           </Alert.Description>
           <Alert.Action>
-            <Button
-              variant="outline"
-              size="xs"
-              onclick={() => sendMessage(RESUME_PROMPT)}
-              disabled={sending}
-            >
-              {resumeButtonLabel(session.willAutoResume)}
-            </Button>
+            {@render resumeButton(
+              awaitsLanding(session.independentPhase)
+                ? RETRY_INTEGRATION_LABEL
+                : resumeButtonLabel(session.willAutoResume)
+            )}
           </Alert.Action>
         </Alert.Root>
       {:else if isReconcileCancelNotice(session.status, session.errorMessage)}
@@ -4299,7 +4370,8 @@
               </div>
               <!-- No manual Send on a queued session either: it would start
                    the session ahead of the branch queue. The follow-up goes
-                   once the session has run its turn; Remove stays. -->
+                   once the session has run its turn (with the landing, for a
+                   session queued to land); Remove stays. -->
               {#if !isLive && !isDisconnected && !transferring && !isQueued}
                 <Button
                   variant="accent"
@@ -4960,7 +5032,7 @@
 
   /* ----- Input wrapper + queue popover ----------------------------------- */
 
-  .auth-actions {
+  .alert-actions {
     display: flex;
     align-items: center;
     gap: 8px;

@@ -6,6 +6,7 @@ mod diff;
 mod env;
 mod files;
 pub mod github;
+mod independent;
 mod post_checkout_hook;
 mod rebase;
 mod refs;
@@ -48,6 +49,26 @@ pub use github::{
     CreatePrResult, FailedCheck, GitHubAuthStatus, GitHubCommentResult, GitHubRepo, HeadBranchPr,
     Issue, PrListState, PrStatus, PullRequest,
 };
+/// The two-worktree fixture of the independent session helpers, for tests
+/// elsewhere that need a branch worktree and a side worktree.
+#[cfg(test)]
+pub(crate) use independent::tests as independent_fixture;
+pub use independent::{
+    abort_operation, clone_of_side_worktree, delete_kept_ref, discard_integration_snapshot,
+    discard_integration_snapshot_keeping_changes, discard_landing_marks,
+    integration_snapshot_namespace, keep_changes, keep_uncommitted_state, kept_changes_namespace,
+    list_independent_worktrees, list_independent_worktrees_in, list_kept_changes,
+    list_kept_commit_files, list_kept_refs, list_landing_marks, list_pinned_integration_snapshots,
+    list_range_changed_paths, list_range_commits, list_uncommitted_paths, mark_landing,
+    marked_landing, operation_in_progress, pinned_integration_snapshot, range_landed_at,
+    restamp_kept_refs, restore_worktree_to_snapshot, shared_git_dir, snapshot_uncommitted_changes,
+    validate_integrated_worktree, GitOperation, HeadLeftAlone, IndependentWorktreeDir,
+    IntegratedWorktree, IntegrationInvalid, KeptChanges, KeptFiles, KeptRef, KeptState,
+    PinnedSnapshot, RangeCommit, RestoreFailed, RestoreOutcome, SetAside, SinceSnapshot,
+    UncommittedPaths, WorktreeSnapshot,
+};
+#[cfg(test)]
+pub(crate) use independent::{keep_changes_at, restamp_kept_refs_at};
 #[cfg(test)]
 pub(crate) use post_checkout_hook::STOCK_GIT_LFS_POST_CHECKOUT;
 pub use post_checkout_hook::{
@@ -57,8 +78,8 @@ pub use post_checkout_hook::{
 pub use rebase::{rebase_preserving_merge_edits_command, HAND_EDIT_COMMIT_SUBJECT_PREFIX};
 pub use refs::{
     branch_name_without_origin, detect_default_branch, detect_default_branch_from_remote,
-    get_current_branch, get_remote_url, get_repo_root, list_branches, list_refs, merge_base,
-    origin_ref_for_branch, prune_remote, resolve_ref, BranchRef,
+    get_current_branch, get_remote_url, get_repo_root, is_ancestor, list_branches, list_refs,
+    merge_base, origin_ref_for_branch, prune_remote, resolve_ref, BranchRef,
 };
 pub use state::{
     compute_branch_git_snapshot_batched, compute_branch_git_state,
@@ -72,17 +93,22 @@ pub use state::{
 pub use types::*;
 pub use upstream::{upstream_branch_name, upstream_branch_name_with};
 pub(crate) use worktree::force_delete_branch;
+/// For tests that make a worktree where Staged's layout puts it.
+#[cfg(test)]
+pub(crate) use worktree::seams as worktree_seams;
 pub use worktree::{
-    branch_exists, can_run_hooks_on_request, create_detached_worktree_without_hooks,
-    create_worktree, create_worktree_at_path, create_worktree_for_existing_branch,
-    create_worktree_for_existing_branch_at_path,
+    branch_exists, can_run_hooks_on_request, create_detached_worktree,
+    create_detached_worktree_without_hooks, create_worktree, create_worktree_at_path,
+    create_worktree_for_existing_branch, create_worktree_for_existing_branch_at_path,
     create_worktree_for_existing_branch_without_lfs_smudge, create_worktree_from_pr,
     create_worktree_from_pr_at_path, discard_worktree_changes, fetch_origin_branch,
     fetch_pr_head_sha, get_commits_since_base, get_full_commit_log, get_head_sha,
-    get_parent_commit, has_unpushed_commits, has_upstream, list_worktree_change_paths,
+    get_parent_commit, has_unpushed_commits, has_upstream, independent_worktree_containing,
+    independent_worktree_path_for, independent_worktree_root_for, list_worktree_change_paths,
     list_worktrees, move_worktree, parse_branch_commit_line, parse_worktree_status_paths,
-    project_worktree_path_for, project_worktree_root_for, remote_branch_exists, remove_worktree,
-    reset_to_commit, run_post_checkout_as_for_a_new_worktree, set_upstream_to_origin,
+    project_worktree_path_for, project_worktree_root_for, prune_worktrees, remote_branch_exists,
+    remove_worktree, remove_worktree_keeping_branch, reset_to_commit,
+    run_post_checkout_as_for_a_new_worktree, set_upstream_to_origin,
     set_upstream_to_origin_or_unset, switch_branch, switch_detached_worktree_to_branch,
     update_branch_from_pr, worktree_path_for, BranchCommitFields, CommitInfo, UpdateFromPrResult,
     WorktreeChangePaths, BRANCH_COMMIT_LOG_FORMAT,

@@ -9,7 +9,11 @@ const { resumeSession, toastError, toastInfo } = vi.hoisted(() => ({
       _prompt: string,
       _imageIds?: string[],
       _branchId?: string | null
-    ): Promise<{ outcome: 'started' } | { outcome: 'queuedForTransfer'; message: unknown }> => ({
+    ): Promise<
+      | { outcome: 'started' }
+      | { outcome: 'queuedForTransfer'; message: unknown }
+      | { outcome: 'queuedForIntegration'; message: unknown }
+    > => ({
       outcome: 'started',
     })
   ),
@@ -62,6 +66,16 @@ describe('resumeSessionFromRow', () => {
     expect(toastInfo).toHaveBeenCalledWith('Queued until the transfer completes');
     expect(toastError).not.toHaveBeenCalled();
     // The row re-reads either way: the queued follow-up shows on it.
+    expect(refreshed).toHaveBeenCalled();
+  });
+
+  it('says nothing when the session went back on the queue to land its commits', async () => {
+    resumeSession.mockResolvedValueOnce({ outcome: 'queuedForIntegration', message: null });
+    const refreshed = vi.fn();
+    await expect(resumeSessionFromRow('session-1', 'branch-1', refreshed)).resolves.toBe(true);
+    expect(toastInfo).not.toHaveBeenCalled();
+    expect(toastError).not.toHaveBeenCalled();
+    // The refresh is what shows the row queued again.
     expect(refreshed).toHaveBeenCalled();
   });
 

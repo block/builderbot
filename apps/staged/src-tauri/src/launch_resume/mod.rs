@@ -25,6 +25,8 @@
 //!   here, for the wake-up service, which must not take such a row as ended.
 
 pub(crate) mod answer;
+#[cfg(test)]
+mod independent_tests;
 pub(crate) mod plan;
 pub(crate) mod run;
 #[cfg(test)]

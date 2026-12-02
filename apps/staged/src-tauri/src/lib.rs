@@ -208,6 +208,26 @@ pub struct CommitTimelineItem {
     /// apart from a plain commit session, since the subject is a display label
     /// an agent-pushed ACP title can replace mid-pipeline.
     pub pipeline_kind: Option<store::PipelineKind>,
+    /// Where the row's session is in the life of an independent commit
+    /// session; left off the wire for every other row. The same `queued` or
+    /// `running` status means different things in different phases (see
+    /// [`store::IndependentPhase`]), so the timeline's labels and the
+    /// client's mirrors of the queue rules read this beside the status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub independent_phase: Option<store::IndependentPhase>,
+    /// The agent the row's session is set to run on, when the session names
+    /// one. Only set on pending rows, and left off the wire otherwise. The
+    /// client reads it to say whether a queued commit session could run in
+    /// parallel, which depends on the agent ("Start in parallel").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_provider: Option<String>,
+    /// Set on a queued row whose session has a conversation to resume: one
+    /// a quit cut short, which launch resume put back on the queue (see
+    /// `session_commands::QueuedStartKind`). Such a session has already
+    /// worked in the branch's worktree, so it is not offered a side worktree
+    /// of its own. Left off the wire when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub resumes_conversation: bool,
     pub rate_limit_resets_at: Option<String>,
     pub rate_limit_kind: Option<String>,
     /// The session's `Session::will_auto_resume`: the row's Resume button
@@ -312,6 +332,12 @@ pub struct BranchTimeline {
     pub reviews: Vec<ReviewTimelineItem>,
     pub images: Vec<ImageTimelineItem>,
     pub git_state: Option<git::BranchGitState>,
+    /// How many independent commit sessions may be implementing on the
+    /// branch at once (`session_commands::INDEPENDENT_IMPLEMENT_CAP`).
+    /// Carried with the rows it is counted against so the client's mirrors
+    /// of the queue rules ("Start" or "Queue", "Start now") read the
+    /// backend's number instead of keeping one of their own.
+    pub independent_implement_cap: usize,
 }
 
 /// A repo badge enriched with clone-state for the home screen.
@@ -1181,6 +1207,9 @@ async fn get_repo_default_branch_timeline(
                     completion_reason: None,
                     session_error_message: None,
                     pipeline_kind: None,
+                    independent_phase: None,
+                    session_provider: None,
+                    resumes_conversation: false,
                     rate_limit_resets_at: None,
                     rate_limit_kind: None,
                     will_auto_resume: false,
@@ -2385,6 +2414,21 @@ pub fn run() {
             // anyone connected.
             if let Ok(store) = get_store(&app.state::<Mutex<Option<Arc<Store>>>>()) {
                 session_runner::recover_dead_sessions(Arc::clone(&store), app.handle().clone());
+                // Then the independent commit sessions the last quit ended
+                // before their integration was settled: each branch
+                // worktree is put back, and the session waits for the
+                // branch again. Before the launch resume and every kick of
+                // a branch's queue below, so nothing starts in a worktree
+                // that is still in the middle of a cherry-pick. (A dead
+                // owner's integration was put back by the recovery above,
+                // before it ended the row.)
+                session_runner::integration::recover_interrupted_integrations(&store);
+                // A landed independent commit session that was being
+                // continued when the app went away, before its new side
+                // worktree was ready, is a landed session again. Before the
+                // launch resume reads the rows, and before the sweep of
+                // side worktrees below, which removes what it had made.
+                session_commands::abandon_interrupted_restarts(&store);
                 // Recovery has left every orphaned Blox turn `disconnected`;
                 // ask the workstations how each one ended.
                 session_runner::reconcile::reconcile_all();
@@ -2430,6 +2474,11 @@ pub fn run() {
                     // After the transfer recovery, whose branches are its own
                     // to provision.
                     workspace_setup::resume_pending_setups(&transfer_app, store);
+                    // Side worktrees no independent commit session keeps
+                    // any more: a crash, a failed removal or a session
+                    // deleted while it ran left them. Last, since it only
+                    // frees disk, and a removal can take a while.
+                    branches::independent_cleanup::sweep_orphaned_side_worktrees(store);
                 }
                 project_transfer::prune_backups(transfer_store.as_deref());
             });
@@ -2760,6 +2809,7 @@ pub fn run() {
             session_commands::start_or_queue_branch_session,
             session_commands::queue_branch_session,
             session_commands::start_queued_session_now,
+            session_commands::start_queued_session_in_parallel,
             session_commands::start_project_session,
             // Actions
             actions::commands::detect_repo_actions,

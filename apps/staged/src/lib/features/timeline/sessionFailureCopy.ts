@@ -1,3 +1,5 @@
+import { awaitsLanding, isImplementingPhase } from '../../shared/independentPhase';
+import type { IndependentPhase } from '../../types';
 import {
   RECONCILE_NO_WORKSPACE,
   RECONCILE_PROMPT_NOT_RECEIVED,
@@ -62,6 +64,38 @@ export interface FailedArtifactDetails {
   rateLimitKind?: string | null;
   /** The note row's `NoteTimelineItem.isPollingForNote`. */
   isPollingForNote?: boolean;
+  /**
+   * The phase an independent commit session ended in. A session that stops
+   * or fails keeps its phase, so this says which part did not finish.
+   */
+  independentPhase?: IndependentPhase | null;
+}
+
+/**
+ * What a failed row calls the thing that ended, and what it left undone.
+ *
+ * An independent commit session names the part that did not finish. One
+ * that ended while implementing left nothing to land. One that ended while
+ * landing (or while waiting to) has its commits, in its own worktree: what
+ * is missing is those commits on the branch, and saying "no commit created"
+ * would be wrong.
+ */
+function failureWording(
+  noun: string,
+  independentPhase: IndependentPhase | null | undefined
+): { subject: string; nothing: string; nothingYet: string } {
+  if (awaitsLanding(independentPhase)) {
+    return {
+      subject: 'Integration',
+      nothing: 'commit not on the branch',
+      nothingYet: 'commit not on the branch yet',
+    };
+  }
+  return {
+    subject: isImplementingPhase(independentPhase) ? 'Implementation' : 'Session',
+    nothing: `no ${noun} created`,
+    nothingYet: `no ${noun} yet`,
+  };
 }
 
 /**
@@ -76,6 +110,7 @@ export function failedArtifactSubtitle(
     rateLimitResetsAt,
     rateLimitKind,
     isPollingForNote = false,
+    independentPhase,
   }: FailedArtifactDetails = {}
 ): string {
   const noun = artifactNoun[kind];
@@ -85,9 +120,12 @@ export function failedArtifactSubtitle(
   if (errorMessage && RECONCILE_INTERRUPTIONS.has(errorMessage)) {
     return `Session interrupted — no ${noun} created`;
   }
+  // Only a commit session has a phase, and only a local one: the remote
+  // cases above and below never meet it.
+  const { subject, nothing, nothingYet } = failureWording(noun, independentPhase);
   switch (completionReason) {
     case 'crashed':
-      return `Session crashed — no ${noun} created`;
+      return `${subject} crashed — ${nothing}`;
     case 'remote_agent_lost':
       return `Workspace agent lost — no ${noun} created`;
     case 'rate_limited':
@@ -96,9 +134,9 @@ export function failedArtifactSubtitle(
       // button ("Resume now" or "Resume", `resumeButtonLabel`) and, in
       // words, in the chat alert.
       if (isNetworkPause(rateLimitKind)) return NETWORK_PAUSED;
-      return rateLimitPausedSubtitle(rateLimitResetsAt) ?? `Paused by API limit — no ${noun} yet`;
+      return rateLimitPausedSubtitle(rateLimitResetsAt) ?? `Paused by API limit — ${nothingYet}`;
     case 'app_quit':
-      return `Session interrupted — no ${noun} created`;
+      return `${subject} interrupted — ${nothing}`;
     // A detached remote session may still complete on its own while the
     // sweep is polling the workstation or an instance is storing the note it
     // found (`NoteTimelineItem.isPollingForNote`, see docs/note-delivery.md).
@@ -109,14 +147,20 @@ export function failedArtifactSubtitle(
         ? `Lost the remote session — no ${noun} created yet`
         : `Lost the remote session — no ${noun} created`;
     case 'project_session_interrupted':
-      return `Session stopped by project session — no ${noun} created`;
+      return `${subject} stopped by project session — ${nothing}`;
     case 'interrupted':
-      return `Session stopped — no ${noun} created`;
+      return `${subject} stopped — ${nothing}`;
     case 'held_until_cap':
     case 'hold_stopped':
-      return `Session stopped waiting on background work — no ${noun} created`;
+      return `${subject} stopped waiting on background work — ${nothing}`;
     default:
-      return `Session finished — no ${noun} created`;
+      // A landing that got this far without a commit on the branch did not
+      // finish: it was refused before its turn, or its result did not pass
+      // the checks and the branch was put back. An implementation that ends
+      // with nothing committed simply finished, like a serial session.
+      return awaitsLanding(independentPhase)
+        ? `Integration failed — ${nothing}`
+        : `${subject} finished — ${nothing}`;
   }
 }
 

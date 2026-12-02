@@ -2336,6 +2336,28 @@
                     });
                   });
               }}
+              remote={isRemote}
+              onStartQueuedInParallel={(sid) => {
+                commands
+                  .startQueuedSessionInParallel(branch.id, sid)
+                  .then(() => loadTimeline())
+                  .catch((e) => {
+                    console.error('Failed to start queued session in parallel:', e);
+                    // The backend says why. A refusal has left the session
+                    // queued as it was. A start that failed after its claim
+                    // has not: the session is an independent one by then,
+                    // and ended as failed, which the reload shows.
+                    toast.error('Start in parallel failed', {
+                      description:
+                        e instanceof Error
+                          ? e.message
+                          : typeof e === 'string'
+                            ? e
+                            : 'Could not start the session in parallel. Please try again.',
+                    });
+                    void loadTimeline();
+                  });
+              }}
               onNewNote={() => sessionMgr.openNewSession('note')}
               onNewCommit={() => sessionMgr.openNewSession('commit')}
               onNewReview={hasCodeChanges || sessionMgr.hasCommitSessionInProgress
@@ -2535,7 +2557,7 @@
     {notePrefill}
     remote={isRemote}
     willQueue={sessionMgr.willQueue}
-    willQueueForMode={(mode) => sessionMgr.willQueueForMode(mode)}
+    willQueueForMode={(mode, commitMode) => sessionMgr.willQueueForMode(mode, commitMode)}
     loadDraftForMode={(mode) => sessionMgr.loadNewSessionDraftForMode(mode)}
     onDraftChange={(draft, opts) => {
       // Don't persist prefilled text as a draft — it should be re-evaluated

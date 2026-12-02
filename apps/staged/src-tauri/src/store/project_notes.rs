@@ -6,6 +6,14 @@ use super::models::ProjectNote;
 use super::note_versions::is_revision;
 use super::{now_timestamp, Store, StoreChange, StoreError};
 
+/// [`Store::get_project_note_by_session`]. `?1` is the session id. Answered
+/// from `idx_project_notes_session` (migration 0056); the text is here so
+/// `note_session_index_tests.rs` can ask SQLite for the plan of what the store
+/// runs.
+pub(super) const PROJECT_NOTE_BY_SESSION_SQL: &str =
+    "SELECT id, project_id, session_id, title, content, created_at, updated_at, completed_at, suggested_next_commit_step, suggested_next_note_step, read_at
+     FROM project_notes WHERE session_id = ?1";
+
 /// Sessions left behind by [`Store::delete_project_note`].
 ///
 /// The store only removes rows; cancelling the processes those sessions are
@@ -96,8 +104,7 @@ impl Store {
     ) -> Result<Option<ProjectNote>, StoreError> {
         let conn = self.read_conn();
         conn.query_row(
-            "SELECT id, project_id, session_id, title, content, created_at, updated_at, completed_at, suggested_next_commit_step, suggested_next_note_step, read_at
-             FROM project_notes WHERE session_id = ?1",
+            PROJECT_NOTE_BY_SESSION_SQL,
             params![session_id],
             Self::row_to_project_note,
         )

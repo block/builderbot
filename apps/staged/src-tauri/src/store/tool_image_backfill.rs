@@ -78,6 +78,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, TransactionBehavior};
 
+use super::deferred_log::store_log;
 use super::read_lane::background_reads;
 use super::tool_image_files::ToolImageDir;
 use super::tool_image_settle::SettlingBodies;
@@ -480,7 +481,8 @@ impl Store {
                     cursor = cursor.min(row.id - 1);
                     break;
                 }
-                Err(e) => log::warn!(
+                Err(e) => store_log!(
+                    Warn,
                     "Couldn't move the images of message {} to files; it keeps them inline: {e}",
                     row.id
                 ),

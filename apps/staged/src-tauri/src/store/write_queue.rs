@@ -563,7 +563,7 @@ fn drain(shared: &Shared, store: &Store) {
                     ran_for,
                     cpu
                 ),
-                diagnostics::slow_context(usage.as_ref())
+                diagnostics::slow_context(started, usage.as_ref())
             );
         }
     }

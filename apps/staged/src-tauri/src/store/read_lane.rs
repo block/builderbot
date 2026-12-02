@@ -37,6 +37,7 @@ use std::ptr;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::deferred_log::store_log;
 use super::timed_lock::{PoolWait, WaitStart};
 
 /// Readers the background lane never takes, so a UI command finds one free
@@ -228,7 +229,9 @@ impl BackgroundLane {
             ReadLane::Foreground => None,
         };
         if let Some(outer) = nested {
-            log::error!(
+            // The outer reader is held: written when it is released.
+            store_log!(
+                Error,
                 "{caller} read the store in the background lane while its thread still held \
                  the reader taken at {outer}: a store call made while a store connection is \
                  held. It shares that read's place in the lane and takes a second reader."

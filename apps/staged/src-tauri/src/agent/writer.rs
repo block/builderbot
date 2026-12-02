@@ -38,7 +38,11 @@ use agent_client_protocol::schema::MaybeUndefined;
 /// value was unavailable and a substitute was applied. Rows carrying it are
 /// excluded from replay boundaries — see
 /// [`super::replay_boundaries_from_messages`].
-pub(crate) const CONFIG_OPTION_FALLBACK_EVENT: &str = "config_option_fallback";
+///
+/// The store owns the constant, because it lists the kinds a visible reply
+/// may carry and the chat button's read is built from that list; this is the
+/// same constant, not a second literal.
+pub(crate) use crate::store::CONFIG_OPTION_FALLBACK_EVENT;
 
 /// Minimum interval between DB flushes for streaming text. Chunks accumulate
 /// in memory and are queued at most this often, reducing mutex contention

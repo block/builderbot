@@ -816,7 +816,7 @@ async fn invoke_command(
     State(state): State<WebAppState>,
     Json(args): Json<Value>,
 ) -> Response {
-    match dispatch(&command, args, &state.app_handle, DispatchCaller::Web).await {
+    match dispatch_named(&command, args, &state.app_handle, DispatchCaller::Web).await {
         Ok(value) => Json(value).into_response(),
         Err(msg) => (
             StatusCode::BAD_REQUEST,
@@ -886,10 +886,12 @@ where
     T: serde::Serialize + Send + 'static,
     E: std::fmt::Display + Send + 'static,
 {
-    tokio::task::spawn_blocking(move || {
+    // For whoever the dispatch is for (see `dispatch_named`), so a slow
+    // store report made on the pool can say.
+    tokio::task::spawn_blocking(store::caller::carrying(move || {
         let value = call().map_err(|e| e.to_string())?;
         Ok(serde_json::to_value(value).unwrap())
-    })
+    }))
     .await
     .map_err(|e| format!("task failed: {e}"))?
 }
@@ -1072,6 +1074,31 @@ fn control_create_image_args(args: &Value) -> Result<(String, String, String), S
         ));
     }
     Ok((branch_id, arg(args, "projectId")?, file_path))
+}
+
+/// [`dispatch`], with the store work it does named as `caller`'s `command`:
+/// a slow store report made for it then says "for web route
+/// /api/invoke/get_session_messages" or "for stagedctl list_projects" (see
+/// [`store::caller`]).
+///
+/// The name covers the store calls an arm makes inline and the ones it
+/// hands to the blocking pool through [`blocking_json`],
+/// [`blocking_store_json`] or `store_blocking`. An arm that calls
+/// `spawn_blocking` itself wraps its closure in `store::caller::carrying`,
+/// which takes the name across (a test holds every arm to that). A task an
+/// arm spawns, and a `spawn_blocking` in a function an arm calls, leave the
+/// name behind.
+pub(crate) async fn dispatch_named(
+    command: &str,
+    args: Value,
+    app_handle: &tauri::AppHandle,
+    caller: DispatchCaller,
+) -> Result<Value, String> {
+    let named = match &caller {
+        DispatchCaller::Web => store::caller::Caller::web_route(command),
+        DispatchCaller::Control(_) => store::caller::Caller::stagedctl(command),
+    };
+    store::caller::naming(named, dispatch(command, args, app_handle, caller)).await
 }
 
 /// The big dispatcher. Maps command names to handler logic.
@@ -1761,7 +1788,7 @@ pub(crate) async fn dispatch(
             let github_repo: String = arg(&args, "githubRepo")?;
             let subpath: String = arg(&args, "subpath")?;
             let limit: Option<usize> = opt_arg(&args, "limit")?;
-            let result = tokio::task::spawn_blocking(move || {
+            let result = tokio::task::spawn_blocking(store::caller::carrying(move || {
                 let default_branch =
                     crate::detect_and_store_default_branch(&store, &github_repo, &subpath)?;
                 let clone_path = crate::paths::clone_path_for(&github_repo)
@@ -1816,7 +1843,7 @@ pub(crate) async fn dispatch(
                     commits,
                     default_branch,
                 })
-            })
+            }))
             .await
             .map_err(|e| format!("task failed: {e}"))??;
             Ok(serde_json::to_value(result).unwrap())
@@ -1825,15 +1852,15 @@ pub(crate) async fn dispatch(
             let store = get_store(store_mutex)?;
             let github_repo: String = arg(&args, "githubRepo")?;
             let github_repo_clone = github_repo.clone();
-            let clone_path = tokio::task::spawn_blocking(move || {
+            let clone_path = tokio::task::spawn_blocking(store::caller::carrying(move || {
                 crate::git::ensure_local_clone(&github_repo_clone).map_err(|e| e.to_string())
-            })
+            }))
             .await
             .map_err(|e| format!("Clone task failed: {e}"))??;
             // Detect default branch
             let store_clone = std::sync::Arc::clone(&store);
             let github_repo_ref = github_repo.clone();
-            let default_branch = tokio::task::spawn_blocking(move || {
+            let default_branch = tokio::task::spawn_blocking(store::caller::carrying(move || {
                 let branch = crate::git::detect_default_branch_from_remote(&clone_path)
                     .unwrap_or_else(|_| "main".to_string());
                 let badges = store_clone.list_repo_badges().unwrap_or_default();
@@ -1847,7 +1874,7 @@ pub(crate) async fn dispatch(
                     }
                 }
                 branch
-            })
+            }))
             .await
             .map_err(|e| format!("Default branch detection failed: {e}"))?;
             emit_to_all(app_handle, "repo-cloned", &github_repo);
@@ -1939,10 +1966,10 @@ pub(crate) async fn dispatch(
         "get_pr_for_repo" => {
             let github_repo: String = arg(&args, "githubRepo")?;
             let pr_number: u64 = arg(&args, "prNumber")?;
-            let pr = tauri::async_runtime::spawn_blocking(move || {
+            let pr = tauri::async_runtime::spawn_blocking(store::caller::carrying(move || {
                 crate::git::github::get_pr_for_repo(&github_repo, pr_number)
                     .map_err(|e| e.to_string())
-            })
+            }))
             .await
             .map_err(|e| e.to_string())??;
             Ok(serde_json::to_value(pr).unwrap())
@@ -1950,37 +1977,37 @@ pub(crate) async fn dispatch(
         "get_pr_for_branch" => {
             let github_repo: String = arg(&args, "githubRepo")?;
             let branch_name: String = arg(&args, "branchName")?;
-            let pr = tauri::async_runtime::spawn_blocking(move || {
+            let pr = tauri::async_runtime::spawn_blocking(store::caller::carrying(move || {
                 crate::git::github::get_pr_for_branch_for_repo(&github_repo, &branch_name)
                     .map_err(|e| e.to_string())
-            })
+            }))
             .await
             .map_err(|e| e.to_string())??;
             Ok(serde_json::to_value(pr).unwrap())
         }
         "list_pull_requests" => {
             let github_repo: String = arg(&args, "githubRepo")?;
-            let prs = tauri::async_runtime::spawn_blocking(move || {
+            let prs = tauri::async_runtime::spawn_blocking(store::caller::carrying(move || {
                 crate::git::list_pull_requests_for_repo(&github_repo).map_err(|e| e.to_string())
-            })
+            }))
             .await
             .map_err(|e| e.to_string())??;
             Ok(serde_json::to_value(prs).unwrap())
         }
         "get_parent_repo" => {
             let github_repo: String = arg(&args, "githubRepo")?;
-            let parent = tauri::async_runtime::spawn_blocking(move || {
+            let parent = tauri::async_runtime::spawn_blocking(store::caller::carrying(move || {
                 crate::git::github::get_parent_repo(&github_repo).map_err(|e| e.to_string())
-            })
+            }))
             .await
             .map_err(|e| e.to_string())??;
             Ok(serde_json::to_value(parent).unwrap())
         }
         "list_issues" => {
             let github_repo: String = arg(&args, "githubRepo")?;
-            let issues = tauri::async_runtime::spawn_blocking(move || {
+            let issues = tauri::async_runtime::spawn_blocking(store::caller::carrying(move || {
                 crate::git::list_issues_for_repo(&github_repo).map_err(|e| e.to_string())
-            })
+            }))
             .await
             .map_err(|e| e.to_string())??;
             Ok(serde_json::to_value(issues).unwrap())
@@ -2595,21 +2622,23 @@ pub(crate) async fn dispatch(
         "get_branch_timeline" => {
             let store = get_store(store_mutex)?;
             let branch_id: String = arg(&args, "branchId")?;
-            let timeline = tauri::async_runtime::spawn_blocking(move || {
-                crate::timeline::build_branch_timeline_public(&store, &branch_id)
-            })
-            .await
-            .map_err(|e| format!("Timeline task failed: {e}"))??;
+            let timeline =
+                tauri::async_runtime::spawn_blocking(store::caller::carrying(move || {
+                    crate::timeline::build_branch_timeline_public(&store, &branch_id)
+                }))
+                .await
+                .map_err(|e| format!("Timeline task failed: {e}"))??;
             Ok(serde_json::to_value(timeline).unwrap())
         }
         "get_project_timeline" => {
             let store = get_store(store_mutex)?;
             let project_id: String = arg(&args, "projectId")?;
-            let timeline = tauri::async_runtime::spawn_blocking(move || {
-                crate::timeline::build_project_timeline(&store, &project_id)
-            })
-            .await
-            .map_err(|e| format!("Project timeline task failed: {e}"))??;
+            let timeline =
+                tauri::async_runtime::spawn_blocking(store::caller::carrying(move || {
+                    crate::timeline::build_project_timeline(&store, &project_id)
+                }))
+                .await
+                .map_err(|e| format!("Project timeline task failed: {e}"))??;
             Ok(serde_json::to_value(timeline).unwrap())
         }
         "refresh_branch_git_state" => {
@@ -2617,9 +2646,9 @@ pub(crate) async fn dispatch(
             let branch_id: String = arg(&args, "branchId")?;
             let force: Option<bool> = opt_arg(&args, "force")?;
             let app = app_handle.clone();
-            tauri::async_runtime::spawn_blocking(move || {
+            tauri::async_runtime::spawn_blocking(store::caller::carrying(move || {
                 crate::timeline::refresh_branch_git_state_impl(&app, &store, &branch_id, force)
-            })
+            }))
             .await
             .map_err(|e| format!("Git state refresh task failed: {e}"))??;
             Ok(Value::Null)
@@ -2627,11 +2656,12 @@ pub(crate) async fn dispatch(
         "list_parent_branch_commits" => {
             let store = get_store(store_mutex)?;
             let branch_id: String = arg(&args, "branchId")?;
-            let commits = tauri::async_runtime::spawn_blocking(move || {
-                crate::timeline::list_parent_branch_commits_impl(&store, &branch_id)
-            })
-            .await
-            .map_err(|e| format!("List parent branch commits task failed: {e}"))??;
+            let commits =
+                tauri::async_runtime::spawn_blocking(store::caller::carrying(move || {
+                    crate::timeline::list_parent_branch_commits_impl(&store, &branch_id)
+                }))
+                .await
+                .map_err(|e| format!("List parent branch commits task failed: {e}"))??;
             Ok(serde_json::to_value(commits).unwrap())
         }
         "pull_or_queue_branch" => {
@@ -2650,9 +2680,9 @@ pub(crate) async fn dispatch(
         "reset_branch_to_remote" => {
             let store = get_store(store_mutex)?;
             let branch_id: String = arg(&args, "branchId")?;
-            tauri::async_runtime::spawn_blocking(move || {
+            tauri::async_runtime::spawn_blocking(store::caller::carrying(move || {
                 crate::timeline::reset_branch_to_remote_impl(&store, &branch_id)
-            })
+            }))
             .await
             .map_err(|e| format!("Reset task failed: {e}"))??;
             Ok(Value::Null)
@@ -2660,11 +2690,12 @@ pub(crate) async fn dispatch(
         "get_worktree_changes_preview" => {
             let store = get_store(store_mutex)?;
             let branch_id: String = arg(&args, "branchId")?;
-            let preview = tauri::async_runtime::spawn_blocking(move || {
-                crate::timeline::get_worktree_changes_preview_impl(&store, &branch_id)
-            })
-            .await
-            .map_err(|e| format!("Worktree preview task failed: {e}"))??;
+            let preview =
+                tauri::async_runtime::spawn_blocking(store::caller::carrying(move || {
+                    crate::timeline::get_worktree_changes_preview_impl(&store, &branch_id)
+                }))
+                .await
+                .map_err(|e| format!("Worktree preview task failed: {e}"))??;
             Ok(serde_json::to_value(preview).unwrap())
         }
         "discard_worktree_changes" => {
@@ -2672,9 +2703,9 @@ pub(crate) async fn dispatch(
             let branch_id: String = arg(&args, "branchId")?;
             let expected_preview: Option<crate::timeline::WorktreeChangesPreview> =
                 opt_arg(&args, "expectedPreview")?;
-            tauri::async_runtime::spawn_blocking(move || {
+            tauri::async_runtime::spawn_blocking(store::caller::carrying(move || {
                 crate::timeline::discard_worktree_changes_impl(&store, &branch_id, expected_preview)
-            })
+            }))
             .await
             .map_err(|e| format!("Discard task failed: {e}"))??;
             Ok(Value::Null)
@@ -2912,11 +2943,11 @@ pub(crate) async fn dispatch(
             let mime_type: String = arg(&args, "mimeType")?;
             let data: String = arg(&args, "data")?;
             let pending: Option<bool> = opt_arg(&args, "pending")?;
-            let image = tauri::async_runtime::spawn_blocking(move || {
+            let image = tauri::async_runtime::spawn_blocking(store::caller::carrying(move || {
                 crate::image_commands::create_image_from_data_impl(
                     store, branch_id, project_id, filename, mime_type, data, pending,
                 )
-            })
+            }))
             .await
             .map_err(|e| format!("Image task failed: {e}"))??;
             crate::image_commands::emit_image_created(app_handle, &image);
@@ -2975,11 +3006,12 @@ pub(crate) async fn dispatch(
         "get_attachment_thumbnail" => {
             let store = get_store(store_mutex)?;
             let image_id: String = arg(&args, "imageId")?;
-            let thumbnail = tauri::async_runtime::spawn_blocking(move || {
-                crate::image_commands::attachment_thumbnail_impl(&store, &image_id)
-            })
-            .await
-            .map_err(|e| format!("Thumbnail task failed: {e}"))??;
+            let thumbnail =
+                tauri::async_runtime::spawn_blocking(store::caller::carrying(move || {
+                    crate::image_commands::attachment_thumbnail_impl(&store, &image_id)
+                }))
+                .await
+                .map_err(|e| format!("Thumbnail task failed: {e}"))??;
             Ok(serde_json::to_value(thumbnail).unwrap())
         }
         "list_branch_images" => {
@@ -2996,11 +3028,12 @@ pub(crate) async fn dispatch(
         "get_media_dimensions" => {
             let store = get_store(store_mutex)?;
             let image_ids: Vec<String> = arg(&args, "imageIds")?;
-            let dimensions = tauri::async_runtime::spawn_blocking(move || {
-                crate::image_commands::media_dimensions_impl(&store, &image_ids)
-            })
-            .await
-            .map_err(|e| format!("Dimensions task failed: {e}"))?;
+            let dimensions =
+                tauri::async_runtime::spawn_blocking(store::caller::carrying(move || {
+                    crate::image_commands::media_dimensions_impl(&store, &image_ids)
+                }))
+                .await
+                .map_err(|e| format!("Dimensions task failed: {e}"))?;
             Ok(serde_json::to_value(dimensions).unwrap())
         }
 
@@ -3219,9 +3252,11 @@ pub(crate) async fn dispatch(
         // Session commands
         // =====================================================================
         "discover_acp_providers" => {
-            let providers = tokio::task::spawn_blocking(crate::agent::discover_providers)
-                .await
-                .unwrap_or_default();
+            let providers = tokio::task::spawn_blocking(store::caller::carrying(
+                crate::agent::discover_providers,
+            ))
+            .await
+            .unwrap_or_default();
             Ok(serde_json::to_value(providers).unwrap())
         }
         "discover_acp_config" => {
@@ -3339,10 +3374,10 @@ pub(crate) async fn dispatch(
             let message_id: i64 = arg(&args, "messageId")?;
             let field: String = arg(&args, "field")?;
             let index: usize = arg(&args, "index")?;
-            tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(store::caller::carrying(move || {
                 session_commands::tool_image_data_url(&store, message_id, &field, index)
                     .map(Value::String)
-            })
+            }))
             .await
             .map_err(|e| format!("task failed: {e}"))?
         }
@@ -3528,17 +3563,18 @@ pub(crate) async fn dispatch(
             let branch_id: Option<String> = opt_arg(&args, "branchId")?;
             let has_parsed_note: bool = arg(&args, "hasParsedNote")?;
             let app = app_handle.clone();
-            let message = tauri::async_runtime::spawn_blocking(move || {
-                session_commands::build_note_followup_message_impl(
-                    &store,
-                    &app,
-                    &session_id,
-                    branch_id.as_deref(),
-                    has_parsed_note,
-                )
-            })
-            .await
-            .map_err(|e| format!("Failed to build note follow-up message: {e}"))??;
+            let message =
+                tauri::async_runtime::spawn_blocking(store::caller::carrying(move || {
+                    session_commands::build_note_followup_message_impl(
+                        &store,
+                        &app,
+                        &session_id,
+                        branch_id.as_deref(),
+                        has_parsed_note,
+                    )
+                }))
+                .await
+                .map_err(|e| format!("Failed to build note follow-up message: {e}"))??;
             Ok(serde_json::to_value(message).unwrap())
         }
         "start_branch_session" | "start_or_queue_branch_session" => {
@@ -3916,9 +3952,9 @@ pub(crate) async fn dispatch(
 
                 let pr_result = {
                     let github_repo = github_repo.clone();
-                    tokio::task::spawn_blocking(move || {
+                    tokio::task::spawn_blocking(store::caller::carrying(move || {
                         crate::git::fetch_pr_status_for_repo(&github_repo, pr_number)
-                    })
+                    }))
                     .await
                     .map_err(|e| format!("refresh_all_pr_statuses task failed: {e}"))?
                 };
@@ -4076,9 +4112,11 @@ pub(crate) async fn dispatch(
         }
         "is_sq_available" => {
             // The first call looks `sq` up through a login shell.
-            let available = tauri::async_runtime::spawn_blocking(crate::blox::is_sq_available)
-                .await
-                .map_err(|e| e.to_string())?;
+            let available = tauri::async_runtime::spawn_blocking(store::caller::carrying(
+                crate::blox::is_sq_available,
+            ))
+            .await
+            .map_err(|e| e.to_string())?;
             Ok(serde_json::to_value(available).unwrap())
         }
         "read_text_file" => {
@@ -4143,7 +4181,7 @@ pub(crate) async fn dispatch(
             Ok(Value::Null)
         }
         "check_blox_auth" => {
-            tauri::async_runtime::spawn_blocking(crate::blox::check_auth)
+            tauri::async_runtime::spawn_blocking(store::caller::carrying(crate::blox::check_auth))
                 .await
                 .map_err(|e| format!("Failed to run blox auth check: {e}"))?
                 .map_err(|e| e.to_string())?;
@@ -4624,6 +4662,85 @@ mod tests {
         assert!(
             missing.is_empty(),
             "web_server::dispatch is missing command arms for: {missing:#?}"
+        );
+    }
+
+    // -------------------------------------------------------------------
+    // The route or stagedctl command is named on slow store reports
+    // -------------------------------------------------------------------
+
+    /// The hop every `blocking_json` / `blocking_store_json` arm makes: the
+    /// work runs on the pool for the route the dispatch was named for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_json_runs_for_the_route_that_asked() {
+        use crate::store::caller::{self, Caller};
+
+        fn caller_here() -> Result<Option<String>, String> {
+            Ok(caller::current().map(|caller| caller.to_string()))
+        }
+        let for_web = caller::naming(
+            Caller::web_route("get_session_messages"),
+            super::blocking_json(caller_here),
+        )
+        .await;
+        assert_eq!(
+            for_web,
+            Ok(json!("web route /api/invoke/get_session_messages"))
+        );
+        let for_stagedctl = caller::naming(
+            Caller::stagedctl("list_projects"),
+            super::blocking_store_json(|| Ok(caller::current().map(|caller| caller.to_string()))),
+        )
+        .await;
+        assert_eq!(for_stagedctl, Ok(json!("stagedctl list_projects")));
+    }
+
+    /// `dispatch` can't run in a unit test, so the rest is pinned in the
+    /// source. Both transports enter through `dispatch_named`, and an arm
+    /// that hands work to the blocking pool itself does it through
+    /// `store::caller::carrying`: a bare `spawn_blocking` starts with no
+    /// caller, and a slow store report from it would not name the route.
+    #[test]
+    fn every_arm_keeps_the_callers_name_across_its_hop_to_the_blocking_pool() {
+        let source = include_str!("web_server.rs");
+        let mut bare = Vec::new();
+        let mut hops = 0;
+        for (commands, body) in dispatch_arms(source) {
+            for (at, _) in body.match_indices("spawn_blocking(") {
+                hops += 1;
+                let argument = body[at + "spawn_blocking(".len()..].trim_start();
+                if !argument.starts_with("store::caller::carrying(") {
+                    bare.push(commands.join(" | "));
+                }
+            }
+        }
+        assert!(hops > 0, "the scan found no `spawn_blocking(` in any arm");
+        assert!(
+            bare.is_empty(),
+            "these arms call `spawn_blocking` without `store::caller::carrying`, so their \
+             store work is reported with no caller: {bare:?}"
+        );
+
+        for (transport, source, entry) in [
+            (
+                "the web server's invoke route",
+                source,
+                "match dispatch_named(&command, args, &state.app_handle, DispatchCaller::Web)",
+            ),
+            (
+                "the control server",
+                include_str!("control_server.rs"),
+                "match crate::web_server::dispatch_named(",
+            ),
+        ] {
+            assert!(
+                source.contains(entry),
+                "{transport} must enter through `dispatch_named`"
+            );
+        }
+        assert!(
+            !include_str!("control_server.rs").contains("crate::web_server::dispatch("),
+            "the control server must not call `dispatch` unnamed"
         );
     }
 

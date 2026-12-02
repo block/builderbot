@@ -8,6 +8,8 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
+use crate::store::deferred_log::store_log;
+
 /// The database's size at one moment. A part that could not be read is
 /// `None` and left out.
 #[derive(Debug, Default, PartialEq)]
@@ -23,7 +25,8 @@ struct DatabaseSize {
 
 /// Log the size of the database at `path`, open on `conn`. All of it is
 /// read from the file's header and the smallest `sessions` index, so it
-/// costs a few page reads however large the database is.
+/// costs a few page reads however large the database is. The line is
+/// written once the caller has released `conn`.
 pub(in crate::store) fn log_size(path: &Path, conn: &Connection) {
     let pragma = |name: &str| {
         conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0))
@@ -42,7 +45,7 @@ pub(in crate::store) fn log_size(path: &Path, conn: &Connection) {
             .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
             .ok(),
     };
-    log::info!("{}", report(&size));
+    store_log!(Info, "{}", report(&size));
 }
 
 fn megabytes(bytes: u64) -> String {

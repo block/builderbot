@@ -18,9 +18,11 @@ mod actions;
 mod blocking;
 mod branch_move;
 mod branches;
+pub(crate) mod caller;
 mod commits;
 mod connections;
 mod control_grants;
+mod deferred_log;
 mod diagnostics;
 pub mod images;
 mod messages;
@@ -67,9 +69,13 @@ mod images_tests;
 #[cfg(test)]
 mod migration_tests;
 #[cfg(test)]
+mod note_session_index_tests;
+#[cfg(test)]
 mod note_versions_tests;
 #[cfg(test)]
 mod read_lane_tests;
+#[cfg(test)]
+mod session_chat_activity_tests;
 #[cfg(test)]
 mod session_feed_tests;
 #[cfg(test)]
@@ -95,7 +101,7 @@ mod tool_image_settle_tests;
 pub use blocking::{store_blocking, store_blocking_background};
 pub use branch_move::{BranchMove, RepoPlacement, WorkdirMove};
 pub use control_grants::{renewed_expiry, ControlGrantRecord, CONTROL_GRANT_LIFETIME_MS};
-pub use messages::TranscriptWindow;
+pub use messages::{TranscriptWindow, CONFIG_OPTION_FALLBACK_EVENT};
 pub use models::*;
 pub use note_transfer::{no_media_retargeted, ChildNoteMove, MediaRetarget};
 pub use project_activity::ProjectActivity;
@@ -416,6 +422,9 @@ impl Store {
     /// opens the read-only connections (see [`connections`]).
     pub fn new(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
+        // Before anything can be slow, and with no connection held: slow
+        // reports say how late this thread has been waking.
+        diagnostics::heartbeat::start();
         let mut conn = Connection::open(path)?;
         let wal = connections::configure_writer(&mut conn)?;
         let conn = TimedMutex::new(conn, "the write connection")

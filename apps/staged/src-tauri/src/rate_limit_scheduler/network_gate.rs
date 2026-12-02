@@ -44,8 +44,9 @@
 //! Two things make a closed gate probe sooner than its doubling delay, both
 //! derived inside the scheduler tick with no operating-system callbacks:
 //!
-//! - **Wake.** A gap of more than [`WAKE_GAP_MS`] between two ticks means the
-//!   process was suspended. The probe delay resets, so a probe is due at once.
+//! - **Wake.** A gap of more than [`WAKE_GAP_MS`] between two ticks, during
+//!   which the machine was asleep, means the process was suspended. The
+//!   probe delay resets, so a probe is due at once.
 //! - **Network change.** While the gate is closed, each tick reads the
 //!   machine's [`NetworkFingerprint`]. A change resets the probe delay.
 //!
@@ -54,11 +55,29 @@
 //! keeps running, because the provider may be local (a model server or a
 //! gateway on this machine) and reachable with no network at all.
 //!
-//! A probe starts only on a tick whose preceding gap was normal. A short
+//! A probe starts only on a tick that did not follow a suspend. A short
 //! maintenance wake during sleep cannot produce two ticks one interval apart,
 //! so it never starts a probe; after the lid opens, the second tick does.
 //!
-//! Every method takes `now`; the gate never reads a clock of its own.
+//! A long gap is not always a suspend. A tick that ran late, because its
+//! thread was not scheduled or something it called stalled, leaves the same
+//! gap with the machine awake throughout, and says nothing about the
+//! network. The gate tells the two apart by how long the machine was asleep
+//! across the gap (see [`TickGap`] and [`sleep_clock`]). A late tick is
+//! logged as one and changes nothing: the probe delay stands, a probe may
+//! start on it, and a probe that ran across it still counts if it fails.
+//! Where the platform cannot say how long the machine slept, every long gap
+//! is treated as a suspend, as all of them once were, and logged as a gap
+//! that may be either.
+//!
+//! The gap and the time asleep across it are one measurement: both are the
+//! difference between this tick's [`sleep_clock::Reading`] and the last
+//! tick's, and the tick takes its reading before it does anything else. So
+//! a sleep falls wholly inside one gap, whenever in a tick it starts. The
+//! wall clock measures the gap only where there is no reading.
+//!
+//! Every method takes `now`, and the tick takes the reading with it; the
+//! gate never reads a clock of its own.
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
@@ -68,6 +87,7 @@ use crate::store::{CompletionReason, Session, SessionStatus, Store};
 use super::{is_network_pause, PauseAccounting, RateLimitScheduler};
 
 mod fingerprint;
+pub(super) mod sleep_clock;
 
 pub(crate) use fingerprint::{InterfaceAddresses, NetworkFingerprint};
 
@@ -75,9 +95,16 @@ pub(crate) use fingerprint::{InterfaceAddresses, NetworkFingerprint};
 /// the doubling for probes that fail.
 pub(super) const BASE_PROBE_DELAY_MS: i64 = 15_000;
 pub(super) const MAX_PROBE_DELAY_MS: i64 = 10 * 60_000;
-/// A gap between two ticks longer than this means the process was suspended:
-/// three of the scheduler's 15 second ticks.
+/// A gap between two ticks longer than this is looked at as a possible
+/// suspend: three of the scheduler's 15 second ticks.
 pub(super) const WAKE_GAP_MS: i64 = 45_000;
+/// A long gap is a suspend if the machine was asleep for at least this much
+/// of it. Any real sleep clears it, and it is far above the error of the
+/// reading (see [`sleep_clock`]). Erring this way is the cheap mistake: a
+/// stall taken for a suspend resets a delay, while a suspend taken for a
+/// stall would charge a session for a probe that failed while the machine
+/// slept.
+pub(super) const MIN_SLEEP_MS: i64 = 1_000;
 /// How long a probe may run without reaching its provider before the gate
 /// stops waiting for it, so one hung turn cannot hold the other rows.
 ///
@@ -117,6 +144,78 @@ pub(super) enum NetworkTurn {
     Resume,
 }
 
+/// What the gap before a tick was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TickGap {
+    /// No longer than [`WAKE_GAP_MS`], or the first tick of the process.
+    Normal,
+    /// Long, with the machine asleep for `asleep_ms` of it: a suspend.
+    Suspended { gap_ms: i64, asleep_ms: i64 },
+    /// Long, with the machine awake for all of it (asleep for less than
+    /// [`MIN_SLEEP_MS`]): the tick ran late. Not a suspend.
+    Late { gap_ms: i64 },
+    /// Long, and nothing says whether the machine slept. Treated as a
+    /// suspend.
+    Unexplained { gap_ms: i64 },
+}
+
+impl TickGap {
+    /// Whether the gate treats the gap as a suspend.
+    pub(super) fn counts_as_suspend(self) -> bool {
+        matches!(self, Self::Suspended { .. } | Self::Unexplained { .. })
+    }
+
+    /// What the log says about a gap that was not normal, without what the
+    /// gate did about it. `None` for a normal gap.
+    fn describe(self) -> Option<String> {
+        let secs = |ms: i64| ms as f64 / 1_000.0;
+        match self {
+            Self::Normal => None,
+            Self::Suspended { gap_ms, asleep_ms } => Some(format!(
+                "woke from a suspend ({:.0} s since the last tick, the machine asleep for \
+                 {:.0} s of it)",
+                secs(gap_ms),
+                secs(asleep_ms)
+            )),
+            Self::Late { gap_ms } => Some(format!(
+                "tick ran late: {:.0} s since the last tick with the machine awake, so not a \
+                 suspend",
+                secs(gap_ms)
+            )),
+            Self::Unexplained { gap_ms } => Some(format!(
+                "{:.0} s since the last tick: a suspend or a late tick (time asleep cannot be \
+                 read here to tell which), treated as a suspend",
+                secs(gap_ms)
+            )),
+        }
+    }
+}
+
+/// The log line for a tick whose gap was not normal or whose fingerprint
+/// changed, or `None` when there is nothing to say. `reset` is whether the
+/// probe delay was reset.
+///
+/// A late tick is never the reason for a reset, so alone it reads as
+/// "probe schedule unchanged". A suspend or a change that reset nothing
+/// was held back by a machine with no network, and the line says that.
+fn trigger_report(gap: TickGap, changed: bool, reset: bool) -> Option<String> {
+    let mut what: Vec<String> = gap.describe().into_iter().collect();
+    if changed {
+        what.push("network interfaces changed".to_string());
+    }
+    if what.is_empty() {
+        return None;
+    }
+    let outcome = if reset {
+        "probe delay reset"
+    } else if gap.counts_as_suspend() || changed {
+        "no network interface has an address; probe schedule unchanged"
+    } else {
+        "probe schedule unchanged"
+    };
+    Some(format!("[network_gate] {}; {outcome}", what.join("; ")))
+}
+
 #[derive(Debug)]
 pub(super) struct NetworkGate {
     state: GateState,
@@ -124,10 +223,14 @@ pub(super) struct NetworkGate {
     next_probe_at: i64,
     /// The wait that the next failed probe adds before the one after it.
     probe_delay_ms: i64,
-    /// The wall-clock time of the last tick.
+    /// The wall-clock time of the last tick. It measures the gap only when
+    /// one of the two ticks has no clock reading.
     last_tick_at: Option<i64>,
-    /// Whether the gap before the last tick was normal. A probe starts only
-    /// when it was; the first tick of a process has no gap and counts.
+    /// The machine's clocks as the last tick read them, where they could be
+    /// read (see [`sleep_clock`]).
+    clock_at_last_tick: Option<sleep_clock::Reading>,
+    /// Whether the last tick did not follow a suspend. A probe starts only
+    /// when it did not; the first tick of a process has no gap and counts.
     settled: bool,
     /// The fingerprint last read while the gate was closed. `None` until the
     /// first read, after the gate opens, and when a read fails.
@@ -149,6 +252,7 @@ impl Default for NetworkGate {
             next_probe_at: 0,
             probe_delay_ms: BASE_PROBE_DELAY_MS,
             last_tick_at: None,
+            clock_at_last_tick: None,
             settled: true,
             addresses: None,
             probe_failures: HashMap::new(),
@@ -167,14 +271,41 @@ impl NetworkGate {
         }
     }
 
-    /// Record a scheduler tick, and answer whether the gap before it shows
-    /// that the process was suspended. The caller decides whether that
-    /// resets the probe delay (see [`Self::apply_triggers`]).
-    fn observe_tick(&mut self, now: i64) -> bool {
-        let woke = self
-            .last_tick_at
-            .is_some_and(|last| now.saturating_sub(last) > WAKE_GAP_MS);
+    /// Record a scheduler tick, and answer what the gap before it was.
+    /// `clock` is the machine's clocks as this tick read them, if they
+    /// could be read. The caller decides whether a suspend resets the probe
+    /// delay (see [`Self::apply_triggers`]).
+    ///
+    /// With a reading from this tick and from the last, the gap and the
+    /// time asleep across it are both the difference between those two, and
+    /// `now` plays no part: a wall-clock time and a time asleep that were
+    /// not read together can put a sleep in one gap and its length in the
+    /// next. Without both readings the gap is the wall clock's, and a long
+    /// one cannot be explained.
+    ///
+    /// A gap that is not a suspend changes nothing here but the readings
+    /// kept for the next tick.
+    fn observe_tick(&mut self, now: i64, clock: Option<sleep_clock::Reading>) -> TickGap {
+        let measured = self.clock_at_last_tick.zip(clock).map(|(before, now)| {
+            (
+                now.since_boot_ms.saturating_sub(before.since_boot_ms),
+                now.asleep_ms.saturating_sub(before.asleep_ms),
+            )
+        });
+        let wall_gap_ms = self.last_tick_at.map(|last| now.saturating_sub(last));
         self.last_tick_at = Some(now);
+        self.clock_at_last_tick = clock;
+        let gap = match (measured, wall_gap_ms) {
+            (Some((gap_ms, _)), _) if gap_ms <= WAKE_GAP_MS => TickGap::Normal,
+            (Some((gap_ms, asleep_ms)), _) if asleep_ms >= MIN_SLEEP_MS => {
+                TickGap::Suspended { gap_ms, asleep_ms }
+            }
+            (Some((gap_ms, _)), _) => TickGap::Late { gap_ms },
+            (None, Some(gap_ms)) if gap_ms > WAKE_GAP_MS => TickGap::Unexplained { gap_ms },
+            // A short gap by the wall clock, or the first tick of the process.
+            (None, _) => TickGap::Normal,
+        };
+        let woke = gap.counts_as_suspend();
         self.settled = !woke;
         if woke {
             if let GateState::Probing { slept, .. } = &mut self.state {
@@ -184,7 +315,7 @@ impl NetworkGate {
                 *slept = true;
             }
         }
-        woke
+        gap
     }
 
     /// Something suggests the network may be back. A closed gate may probe
@@ -406,6 +537,20 @@ impl NetworkGate {
     }
 }
 
+/// Log what [`trigger_report`] has to say about a tick, if anything. A tick
+/// that ran late is a warning: the machine was awake, and something kept
+/// the scheduler from running for most of a minute or more.
+fn log_trigger(gap: TickGap, changed: bool, reset: bool) {
+    let Some(report) = trigger_report(gap, changed, reset) else {
+        return;
+    };
+    if matches!(gap, TickGap::Late { .. }) {
+        log::warn!("{report}");
+    } else {
+        log::info!("{report}");
+    }
+}
+
 /// How a running probe stands, read from the store.
 #[derive(Debug, PartialEq, Eq)]
 enum ProbeVerdict {
@@ -448,25 +593,43 @@ impl RateLimitScheduler {
         self.network_gate.lock().unwrap().turn(now)
     }
 
+    /// The machine's clocks, for a tick to hand to
+    /// [`Self::observe_network_tick`]. A tick reads them before it does
+    /// anything else, so that the gap between two readings is the gap
+    /// between two ticks and holds every sleep that began during the first.
+    pub(super) fn read_sleep_clock(&self) -> Option<sleep_clock::Reading> {
+        self.sleep_clock.read()
+    }
+
     /// Apply the wake and network-change triggers for the tick at `now`.
+    /// `clock` is what [`Self::read_sleep_clock`] answered at the start of
+    /// the tick: it measures the gap since the last tick and tells a
+    /// suspend from a tick that ran late.
     ///
     /// Runs once per tick, before any row is admitted. The fingerprint is
     /// read only while the gate is closed and `network_rows_waiting`, so a
     /// machine with nothing paused on the network never lists its interfaces.
-    pub(super) fn observe_network_tick(&self, now: i64, network_rows_waiting: bool) {
-        let woke = {
+    pub(super) fn observe_network_tick(
+        &self,
+        now: i64,
+        clock: Option<sleep_clock::Reading>,
+        network_rows_waiting: bool,
+    ) {
+        let gap = {
             let mut gate = self.network_gate.lock().unwrap();
-            let woke = gate.observe_tick(now);
+            let gap = gate.observe_tick(now, clock);
             if !gate.is_closed() || !network_rows_waiting {
                 // No fingerprint is read, so nothing says the network is
                 // absent: a wake resets the delay.
-                if woke && gate.apply_triggers(true, false, now) {
-                    log::info!("[network_gate] woke from a suspend; probe delay reset");
+                let reset = gap.counts_as_suspend() && gate.apply_triggers(true, false, now);
+                if reset || matches!(gap, TickGap::Late { .. }) {
+                    log_trigger(gap, false, reset);
                 }
                 return;
             }
-            woke
+            gap
         };
+        let woke = gap.counts_as_suspend();
         // The interfaces are read with the gate unlocked; the gate rechecks
         // that it is still closed before it takes the answer.
         let addresses = self.network_fingerprint.read();
@@ -479,20 +642,8 @@ impl RateLimitScheduler {
                 false
             }
         };
-        if gate.apply_triggers(woke, changed, now) {
-            log::info!(
-                "[network_gate] {}; probe delay reset",
-                if woke {
-                    "woke from a suspend"
-                } else {
-                    "network interfaces changed"
-                }
-            );
-        } else if woke || changed {
-            log::info!(
-                "[network_gate] no network interface has an address; probe schedule unchanged"
-            );
-        }
+        let reset = gate.apply_triggers(woke, changed, now);
+        log_trigger(gap, changed, reset);
     }
 
     /// The scheduler claimed `session_id` as the probe.

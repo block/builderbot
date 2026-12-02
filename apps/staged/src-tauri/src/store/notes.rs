@@ -6,6 +6,14 @@ use super::models::Note;
 use super::note_versions::is_revision;
 use super::{now_timestamp, Store, StoreChange, StoreError};
 
+/// [`Store::get_note_by_session`]. `?1` is the session id. Answered from
+/// `idx_notes_session` (migration 0056); the text is here so
+/// `note_session_index_tests.rs` can ask SQLite for the plan of what the store
+/// runs.
+pub(super) const NOTE_BY_SESSION_SQL: &str =
+    "SELECT id, branch_id, session_id, title, content, created_at, updated_at, completed_at, suggested_next_commit_step, suggested_next_note_step, parent_project_note_id, subtype, read_at
+     FROM notes WHERE session_id = ?1";
+
 /// What the session runner's write reads of the row it is about to replace,
 /// in `notes` or `project_notes`: enough to tell a republish from a change,
 /// and to keep the outgoing text as a version.
@@ -166,14 +174,9 @@ impl Store {
     /// Find a note linked to a given session (regardless of content).
     pub fn get_note_by_session(&self, session_id: &str) -> Result<Option<Note>, StoreError> {
         let conn = self.read_conn();
-        conn.query_row(
-            "SELECT id, branch_id, session_id, title, content, created_at, updated_at, completed_at, suggested_next_commit_step, suggested_next_note_step, parent_project_note_id, subtype, read_at
-             FROM notes WHERE session_id = ?1",
-            params![session_id],
-            Self::row_to_note,
-        )
-        .optional()
-        .map_err(Into::into)
+        conn.query_row(NOTE_BY_SESSION_SQL, params![session_id], Self::row_to_note)
+            .optional()
+            .map_err(Into::into)
     }
 
     /// Find an empty note (content = '') linked to a given session.

@@ -256,8 +256,9 @@ fn writers_leave_no_mark_while_the_feed_is_inactive() {
     let session = Session::new_running("work", Path::new("/tmp"));
     store.create_session(&session).unwrap();
 
+    // A tool call's row: the store refuses a `tool_call` kind on a reply.
     let message_id = store
-        .add_session_message(&session.id, MessageRole::Assistant, "hello")
+        .add_session_message(&session.id, MessageRole::ToolCall, "hello")
         .unwrap();
     store
         .update_message_content(message_id, "hello there")
@@ -293,8 +294,9 @@ fn writers_work_with_no_feed_attached() {
     let session = Session::new_running("work", Path::new("/tmp"));
     store.create_session(&session).unwrap();
 
+    // A tool call's row: the store refuses a `tool_call` kind on a reply.
     let message_id = store
-        .add_session_message(&session.id, MessageRole::Assistant, "hello")
+        .add_session_message(&session.id, MessageRole::ToolCall, "hello")
         .unwrap();
     store
         .update_message_content(message_id, "hello there")
@@ -353,7 +355,7 @@ fn add_authored_session_message_marks_the_row() {
             &session.id,
             MessageRole::Assistant,
             "Resumed.",
-            "staged_notice",
+            super::messages::AUTHORED_EVENT_KINDS[0],
         )
         .unwrap();
 
@@ -600,6 +602,33 @@ fn update_message_acp_metadata_marks_only_the_metadata_of_a_hidden_row() {
         .unwrap();
 
     assert_marked(&feed, &session, metadata_rows(&[id]));
+}
+
+/// An update the store refuses (an event kind the chat button's read does
+/// not look under, on a reply) wrote nothing, so there is nothing to tell a
+/// client.
+#[test]
+fn update_message_acp_metadata_marks_nothing_when_it_is_refused() {
+    let (store, feed) = store_with_feed();
+    let session = running_session(&store, &feed);
+    let id = store
+        .add_session_message(&session.id, MessageRole::Assistant, "A reply.")
+        .unwrap();
+    feed.drain();
+
+    store
+        .update_message_acp_metadata(
+            id,
+            &AcpMessageMetadata {
+                acp_tool_call_id: Some("call-1".to_string()),
+                ..metadata("tool_call_update")
+            },
+        )
+        .unwrap_err();
+
+    assert_unmarked(&feed);
+    let stored = &store.get_session_messages(&session.id).unwrap()[0];
+    assert_eq!(stored.acp, AcpMessageMetadata::default());
 }
 
 #[test]

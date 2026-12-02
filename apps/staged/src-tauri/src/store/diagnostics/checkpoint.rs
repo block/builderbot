@@ -14,6 +14,12 @@
 //! lock hold reads before and after to say how much of it was checkpoint
 //! ([`super::HoldStats`]).
 //!
+//! The hook runs with the write connection held, so it does not call the
+//! logger: a log call that blocked there kept the connection, and every
+//! other write waited on a checkpoint that had long finished. Its line is
+//! written once the connection is released (see
+//! [`crate::store::deferred_log`]).
+//!
 //! `PRAGMA wal_autocheckpoint` reinstalls SQLite's own hook, so it must not
 //! be run on a connection after [`install`].
 
@@ -23,6 +29,8 @@ use std::time::{Duration, Instant};
 
 use rusqlite::hooks::Wal;
 use rusqlite::Connection;
+
+use crate::store::deferred_log::store_log;
 
 /// A checkpoint at least this long is logged as a warning.
 const SLOW_CHECKPOINT: Duration = Duration::from_millis(250);
@@ -62,9 +70,18 @@ pub(in crate::store) fn totals() -> CheckpointTotals {
 /// or more, timing each one. Replaces SQLite's automatic checkpoint, which
 /// does the same untimed.
 pub(in crate::store) fn install(conn: &mut Connection, limit_pages: i64) -> rusqlite::Result<()> {
+    install_reporting_slow_at(conn, limit_pages, SLOW_CHECKPOINT)
+}
+
+/// [`install`], with a checkpoint of `slow` or longer logged as a warning.
+fn install_reporting_slow_at(
+    conn: &mut Connection,
+    limit_pages: i64,
+    slow: Duration,
+) -> rusqlite::Result<()> {
     conn.wal_hook(Some(move |wal: &mut Wal, wal_pages: c_int| {
         if i64::from(wal_pages) >= limit_pages {
-            checkpoint(wal, wal_pages);
+            checkpoint(wal, wal_pages, slow);
         }
         // Like SQLite's own hook, never fail the commit, which has already
         // happened: what was not checkpointed now is at the next commit.
@@ -72,7 +89,7 @@ pub(in crate::store) fn install(conn: &mut Connection, limit_pages: i64) -> rusq
     }))
 }
 
-fn checkpoint(wal: &mut Wal, wal_pages: c_int) {
+fn checkpoint(wal: &mut Wal, wal_pages: c_int, slow: Duration) {
     let started = Instant::now();
     let result = wal.checkpoint_v2(rusqlite::wal::CheckpointMode::PASSIVE);
     let took = started.elapsed();
@@ -90,10 +107,11 @@ fn checkpoint(wal: &mut Wal, wal_pages: c_int) {
         Err(e) => Err(e.to_string()),
     };
     let text = report(took, i64::from(wal_pages), &outcome);
-    if took >= SLOW_CHECKPOINT {
-        log::warn!("Slow {text}");
+    // Not `log::warn!`: the connection is held here (see the module docs).
+    if took >= slow {
+        store_log!(Warn, "Slow {text}");
     } else {
-        log::debug!("{text}");
+        store_log!(Debug, "{text}");
     }
 }
 
@@ -195,6 +213,65 @@ mod tests {
         // Another thread's totals are its own.
         let elsewhere = std::thread::spawn(totals).join().unwrap();
         assert_eq!(elsewhere, CheckpointTotals::default());
+    }
+
+    /// The slow-checkpoint warning is made inside the commit, with the write
+    /// connection held, and written only after the connection is released:
+    /// a logger that blocks must not block the store's writes with it.
+    #[test]
+    fn a_slow_checkpoint_is_reported_after_the_connection_is_released() {
+        use crate::store::deferred_log::capture;
+        use crate::store::timed_lock::TimedMutex;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = wal_connection(&dir);
+        // Every checkpoint is slow.
+        install_reporting_slow_at(&mut conn, 8, Duration::ZERO).unwrap();
+        let lock = Arc::new(TimedMutex::new(conn, "the write connection"));
+
+        // Each line the logger is given, and whether the connection was
+        // free to take at that moment.
+        let written: Rc<RefCell<Vec<(log::Level, String, bool)>>> = Rc::default();
+        let _capturing = capture::lines({
+            let lock = Arc::clone(&lock);
+            let written = Rc::clone(&written);
+            move |level, line| {
+                let free = lock.try_lock().is_some();
+                written.borrow_mut().push((level, line.to_string(), free));
+            }
+        });
+
+        let conn = lock.lock().unwrap();
+        let before = totals();
+        conn.execute("INSERT INTO t (body) VALUES (zeroblob(163840))", [])
+            .unwrap();
+        assert_eq!(totals().since(&before).count, 1, "the commit checkpointed");
+        assert!(
+            written.borrow().is_empty(),
+            "nothing is logged while the connection is held: {:?}",
+            written.borrow()
+        );
+
+        drop(conn);
+        let written = written.borrow();
+        assert!(
+            written.iter().all(|(_, _, free)| *free),
+            "the connection was released before anything was written: {written:?}"
+        );
+        // On a loaded machine the hold itself can be slow and say so too.
+        let checkpoints: Vec<_> = written
+            .iter()
+            .filter(|(_, line, _)| line.contains("store checkpoint: "))
+            .collect();
+        let [(level, line, _)] = checkpoints.as_slice() else {
+            panic!("one line for the one checkpoint: {written:?}");
+        };
+        assert_eq!(*level, log::Level::Warn);
+        assert!(line.starts_with("Slow store checkpoint: "), "{line}");
+        assert!(line.ends_with(" frames checkpointed"), "{line}");
     }
 
     /// Without the hook or SQLite's own, nothing checkpoints: the test

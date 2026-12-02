@@ -22,14 +22,27 @@
 
 use tokio::task::JoinError;
 
+use super::caller;
 use super::read_lane::background_reads;
 
 /// Run `work` on the blocking pool and wait for it, with its store reads in
 /// the foreground lane.
 ///
+/// The work is done for whoever the calling task is working for, so a slow
+/// store report it makes can say who that was; with nobody named, for the
+/// function `work` was written in (see [`caller::carrying`]).
+///
 /// The error is the work panicking, or the runtime shutting down before it
 /// started.
 pub async fn store_blocking<T, F>(work: F) -> Result<T, JoinError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    on_blocking_pool(caller::carrying(work)).await
+}
+
+async fn on_blocking_pool<T, F>(work: F) -> Result<T, JoinError>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
@@ -52,7 +65,10 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    store_blocking(move || background_reads(work)).await
+    // Named here, from `work` itself: the closure below is this
+    // function's, whoever called.
+    let caller = caller::current_or_of_closure::<F>();
+    on_blocking_pool(move || caller::named(caller, || background_reads(work))).await
 }
 
 #[cfg(test)]
@@ -87,6 +103,57 @@ mod tests {
         for _ in 0..8 {
             assert_eq!(store_blocking(here).await.unwrap().1, ReadLane::Foreground);
         }
+    }
+
+    /// Who the work is for goes with it to the pool: the caller named on
+    /// the task that asked, in either lane.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_work_runs_for_the_caller_of_the_task_that_asked() {
+        fn caller_here() -> Option<String> {
+            caller::current().map(|caller| caller.to_string())
+        }
+        let ran = caller::naming(caller::Caller::command("get_session"), async {
+            (
+                store_blocking(caller_here).await.unwrap(),
+                store_blocking_background(caller_here).await.unwrap(),
+            )
+        })
+        .await;
+        assert_eq!(
+            ran,
+            (
+                Some("command get_session".to_string()),
+                Some("command get_session".to_string())
+            )
+        );
+        // The pool reuses its threads: the next piece of work on one must
+        // not inherit the caller.
+        for _ in 0..8 {
+            let bare = tokio::task::spawn_blocking(caller_here).await.unwrap();
+            assert_eq!(bare, None);
+        }
+    }
+
+    /// Work that nobody named a caller for, a sweep on a timer say, is
+    /// named after the function that handed it over, in either lane.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn work_with_no_caller_is_named_after_the_function_that_asked() {
+        #[allow(clippy::redundant_closure)]
+        let foreground = store_blocking(|| caller::current()).await.unwrap();
+        #[allow(clippy::redundant_closure)]
+        let background = store_blocking_background(|| caller::current())
+            .await
+            .unwrap();
+        let this = "task store::blocking::tests::\
+                    work_with_no_caller_is_named_after_the_function_that_asked";
+        assert_eq!(
+            foreground.map(|caller| caller.to_string()).as_deref(),
+            Some(this)
+        );
+        assert_eq!(
+            background.map(|caller| caller.to_string()).as_deref(),
+            Some(this)
+        );
     }
 
     #[tokio::test]

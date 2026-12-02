@@ -55,6 +55,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags};
 
+use super::deferred_log::store_log;
 use super::diagnostics::checkpoint;
 use super::read_lane::{BackgroundLane, LanePlace, ReadLane};
 use super::timed_lock::{PoolWait, TimedGuard, TimedMutex, WaitStart};
@@ -126,12 +127,18 @@ pub(super) fn configure_writer(conn: &mut Connection) -> Result<bool, StoreError
 /// panic unwinds, and one begun as plain SQL is still open. That one is
 /// rolled back here, so the next caller starts in autocommit as every store
 /// method expects.
+///
+/// The lock is held here, so a failure is logged once it is released (see
+/// [`super::deferred_log`]).
 pub(super) fn recover_writer(conn: &mut Connection) {
     if conn.is_autocommit() {
         return;
     }
     if let Err(e) = conn.execute_batch("ROLLBACK") {
-        log::error!("Couldn't roll back the transaction a panic left open: {e}");
+        store_log!(
+            Error,
+            "Couldn't roll back the transaction a panic left open: {e}"
+        );
     }
 }
 
@@ -487,6 +494,9 @@ impl Deref for ReadConn<'_> {
 
 /// A connection checked out for one store read, inside a read transaction
 /// that ends when the guard drops (see the module docs).
+///
+/// Both of its warnings are made with the connection held, so they are
+/// written after it is released (see [`super::deferred_log`]).
 pub(crate) struct ReadGuard<'a> {
     conn: ReadConn<'a>,
     /// Whether `BEGIN` ran, so drop has a transaction to end.
@@ -500,7 +510,10 @@ impl<'a> ReadGuard<'a> {
         let snapshot = match conn.execute_batch("BEGIN DEFERRED") {
             Ok(()) => true,
             Err(e) => {
-                log::warn!("Couldn't start a store read transaction; reading without one: {e}");
+                store_log!(
+                    Warn,
+                    "Couldn't start a store read transaction; reading without one: {e}"
+                );
                 false
             }
         };
@@ -522,7 +535,10 @@ impl Drop for ReadGuard<'_> {
             return;
         }
         if let Err(e) = self.conn.execute_batch("COMMIT") {
-            log::warn!("Couldn't end a store read transaction; rolling it back: {e}");
+            store_log!(
+                Warn,
+                "Couldn't end a store read transaction; rolling it back: {e}"
+            );
             let _ = self.conn.execute_batch("ROLLBACK");
         }
     }

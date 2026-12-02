@@ -18,7 +18,8 @@
 //! with, and its report says so and names what held them all ([`PoolWait`]).
 //!
 //! A slow report also says what the hold cost (the thread's CPU time, pages
-//! SQLite read, time in checkpoints), which thread it was on and how the
+//! SQLite read, time in checkpoints), which thread it was on, who the work
+//! was for where that was named (see [`super::caller`]), and how the
 //! machine and process were doing, so a starved thread can be told from a
 //! heavy query (see [`super::diagnostics`]). For that each acquisition
 //! takes a few cheap baselines; the rest is gathered only for a report.
@@ -37,6 +38,15 @@
 //! next acquisition, puts what it guards back in order, logs it, and
 //! carries on. The panic has already been reported where it happened.
 //!
+//! Nothing here logs while a lock is held: a log call writes to the log
+//! file, behind any other thread that is logging, and would keep the
+//! connection that long.
+//! A guard's own slow report is made after its release, and so is anything
+//! store code logged during the hold (see [`super::deferred_log`]). The
+//! release is one value, [`Held`], made the moment the lock is acquired, so
+//! a panic before the guard exists or in the guard's drop releases the lock
+//! and writes those lines the same way.
+//!
 //! In the load-test harness build the write connection's lock also records
 //! every wait and hold in the harness's metrics (see
 //! [`TimedMutex::recording_perf_metrics`]): its wait is the write path's
@@ -49,6 +59,7 @@ use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{LockResult, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
+use super::deferred_log::{self, store_log};
 use super::diagnostics::process_usage::{self, UsageSample};
 use super::diagnostics::{self, HoldBaseline};
 
@@ -75,7 +86,7 @@ impl WaitStart {
     /// The end of a report on this wait, made while it is still going on
     /// (see [`diagnostics::slow_context`]).
     pub(crate) fn slow_context(&self) -> String {
-        diagnostics::slow_context(self.usage.as_ref())
+        diagnostics::slow_context(self.began, self.usage.as_ref())
     }
 }
 
@@ -229,7 +240,7 @@ impl<T> TimedMutex<T> {
                 holder_at_entry: None,
             },
         };
-        Some(self.held(guard, caller, waited_for, start.began, start.usage))
+        Some(self.guard(guard, caller, waited_for, start.began, start.usage))
     }
 
     /// [`Mutex::lock`], timed against the caller's location.
@@ -259,34 +270,39 @@ impl<T> TimedMutex<T> {
         let start = WaitStart::now();
         #[cfg(test)]
         self.waiting.fetch_add(1, Ordering::SeqCst);
-        let (guard, poisoned) = match self.inner.lock() {
-            Ok(guard) => (guard, false),
+        let (guard, poisoned, recover) = match self.inner.lock() {
+            Ok(guard) => (guard, false, None),
             Err(poison) => {
-                let mut guard = poison.into_inner();
+                let guard = poison.into_inner();
                 match self.recover {
                     Some(recover) => {
                         self.inner.clear_poison();
-                        recover(&mut guard);
-                        log::error!(
-                            "A thread panicked while it held {}; the lock was recovered for \
-                             {caller} and stays in use",
-                            self.name
-                        );
-                        (guard, false)
+                        (guard, false, Some(recover))
                     }
-                    None => (guard, true),
+                    None => (guard, true, None),
                 }
             }
         };
         #[cfg(test)]
         self.waiting.fetch_sub(1, Ordering::SeqCst);
-        let guard = self.held(
+        let mut guard = self.guard(
             guard,
             caller,
             WaitedFor::ThisLock { holder_at_entry },
             start.began,
             start.usage,
         );
+        if let Some(recover) = recover {
+            // On the guard, so the lock counts as held: this line and any
+            // `recover` logs are written when the caller releases it.
+            recover(&mut guard);
+            store_log!(
+                Error,
+                "A thread panicked while it held {}; the lock was recovered for {caller} and \
+                 stays in use",
+                self.name
+            );
+        }
         if poisoned {
             Err(PoisonError::new(guard))
         } else {
@@ -294,7 +310,8 @@ impl<T> TimedMutex<T> {
         }
     }
 
-    fn held<'a>(
+    /// The guard for a lock just acquired.
+    fn guard<'a>(
         &'a self,
         guard: MutexGuard<'a, T>,
         caller: &'static Location<'static>,
@@ -303,7 +320,15 @@ impl<T> TimedMutex<T> {
         usage_at_wait: Option<UsageSample>,
     ) -> TimedGuard<'a, T> {
         let acquired = Instant::now();
-        let baseline = HoldBaseline::take(self.pages_read(&guard));
+        // First, ahead of anything that could panic: from here the lock is
+        // released, and the thread's count of it given back, by this value
+        // being dropped, whether in the guard or by an unwind out of here.
+        let held = Held {
+            owner: self,
+            guard,
+            _counted: deferred_log::Hold::take(),
+        };
+        let baseline = HoldBaseline::take(self.pages_read(&held.guard));
         self.holder
             .store(ptr::from_ref(caller).cast_mut(), Ordering::Relaxed);
         self.holder_thread.store(thread_token(), Ordering::Relaxed);
@@ -312,7 +337,7 @@ impl<T> TimedMutex<T> {
             crate::perf_harness::metrics::store_lock_waited(acquired.duration_since(began));
         }
         TimedGuard {
-            guard: Some(guard),
+            held: Some(held),
             owner: self,
             caller,
             waited_for,
@@ -349,10 +374,35 @@ impl<T> TimedMutex<T> {
     }
 }
 
+/// A [`TimedMutex`] while it is held, from the moment it is acquired:
+/// dropping this is the release, and the only one. It is dropped by the
+/// guard's drop, or by the unwind if something panics before the guard
+/// exists or in the guard's drop before it gets that far.
+///
+/// The fields are dropped in the order written, after [`Drop::drop`] has
+/// run: the lock stops naming a holder, the lock is released, and then the
+/// thread's count of the connections it holds comes down, which writes
+/// what it logged under them. So nothing is written with the lock held, a
+/// thread is never left counted as holding a lock it has let go of, and
+/// the lock is never left naming a thread that has.
+struct Held<'a, T> {
+    owner: &'a TimedMutex<T>,
+    guard: MutexGuard<'a, T>,
+    /// After `guard`: see above. Never read, only dropped.
+    _counted: deferred_log::Hold,
+}
+
+impl<T> Drop for Held<'_, T> {
+    fn drop(&mut self) {
+        self.owner.holder.store(ptr::null_mut(), Ordering::Relaxed);
+        self.owner.holder_thread.store(0, Ordering::Relaxed);
+    }
+}
+
 /// A held [`TimedMutex`]. Derefs to the protected value.
 pub(crate) struct TimedGuard<'a, T> {
     /// `Some` until dropped; taken so the lock is released before logging.
-    guard: Option<MutexGuard<'a, T>>,
+    held: Option<Held<'a, T>>,
     owner: &'a TimedMutex<T>,
     caller: &'static Location<'static>,
     waited_for: WaitedFor,
@@ -368,9 +418,9 @@ impl<T> TimedGuard<'_, T> {
     /// What the hold has cost so far (see [`diagnostics::HoldStats`]).
     fn hold_stats(&self) -> diagnostics::HoldStats {
         let pages_read = self
-            .guard
+            .held
             .as_ref()
-            .and_then(|guard| self.owner.pages_read(guard));
+            .and_then(|held| self.owner.pages_read(&held.guard));
         self.baseline.elapsed(pages_read)
     }
 
@@ -411,13 +461,13 @@ impl<T> Deref for TimedGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        self.guard.as_ref().expect("guard is held until drop")
+        &self.held.as_ref().expect("guard is held until drop").guard
     }
 }
 
 impl<T> DerefMut for TimedGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        self.guard.as_mut().expect("guard is held until drop")
+        &mut self.held.as_mut().expect("guard is held until drop").guard
     }
 }
 
@@ -425,20 +475,28 @@ impl<T> Drop for TimedGuard<'_, T> {
     fn drop(&mut self) {
         let held = self.acquired.elapsed();
         // `None` for an ordinary acquisition, which is measured no further.
+        // If this panics, `held` is dropped by the unwind.
         let report = self.report(held, SLOW_LOCK);
-        self.owner.holder.store(ptr::null_mut(), Ordering::Relaxed);
-        self.owner.holder_thread.store(0, Ordering::Relaxed);
-        drop(self.guard.take());
+        // The release, and after it what the hold logged is written,
+        // unless the thread holds another connection still.
+        drop(self.held.take());
         #[cfg(feature = "perf-harness")]
         if self.owner.perf_metrics {
             crate::perf_harness::metrics::store_lock_held(held);
         }
         if let Some(report) = report {
             // After the release: this makes system calls, and a slow
-            // acquisition has held others up long enough.
-            log::warn!(
+            // acquisition has held others up long enough. If the thread
+            // holds another connection, it waits for that one's release.
+            // The wait began `waited` before the lock was acquired.
+            let began = self
+                .acquired
+                .checked_sub(self.waited)
+                .unwrap_or(self.acquired);
+            store_log!(
+                Warn,
                 "{report}, {}",
-                diagnostics::slow_context(self.usage_at_wait.as_ref())
+                diagnostics::slow_context(began, self.usage_at_wait.as_ref())
             );
         }
     }
@@ -744,6 +802,221 @@ mod tests {
         })
         .join();
         assert_eq!(*mutex.lock().unwrap(), 207);
+    }
+
+    /// Recovery runs with the lock held, so what it logs, and the line that
+    /// says the lock was recovered, are written once the recovering caller
+    /// has released it.
+    #[test]
+    fn a_recovery_is_logged_after_the_recovering_hold_ends() {
+        use crate::store::deferred_log::capture;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mutex = std::sync::Arc::new(
+            TimedMutex::new(7, "the test lock").recovering_from_poison(|_| {
+                store_log!(Error, "recovering");
+            }),
+        );
+        let poisoner = std::sync::Arc::clone(&mutex);
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+
+        // Each line, and whether the lock was free when it was written.
+        let written: Rc<RefCell<Vec<(String, bool)>>> = Rc::default();
+        let _capturing = capture::lines({
+            let mutex = std::sync::Arc::clone(&mutex);
+            let written = Rc::clone(&written);
+            move |_, line| {
+                let free = mutex.try_lock().is_some();
+                written.borrow_mut().push((line.to_string(), free));
+            }
+        });
+
+        let held = mutex.lock().expect("recovered, not poisoned");
+        assert!(written.borrow().is_empty(), "{:?}", written.borrow());
+        drop(held);
+
+        let written = written.borrow();
+        assert!(
+            written.iter().all(|(_, free)| *free),
+            "the lock was released before anything was written: {written:?}"
+        );
+        // On a loaded machine the hold itself can be slow and say so too.
+        let lines: Vec<&str> = written
+            .iter()
+            .map(|(line, _)| line.as_str())
+            .filter(|line| !line.starts_with("Slow store lock"))
+            .collect();
+        let [recovering, recovered] = lines.as_slice() else {
+            panic!("two lines: {written:?}");
+        };
+        assert_eq!(*recovering, "recovering");
+        assert!(
+            recovered.starts_with("A thread panicked while it held the test lock; "),
+            "{recovered}"
+        );
+    }
+
+    /// The whole path of a slow report, from a hold that really was slow to
+    /// the line that is written: it names who the hold was for, and ends
+    /// with how late the heartbeat woke while it lasted.
+    #[test]
+    fn a_slow_hold_is_reported_with_its_caller_and_the_heartbeat() {
+        use crate::store::caller::{self, Caller};
+        use crate::store::deferred_log::capture;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        diagnostics::heartbeat::start();
+        let mutex = TimedMutex::new(7, "the test lock");
+        let written: Rc<RefCell<Vec<String>>> = Rc::default();
+        let _capturing = capture::lines({
+            let written = Rc::clone(&written);
+            move |_, line| written.borrow_mut().push(line.to_string())
+        });
+
+        caller::named(Caller::web_route("get_session_messages"), || {
+            let _held = mutex.lock().unwrap();
+            std::thread::sleep(SLOW_LOCK + Duration::from_millis(50));
+        });
+
+        let written = written.borrow();
+        let [report] = written.as_slice() else {
+            panic!("one line: {written:?}");
+        };
+        assert!(
+            report.starts_with("Slow store lock on the test lock"),
+            "{report}"
+        );
+        assert!(
+            report.contains("), for web route /api/invoke/get_session_messages; "),
+            "{report}"
+        );
+        assert!(
+            report.contains("; scheduling heartbeat over the last "),
+            "{report}"
+        );
+    }
+
+    /// A lock whose page count panics the next time it is read, once `true`
+    /// is stored in it. The count is read as the lock is taken, before
+    /// there is a guard, and again for the report of a slow hold, in the
+    /// guard's drop before the release.
+    fn lock_whose_page_count_can_panic() -> TimedMutex<std::cell::Cell<bool>> {
+        TimedMutex::new(std::cell::Cell::new(false), "the test lock").counting_pages_read(|panic| {
+            assert!(!panic.take(), "the page count could not be read");
+            Some(0)
+        })
+    }
+
+    /// Lines as they were written, each with whether a lock was free at
+    /// that moment.
+    type WrittenWithLockFree = std::rc::Rc<std::cell::RefCell<Vec<(String, bool)>>>;
+
+    /// Each line the calling thread writes while the second value lives,
+    /// and whether `lock` was free when it was written.
+    fn lines_and_whether_the_lock_was_free<T: 'static>(
+        lock: &std::sync::Arc<TimedMutex<T>>,
+    ) -> (
+        WrittenWithLockFree,
+        crate::store::deferred_log::capture::Capturing,
+    ) {
+        let written = WrittenWithLockFree::default();
+        let capturing = crate::store::deferred_log::capture::lines({
+            let lock = std::sync::Arc::clone(lock);
+            let written = std::rc::Rc::clone(&written);
+            move |_, line| {
+                let free = lock.try_lock().is_some();
+                written.borrow_mut().push((line.to_string(), free));
+            }
+        });
+        (written, capturing)
+    }
+
+    /// A panic after the lock is acquired and before there is a guard to
+    /// release it: the unwind releases the lock, and the thread is not left
+    /// counted as holding a connection, which would keep every later line
+    /// of its own from being written.
+    #[test]
+    fn a_panic_while_the_lock_is_being_taken_leaves_the_thread_holding_nothing() {
+        let mutex = std::sync::Arc::new(lock_whose_page_count_can_panic());
+        mutex.lock().unwrap().set(true);
+        let (written, _capturing) = lines_and_whether_the_lock_was_free(&mutex);
+
+        let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _never = mutex.lock();
+        }));
+        assert!(taken.is_err(), "taking the lock must panic");
+
+        store_log!(Warn, "after the panic");
+        assert_eq!(
+            *written.borrow(),
+            vec![("after the panic".to_string(), true)],
+            "a line made with nothing held is written at once"
+        );
+
+        // And the next hold on this thread is an ordinary one.
+        let held = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        store_log!(Warn, "under the next hold");
+        assert_eq!(written.borrow().len(), 1, "{:?}", written.borrow());
+        drop(held);
+        assert_eq!(
+            written.borrow().last(),
+            Some(&("under the next hold".to_string(), true))
+        );
+    }
+
+    /// A panic in the guard's drop, in the report it makes before the
+    /// release: the lock is still released, what the hold logged is written
+    /// after that, and the thread holds nothing afterwards, so what it logs
+    /// next is written at once.
+    #[test]
+    fn a_panic_in_the_report_still_releases_the_lock_and_writes_what_the_hold_logged() {
+        let mutex = std::sync::Arc::new(lock_whose_page_count_can_panic());
+        let (written, _capturing) = lines_and_whether_the_lock_was_free(&mutex);
+
+        let released = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let held = mutex.lock().unwrap();
+            store_log!(Warn, "during the hold");
+            // Slow, so the drop reads the page count for its report.
+            std::thread::sleep(SLOW_LOCK + Duration::from_millis(50));
+            held.set(true);
+        }));
+        assert!(released.is_err(), "the report must panic");
+        assert_eq!(
+            *written.borrow(),
+            vec![("during the hold".to_string(), true)],
+            "the hold's line is written once the lock is free"
+        );
+
+        store_log!(Warn, "after the panic");
+        assert_eq!(
+            written.borrow().last(),
+            Some(&("after the panic".to_string(), true)),
+            "a line made with nothing held is written at once"
+        );
+    }
+
+    /// The same panic also leaves the lock naming no holder. Left naming
+    /// this thread, it would take the thread's next `lock()` for a second
+    /// lock on one thread and panic there, until another thread took it.
+    #[test]
+    fn a_panic_in_the_report_does_not_leave_the_lock_naming_its_holder() {
+        let mutex = lock_whose_page_count_can_panic();
+        let released = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let held = mutex.lock().unwrap();
+            std::thread::sleep(SLOW_LOCK + Duration::from_millis(50));
+            held.set(true);
+        }));
+        assert!(released.is_err(), "the report must panic");
+
+        assert!(mutex.holder_location().is_none());
+        let held = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(!held.get());
     }
 
     #[test]

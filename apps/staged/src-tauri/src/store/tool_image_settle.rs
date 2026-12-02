@@ -43,6 +43,7 @@ use std::collections::HashSet;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 
+use super::deferred_log::store_log;
 use super::models::AcpMessageMetadata;
 use super::tool_image_backfill::SETTLED_STATUSES;
 use super::tool_image_files::{hash_of, ToolImageDir};
@@ -222,7 +223,8 @@ impl<'a> Body<'a> {
     fn confirm_files(&mut self, dir: &ToolImageDir) -> bool {
         for image in &self.images {
             if let Err(e) = dir.ensure(&image.hash, &image.bytes) {
-                log::warn!(
+                store_log!(
+                    Warn,
                     "Couldn't keep tool image file {}; its row keeps the image inline: {e}",
                     image.hash
                 );
@@ -465,7 +467,10 @@ fn move_images_to_files(value: &mut Value, dir: &ToolImageDir) -> Vec<MovedImage
         };
         let hash = hash_of(&bytes);
         if let Err(e) = dir.ensure(&hash, &bytes) {
-            log::warn!("Couldn't write tool image file {hash}; the image stays inline: {e}");
+            store_log!(
+                Warn,
+                "Couldn't write tool image file {hash}; the image stays inline: {e}"
+            );
             continue;
         }
         *block = stored_block(block, &hash, mime_type.clone());
@@ -569,7 +574,9 @@ impl Store {
                 }
                 match dir.remove(hash) {
                     Ok(()) => removed += 1,
-                    Err(e) => log::warn!("Couldn't remove unused tool image file {hash}: {e}"),
+                    Err(e) => {
+                        store_log!(Warn, "Couldn't remove unused tool image file {hash}: {e}");
+                    }
                 }
             }
         }

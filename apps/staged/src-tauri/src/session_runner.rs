@@ -1925,16 +1925,13 @@ pub fn start_session(
             // pointing at its per-session credential file plus STAGEDCTL_BIN
             // pointing at the bundled sidecar, so the agent can run stagedctl
             // with zero configuration. Sessions with no lease — remote
-            // (Blox) ones, which can't reach the socket or the file, and the
-            // others `control_grant_request` excludes — get neither.
-            let mut session_env = config.extra_env.clone();
-            session_env.extend(crate::control_server::stagedctl_env(
-                control_lease.as_ref(),
-            ));
+            // (Blox) ones, which can't reach the socket or the file, and
+            // ones with no project — get neither.
             let driver = driver
-                .with_extra_env(crate::agent::env_vars::merge_agent_env(
+                .with_extra_env(agent_extra_env(
+                    &config,
                     agent_env,
-                    session_env,
+                    crate::control_server::stagedctl_env(control_lease.as_ref()),
                 ))
                 // Each agent process the driver spawns is registered as this
                 // session's until it exits (or the lease ends), so the
@@ -3046,11 +3043,20 @@ pub fn start_session(
 }
 
 /// The control credential a session start asks for, or `None` when it gets
-/// none: remote sessions (no path to the socket), sessions with no project
-/// (no scope to confine a grant to) and project (MCP) sessions, whose MCP
-/// tools stay their only control surface. The gate itself lives with the
+/// none: remote sessions (no path to the socket) and sessions with no
+/// project (no scope to confine a grant to). The gate itself lives with the
 /// grants (`control_server::session_grant_applies`); this just reads the
 /// config.
+///
+/// A project session (`mcp_project_id` set) asks like any other local
+/// session: its project is the grant's scope, and it has no branch. Every
+/// way one starts or resumes ends in [`start_session`], so this is the one
+/// place its credential comes from.
+///
+/// It asks for a remote project as well, since it runs locally whatever the
+/// project's location. That project's repo sessions have a `workspace_name`
+/// and get `None` here, so in a remote project the project session is the
+/// only session that holds a credential. That is intended.
 fn control_grant_request(
     config: &SessionConfig,
     registration: RegistrationEpoch,
@@ -3058,7 +3064,6 @@ fn control_grant_request(
     if !crate::control_server::session_grant_applies(
         config.workspace_name.as_deref(),
         config.project_id.as_deref(),
-        config.mcp_project_id.as_deref(),
     ) {
         return None;
     }
@@ -3068,6 +3073,24 @@ fn control_grant_request(
         project_id: config.project_id.clone()?,
         branch_id: config.branch_id.clone(),
     })
+}
+
+/// The variables a session start hands its agent's driver
+/// (`with_extra_env`), over the inherited environment: the user's per-agent
+/// variables (`agent_env`), then the session's own. The session's own are
+/// its config's `extra_env` followed by `stagedctl_env`, the pair that
+/// names its control credential (`control_server::stagedctl_env`; empty
+/// when the run holds none). The session's come last and win, so a variable
+/// the user set for the agent cannot point `stagedctl` at another
+/// credential.
+fn agent_extra_env(
+    config: &SessionConfig,
+    agent_env: Vec<(String, String)>,
+    stagedctl_env: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut session_env = config.extra_env.clone();
+    session_env.extend(stagedctl_env);
+    crate::agent::env_vars::merge_agent_env(agent_env, session_env)
 }
 
 /// How a run's last connection settled, beyond its result: what the
@@ -10325,6 +10348,7 @@ pub fn emit_session_running(
 
 #[cfg(test)]
 mod tests {
+    mod control_grant;
     mod detached_recovery;
     mod detached_turn_pickup;
     mod note_completion;

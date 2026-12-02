@@ -1779,6 +1779,147 @@ mod tests {
         assert!(err.contains("missing argument: projectId"), "{err}");
     }
 
+    // -------------------------------------------------------------------
+    // Starting a project session
+    // -------------------------------------------------------------------
+
+    /// A project session of `project_id`: a session row and the project note
+    /// that names it, as `start_project_session_for_store` writes them.
+    fn project_session_in(f: &Fixture, project_id: &str) -> String {
+        let session = Session::new_running("coordinate", &std::env::temp_dir());
+        f.store.create_session(&session).unwrap();
+        f.store
+            .create_project_note(&ProjectNote::new(project_id, "", "").with_session(&session.id))
+            .unwrap();
+        session.id
+    }
+
+    fn start_project_session_in(project_id: &str) -> Value {
+        json!({ "projectId": project_id, "prompt": "go" })
+    }
+
+    /// A project session's credential starts a project session in its own
+    /// project, on any run of that session, exactly as a repo session's does
+    /// there. The table decides `start_project_session` by the grant's reach
+    /// and the images alone, and does not ask what kind of session holds the
+    /// grant. A connected app's grant, confined or not, is decided the same.
+    #[test]
+    fn a_project_session_starts_one_in_its_own_project_as_a_repo_session_does() {
+        let f = fixture();
+        let coordinator = project_session_in(&f, &f.project_a);
+        let args = start_project_session_in(&f.project_a);
+
+        for epoch in [1, 2] {
+            let project_session = session_grant(&coordinator, epoch, &f.project_a);
+            let repo_session = session_grant(&f.session_a, epoch, &f.project_a);
+            assert_eq!(
+                check_with_store("start_project_session", &args, &project_session, &f.store),
+                Ok(()),
+                "a project session's grant, run {epoch}"
+            );
+            assert_eq!(
+                check_with_store("start_project_session", &args, &repo_session, &f.store),
+                Ok(()),
+                "a repo session's grant, run {epoch}"
+            );
+        }
+        for g in [
+            &app_grant("g1", &f.project_a),
+            &ControlGrant::test_all_projects(),
+        ] {
+            check_with_store("start_project_session", &args, g, &f.store)
+                .unwrap_or_else(|e| panic!("{:?}: {e}", g.actor));
+        }
+    }
+
+    /// The rest of a project session's reach is a session grant's: a project
+    /// it created, whether or not that project has a project session of its
+    /// own, and its own project's other commands. A project out of reach is
+    /// refused in the usual words, for it and for a project session there.
+    #[test]
+    fn a_project_session_starts_one_in_a_project_it_created_and_nowhere_out_of_reach() {
+        let f = fixture();
+        let coordinator = project_session_in(&f, &f.project_a);
+        let g = session_grant(&coordinator, 1, &f.project_a);
+        let made = create_project_by(&f, "made", &format!("session:{coordinator}"));
+
+        for coordinated in [false, true] {
+            if coordinated {
+                project_session_in(&f, &made.project);
+            }
+            check_with_store(
+                "start_project_session",
+                &start_project_session_in(&made.project),
+                &g,
+                &f.store,
+            )
+            .unwrap_or_else(|e| panic!("a created project (coordinated: {coordinated}): {e}"));
+        }
+
+        for (cmd, args) in [
+            ("get_project_timeline", json!({ "projectId": f.project_a })),
+            (
+                "start_branch_session",
+                json!({ "branchId": f.branch_a, "prompt": "go" }),
+            ),
+            ("add_project_repo", json!({ "projectId": f.project_a })),
+            ("get_session", json!({ "sessionId": coordinator })),
+            ("cancel_session", json!({ "sessionId": coordinator })),
+        ] {
+            check_with_store(cmd, &args, &g, &f.store)
+                .unwrap_or_else(|e| panic!("{cmd} in the own project: {e}"));
+        }
+
+        assert_denied(
+            check_with_store(
+                "start_project_session",
+                &start_project_session_in(&f.project_b),
+                &g,
+                &f.store,
+            ),
+            "another project",
+        );
+        let elsewhere = project_session_in(&f, &f.project_b);
+        assert_denied(
+            check_with_store(
+                "start_project_session",
+                &start_project_session_in(&f.project_a),
+                &session_grant(&elsewhere, 1, &f.project_b),
+                &f.store,
+            ),
+            "another project",
+        );
+    }
+
+    /// A project session's start in its own project is held to the same
+    /// argument and image checks as any `projectId` command with images: a
+    /// missing argument is a plain command error, and an image from a
+    /// project out of reach is refused, there and in a created project.
+    #[test]
+    fn a_project_sessions_start_keeps_the_argument_and_image_checks() {
+        let f = fixture();
+        let coordinator = project_session_in(&f, &f.project_a);
+        let g = session_grant(&coordinator, 1, &f.project_a);
+
+        let err = check_with_store("start_project_session", &json!({}), &g, &f.store).unwrap_err();
+        assert!(
+            err.contains("missing argument: projectId") && !err.starts_with(SCOPE_DENIED_PREFIX),
+            "{err}"
+        );
+        let made = create_project_by(&f, "made", &format!("session:{coordinator}"));
+        for project in [&f.project_a, &made.project] {
+            assert_denied(
+                check_with_store(
+                    "start_project_session",
+                    &json!({ "projectId": project, "imageIds": [f.image_b] }),
+                    &g,
+                    &f.store,
+                ),
+                "image",
+            );
+        }
+    }
+
     /// A confined credential is no longer confined to one project, so no
     /// refusal may say it is. Each names the own project and says that
     /// created projects are covered too.

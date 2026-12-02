@@ -11,6 +11,21 @@ by Staged receive everything needed to use it with zero configuration:
   project and the projects the session created with
   `stagedctl project create`, and is revoked when the session ends.
 
+A project session, the coordinator that writes a project note, receives the
+same, and its credential covers the same: its own project and the projects
+it created. It always runs on this machine, whichever kind of project it
+coordinates. The repo sessions of a remote project run on the project's
+workspace, where they cannot reach the app, and receive no credential. So
+in a remote project the project session is the only session that holds
+one, and anything done there through `stagedctl` is done by it.
+
+A project session also has MCP tools for its project's repositories
+(`start_repo_session` and its follow-up tools, `add_project_repo`), and
+those stay the way to do that work: a repo session started through them
+can be waited on, continued and cancelled by the project session, and its
+note can attach to the project note. Use `stagedctl` there for what those
+tools do not cover.
+
 Outside a Staged-spawned session (a terminal, a script, an agent the user
 started themselves) there is no `$STAGEDCTL_LOCK`. Run
 `stagedctl connect --client <name>` once: the Staged user sees a consent
@@ -65,6 +80,12 @@ not a sandbox. The rule stands regardless of whether a given attempt would
 be caught. If a task genuinely needs access beyond this session's project
 and the projects it created, say so in your output and let the user run
 `stagedctl connect` from their own terminal.
+
+A project session's credential is held to this boundary and to nothing
+narrower. It may start further project sessions (`stagedctl session start`
+without `--repo`) in its own project or in a project it created, as a repo
+session's credential may. Project sessions are not queued, so each one
+started runs at once, alongside any already running.
 
 ## Discover, don't memorize
 

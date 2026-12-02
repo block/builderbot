@@ -54,6 +54,7 @@ use crate::session_runner::{self, SessionConfig};
 use crate::store::{self, Store};
 
 mod delivered_row;
+pub(crate) mod project_stagedctl;
 
 const PIKCHR_GRAMMAR_RESOURCE: &str = "resources/pikchr/grammar.md";
 const PIKCHR_GRAMMAR_REMOTE_PATH_PREFIX: &str = "/tmp/staged-pikchr-grammar-";
@@ -2046,6 +2047,68 @@ struct ResumePlan {
     remote_working_dir: Option<PathBuf>,
 }
 
+impl ResumePlan {
+    /// The project the resumed run belongs to, as its `SessionConfig`
+    /// carries it: the one its status events name (the project note's for a
+    /// project session, else the linked branch's), else the project MCP
+    /// server's. A project session has no branch, so its project note is
+    /// what gives it a project at all, and with it a stagedctl credential
+    /// (`control_server::session_grant_applies`). Every config and status
+    /// event built from a plan reads the project here.
+    fn config_project_id(&self) -> Option<String> {
+        self.event_project_id
+            .clone()
+            .or_else(|| self.mcp_project_id.clone())
+    }
+
+    /// The runner config for resuming `session_id` under this plan: what
+    /// [`launch_resume`] hands `session_runner::start_session`. The action
+    /// executor and registry are for the project MCP server, so only a
+    /// project session's config carries them.
+    fn into_session_config(
+        self,
+        session_id: String,
+        prompt: String,
+        image_ids: Vec<String>,
+        queued_message_id: Option<String>,
+        action_executor: &Arc<ActionExecutor>,
+        action_registry: &Arc<ActionRegistry>,
+    ) -> SessionConfig {
+        let project_id = self.config_project_id();
+        // Note follow-ups (project notes or local branch notes) get the pikchr
+        // tool; remote branch notes can't reach localhost.
+        let expose_pikchr_tools = local_note_pikchr_tools_available(
+            self.parent_project_note_id.is_some() || self.linked_note,
+            self.workspace_name.as_deref(),
+        );
+        let is_project_session = self.mcp_project_id.is_some();
+        SessionConfig {
+            session_id,
+            prompt,
+            working_dir: self.working_dir,
+            agent_session_id: self.agent_session_id,
+            pre_head_sha: self.pre_head_sha,
+            provider: self.provider,
+            workspace_name: self.workspace_name,
+            extra_env: self.extra_env,
+            mcp_project_id: self.mcp_project_id,
+            action_executor: is_project_session.then(|| Arc::clone(action_executor)),
+            action_registry: is_project_session.then(|| Arc::clone(action_registry)),
+            remote_working_dir: self.remote_working_dir,
+            image_ids,
+            queued_message_id,
+            acp_config_selection: self.effective_acp_config_selection,
+            branch_id: self.event_branch_id,
+            project_id,
+            expose_pikchr_tools,
+            // When resuming a project session, keep its parent project note in
+            // scope so `child_note` repo sessions still attach to it.
+            parent_project_note_id: self.parent_project_note_id,
+            background_hold: default_background_hold(),
+        }
+    }
+}
+
 async fn prepare_resume(
     store: &Arc<Store>,
     session: &store::Session,
@@ -2213,6 +2276,7 @@ pub(crate) async fn reattach_session_config(
     session: &store::Session,
 ) -> Result<SessionConfig, String> {
     let plan = prepare_resume(store, session, session.branch_id.clone(), None).await?;
+    let project_id = plan.config_project_id();
     Ok(SessionConfig {
         session_id: session.id.clone(),
         prompt: session.prompt.clone(),
@@ -2230,7 +2294,7 @@ pub(crate) async fn reattach_session_config(
         queued_message_id: None,
         acp_config_selection: plan.effective_acp_config_selection,
         branch_id: plan.event_branch_id,
-        project_id: plan.event_project_id.or(plan.mcp_project_id),
+        project_id,
         expose_pikchr_tools: false,
         parent_project_note_id: plan.parent_project_note_id,
         background_hold: None,
@@ -2330,33 +2394,9 @@ fn launch_resume(
     queued_message_id: Option<String>,
 ) -> Result<session_runner::SessionStartOutcome, String> {
     let session_id = session.id.clone();
-    let ResumePlan {
-        provider,
-        pending_start_agent_id: _,
-        agent_session_id,
-        working_dir,
-        effective_acp_config_selection,
-        parent_project_note_id,
-        mcp_project_id,
-        extra_env,
-        linked_note,
-        session_type,
-        event_branch_id,
-        event_project_id,
-        pre_head_sha,
-        workspace_name,
-        remote_working_dir,
-    } = plan;
-    let acp_config_selection_to_persist = effective_acp_config_selection.clone();
-
-    let config_branch_id = event_branch_id.clone();
-    let config_project_id = event_project_id.clone().or(mcp_project_id.clone());
-    // Note follow-ups (project notes or local branch notes) get the pikchr
-    // tool; remote branch notes can't reach localhost.
-    let expose_pikchr_tools = local_note_pikchr_tools_available(
-        parent_project_note_id.is_some() || linked_note,
-        workspace_name.as_deref(),
-    );
+    let acp_config_selection_to_persist = plan.effective_acp_config_selection.clone();
+    let config_branch_id = plan.event_branch_id.clone();
+    let config_project_id = plan.config_project_id();
 
     crate::web_server::emit_to_all(
         &app_handle,
@@ -2368,9 +2408,9 @@ fn launch_resume(
             completion_reason: None,
             rate_limit_resets_at: None,
             rate_limit_kind: None,
-            branch_id: event_branch_id,
-            project_id: event_project_id.or(mcp_project_id.clone()),
-            session_type,
+            branch_id: config_branch_id.clone(),
+            project_id: config_project_id.clone(),
+            session_type: plan.session_type.clone(),
             dependency_skipped: false,
         },
     );
@@ -2391,38 +2431,14 @@ fn launch_resume(
         }
 
         session_runner::start_session(
-            SessionConfig {
-                session_id: session_id.clone(),
+            plan.into_session_config(
+                session_id.clone(),
                 prompt,
-                working_dir,
-                agent_session_id,
-                pre_head_sha,
-                provider,
-                workspace_name,
-                extra_env,
-                mcp_project_id: mcp_project_id.clone(),
-                action_executor: if mcp_project_id.is_some() {
-                    Some(Arc::clone(&action_executor))
-                } else {
-                    None
-                },
-                action_registry: if mcp_project_id.is_some() {
-                    Some(Arc::clone(&action_registry))
-                } else {
-                    None
-                },
-                remote_working_dir,
-                image_ids: image_ids.unwrap_or_default(),
+                image_ids.unwrap_or_default(),
                 queued_message_id,
-                acp_config_selection: effective_acp_config_selection,
-                branch_id: config_branch_id.clone(),
-                project_id: config_project_id.clone(),
-                expose_pikchr_tools,
-                // When resuming a project session, keep its parent project note in
-                // scope so `child_note` repo sessions still attach to it.
-                parent_project_note_id,
-                background_hold: default_background_hold(),
-            },
+                &action_executor,
+                &action_registry,
+            ),
             Arc::clone(&store),
             app_handle.clone(),
             Arc::clone(&registry),
@@ -5256,6 +5272,55 @@ pub async fn start_project_session(
     .await
 }
 
+/// The runner config for a project session's first run: what
+/// [`start_project_session_for_store`] hands `session_runner::start_session`.
+///
+/// A project session always runs locally, whatever the project's location,
+/// and has no branch. Its project is both the project MCP server's
+/// (`mcp_project_id`) and the session's own (`project_id`); the second is
+/// what the runner reads to give it a stagedctl credential
+/// (`session_runner::control_grant_request`). A resume builds the same
+/// through [`ResumePlan::into_session_config`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_session_config(
+    session_id: &str,
+    prompt: String,
+    working_dir: PathBuf,
+    provider: Option<String>,
+    project_id: &str,
+    project_note_id: &str,
+    image_ids: Vec<String>,
+    acp_config_selection: Option<store::AcpConfigSelection>,
+    action_executor: &Arc<ActionExecutor>,
+    action_registry: &Arc<ActionRegistry>,
+) -> SessionConfig {
+    SessionConfig {
+        session_id: session_id.to_string(),
+        prompt,
+        working_dir,
+        agent_session_id: None,
+        pre_head_sha: None,
+        provider,
+        workspace_name: None,
+        extra_env: vec![],
+        mcp_project_id: Some(project_id.to_string()),
+        action_executor: Some(Arc::clone(action_executor)),
+        action_registry: Some(Arc::clone(action_registry)),
+        remote_working_dir: None,
+        image_ids,
+        queued_message_id: None,
+        acp_config_selection,
+        branch_id: None,
+        project_id: Some(project_id.to_string()),
+        // Project sessions are always local and write project notes.
+        expose_pikchr_tools: true,
+        // This project session's note is the parent for any `child_note`
+        // repo sessions it spawns.
+        parent_project_note_id: Some(project_note_id.to_string()),
+        background_hold: default_background_hold(),
+    }
+}
+
 /// Body of [`start_project_session`], shared with the web-mode `dispatch()`
 /// arm. `started_by` is the control-server actor behind the start, recorded
 /// on the row (`Session::started_by`); the desktop command passes `None`.
@@ -5316,10 +5381,15 @@ pub async fn start_project_session_for_store(
     // A project session always runs locally, whatever the project's location.
     let note_draft_path =
         crate::note_draft::prompt_draft_path(&session.id, crate::note_draft::DraftLocation::Local);
-    let action_instructions = build_project_session_action_instructions_with_pikchr_reference(
-        is_remote,
-        &pikchr_grammar_reference,
-        &note_draft_path,
+    let action_instructions = project_stagedctl::with_guidance(
+        build_project_session_action_instructions_with_pikchr_reference(
+            is_remote,
+            &pikchr_grammar_reference,
+            &note_draft_path,
+        ),
+        // No workspace: the session runs locally, so it holds a stagedctl
+        // credential whenever the control server is up.
+        stagedctl_session_guidance(&app_handle, None).as_deref(),
     );
 
     let full_prompt = project_session_prompt(&action_instructions, &project_context, &prompt);
@@ -5361,31 +5431,18 @@ pub async fn start_project_session_for_store(
             .map_err(|e| e.to_string())?;
 
         session_runner::start_session(
-            SessionConfig {
-                session_id: session.id.clone(),
-                prompt: full_prompt,
+            project_session_config(
+                &session.id,
+                full_prompt,
                 working_dir,
-                agent_session_id: None,
-                pre_head_sha: None,
                 provider,
-                workspace_name: None,
-                extra_env: vec![],
-                mcp_project_id: Some(project_id.clone()),
-                action_executor: Some(Arc::clone(&action_executor)),
-                action_registry: Some(Arc::clone(&action_registry)),
-                remote_working_dir: None,
-                image_ids: image_ids.unwrap_or_default(),
-                queued_message_id: None,
+                &project_id,
+                &note.id,
+                image_ids.unwrap_or_default(),
                 acp_config_selection,
-                branch_id: None,
-                project_id: Some(project_id.clone()),
-                // Project sessions are always local and write project notes.
-                expose_pikchr_tools: true,
-                // This project session's note is the parent for any `child_note`
-                // repo sessions it spawns.
-                parent_project_note_id: Some(note.id.clone()),
-                background_hold: default_background_hold(),
-            },
+                &action_executor,
+                &action_registry,
+            ),
             Arc::clone(&store),
             app_handle.clone(),
             Arc::clone(&registry),

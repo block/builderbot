@@ -1831,7 +1831,7 @@ impl Store {
         let independent_phase = independent_phase_str.as_deref().and_then(|s| {
             let phase = IndependentPhase::parse(s);
             if phase.is_none() {
-                log::warn!("Unknown independent session phase: {s}");
+                store_log!(Warn, "Unknown independent session phase: {s}");
             }
             phase
         });

@@ -48,8 +48,8 @@ pub(crate) use crate::store::CONFIG_OPTION_FALLBACK_EVENT;
 /// that says where work is that Staged took out of a worktree and kept
 /// under a ref while it landed an independent commit session
 /// (`session_runner::integration`). Excluded from replay boundaries for the
-/// same reason.
-pub(crate) const KEPT_WORK_NOTE_EVENT: &str = "independent_kept_work";
+/// same reason, and the store's constant for the same reason.
+pub(crate) use crate::store::KEPT_WORK_NOTE_EVENT;
 
 /// Minimum interval between DB flushes for streaming text. Chunks accumulate
 /// in memory and are queued at most this often, reducing mutex contention

@@ -316,7 +316,7 @@ fn add_authored_session_message_once_marks_the_row_it_inserts() {
             &session.id,
             MessageRole::Assistant,
             "Landed.",
-            "staged_notice",
+            super::KEPT_WORK_NOTE_EVENT,
         )
         .unwrap()
         .expect("the first write inserts the row");
@@ -335,7 +335,7 @@ fn add_authored_session_message_once_marks_the_row_it_inserts() {
                 &session.id,
                 MessageRole::Assistant,
                 "Landed.",
-                "staged_notice",
+                super::KEPT_WORK_NOTE_EVENT,
             )
             .unwrap(),
         None

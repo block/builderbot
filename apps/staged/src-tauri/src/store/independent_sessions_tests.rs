@@ -188,6 +188,47 @@ fn an_unknown_stored_phase_reads_as_none() {
     assert_eq!(f.session(&session.id).independent_phase, None);
 }
 
+/// The warning about it is made while the row is being read, with the
+/// connection held, so it goes through the store's deferred log, which
+/// writes it once the connection is released (see `deferred_log.rs`). A
+/// plain `log::warn!` there never reaches this capture.
+#[test]
+fn an_unknown_stored_phase_is_reported_through_the_deferred_log() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::deferred_log::capture;
+
+    let f = fixture();
+    let session = f.implementing();
+    f.store
+        .hold_connection()
+        .execute(
+            "UPDATE sessions SET independent_phase = 'landed' WHERE id = ?1",
+            params![session.id],
+        )
+        .unwrap();
+    let written: Rc<RefCell<Vec<String>>> = Rc::default();
+    let _capturing = capture::lines({
+        let written = Rc::clone(&written);
+        move |_, line| written.borrow_mut().push(line.to_string())
+    });
+
+    assert_eq!(
+        f.store
+            .get_session(&session.id)
+            .unwrap()
+            .unwrap()
+            .independent_phase,
+        None
+    );
+
+    assert_eq!(
+        written.borrow().as_slice(),
+        ["Unknown independent session phase: landed"]
+    );
+}
+
 #[test]
 fn the_base_is_recorded_only_while_implementing_and_is_bookkeeping() {
     let f = fixture();

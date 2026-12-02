@@ -28,8 +28,16 @@ pub(super) const VISIBLE_ASSISTANT_FILTER: &str =
 /// `agent::writer`, which writes the rows: the writer's kind and the list's
 /// entry are this one constant.
 pub const CONFIG_OPTION_FALLBACK_EVENT: &str = "config_option_fallback";
+/// ACP event kind of the other visible row Staged authors: the note that
+/// says where work is that Staged took out of a worktree and kept under a
+/// ref while it landed an independent commit session
+/// (`session_runner::integration`). Left out of replay boundaries for the
+/// same reason, and defined here and re-exported by `agent::writer` for the
+/// same reason too.
+pub const KEPT_WORK_NOTE_EVENT: &str = "independent_kept_work";
 /// The event kinds a reply the chat shows may carry: the ones
-/// [`Store::add_authored_session_message`] accepts, and the only ones
+/// [`Store::add_authored_session_message`] and
+/// [`Store::add_authored_session_message_once`] accept, and the only ones
 /// [`Store::update_message_acp_metadata`] will put on such a row.
 ///
 /// A reply the chat shows ([`VISIBLE_ASSISTANT_FILTER`]) has no event kind,
@@ -43,7 +51,8 @@ pub const CONFIG_OPTION_FALLBACK_EVENT: &str = "config_option_fallback";
 /// under no event kind and under each of these, so a kind missing from here
 /// would be a reply the chat button never hears of. That is why the insert
 /// refuses one, and why the update refuses to give one to a reply.
-pub(super) const AUTHORED_EVENT_KINDS: [&str; 1] = [CONFIG_OPTION_FALLBACK_EVENT];
+pub(super) const AUTHORED_EVENT_KINDS: [&str; 2] =
+    [CONFIG_OPTION_FALLBACK_EVENT, KEPT_WORK_NOTE_EVENT];
 /// A row of the agent's own output for a turn: text, a tool call or its
 /// result, a plan, or the turn's response. Hidden rows tagged with an
 /// `acp_origin` and the rows a connection writes before it sends the prompt
@@ -260,6 +269,18 @@ pub(super) fn session_chat_activity_sql() -> String {
     )
 }
 
+/// The refusal of an event kind that is not one of [`AUTHORED_EVENT_KINDS`],
+/// made before a connection is taken and with nothing written.
+fn require_authored_event_kind(event_kind: &str) -> Result<(), StoreError> {
+    if AUTHORED_EVENT_KINDS.contains(&event_kind) {
+        return Ok(());
+    }
+    Err(StoreError(format!(
+        "\"{event_kind}\" is not an authored event kind: add it to \
+         AUTHORED_EVENT_KINDS so the chat button's read finds its rows"
+    )))
+}
+
 impl Store {
     pub fn add_session_message(
         &self,
@@ -355,12 +376,7 @@ impl Store {
         content: &str,
         event_kind: &str,
     ) -> Result<i64, StoreError> {
-        if !AUTHORED_EVENT_KINDS.contains(&event_kind) {
-            return Err(StoreError(format!(
-                "\"{event_kind}\" is not an authored event kind: add it to \
-                 AUTHORED_EVENT_KINDS so the chat button's read finds its rows"
-            )));
-        }
+        require_authored_event_kind(event_kind)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO session_messages (session_id, role, content, created_at, acp_event_kind)
@@ -384,6 +400,9 @@ impl Store {
     ///
     /// For a note Staged may have reason to write more than once: the check
     /// and the insert are one statement, so two writers leave one row.
+    ///
+    /// `event_kind` must be one of [`AUTHORED_EVENT_KINDS`], as for
+    /// [`Self::add_authored_session_message`].
     pub fn add_authored_session_message_once(
         &self,
         session_id: &str,
@@ -391,6 +410,7 @@ impl Store {
         content: &str,
         event_kind: &str,
     ) -> Result<Option<i64>, StoreError> {
+        require_authored_event_kind(event_kind)?;
         let conn = self.conn.lock().unwrap();
         let inserted = conn.execute(
             "INSERT INTO session_messages (session_id, role, content, created_at, acp_event_kind)

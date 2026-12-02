@@ -3,11 +3,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::super::{
-    admit_for_resume, auto_recovery_from_metadata, claim_for_auto_resume, network_rows_waiting,
-    pause_for_rate_limit, reschedule_after_start_failure, AutoResumeClaim, PauseAccounting,
-    RateLimitAutoRecovery, RateLimitScheduler, MAX_AUTO_RETRY_ATTEMPTS, MAX_RESUMES_PER_TICK,
-    NETWORK_PAUSE_KIND,
+    admit_for_resume, auto_recovery_from_metadata, begin_tick, claim_for_auto_resume,
+    network_rows_waiting, pause_for_rate_limit, reschedule_after_start_failure, AutoResumeClaim,
+    PauseAccounting, RateLimitAutoRecovery, RateLimitScheduler, MAX_AUTO_RETRY_ATTEMPTS,
+    MAX_RESUMES_PER_TICK, NETWORK_PAUSE_KIND,
 };
+use super::sleep_clock::{Reading, SleepClock};
 use super::*;
 
 mod triggers;
@@ -80,6 +81,16 @@ fn tick_with_triggers(scheduler: &RateLimitScheduler, store: &Arc<Store>, now: i
     admit_and_claim(scheduler, store, now)
 }
 
+/// The clocks of a machine whose time since boot is `now` and which has
+/// been asleep for `asleep_ms` of it. The tests that inject `now` use it as
+/// both the wall clock and the time since boot: only differences count.
+fn clock_at(now: i64, asleep_ms: i64) -> Option<Reading> {
+    Some(Reading {
+        since_boot_ms: now,
+        asleep_ms,
+    })
+}
+
 /// [`tick_with_triggers`] on a machine that can say how long it has been
 /// asleep: `asleep_ms` is that total as of this tick.
 fn tick_with_sleep_clock(
@@ -90,7 +101,11 @@ fn tick_with_sleep_clock(
 ) -> Vec<String> {
     let sessions = store.get_rate_limited_paused_sessions().unwrap();
     scheduler.settle_network_probe(store, now);
-    scheduler.observe_network_tick(now, Some(asleep_ms), network_rows_waiting(&sessions));
+    scheduler.observe_network_tick(
+        now,
+        clock_at(now, asleep_ms),
+        network_rows_waiting(&sessions),
+    );
     admit_and_claim(scheduler, store, now)
 }
 
@@ -839,10 +854,11 @@ fn a_probe_failure_counts_only_awake_with_a_network_present() {
     }
 
     // The machine slept while the probe ran.
-    gate.observe_tick(1_000, Some(0));
+    gate.observe_tick(1_000, clock_at(1_000, 0));
     gate.probe_started("lone", 1_000);
+    let woke = 1_000 + WAKE_GAP_MS + 1;
     assert_eq!(
-        gate.observe_tick(1_000 + WAKE_GAP_MS + 1, Some(WAKE_GAP_MS)),
+        gate.observe_tick(woke, clock_at(woke, WAKE_GAP_MS)),
         TickGap::Suspended {
             gap_ms: WAKE_GAP_MS + 1,
             asleep_ms: WAKE_GAP_MS
@@ -987,11 +1003,11 @@ fn a_late_tick_is_not_a_suspend() {
 
     // The machine has slept before (an hour, since it booted), and not at
     // all across this gap of twenty minutes.
-    gate.observe_tick(1_000, Some(HOUR_MS));
+    gate.observe_tick(1_000, clock_at(1_000, HOUR_MS));
     gate.probe_started("lone", 1_000);
     let late = 1_000 + 20 * 60_000;
     assert_eq!(
-        gate.observe_tick(late, Some(HOUR_MS)),
+        gate.observe_tick(late, clock_at(late, HOUR_MS)),
         TickGap::Late {
             gap_ms: 20 * 60_000
         }
@@ -1014,8 +1030,9 @@ fn a_long_gap_is_a_suspend_only_if_the_machine_slept() {
     let gap_ms = WAKE_GAP_MS + 1;
     let after = |asleep_before: Option<i64>, asleep_after: Option<i64>| {
         let mut gate = NetworkGate::default();
-        gate.observe_tick(1_000, asleep_before);
-        gate.observe_tick(1_000 + gap_ms, asleep_after)
+        let clock = |now: i64, asleep: Option<i64>| asleep.and_then(|ms| clock_at(now, ms));
+        gate.observe_tick(1_000, clock(1_000, asleep_before));
+        gate.observe_tick(1_000 + gap_ms, clock(1_000 + gap_ms, asleep_after))
     };
 
     assert_eq!(after(Some(500), Some(500)), TickGap::Late { gap_ms });
@@ -1042,10 +1059,93 @@ fn a_long_gap_is_a_suspend_only_if_the_machine_slept() {
     // A gap within the limit is normal whatever the machine did, and so is
     // the first tick.
     let mut gate = NetworkGate::default();
-    assert_eq!(gate.observe_tick(1_000, Some(0)), TickGap::Normal);
     assert_eq!(
-        gate.observe_tick(1_000 + WAKE_GAP_MS, Some(WAKE_GAP_MS)),
+        gate.observe_tick(1_000, clock_at(1_000, 0)),
         TickGap::Normal
+    );
+    assert_eq!(
+        gate.observe_tick(
+            1_000 + WAKE_GAP_MS,
+            clock_at(1_000 + WAKE_GAP_MS, WAKE_GAP_MS)
+        ),
+        TickGap::Normal
+    );
+}
+
+/// The gap is measured by the readings, with the time asleep, and not by
+/// the wall clock: `now` is read at another moment of the tick, and the
+/// machine can sleep between the two. Here every tick's `now` is read
+/// after its reading, and the machine sleeps for an hour between them on
+/// the second tick. By the wall clock that hour falls before the second
+/// tick; by the readings it falls after it. The readings decide, so the
+/// hour and the gap that holds it arrive together, on the third tick.
+#[test]
+fn a_gap_and_the_sleep_in_it_are_measured_by_the_same_readings() {
+    const TICK_MS: i64 = 15_000;
+    let mut gate = NetworkGate::default();
+    let boot = 7_000;
+    let wall = 1_000_000;
+    assert_eq!(gate.observe_tick(wall, clock_at(boot, 0)), TickGap::Normal);
+
+    // The reading is from before the sleep, `now` from after it.
+    assert_eq!(
+        gate.observe_tick(wall + TICK_MS + HOUR_MS, clock_at(boot + TICK_MS, 0)),
+        TickGap::Normal,
+        "an hour by the wall clock alone is not a late tick, nor yet a suspend"
+    );
+    assert_eq!(
+        gate.observe_tick(
+            wall + 2 * TICK_MS + HOUR_MS,
+            clock_at(boot + 2 * TICK_MS + HOUR_MS, HOUR_MS)
+        ),
+        TickGap::Suspended {
+            gap_ms: TICK_MS + HOUR_MS,
+            asleep_ms: HOUR_MS
+        },
+        "15 s by the wall clock, an hour and 15 s by the readings"
+    );
+    assert_eq!(
+        gate.observe_tick(
+            wall + 3 * TICK_MS + HOUR_MS,
+            clock_at(boot + 3 * TICK_MS + HOUR_MS, HOUR_MS)
+        ),
+        TickGap::Normal
+    );
+
+    // A long gap by the readings with the machine awake is a late tick of
+    // that length, whatever the wall clock was set to meanwhile.
+    assert_eq!(
+        gate.observe_tick(
+            wall,
+            clock_at(boot + 3 * TICK_MS + HOUR_MS + 120_000, HOUR_MS)
+        ),
+        TickGap::Late { gap_ms: 120_000 }
+    );
+}
+
+/// Without a reading on both sides the wall clock is all there is, and a
+/// long gap by it cannot be explained.
+#[test]
+fn the_wall_clock_measures_the_gap_only_without_a_reading() {
+    let gap_ms = WAKE_GAP_MS + 1;
+    let mut gate = NetworkGate::default();
+    assert_eq!(gate.observe_tick(1_000, clock_at(50, 0)), TickGap::Normal);
+    assert_eq!(
+        gate.observe_tick(1_000 + gap_ms, None),
+        TickGap::Unexplained { gap_ms }
+    );
+    // The reading before the missing one is not kept: it would measure
+    // two gaps as one.
+    assert_eq!(
+        gate.observe_tick(
+            1_000 + gap_ms + 15_000,
+            clock_at(50 + 10 * HOUR_MS, HOUR_MS)
+        ),
+        TickGap::Normal
+    );
+    assert_eq!(
+        gate.observe_tick(1_000 + 2 * gap_ms + 15_000, None),
+        TickGap::Unexplained { gap_ms }
     );
 }
 

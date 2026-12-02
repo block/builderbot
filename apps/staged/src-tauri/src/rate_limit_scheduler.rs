@@ -29,6 +29,7 @@ mod resume_blocker;
 mod retry_schedule;
 mod will_resume;
 
+use network_gate::sleep_clock::{MachineClocks, SleepClock};
 use network_gate::{InterfaceAddresses, NetworkFingerprint, NetworkGate, NetworkTurn};
 use resume_blocker::auto_resume_blocker;
 pub(crate) use retry_schedule::{
@@ -131,6 +132,8 @@ pub struct RateLimitScheduler {
     network_gate: Mutex<NetworkGate>,
     /// Where the gate reads the machine's interface addresses from.
     network_fingerprint: Box<dyn NetworkFingerprint>,
+    /// Where a tick reads the machine's time since boot and time asleep from.
+    sleep_clock: Box<dyn SleepClock>,
     /// Sessions whose stored tool-call blocker was judged again since launch
     /// (see [`Self::recheck_stored_tool_call_block`]).
     rechecked_tool_call_blocks: Mutex<HashSet<String>>,
@@ -150,11 +153,19 @@ impl RateLimitScheduler {
     pub(crate) fn with_network_fingerprint(
         network_fingerprint: Box<dyn NetworkFingerprint>,
     ) -> Self {
+        Self::with_fingerprint_and_clock(network_fingerprint, Box::new(MachineClocks))
+    }
+
+    fn with_fingerprint_and_clock(
+        network_fingerprint: Box<dyn NetworkFingerprint>,
+        sleep_clock: Box<dyn SleepClock>,
+    ) -> Self {
         Self {
             in_flight: Mutex::default(),
             tick_loop_spawned: AtomicBool::default(),
             network_gate: Mutex::default(),
             network_fingerprint,
+            sleep_clock,
             rechecked_tool_call_blocks: Mutex::default(),
         }
     }
@@ -252,6 +263,38 @@ async fn run_tick(
     }
 }
 
+/// The start of a tick, before any row is admitted: read the machine's
+/// clocks, list the paused sessions, settle a running probe and show the
+/// network gate the tick. Answers the sessions and the tick's wall-clock
+/// time, or `None` if the sessions could not be listed.
+///
+/// The clocks are read first, ahead of every store read here. The gate
+/// takes the gap since the last tick and the time the machine slept across
+/// it from that one reading, so a sleep that begins anywhere in this tick,
+/// however long its store reads take, is inside the next tick's gap
+/// together with its own length. `now` is not that measurement: it dates
+/// the rows and the probe schedule, and it is read after the list as it
+/// always was.
+fn begin_tick(scheduler: &RateLimitScheduler, store: &Store) -> Option<(Vec<Session>, i64)> {
+    let clock = scheduler.read_sleep_clock();
+    let sessions = match store.get_rate_limited_paused_sessions() {
+        Ok(sessions) => sessions,
+        Err(e) => {
+            log::warn!("[rate_limit_recovery] failed to list paused sessions: {e}");
+            return None;
+        }
+    };
+    let actionable_backlog = sessions
+        .iter()
+        .filter(|session| is_actionable_for_auto_resume(session))
+        .count();
+    crate::rate_limit_metrics::record_scheduled_resume_backlog(actionable_backlog);
+    let now = crate::store::now_timestamp();
+    scheduler.settle_network_probe(store, now);
+    scheduler.observe_network_tick(now, clock, network_rows_waiting(&sessions));
+    Some((sessions, now))
+}
+
 /// The tick itself: list the paused sessions, claim the ones that are due
 /// and start a resume task for each. Synchronous; the resume tasks it
 /// spawns run on the runtime, in the foreground lane.
@@ -263,27 +306,11 @@ fn tick(
     action_registry: Arc<ActionRegistry>,
     app_handle: AppHandle,
 ) {
-    let sessions = match store.get_rate_limited_paused_sessions() {
-        Ok(sessions) => sessions,
-        Err(e) => {
-            log::warn!("[rate_limit_recovery] failed to list paused sessions: {e}");
-            return;
-        }
+    let Some((sessions, now)) = begin_tick(&scheduler, &store) else {
+        return;
     };
-    let actionable_backlog = sessions
-        .iter()
-        .filter(|session| is_actionable_for_auto_resume(session))
-        .count();
-    crate::rate_limit_metrics::record_scheduled_resume_backlog(actionable_backlog);
-    let now = crate::store::now_timestamp();
     let mut started = 0usize;
     let mut drained_branches: HashSet<String> = HashSet::new();
-    scheduler.settle_network_probe(&store, now);
-    scheduler.observe_network_tick(
-        now,
-        network_gate::sleep_clock::asleep_ms(),
-        network_rows_waiting(&sessions),
-    );
 
     for session in sessions {
         if started >= MAX_RESUMES_PER_TICK {

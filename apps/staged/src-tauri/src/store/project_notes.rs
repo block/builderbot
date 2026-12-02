@@ -7,7 +7,7 @@ use super::note_versions::is_revision;
 use super::{now_timestamp, Store, StoreChange, StoreError};
 
 /// [`Store::get_project_note_by_session`]. `?1` is the session id. Answered
-/// from `idx_project_notes_session` (migration 0055); the text is here so
+/// from `idx_project_notes_session` (migration 0056); the text is here so
 /// `note_session_index_tests.rs` can ask SQLite for the plan of what the store
 /// runs.
 pub(super) const PROJECT_NOTE_BY_SESSION_SQL: &str =

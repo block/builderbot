@@ -1,7 +1,7 @@
 //! Query plans for the reads that find a note or project note by its
 //! session, and for the triggers that ask whether a session still has one:
 //! all of them go through `idx_notes_session` and
-//! `idx_project_notes_session` (migration 0055) and none reads either table
+//! `idx_project_notes_session` (migration 0056) and none reads either table
 //! from end to end.
 //!
 //! As in `session_status_sql_tests.rs`, the plans are read from a store with

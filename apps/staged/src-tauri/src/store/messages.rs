@@ -19,7 +19,18 @@ pub(super) const VISIBLE_MESSAGE_FILTER: &str = "NOT (content = '' AND acp_event
 /// button compares against.
 pub(super) const VISIBLE_ASSISTANT_FILTER: &str =
     "role = 'assistant' AND NOT (content = '' AND acp_event_kind IS NOT NULL)";
-/// The event kinds [`Store::add_authored_session_message`] accepts.
+/// ACP event kind of a visible transcript row Staged authored itself and did
+/// not receive from the agent: the announcement that a pinned config value
+/// was unavailable and a substitute was applied. Rows carrying it are left
+/// out of replay boundaries (see `agent::replay_boundaries_from_messages`).
+///
+/// Defined here, beside [`AUTHORED_EVENT_KINDS`], and re-exported by
+/// `agent::writer`, which writes the rows: the writer's kind and the list's
+/// entry are this one constant.
+pub const CONFIG_OPTION_FALLBACK_EVENT: &str = "config_option_fallback";
+/// The event kinds a reply the chat shows may carry: the ones
+/// [`Store::add_authored_session_message`] accepts, and the only ones
+/// [`Store::update_message_acp_metadata`] will put on such a row.
 ///
 /// A reply the chat shows ([`VISIBLE_ASSISTANT_FILTER`]) has no event kind,
 /// which is the agent's text, or one of these, which is a notice Staged
@@ -31,8 +42,8 @@ pub(super) const VISIBLE_ASSISTANT_FILTER: &str =
 /// [`session_chat_activity_sql`] finds a session's newest reply by looking
 /// under no event kind and under each of these, so a kind missing from here
 /// would be a reply the chat button never hears of. That is why the insert
-/// refuses one.
-pub(super) const AUTHORED_EVENT_KINDS: [&str; 1] = ["config_option_fallback"];
+/// refuses one, and why the update refuses to give one to a reply.
+pub(super) const AUTHORED_EVENT_KINDS: [&str; 1] = [CONFIG_OPTION_FALLBACK_EVENT];
 /// A row of the agent's own output for a turn: text, a tool call or its
 /// result, a plan, or the turn's response. Hidden rows tagged with an
 /// `acp_origin` and the rows a connection writes before it sends the prompt
@@ -512,11 +523,25 @@ impl Store {
     /// is the update that settles the row, those of the bodies an earlier
     /// update left in it. A row that was already settled keeps the bodies it
     /// has.
+    ///
+    /// An event kind outside [`AUTHORED_EVENT_KINDS`] is not written to a
+    /// reply the chat shows ([`VISIBLE_ASSISTANT_FILTER`]): the update is an
+    /// error and the row is left exactly as it was. Such a row would stay in
+    /// the chat and drop out of [`Self::session_chat_activity`], which looks
+    /// for replies under no event kind and the authored ones only. Tool rows
+    /// and hidden rows take any kind, as before.
     pub fn update_message_acp_metadata(
         &self,
         id: i64,
         metadata: &AcpMessageMetadata,
     ) -> Result<(), StoreError> {
+        // The one kind of update that could take a reply out of the chat
+        // button's read. Nothing about the row is known yet; the read under
+        // the write connection below says whether it is a reply.
+        let unlisted_kind = metadata
+            .acp_event_kind
+            .as_deref()
+            .filter(|kind| !AUTHORED_EVENT_KINDS.contains(kind));
         let mut bodies = SettlingBodies::new(self.tool_image_dir.as_ref(), metadata);
         if is_settled_tool_status(metadata.acp_tool_status.as_deref()) {
             // The update says the row is settled, so the files are written
@@ -550,18 +575,37 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // `RETURNING` sees the row as written, so what it was is read first,
         // under the same hold of the connection: whether it had a tool call
-        // id, and its status.
-        let before: Option<(bool, Option<String>)> = tx
+        // id, its status, and whether it is a reply the chat shows. The last
+        // is one more column of the row this statement already read, not
+        // another read. The `CASE` is there because SQLite evaluates both
+        // sides of an `AND` in a result column: without it the filter would
+        // load the content of every tool row to compare it with ''.
+        let before: Option<(bool, Option<String>, bool)> = tx
             .query_row(
-                "SELECT acp_tool_call_id IS NULL, acp_tool_status
-                 FROM session_messages WHERE id = ?1",
+                &format!(
+                    "SELECT acp_tool_call_id IS NULL, acp_tool_status,
+                            CASE WHEN role = 'assistant'
+                                 THEN {VISIBLE_ASSISTANT_FILTER} ELSE 0 END
+                     FROM session_messages WHERE id = ?1"
+                ),
                 params![id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
+        if let (Some(kind), Some((_, _, true))) = (unlisted_kind, &before) {
+            // Refused before anything is written: returning drops the
+            // transaction, which rolls it back, and then the connection.
+            // Nothing is logged here; the error is the caller's to report,
+            // with the connection released.
+            return Err(StoreError(format!(
+                "message {id} is a reply the chat shows and cannot be given the event kind \
+                 \"{kind}\": the chat button's read finds replies under no event kind and \
+                 under AUTHORED_EVENT_KINDS only"
+            )));
+        }
         let gains_tool_call_id =
             metadata.acp_tool_call_id.is_some() && before.as_ref().is_some_and(|row| row.0);
-        if let Some((_, status_before)) = &before {
+        if let Some((_, status_before, _)) = &before {
             let was_settled = is_settled_tool_status(status_before.as_deref());
             let settled = match metadata.acp_tool_status.as_deref() {
                 Some(status) => is_settled_tool_status(Some(status)),

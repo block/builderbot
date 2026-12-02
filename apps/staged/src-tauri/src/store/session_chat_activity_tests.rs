@@ -293,3 +293,194 @@ fn test_chat_activity_takes_the_later_of_the_newest_reply_and_the_newest_notice(
     assert_eq!(last_reply_at(&store, &session), Some(5_000));
     assert_eq!(latest_reply_stamp(&store, &session), Some(5_000));
 }
+
+/// A row as the store holds it, for comparing before and after a write.
+fn stored(store: &Store, session: &Session, id: i64) -> serde_json::Value {
+    let row = store
+        .get_session_replay_messages(&session.id)
+        .unwrap()
+        .into_iter()
+        .find(|message| message.id == id)
+        .expect("the row is visible, so the replay read returns it");
+    serde_json::to_value(row).unwrap()
+}
+
+/// How many replies the chat shows that the read cannot find: visible
+/// assistant rows under an event kind it does not look under. The read is
+/// right only while this is zero.
+fn replies_the_read_cannot_find(store: &Store, session: &Session) -> i64 {
+    let listed = AUTHORED_EVENT_KINDS
+        .iter()
+        .map(|kind| format!("'{kind}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    store
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            &format!(
+                "SELECT COUNT(*) FROM session_messages
+                 WHERE session_id = ?1 AND {VISIBLE_ASSISTANT_FILTER}
+                   AND acp_event_kind IS NOT NULL AND acp_event_kind NOT IN ({listed})"
+            ),
+            params![session.id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// An update's metadata with an event kind and something else to write, so
+/// a refusal can be seen to have written neither.
+fn tagging(kind: &str) -> AcpMessageMetadata {
+    AcpMessageMetadata {
+        acp_event_kind: Some(kind.to_string()),
+        acp_message_id: Some("message-1".to_string()),
+        acp_tool_status: Some("completed".to_string()),
+        ..Default::default()
+    }
+}
+
+/// `update_message_acp_metadata` sets an event kind on whatever row it is
+/// given. On a reply that would leave the row in the chat and take it out of
+/// the read, which looks under no event kind and the authored ones. The
+/// update is refused: an error, and the row exactly as it was.
+#[test]
+fn test_an_unlisted_event_kind_cannot_be_put_on_a_reply() {
+    for kind in ["tool_call", "tool_call_update", "agent_message_chunk"] {
+        let (store, session) = store_with_session();
+        let id = reply(&store, &session, 1_000);
+        let before = stored(&store, &session, id);
+
+        let error = store
+            .update_message_acp_metadata(id, &tagging(kind))
+            .expect_err(kind);
+
+        assert!(
+            error.to_string().contains("AUTHORED_EVENT_KINDS"),
+            "{error}"
+        );
+        assert!(error.to_string().contains(kind), "{error}");
+        assert_eq!(stored(&store, &session, id), before, "{kind}");
+        assert_eq!(last_reply_at(&store, &session), Some(1_000), "{kind}");
+        assert_eq!(latest_reply_stamp(&store, &session), Some(1_000), "{kind}");
+        assert_eq!(replies_the_read_cannot_find(&store, &session), 0, "{kind}");
+    }
+}
+
+/// The same for the other two rows `VISIBLE_ASSISTANT_FILTER` counts as a
+/// reply: a notice Staged wrote, which would move from a kind the read looks
+/// under to one it does not, and a reply with no text yet, which the kind
+/// would hide.
+#[test]
+fn test_an_unlisted_event_kind_cannot_be_put_on_a_notice_or_an_empty_reply() {
+    let (store, session) = store_with_session();
+    let notice = store
+        .add_authored_session_message(
+            &session.id,
+            MessageRole::Assistant,
+            "Notice.",
+            AUTHORED_EVENT_KINDS[0],
+        )
+        .unwrap();
+    set_created_at(&store, notice, 2_000);
+    let empty = store
+        .add_session_message(&session.id, MessageRole::Assistant, "")
+        .unwrap();
+    set_created_at(&store, empty, 3_000);
+
+    for id in [notice, empty] {
+        let before = stored(&store, &session, id);
+        store
+            .update_message_acp_metadata(id, &tagging("tool_call"))
+            .unwrap_err();
+        assert_eq!(stored(&store, &session, id), before);
+    }
+
+    assert_eq!(last_reply_at(&store, &session), Some(3_000));
+    assert_eq!(latest_reply_stamp(&store, &session), Some(3_000));
+    assert_eq!(replies_the_read_cannot_find(&store, &session), 0);
+}
+
+/// The refusal is of that one write and no other. Every row that is not a
+/// reply takes any event kind, as the tool rows the agent's writer updates
+/// always have; a reply takes an authored kind, and metadata that names no
+/// kind.
+#[test]
+fn test_an_update_that_cannot_hide_a_reply_from_the_read_is_written() {
+    let (store, session) = store_with_session();
+    let kind_of = |id: i64| -> Option<String> {
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT acp_event_kind FROM session_messages WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+
+    // Rows that are not replies: the tool rows, a user message, and an
+    // assistant row that is hidden already.
+    let call = store
+        .add_tool_session_message(&session.id, MessageRole::ToolCall, "Read", "call-1")
+        .unwrap();
+    let result = store
+        .add_tool_session_message(&session.id, MessageRole::ToolResult, "done", "call-1")
+        .unwrap();
+    let user = store
+        .add_session_message(&session.id, MessageRole::User, "prompt")
+        .unwrap();
+    let hidden_row = hidden(&store, &session, "tool_call", 500);
+    for id in [call, result, user, hidden_row] {
+        store
+            .update_message_acp_metadata(id, &tagging("tool_call_update"))
+            .unwrap();
+        assert_eq!(kind_of(id).as_deref(), Some("tool_call_update"));
+    }
+    assert_eq!(last_reply_at(&store, &session), None);
+
+    // A reply, given an authored kind: the read looks under it.
+    let authored = reply(&store, &session, 1_000);
+    store
+        .update_message_acp_metadata(authored, &tagging(AUTHORED_EVENT_KINDS[0]))
+        .unwrap();
+    assert_eq!(kind_of(authored).as_deref(), Some(AUTHORED_EVENT_KINDS[0]));
+    assert_eq!(last_reply_at(&store, &session), Some(1_000));
+
+    // A reply, given metadata with no event kind: it keeps having none.
+    let untagged = reply(&store, &session, 2_000);
+    store
+        .update_message_acp_metadata(
+            untagged,
+            &AcpMessageMetadata {
+                acp_event_kind: None,
+                ..tagging("")
+            },
+        )
+        .unwrap();
+    assert_eq!(kind_of(untagged), None);
+    assert_eq!(
+        stored(&store, &session, untagged)["acpMessageId"],
+        "message-1"
+    );
+    assert_eq!(last_reply_at(&store, &session), Some(2_000));
+
+    // And a row that is not there is no more an error than it was.
+    store
+        .update_message_acp_metadata(9_999, &tagging("tool_call"))
+        .unwrap();
+
+    assert_eq!(latest_reply_stamp(&store, &session), Some(2_000));
+    assert_eq!(replies_the_read_cannot_find(&store, &session), 0);
+}
+
+/// The kind the agent's writer gives its notices is on the list, so the
+/// store accepts them and the read finds them. It is the list's own
+/// constant, re-exported, not a second literal that could be edited alone.
+#[test]
+fn test_the_writers_notice_kind_is_an_authored_kind() {
+    assert!(AUTHORED_EVENT_KINDS.contains(&crate::agent::writer::CONFIG_OPTION_FALLBACK_EVENT));
+}

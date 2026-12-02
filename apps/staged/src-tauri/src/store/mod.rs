@@ -101,7 +101,7 @@ mod tool_image_settle_tests;
 pub use blocking::{store_blocking, store_blocking_background};
 pub use branch_move::{BranchMove, RepoPlacement, WorkdirMove};
 pub use control_grants::{renewed_expiry, ControlGrantRecord, CONTROL_GRANT_LIFETIME_MS};
-pub use messages::TranscriptWindow;
+pub use messages::{TranscriptWindow, CONFIG_OPTION_FALLBACK_EVENT};
 pub use models::*;
 pub use note_transfer::{no_media_retargeted, ChildNoteMove, MediaRetarget};
 pub use project_activity::ProjectActivity;

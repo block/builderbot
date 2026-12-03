@@ -215,8 +215,9 @@ fn a_structured_reset_already_past_gives_way_to_a_printed_one_ahead() {
         details.resets_at.as_deref(),
         Some("2026-06-24T17:01:00.000Z")
     );
-    // The kind is still the one the info reported.
-    assert_eq!(details.kind.as_deref(), Some("five_hour"));
+    // The info's limit type went stale with its reset, so the kind is the
+    // wording's.
+    assert_eq!(details.kind.as_deref(), Some("usage_limit"));
 
     // A printed reset that has passed too, or none that can be read, leaves
     // the structured one.
@@ -232,6 +233,36 @@ fn a_structured_reset_already_past_gives_way_to_a_printed_one_ahead() {
             Some("2026-06-24T14:30:00.000Z"),
             "{message}"
         );
+        // Kept with its reset, the info's limit type stands too.
+        assert_eq!(details.kind.as_deref(), Some("five_hour"), "{message}");
+    }
+}
+
+#[test]
+fn a_printed_reset_replacing_a_stale_one_does_not_take_the_stale_limit_type() {
+    // A stale five-hour info (its 14:30 reset half an hour past) beside a
+    // message printing the weekly reset: the reset is the printed one, and
+    // the kind must not name the five-hour window it no longer belongs to.
+    let stale = serde_json::json!({
+        "status": "rejected",
+        "resetsAt": 1_782_311_400,
+        "rateLimitType": "five_hour",
+    });
+    // On the prompt error, and on the usage update alone.
+    for metadata in [
+        claude_limit_metadata(Some(stale.clone()), None),
+        claude_limit_metadata(None, Some(stale.clone())),
+    ] {
+        let mut metadata = metadata;
+        metadata["acp"]["promptError"]["message"] = serde_json::json!(
+            "Internal error: You've hit your weekly limit · resets Jun 30, 7pm (UTC)"
+        );
+        let details = recovery("Prompt failed", Some(&metadata));
+        assert_eq!(
+            details.resets_at.as_deref(),
+            Some("2026-06-30T19:01:00.000Z")
+        );
+        assert_eq!(details.kind.as_deref(), Some("usage_limit"));
     }
 }
 

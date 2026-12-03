@@ -40,21 +40,27 @@ use jiff::Timestamp;
 ///   reset is dropped and the pause takes the slow schedule a usage limit
 ///   with no reset gets (40–50 min);
 /// - a time of day (`4:10pm`) rolls a day ahead, which is within the
-///   allowance, and would park the pause for about 22 hours. For a 5-hour or
-///   session limit, which never resets more than five hours ahead, a time of
-///   day more than [`SESSION_LIMIT_MAX_LEAD_MS`] ahead is dropped the same
-///   way. A weekly limit printed with a time alone cannot be told from its
-///   next-day occurrence and keeps the day's wait.
+///   allowance, and would park the pause for about 22 hours. So a time of
+///   day more than [`TIME_OF_DAY_MAX_LEAD_MS`] ahead is dropped the same
+///   way, unless the message names a long window (see
+///   [`names_a_long_window`]). This fails closed: any wording not known to
+///   be a weekly or model-specific limit (`5-hour`, `session`, a bare
+///   `You've hit your limit`, a future rewording) is held to the five-hour
+///   window, so a wording miss costs the slow schedule's extra attempts,
+///   not a day. The cost runs the other way for a long window printed with a
+///   time alone: a weekly limit cannot be told from its next-day occurrence
+///   and keeps the day's wait, and one in a wording not recognised as long,
+///   6–24 hours ahead, takes the slow schedule instead of its reset.
 ///
 /// A wider grace would keep more of those past resets, but would also read
 /// a time-of-day reset that is genuinely almost a day ahead as just passed.
 const JUST_PASSED_GRACE_MS: i64 = 60 * 60_000;
 
-/// The furthest ahead a time-of-day reset of a 5-hour or session limit is
-/// trusted: the five-hour window, with an hour to spare for clock skew and
-/// DST. Further than this it is a past reset rolled to the next day (see
-/// [`JUST_PASSED_GRACE_MS`]).
-const SESSION_LIMIT_MAX_LEAD_MS: i64 = 6 * 60 * 60_000;
+/// The furthest ahead a time-of-day reset is trusted unless the message
+/// names a long window: the five-hour window, with an hour to spare for
+/// clock skew and DST. Further than this it is taken for a past reset
+/// rolled to the next day (see [`JUST_PASSED_GRACE_MS`]).
+const TIME_OF_DAY_MAX_LEAD_MS: i64 = 6 * 60 * 60_000;
 
 /// A printed reset is truncated to the minute, so the real one can fall up
 /// to a minute after it (`4:10pm` for 16:10:45). The reset is taken as the
@@ -68,16 +74,16 @@ const PRINTED_MINUTE_MS: i64 = 60_000;
 ///
 /// That is the end of the printed minute (see [`PRINTED_MINUTE_MS`]) of the
 /// instant [`printed_reset`] reads. A time of day more than
-/// [`SESSION_LIMIT_MAX_LEAD_MS`] ahead gives `None` when the message names a
-/// 5-hour or session limit, as does anything [`printed_reset`] cannot read.
+/// [`TIME_OF_DAY_MAX_LEAD_MS`] ahead gives `None` unless the message names a
+/// long window, as does anything [`printed_reset`] cannot read.
 /// The caller still checks the result against the allowance for the limit's
 /// kind.
 pub(super) fn reset_millis_from_usage_limit_message(message: &str, now_millis: i64) -> Option<i64> {
     let printed = printed_reset(message, now_millis)?;
     let reset_millis = printed.millis.checked_add(PRINTED_MINUTE_MS)?;
     let implausibly_far = !printed.has_date
-        && names_a_session_limit(message)
-        && reset_millis.saturating_sub(now_millis) > SESSION_LIMIT_MAX_LEAD_MS;
+        && !names_a_long_window(message)
+        && reset_millis.saturating_sub(now_millis) > TIME_OF_DAY_MAX_LEAD_MS;
     (!implausibly_far).then_some(reset_millis)
 }
 
@@ -150,15 +156,23 @@ fn printed_reset(message: &str, now_millis: i64) -> Option<PrintedReset> {
         .map(|millis| PrintedReset { millis, has_date })
 }
 
-/// Whether `message` names the five-hour (session) limit, as against the
-/// weekly one: `You've hit your 5-hour limit`, `... your session limit`.
-fn names_a_session_limit(message: &str) -> bool {
+/// Whether `message` names a limit whose window runs longer than a day, so
+/// a time-of-day reset up to a day ahead is plausible: the weekly limit
+/// (`You've hit your weekly limit`, `7-day`) or a model-specific one
+/// (`... your Opus limit`, `... your Sonnet limit`), both seven-day windows.
+///
+/// Anything else, a 5-hour or session limit or a wording not listed here, is
+/// treated as the five-hour window (see [`JUST_PASSED_GRACE_MS`]).
+fn names_a_long_window(message: &str) -> bool {
     let message = message.to_lowercase();
     [
-        "5-hour limit",
-        "5 hour limit",
-        "five-hour limit",
-        "session limit",
+        "week",
+        "7-day",
+        "7 day",
+        "seven-day",
+        "seven day",
+        "opus",
+        "sonnet",
     ]
     .iter()
     .any(|wording| message.contains(wording))
@@ -352,21 +366,21 @@ mod tests {
     }
 
     #[test]
-    fn a_session_limit_time_of_day_more_than_six_hours_ahead_is_dropped() {
+    fn a_time_of_day_more_than_six_hours_ahead_is_dropped() {
         // More than an hour past, today's 4:10pm rolls to tomorrow's. The
         // five-hour window never resets that far ahead, so it is dropped
-        // rather than parking the pause for a day.
-        assert_eq!(
-            rounded_reset_at(MELBOURNE_LIMIT, "2026-12-03T06:11:00Z"),
-            None
-        );
-        assert_eq!(
-            rounded_reset_at(
-                "You've hit your session limit · resets 4:10pm (Australia/Melbourne)",
-                "2026-12-03T06:11:00Z"
-            ),
-            None
-        );
+        // rather than parking the pause for a day: for a 5-hour or session
+        // limit, and for any wording that does not name a long window.
+        let now = "2026-12-03T06:11:00Z";
+        for message in [
+            MELBOURNE_LIMIT,
+            "You've hit your session limit · resets 4:10pm (Australia/Melbourne)",
+            "You've hit your limit · resets 4:10pm (Australia/Melbourne)",
+            "You've hit your limit · resets 4pm (Australia/Melbourne)",
+            "You're out of extra usage · resets 4:10pm (Australia/Melbourne)",
+        ] {
+            assert_eq!(rounded_reset_at(message, now), None, "{message}");
+        }
         // Six hours ahead once rounded is kept; a minute more is not.
         assert_eq!(
             rounded_reset_at(MELBOURNE_LIMIT, "2026-12-02T23:11:00Z").as_deref(),
@@ -379,17 +393,35 @@ mod tests {
     }
 
     #[test]
-    fn only_a_session_limit_time_of_day_is_held_to_six_hours() {
-        let now = "2026-12-03T06:11:00Z";
-        // A weekly limit printed with a time alone keeps the next day's.
+    fn a_bare_limit_time_of_day_within_six_hours_is_kept() {
+        // The cap only drops a reset implausibly far ahead; a bare wording's
+        // reset an hour ahead is read as usual.
         assert_eq!(
             rounded_reset_at(
-                "You've hit your weekly limit · resets 4:10pm (Australia/Melbourne)",
-                now
+                "You've hit your limit · resets 4pm (Australia/Melbourne)",
+                "2026-12-03T04:00:00Z"
             )
             .as_deref(),
-            Some("2026-12-04T05:11:00Z")
+            Some("2026-12-03T05:01:00Z")
         );
+    }
+
+    #[test]
+    fn a_long_window_time_of_day_is_not_held_to_six_hours() {
+        let now = "2026-12-03T06:11:00Z";
+        // A weekly or model-specific limit printed with a time alone keeps
+        // the next day's.
+        for message in [
+            "You've hit your weekly limit · resets 4:10pm (Australia/Melbourne)",
+            "You've hit your Opus limit · resets 4:10pm (Australia/Melbourne)",
+            "You've hit your Sonnet limit · resets 4:10pm (Australia/Melbourne)",
+        ] {
+            assert_eq!(
+                rounded_reset_at(message, now).as_deref(),
+                Some("2026-12-04T05:11:00Z"),
+                "{message}"
+            );
+        }
         // A session limit printed with a date is not a rolled time of day.
         assert_eq!(
             rounded_reset_at(

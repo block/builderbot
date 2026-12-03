@@ -6470,9 +6470,17 @@ fn rate_limit_recovery_details(
     // `rejected` info would otherwise send the pause to the minute-scale
     // backoff. A structured reset still ahead always wins, and the parsed
     // one goes through the same allowance check below.
+    //
+    // A printed reset that replaces a stale structured one also drops the
+    // limit type that came with it: that info describes a window that has
+    // since reset, and naming its kind (`five_hour`) beside the printed
+    // reset of another (`weekly limit · resets Dec 8 at 2am`) would put the
+    // wrong limit in the pause copy and the auto-resume prompt. The kind then
+    // falls back to the wording below.
     let printed_reset_millis = usage_limit_message.as_deref().and_then(|message| {
         usage_limit_reset::reset_millis_from_usage_limit_message(message, now_millis)
     });
+    let replaces_stale_reset = details.resets_at.is_some();
     let use_printed_reset = match details.resets_at.as_deref() {
         None => true,
         Some(structured) => {
@@ -6486,6 +6494,9 @@ fn rate_limit_recovery_details(
         .and_then(|millis| epoch_to_rfc3339_utc(millis, now_millis))
     {
         details.resets_at = Some(resets_at);
+        if replaces_stale_reset {
+            limit_type = None;
+        }
     }
 
     // The kind is the limit type the bridge reported. Failing that, a

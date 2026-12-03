@@ -2025,22 +2025,33 @@ pub fn start_session(
             // the agent's startup timeout, and otherwise the driver's
             // fallback of spawning `$SHELL -ils` and exec'ing the agent.
             //
+            // Nor does the session wait a capture out. Once the capture's
+            // shell has run for `CAPTURE_WAIT` the agent starts with home's
+            // env as well, and the capture is left to land for the sessions
+            // after this one. A Stop during either wait ends the run here,
+            // before anything is stood up for an agent that won't start.
+            //
             // Both snapshots are shaped through `apply_managed_tools_env`
             // after capture, so the managed ACP bridges win over
             // user-installed copies (and over `GOOSE_SEARCH_PATHS` values
             // from the user's shell) for the agent and everything it spawns.
             let driver = if config.workspace_name.is_none() {
                 let cache = shell_env_cache();
-                let home_env =
-                    crate::shell_env::home_env_vars_with_extended_path(cache.as_ref()).await;
-                let agent_env = launch_env::AgentEnv::resolve(
+                let Some(launch_env::LaunchEnv {
+                    home: mut interpreter_env,
+                    agent: agent_env,
+                }) = launch_env::LaunchEnv::resolve(
                     cache.as_ref(),
                     &config.working_dir,
-                    &home_env,
+                    crate::shell_env::home_env_vars_with_extended_path(cache.as_ref()),
                     &config.session_id,
+                    launch_env::CAPTURE_WAIT,
+                    &cancel_token,
                 )
-                .await;
-                let mut interpreter_env = home_env;
+                .await
+                else {
+                    return Ok(AgentRunOutcome::Cancelled);
+                };
                 crate::acp_tools::apply_managed_tools_env(&mut interpreter_env);
                 let driver = driver.with_interpreter_env_snapshot(interpreter_env);
                 agent_env.apply_to(driver, |vars| {
@@ -2419,27 +2430,31 @@ pub fn start_session(
                 let images_this_attempt = include_images;
                 include_images = false;
 
-                // Last look before an agent process exists. Nothing between the
-                // token's registration and here observes it: first the blocking,
-                // non-token-aware half of startup (driver construction's
-                // login-shell probes, then the env snapshot capture), then a run
-                // of awaits — the project MCP server, the pikchr MCP server, and
-                // reading plus base64-encoding the attached images. So a cancel
-                // that landed anywhere in there — a Stop, or a quit whose
-                // `SHUTDOWN_BUDGET` has since run out — is first observable at
-                // this point. A session cancelled as early as its registration
-                // therefore still stands both localhost MCP servers up on its way
-                // here; they are tasks on this thread's runtime, so they go down
-                // with it once the terminal handling below finishes. `connect`
-                // looks at the token in two places. A local session may wait
-                // there for a setup slot (see `acp_client::SetupGate`), and a
-                // cancel ends that wait with nothing spawned. Otherwise it
-                // spawns the child unconditionally: its next check sits
-                // *after* the spawn, ahead of `initialize`, and leaves
-                // `graceful_stop` to take the child back down, which only
-                // beats a quit's `app.exit(0)` if the startup fit in the
-                // budget too. Bailing here leaves nothing to take down. The
-                // `generate_pikchr` worker gates its `driver.run` the same way.
+                // Last look before an agent process exists. Between the token's
+                // registration and here only a local session's env lookups
+                // observe it (`launch_env::LaunchEnv::resolve`, which ends the
+                // run on a cancel that is in by then or lands while it waits).
+                // Nothing else does: not the blocking half of startup before
+                // them (driver construction's login-shell probes), and not the
+                // run of awaits after them — the project MCP server, the
+                // pikchr MCP server, and reading plus base64-encoding the
+                // attached images. So a cancel that landed after the env
+                // lookups, or anywhere before this for a remote session, which
+                // makes none — a Stop, or a quit whose `SHUTDOWN_BUDGET` has
+                // since run out — is first observable at this point. Such a
+                // session therefore still stands its localhost MCP servers up
+                // on its way here; they are tasks on this thread's runtime, so
+                // they go down with it once the terminal handling below
+                // finishes. `connect` looks at the token in two places. A
+                // local session may wait there for a setup slot (see
+                // `acp_client::SetupGate`), and a cancel ends that wait with
+                // nothing spawned. Otherwise it spawns the child
+                // unconditionally: its next check sits *after* the spawn,
+                // ahead of `initialize`, and leaves `graceful_stop` to take
+                // the child back down, which only beats a quit's
+                // `app.exit(0)` if the startup fit in the budget too. Bailing
+                // here leaves nothing to take down. The `generate_pikchr`
+                // worker gates its `driver.run` the same way.
                 //
                 // Past this check, and past that wait, the path is
                 // synchronous into `cmd.spawn()`, so what remains is a cancel

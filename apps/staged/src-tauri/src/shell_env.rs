@@ -30,6 +30,10 @@
 //! runs it on its own thread. A caller that stops waiting, by timeout or by
 //! being dropped, leaves the capture running to fill the cache for everyone
 //! else.
+//!
+//! A session start waits for its directory's capture through the queue, and
+//! then only so long once the capture's shell is running (see
+//! `shell_bound.rs`).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -46,9 +50,12 @@ use tokio::sync::watch;
 mod capture_slots;
 mod env_root;
 mod leftover_group;
+mod shell_bound;
 
 #[cfg(all(test, unix))]
 mod capture_limit_tests;
+#[cfg(all(test, unix))]
+mod shell_bound_tests;
 #[cfg(all(test, unix))]
 mod wait_out_tests;
 
@@ -56,6 +63,7 @@ use capture_slots::{CaptureSlots, Urgency, CAPTURE_LIMIT};
 pub(crate) use env_root::env_root_inputs;
 use env_root::resolve_env_root;
 use leftover_group::{LeftoverState, Leftovers};
+pub use shell_bound::ShellBounded;
 
 /// Default cache TTL — long enough that pipeline runs amortise the capture
 /// cost, short enough that edits to `~/.zshrc` or `bin/activate-hermit` are
@@ -589,6 +597,10 @@ struct InFlightPromise {
     /// Set once a caller waits on this capture without a bound, which moves
     /// it ahead of prewarms and bounded reads in the slot queue.
     urgency: Urgency,
+    /// When this capture's shell was started, once it has its slot: `None`
+    /// while it is queued. A wait bounded from the shell's start reads it
+    /// (see [`ShellEnvCache::get_within_shell_bound`]).
+    shell_started: watch::Sender<Option<Instant>>,
     /// Run when the capture lands, dropped if it fails. `None` once it has
     /// finished either way (see [`InFlightPromise::after_landing`]).
     after: Mutex<Option<Vec<AfterCapture>>>,
@@ -674,6 +686,7 @@ impl InFlightPromise {
             bound_expired: AtomicBool::new(false),
             waits: Mutex::new(WaitStats::default()),
             urgency: Urgency::default(),
+            shell_started: watch::Sender::new(None),
             after: Mutex::new(Some(Vec::new())),
         })
     }
@@ -787,7 +800,8 @@ impl InFlightPromise {
     }
 
     /// [`register_waiter`] for a caller that waits for the result however
-    /// long it takes, which moves the capture to the front of `slots`' queue.
+    /// long it takes, or at least however long the capture is queued, which
+    /// moves the capture to the front of `slots`' queue.
     ///
     /// [`register_waiter`]: InFlightPromise::register_waiter
     fn register_unbounded_waiter(self: &Arc<Self>, slots: &CaptureSlots) -> Waiter {
@@ -939,6 +953,10 @@ impl CaptureJob {
         // soon as it exits or is killed.
         let slot = (!self.priority).then(|| self.slots.acquire(&self.handle.promise.urgency));
         let started = Instant::now();
+        self.handle
+            .promise
+            .shell_started
+            .send_replace(Some(started));
         let leftovers = Arc::new(Leftovers::new(started + self.timeouts.group));
         let outcome = capture_shell_env(
             &self.key,

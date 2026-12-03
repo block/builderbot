@@ -78,6 +78,8 @@ mod note_session_index_tests;
 #[cfg(test)]
 mod note_versions_tests;
 #[cfg(test)]
+mod project_search_index_tests;
+#[cfg(test)]
 mod read_lane_tests;
 #[cfg(test)]
 mod session_chat_activity_tests;

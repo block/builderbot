@@ -5,6 +5,11 @@
 //! index is a few hundred short rows read in about a millisecond. The
 //! frontend loads it once per search and does the matching itself, which
 //! keeps each keystroke synchronous.
+//!
+//! Each statement is answered from a covering index (migration 0058) and
+//! never opens `notes`, `project_notes` or `reviews`: a read of those tables
+//! follows every note body's overflow chain to reach `updated_at`. The plans
+//! are pinned in `project_search_index_tests.rs`.
 
 use rusqlite::Connection;
 use serde::Serialize;
@@ -41,7 +46,7 @@ pub struct ProjectSearchItem {
 /// kilobytes and stays that way if the session errors or is cancelled. The
 /// frontend shows one line of a title, so the rest only costs transfer and
 /// matching.
-const MAX_TITLE_CHARS: i64 = 300;
+pub(super) const MAX_TITLE_CHARS: i64 = 300;
 
 /// `(sql, kind)` for each item kind. Each statement selects
 /// `id, project_id, branch_id, title, updated_at`, the title cut to `?1`
@@ -52,7 +57,12 @@ const MAX_TITLE_CHARS: i64 = 300;
 /// A review's stored title is used as is: the timeline's rules for showing a
 /// review (its commit still on the branch, a running review's live ACP title)
 /// need git or the session, which a title read doesn't touch.
-const ITEM_QUERIES: [(&str, ProjectSearchItemKind); 3] = [
+///
+/// Each statement reads only what its `idx_*_search` index holds (the id,
+/// the branch or project, `updated_at` and the title) and filters the title
+/// the way that index does, which is what lets SQLite answer from the index
+/// alone. A column added here has to be added there, in a new migration.
+pub(super) const ITEM_QUERIES: [(&str, ProjectSearchItemKind); 3] = [
     (
         "SELECT n.id, b.project_id, n.branch_id, substr(n.title, 1, ?1), n.updated_at
          FROM notes n JOIN branches b ON b.id = n.branch_id

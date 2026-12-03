@@ -66,13 +66,42 @@ const AGENT_OUTPUT_FILTER: &str = "acp_origin IS NULL
 /// The rows only an answer from the agent's model provider produces: a tool
 /// call, the turn's prompt response, or a result the agent did not mark as
 /// an error. The alternatives of an `OR`; the caller adds the session, the
-/// time and `acp_origin IS NULL`.
-const PROVIDER_ANSWER_ROWS: &str = "role = 'tool_call'
-    OR (role = 'assistant' AND acp_event_kind = 'prompt_response')
+/// time and `acp_origin IS NULL`. `$prompt_response` is what more a prompt
+/// response has to satisfy, so the two lists below are one piece of SQL.
+macro_rules! provider_answer_rows {
+    ($prompt_response:literal) => {
+        concat!(
+            "role = 'tool_call'
+    OR (role = 'assistant' AND acp_event_kind = 'prompt_response'",
+            $prompt_response,
+            ")
     OR (role = 'assistant' AND acp_event_kind = 'response_result'
         AND CASE WHEN json_valid(acp_content)
                  THEN json_extract(acp_content, '$.is_error') = 0
-                 ELSE 0 END)";
+                 ELSE 0 END)"
+        )
+    };
+}
+/// [`provider_answer_rows`] with any prompt response: what
+/// [`Store::session_reached_provider_since`] counts, beside the tool result.
+const PROVIDER_ANSWER_ROWS: &str = provider_answer_rows!("");
+/// [`provider_answer_rows`] less the prompt response of a turn that was
+/// cancelled: the rows that show the agent's credential was taken, which is
+/// what `store::credential_signs` reads.
+///
+/// The driver records a prompt response for any stop reason: the answer to
+/// a Stop, and to the cancel that makes way for a message steered into a
+/// busy session, is one too, with `stopReason: "cancelled"`. The agent
+/// gives that answer itself, with or without a provider that would take its
+/// credential, so stopping or messaging a session must not read as its
+/// provider answering. Every other stop reason is the provider's. A
+/// response whose stop reason cannot be read is not counted.
+pub(super) const CREDENTIAL_ANSWER_ROWS: &str = provider_answer_rows!(
+    "
+        AND CASE WHEN json_valid(acp_content)
+                 THEN json_extract(acp_content, '$.stopReason') <> 'cancelled'
+                 ELSE 0 END"
+);
 /// ACP rows the transcript needs on top of [`Store::get_session_messages`]:
 /// hidden rows of the kinds the frontend reads (`acpTranscript.ts`,
 /// `acpConfigMetadata.ts`), plus visible tool rows still in flight — the
@@ -1151,43 +1180,6 @@ impl Store {
             |row| row.get(0),
         )
         .map_err(Into::into)
-    }
-
-    /// The first of `session_ids`, in the order given, whose agent was
-    /// answered by its model provider at or after `since`: the session
-    /// recorded a tool call, a result the agent did not mark as an error, or
-    /// a prompt response. `None` when none was. One reader for the whole
-    /// list.
-    ///
-    /// Narrower than [`Self::session_reached_provider_since`] by the tool
-    /// result. A tool's result is recorded when the tool finishes on this
-    /// machine, and says nothing about what the provider will make of the
-    /// request that carries it back: a session that was in the middle of a
-    /// long command when the agent's credential stopped working records one
-    /// before it finds out. The caller here asks whether the credential
-    /// worked after a moment (`session_runner::auth_resume`), so only a row
-    /// the provider's own answer produced counts.
-    pub fn first_session_answered_by_provider_since(
-        &self,
-        session_ids: &[String],
-        since: i64,
-    ) -> Result<Option<String>, StoreError> {
-        if session_ids.is_empty() {
-            return Ok(None);
-        }
-        let conn = self.read_conn();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT EXISTS(
-               SELECT 1 FROM session_messages
-               WHERE session_id = ?1 AND created_at >= ?2 AND acp_origin IS NULL
-                 AND ({PROVIDER_ANSWER_ROWS}))"
-        ))?;
-        for session_id in session_ids {
-            if stmt.query_row(params![session_id, since], |row| row.get(0))? {
-                return Ok(Some(session_id.clone()));
-            }
-        }
-        Ok(None)
     }
 
     /// Count assistant messages created after a given timestamp.

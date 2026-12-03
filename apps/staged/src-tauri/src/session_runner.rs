@@ -2676,14 +2676,18 @@ pub fn start_session(
                 // failed connection has settled, so the run holds no setup
                 // slot and no agent process, and a Stop or a quit ends it
                 // and the run. A sign-out fails every session mid-turn the
-                // same way, so the resume is made only if, by the end of the
-                // wait, another session has shown the credential works since
-                // this turn failed. The resume is then a turn of this run,
-                // like the `write_note` follow-up below: its prompt row is
-                // stored, and the next connection loads the agent's session.
-                // A resume that is not confirmed, and a second
-                // `auth_required`, fall through to the error, with no agent
-                // started.
+                // same way, so the resume is made only on evidence: another
+                // session has shown the credential works since this turn
+                // failed, or every other was refused too and this one,
+                // refused first, is resumed to find out for all of them.
+                // The confirmation asks until it knows, for two minutes at
+                // the most, on the wait's terms: nothing is held, and a
+                // Stop or a quit ends it and the run. The resume is then a
+                // turn of this run, like the `write_note` follow-up below:
+                // its prompt row is stored, and the next connection loads
+                // the agent's session. A resume that is not confirmed, and
+                // a second `auth_required`, fall through to the error, with
+                // no agent started.
                 if let Some(resume) = auth_resumes.after_turn(
                     &store,
                     &config.session_id,
@@ -2703,12 +2707,27 @@ pub fn start_session(
                     {
                         return Ok(AgentRunOutcome::Cancelled);
                     }
-                    if auth_resumes.confirm(&store, &config.session_id, &resume) {
-                        prompt = auth_resumes
-                            .store_prompt(&store, &config.session_id)?
-                            .to_string();
-                        agent_session_id = Some(resume.agent_session_id);
-                        continue;
+                    match auth_resumes
+                        .confirm(
+                            &store,
+                            &config.session_id,
+                            &resume,
+                            |session_id| registry.is_running(session_id),
+                            &cancel_token,
+                        )
+                        .await
+                    {
+                        auth_resume::Confirmed::Stopped => {
+                            return Ok(AgentRunOutcome::Cancelled);
+                        }
+                        auth_resume::Confirmed::Resume { .. } => {
+                            prompt = auth_resumes
+                                .store_prompt(&store, &config.session_id)?
+                                .to_string();
+                            agent_session_id = Some(resume.agent_session_id);
+                            continue;
+                        }
+                        auth_resume::Confirmed::Declined => {}
                     }
                 }
 

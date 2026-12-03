@@ -26,6 +26,7 @@ mod child_sessions;
 mod commits;
 mod connections;
 mod control_grants;
+mod credential_signs;
 mod deferred_log;
 mod diagnostics;
 mod id_lists;
@@ -76,6 +77,8 @@ mod artifact_session_index_tests;
 #[cfg(test)]
 mod child_sessions_tests;
 #[cfg(test)]
+mod credential_signs_tests;
+#[cfg(test)]
 mod images_tests;
 #[cfg(test)]
 mod independent_sessions_feed_tests;
@@ -119,6 +122,7 @@ pub use blocking::{store_blocking, store_blocking_background, StoreLane};
 pub use branch_move::{BranchMove, RepoPlacement, WorkdirMove};
 pub use child_sessions::ChildSessionInfo;
 pub use control_grants::{renewed_expiry, ControlGrantRecord, CONTROL_GRANT_LIFETIME_MS};
+pub use credential_signs::{CredentialRefusal, CredentialSigns, RowMark, SinceRefusal};
 pub use messages::{TranscriptWindow, CONFIG_OPTION_FALLBACK_EVENT, KEPT_WORK_NOTE_EVENT};
 pub use models::*;
 pub use note_transfer::{no_media_retargeted, ChildNoteMove, MediaRetarget};

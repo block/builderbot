@@ -27,9 +27,11 @@ pub(super) fn running_sessions_sql() -> String {
 /// The ids of the `running` sessions of one agent that run on this machine:
 /// a session with no branch (a project session, a Pikchr sub-session) or on
 /// a branch with no workspace. Asked when a turn fails with `auth_required`
-/// and once more before it is resumed (`session_runner::auth_resume`), not
-/// on a timer. The running rows come
-/// from the status index, and each one's branch from its primary key.
+/// and each time its run asks whether to resume it
+/// (`session_runner::auth_resume`): every few seconds for two minutes at
+/// the most, by a session that has just failed that way, and never on a
+/// standing timer. The running rows come from the status index, and each
+/// one's branch from its primary key.
 pub(super) fn other_running_local_session_ids_of_provider_sql() -> &'static str {
     "SELECT s.id
      FROM sessions s

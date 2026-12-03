@@ -13,8 +13,8 @@
 //!   the same agent worked on is resumed once (see `auth_resume`). The
 //!   credential event behind it (a token refresh or a keychain read the
 //!   agent's processes share) takes a moment to pass, and the wait is also
-//!   what gives another session the time to show the credential works,
-//!   without which the resume is not made.
+//!   what gives another session the time to show the credential works, or
+//!   to be refused as well, on which the resume depends.
 //!
 //! So the next connection waits first: [`RetryBackoff::DEFAULT`], half a
 //! minute to a minute. The length is picked at random within that, so the

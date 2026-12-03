@@ -14,10 +14,13 @@
  * it as running (`noteRowPhase`) with the repo sessions' badges, and does
  * not say it is waiting. What it waits on is said in one place, the chat
  * pane's notice, which is also where the wait can be stopped.
+ *
+ * That notice is one short line, the count of repo sessions. How the wait
+ * ends is not described to the user: not that a turn is started, and not
+ * when Staged looks in on a wait that has run long (`checkInAt`).
  */
 
 import type { SessionWakeup } from '../../types';
-import { formatPauseTime } from '../timeline/sessionFailureCopy';
 
 /**
  * Whether a session is waiting on its wake-up: one is armed and the session
@@ -68,8 +71,8 @@ function waitCount(wakeup: SessionWakeup, liveTargets: number | undefined): numb
 }
 
 /**
- * What a waiting session is waiting on, in a few words. The chat pane's
- * notice opens with it; the session's row does not show it.
+ * What a waiting session is waiting on, in a few words. It is all the chat
+ * pane's notice says; the session's row does not show it.
  */
 export function wakeupWaitLabel(wakeup: SessionWakeup, liveTargets?: number): string {
   const count = waitCount(wakeup, liveTargets);
@@ -87,55 +90,10 @@ export function stillRunningLabel(count: number): string {
   return `${repoSessions(count)} still running`;
 }
 
-/** What the chat pane says about a waiting session. */
-export interface WakeupNotice {
-  /** What is waited on, and what happens when it ends. */
-  message: string;
-  /** When Staged wakes the session regardless; null when no check-in is set. */
-  checkIn: string | null;
-}
-
 /**
- * What the notice says once the check-in time has passed and the session is
- * still waiting.
+ * Tooltip of the notice's action. The button is named by its own text; this
+ * adds the two things that text leaves open: the session does not carry on by
+ * itself afterwards, and the repo sessions are not stopped.
  */
-export const CHECK_IN_DUE_NOTICE = 'A check-in is due. Staged starts a new turn here soon.';
-
-/**
- * The chat pane's notice for a waiting session. `now` is the moment it is
- * read: it decides whether the check-in shows its date (`formatPauseTime`),
- * and whether it is still ahead.
- *
- * A check-in can be due and not delivered yet. Staged holds it while the
- * launch dialog about interrupted sessions is open and while those sessions
- * are being restarted (for an hour at most), and a wake-up waits for a
- * message that is being sent. The report does not say which, so the notice
- * does not either. It says the check-in is due and names no time: "checks in
- * around" a time that has passed reads as a wait that is stuck.
- */
-export function wakeupNotice(
-  wakeup: SessionWakeup,
-  liveTargets: number | undefined,
-  now: Date = new Date()
-): WakeupNotice {
-  const count = waitCount(wakeup, liveTargets);
-  const when =
-    wakeup.mode === 'any' && count > 1
-      ? 'when the first one ends'
-      : count === 1
-        ? 'when it ends'
-        : 'when they end';
-  return {
-    message: `${wakeupWaitLabel(wakeup, liveTargets)}. Staged starts a new turn here ${when}.`,
-    checkIn:
-      wakeup.checkInAt == null
-        ? null
-        : wakeup.checkInAt <= now.getTime()
-          ? CHECK_IN_DUE_NOTICE
-          : `If that has not happened, Staged checks in around ${formatPauseTime(wakeup.checkInAt, now)}.`,
-  };
-}
-
-/** Accessible name and tooltip of the notice's action. */
 export const STOP_WAITING_TITLE =
-  'Stop waiting: Staged will not start a new turn here when the repo sessions end. They keep running.';
+  'Stop waiting: this session will not continue when the repo sessions finish. They keep running.';

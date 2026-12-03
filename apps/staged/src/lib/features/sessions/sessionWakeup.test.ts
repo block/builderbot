@@ -1,12 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionWakeup } from '../../types';
-import { formatPauseTime } from '../timeline/sessionFailureCopy';
 import {
-  CHECK_IN_DUE_NOTICE,
   isWaitingOnWakeup,
   liveWakeupTargetCount,
+  STOP_WAITING_TITLE,
   stillRunningLabel,
-  wakeupNotice,
   wakeupWaitLabel,
 } from './sessionWakeup';
 
@@ -98,43 +96,28 @@ describe('stillRunningLabel', () => {
   });
 });
 
-describe('wakeupNotice', () => {
-  const now = new Date(2026, 11, 1, 9, 0);
+describe('the notice copy', () => {
+  /** Words for how Staged ends a wait, which the notice does not show. */
+  const INTERNALS = /\bturns?\b|check[- ]?in|\bStaged\b/i;
 
-  it('says what is waited on and what happens when it ends', () => {
-    expect(wakeupNotice(wakeup(), undefined, now).message).toBe(
-      'Waiting on 3 repo sessions. Staged starts a new turn here when they end.'
-    );
-    expect(wakeupNotice(wakeup(), 1, now).message).toBe(
-      'Waiting on 1 repo session. Staged starts a new turn here when it ends.'
-    );
-    expect(wakeupNotice(wakeup({ mode: 'any' }), undefined, now).message).toBe(
-      'Waiting on any of 3 repo sessions. Staged starts a new turn here when the first one ends.'
-    );
-  });
-
-  it('dates the check-in, and leaves it out when none is set', () => {
-    const checkInAt = new Date(2026, 11, 1, 13, 0).getTime();
-    expect(wakeupNotice(wakeup({ checkInAt }), undefined, now).checkIn).toBe(
-      `If that has not happened, Staged checks in around ${formatPauseTime(checkInAt, now)}.`
-    );
-    expect(wakeupNotice(wakeup(), undefined, now).checkIn).toBeNull();
-  });
-
-  it('names no time once the check-in is due', () => {
-    // A check-in can be due and held (the launch dialog is open, the
-    // sessions it offered are being restarted). The notice used to go on
-    // saying "checks in around" a time that had passed.
-    for (const ago of [0, 60_000, 5 * 60 * 60_000]) {
-      const checkInAt = now.getTime() - ago;
-      const { checkIn } = wakeupNotice(wakeup({ checkInAt }), undefined, now);
-      expect(checkIn, `${ago} ms ago`).toBe(CHECK_IN_DUE_NOTICE);
-      expect(checkIn).not.toContain(formatPauseTime(checkInAt, now));
+  it('is the wait label alone, whatever the mode, count or check-in', () => {
+    const past = Date.now() - 60 * 60_000;
+    const ahead = Date.now() + 90 * 60_000;
+    for (const mode of ['all', 'any'] as const) {
+      for (const targetSessionIds of [[], ['a'], ['a', 'b', 'c']]) {
+        for (const checkInAt of [null, past, ahead]) {
+          const label = wakeupWaitLabel(wakeup({ mode, targetSessionIds, checkInAt }));
+          expect(label).toMatch(/^Waiting on (any of )?(\d+ )?repo sessions?$/);
+          expect(label).not.toMatch(INTERNALS);
+        }
+      }
     }
-    // A minute ahead is still ahead.
-    const ahead = now.getTime() + 60_000;
-    expect(wakeupNotice(wakeup({ checkInAt: ahead }), undefined, now).checkIn).toBe(
-      `If that has not happened, Staged checks in around ${formatPauseTime(ahead, now)}.`
+  });
+
+  it('says in plain words what Stop waiting does and what it leaves running', () => {
+    expect(STOP_WAITING_TITLE).toBe(
+      'Stop waiting: this session will not continue when the repo sessions finish. They keep running.'
     );
+    expect(STOP_WAITING_TITLE).not.toMatch(INTERNALS);
   });
 });

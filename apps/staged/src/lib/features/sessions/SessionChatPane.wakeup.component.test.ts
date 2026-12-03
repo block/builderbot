@@ -182,9 +182,7 @@ describe('SessionChatPane for a session waiting on repo sessions', () => {
   it('says what a waiting session waits on, having asked for its wake-up on open', async () => {
     commandMocks.getSessionWakeup.mockImplementation(async () => ARMED);
     await mountPane();
-    expect(noticeMessage()).toBe(
-      'Waiting on 2 repo sessions. Staged starts a new turn here when they end.'
-    );
+    expect(noticeMessage()).toBe('Waiting on 2 repo sessions');
   });
 
   it('shows the notice when the wake-up is announced while the pane is open, and drops it when it is delivered', async () => {

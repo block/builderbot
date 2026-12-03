@@ -3340,6 +3340,19 @@ pub(crate) async fn dispatch(
             })
             .await
         }
+        "list_child_sessions_by_parent" => {
+            let store = get_store(store_mutex)?;
+            let parent_session_ids: Vec<String> = arg(&args, "parentSessionIds")?;
+            // Shared with the Tauri command: every parent a project shows,
+            // under one store reader.
+            blocking_json(move || {
+                crate::session_commands::child_sessions::child_sessions_by_parent(
+                    &store,
+                    &parent_session_ids,
+                )
+            })
+            .await
+        }
         "get_session" => {
             let store = get_store(store_mutex)?;
             let session_id: String = arg(&args, "sessionId")?;
@@ -3824,6 +3837,16 @@ pub(crate) async fn dispatch(
             let session_id: String = arg(&args, "sessionId")?;
             blocking_json(move || {
                 crate::session_wakeups::changed::wakeup_state(&store, &session_id)
+            })
+            .await
+        }
+        "get_session_wakeups" => {
+            let store = get_store(store_mutex)?;
+            let session_ids: Vec<String> = arg(&args, "sessionIds")?;
+            // Shared with the Tauri command: every session a client shows,
+            // under one store reader.
+            blocking_json(move || {
+                crate::session_wakeups::changed::wakeup_states(&store, &session_ids)
             })
             .await
         }
@@ -5018,6 +5041,82 @@ mod tests {
             assert!(
                 arm.contains(body),
                 "the web `{command}` arm must call `{body}`: {arm}"
+            );
+        }
+    }
+
+    /// The reads a notes list sends for all of its rows at once
+    /// (`get_session_wakeups`, `list_child_sessions_by_parent`) answer from
+    /// one store reader. The arms can't run in a unit test, so pin that each
+    /// hands the body the desktop command runs, and nothing else that reads
+    /// the store, to the blocking pool.
+    #[test]
+    fn web_batched_row_arms_share_the_tauri_bodies_off_the_runtime() {
+        let source = include_str!("web_server.rs");
+        for (command, key, body, command_source) in [
+            (
+                "get_session_wakeups",
+                "\"sessionIds\"",
+                "wakeup_states(",
+                include_str!("session_wakeups/commands.rs"),
+            ),
+            (
+                "list_child_sessions_by_parent",
+                "\"parentSessionIds\"",
+                "child_sessions_by_parent(",
+                include_str!("session_commands/child_sessions.rs"),
+            ),
+        ] {
+            let arm = dispatch_arm_body(source, command);
+            let handoff = arm
+                .find("blocking_json(")
+                .unwrap_or_else(|| panic!("the web `{command}` arm must use blocking_json: {arm}"));
+            assert!(
+                arm[handoff..].contains(body),
+                "the web `{command}` arm must call `{body}` on the blocking pool: {arm}"
+            );
+            assert_eq!(
+                arm.matches("store.").count(),
+                0,
+                "the web `{command}` arm must reach the store through `{body}` alone: {arm}"
+            );
+            assert!(
+                arm.contains(key),
+                "the web `{command}` arm must read the ids from {key}: {arm}"
+            );
+            assert!(
+                command_source.contains(&format!("store_blocking(move || {body}")),
+                "the `{command}` command must hand `{body}` to store_blocking"
+            );
+        }
+    }
+
+    /// Those two take any session ids, and a control caller may be confined
+    /// to one project: a list of ids has no single project to hold it to. So
+    /// they stay off the control surface, as the one-session reads they
+    /// stand in for are.
+    #[test]
+    fn batched_row_reads_are_not_control_commands() {
+        use super::control_scope::check_with_store;
+        use crate::control_server::{ControlGrant, ALLOWED_COMMANDS};
+        use crate::store::Store;
+
+        let store = Store::in_memory().unwrap();
+        let grant = ControlGrant::test_all_projects();
+        for (command, args) in [
+            ("get_session_wakeups", json!({ "sessionIds": [] })),
+            (
+                "list_child_sessions_by_parent",
+                json!({ "parentSessionIds": [] }),
+            ),
+        ] {
+            assert!(
+                !ALLOWED_COMMANDS.contains(&command),
+                "{command} must not be reachable through the control server"
+            );
+            assert!(
+                check_with_store(command, &args, &grant, &store).is_err(),
+                "{command} must have no control scope rule"
             );
         }
     }

@@ -1,0 +1,176 @@
+//! The in-flight sessions another session spawned: the repo sessions a
+//! project session started and has not seen end.
+//!
+//! Read for the badges under a project session's row, for one parent
+//! ([`Store::list_active_child_sessions`]) or for every parent a project
+//! shows at once ([`Store::list_active_child_sessions_by_parent`]). Both
+//! run the same statement, so a badge reads the same whichever asked.
+
+use std::collections::HashMap;
+
+use rusqlite::{params_from_iter, Connection};
+
+use super::id_lists::{distinct, placeholders, IDS_PER_STATEMENT};
+use super::{Store, StoreError};
+
+/// An in-flight session spawned by another session: the branch it works on
+/// and the title the branch timeline would give it. `status` is `"queued"`,
+/// `"running"`, `"disconnected"` or `"paused"`.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChildSessionInfo {
+    pub session_id: String,
+    /// One of `"commit"`, `"note"`, `"review"`.
+    pub session_type: String,
+    /// `"queued"`, `"running"`, `"disconnected"` or `"paused"`: the statuses
+    /// the query returns, which are the ones a session has not ended in.
+    pub status: String,
+    /// The child's title as the branch timeline would show it, resolved by
+    /// the same rules ([`super::pending_commit_subject`],
+    /// [`super::review_title`], a note's stored title): the start of the prompt
+    /// until the agent pushes an ACP title. `None` only for a review with no
+    /// stored title and no ACP title yet.
+    pub title: Option<String>,
+    pub branch_id: String,
+}
+
+impl Store {
+    /// List the in-flight sessions spawned by `parent_session_id` — queued,
+    /// running, disconnected with a remote turn possibly still going, or
+    /// paused — oldest first, projected to the repo they are working in.
+    ///
+    /// Children are found through their artifact (commit / note / review)
+    /// rather than `sessions.branch_id`. Both are stamped on the queued row
+    /// now, but the artifact join is what resolves the child's kind, so it is
+    /// also the branch link — one join, one source of truth for the badge. A
+    /// `child_note` (a note carrying `parent_project_note_id`) reports as a
+    /// plain `"note"` here — the badge only needs to say what kind of work is
+    /// in flight and where. There is deliberately no visibility filter: a
+    /// hidden child note is as much a dependency of the parent as a visible
+    /// one.
+    ///
+    /// Queued children are included. The branch queue runs one session per
+    /// branch at a time, so an agent that fires several `start_repo_session`
+    /// calls at one repo has all but one of them waiting — a queued child is
+    /// still work the parent depends on, and dropping it made those
+    /// dependencies invisible. `status` tells the caller which is which.
+    ///
+    /// Paused children are included for the same reason. A session parked by
+    /// a rate limit or a lost network has not ended: it resumes by itself or
+    /// waits for a manual resume, and a wake-up armed on it does not fire
+    /// until it does (`session_wakeups::evaluate::target_ended`). Without it
+    /// a parent waiting on one paused child would show nothing in flight.
+    ///
+    /// Each child yields exactly one row even if it somehow acquires several
+    /// artifacts: callers key UI elements by `session_id`, so a duplicate
+    /// here would throw in Svelte's keyed `{#each}`.
+    ///
+    /// `created_at` is only millisecond-precision, and an agent can fire
+    /// several `start_repo_session` calls inside one millisecond, so `rowid`
+    /// breaks the tie — otherwise badges for concurrent children could swap
+    /// positions from one refresh to the next.
+    pub fn list_active_child_sessions(
+        &self,
+        parent_session_id: &str,
+    ) -> Result<Vec<ChildSessionInfo>, StoreError> {
+        let conn = self.read_conn();
+        let children = read_active_children(&conn, &[parent_session_id])?;
+        Ok(children.into_iter().map(|(_, child)| child).collect())
+    }
+
+    /// [`Self::list_active_child_sessions`] for each of `parent_session_ids`,
+    /// keyed by parent, all from one reader and one snapshot. A parent with
+    /// no child in flight has no entry; each list is in the order the
+    /// one-parent read gives.
+    ///
+    /// A project's notes list asks about every session it shows. One read
+    /// per session was one reader checkout per row, and the statement
+    /// builds an index over `commits` and over `reviews` each time it finds
+    /// a child (neither has one on `session_id`), so parents with children
+    /// in flight paid for that once each. Here the parents share a
+    /// statement, and so the indexes it builds.
+    ///
+    /// An id given twice is read once.
+    pub fn list_active_child_sessions_by_parent(
+        &self,
+        parent_session_ids: &[String],
+    ) -> Result<HashMap<String, Vec<ChildSessionInfo>>, StoreError> {
+        let parents = distinct(parent_session_ids);
+        let mut by_parent: HashMap<String, Vec<ChildSessionInfo>> = HashMap::new();
+        if parents.is_empty() {
+            return Ok(by_parent);
+        }
+        let conn = self.read_conn();
+        for parents in parents.chunks(IDS_PER_STATEMENT) {
+            // In start order across the parents, so in start order within
+            // each as well.
+            for (parent, child) in read_active_children(&conn, parents)? {
+                by_parent.entry(parent).or_default().push(child);
+            }
+        }
+        Ok(by_parent)
+    }
+}
+
+/// The in-flight children of `parents`, each with its parent's id, oldest
+/// first. At most [`IDS_PER_STATEMENT`] parents.
+fn read_active_children(
+    conn: &Connection,
+    parents: &[&str],
+) -> Result<Vec<(String, ChildSessionInfo)>, StoreError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT s.id,
+                CASE WHEN c.session_id IS NOT NULL THEN 'commit'
+                     WHEN n.session_id IS NOT NULL THEN 'note'
+                     ELSE 'review' END AS session_type,
+                s.status,
+                s.prompt,
+                s.acp_title,
+                n.title AS note_title,
+                r.title AS review_title,
+                b.id AS branch_id,
+                s.parent_session_id
+         FROM sessions s
+         LEFT JOIN commits c ON c.session_id = s.id
+         LEFT JOIN notes n ON n.session_id = s.id
+         LEFT JOIN reviews r ON r.session_id = s.id
+         JOIN branches b ON b.id = COALESCE(c.branch_id, n.branch_id, r.branch_id)
+         WHERE s.parent_session_id IN ({})
+           AND s.status IN ('queued', 'running', 'disconnected', 'paused')
+         GROUP BY s.id
+         ORDER BY s.created_at ASC, s.rowid ASC",
+        placeholders(parents.len())
+    ))?;
+    let children = stmt
+        .query_map(params_from_iter(parents.iter()), |row| {
+            let session_type: String = row.get(1)?;
+            let status: String = row.get(2)?;
+            let prompt: String = row.get(3)?;
+            let acp_title: Option<String> = row.get(4)?;
+            let note_title: Option<String> = row.get(5)?;
+            let review_title: Option<String> = row.get(6)?;
+            // The same rule per kind as the branch timeline's row for the
+            // same session, so a badge and the branch card agree.
+            let title = match session_type.as_str() {
+                "commit" => Some(super::pending_commit_subject(
+                    acp_title.as_deref(),
+                    Some(prompt.as_str()),
+                )),
+                "note" => note_title,
+                _ => super::review_title(review_title, Some(status.as_str()), acp_title.as_deref()),
+            };
+            let parent: String = row.get(8)?;
+            Ok((
+                parent,
+                ChildSessionInfo {
+                    session_id: row.get(0)?,
+                    session_type,
+                    status,
+                    title,
+                    branch_id: row.get(7)?,
+                },
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(children)
+}

@@ -19,9 +19,12 @@
 //! signal (see [`super::session_signal`]): they change what the service has
 //! to do exactly as a status write does.
 
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::collections::HashMap;
+
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
+use super::id_lists::{distinct, placeholders, IDS_PER_STATEMENT};
 use super::models::{QueuedSessionMessageStatus, Session};
 use super::sessions::RESUME_CLAIM_UPDATE;
 use super::{now_timestamp, Store, StoreError};
@@ -217,6 +220,37 @@ impl Store {
     ) -> Result<Option<SessionWakeup>, StoreError> {
         let conn = self.read_conn();
         get_wakeup(&conn, session_id)
+    }
+
+    /// The armed wake-ups among `session_ids`, keyed by session, all from
+    /// one reader and one snapshot. A session with none armed has no entry.
+    ///
+    /// For a client catching up on many sessions at once (a project's notes
+    /// list, a reconnected socket): one read per session was one reader
+    /// checkout per row for an answer that is nearly always "none".
+    ///
+    /// An id given twice is read once.
+    pub fn get_session_wakeups(
+        &self,
+        session_ids: &[String],
+    ) -> Result<HashMap<String, SessionWakeup>, StoreError> {
+        let sessions = distinct(session_ids);
+        let mut armed = HashMap::new();
+        if sessions.is_empty() {
+            return Ok(armed);
+        }
+        let conn = self.read_conn();
+        for sessions in sessions.chunks(IDS_PER_STATEMENT) {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {WAKEUP_COLUMNS} FROM session_wakeups WHERE session_id IN ({})",
+                placeholders(sessions.len())
+            ))?;
+            for wakeup in stmt.query_map(params_from_iter(sessions.iter()), row_to_wakeup)? {
+                let wakeup = wakeup?;
+                armed.insert(wakeup.session_id.clone(), wakeup);
+            }
+        }
+        Ok(armed)
     }
 
     /// Every armed wake-up, oldest first.

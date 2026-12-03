@@ -8,7 +8,9 @@ use serde_json::{json, Value};
 use tauri::test::MockRuntime;
 use tauri::Listener;
 
-use super::super::changed::{emit_changed, wakeup_state, SessionWakeupState, WAKEUP_CHANGED_EVENT};
+use super::super::changed::{
+    emit_changed, wakeup_state, wakeup_states, SessionWakeupState, WAKEUP_CHANGED_EVENT,
+};
 use super::super::commands::cancel_session_wakeup_impl;
 use super::super::evaluate::MIN_CHECK_IN_MINUTES;
 use super::super::{run_ended, sessions_restarting};
@@ -96,6 +98,55 @@ fn an_armed_wake_up_names_its_sessions_and_its_times() {
         })
     );
     assert!(wakeup.check_in_at.is_some(), "a check-in is always set");
+}
+
+/// A client that shows many sessions asks about them at once. The answer
+/// names the ones with a wake-up armed, each as it would be answered alone;
+/// the rest are left out, and read as cleared.
+#[test]
+fn many_sessions_are_answered_at_once_with_the_armed_ones_only() {
+    let f = fixture();
+    let (child, target) = f.note_child();
+    let wakeup = f.arm(WakeupMode::Any, &[&target]);
+    let elsewhere = another_waiting_session(&f, &target, 1_000);
+    let (idle, _) = f.note_child();
+
+    let asked = [
+        idle.id.clone(),
+        elsewhere.clone(),
+        "no-such-session".to_string(),
+        f.parent.id.clone(),
+    ];
+    let states = wakeup_states(&f.store, &asked).unwrap();
+
+    for session_id in &asked {
+        let alone = wakeup_state(&f.store, session_id).unwrap();
+        assert_eq!(
+            states.get(session_id).cloned().unwrap_or_default(),
+            alone,
+            "{session_id}"
+        );
+        assert_eq!(states.contains_key(session_id), alone.armed, "{session_id}");
+    }
+    assert_eq!(
+        serde_json::to_value(&states).unwrap(),
+        json!({
+            f.parent.id.as_str(): {
+                "armed": true,
+                "mode": "any",
+                "targetSessionIds": [child.id],
+                "checkInAt": wakeup.check_in_at,
+                "armedAt": wakeup.created_at,
+            },
+            elsewhere.as_str(): {
+                "armed": true,
+                "mode": "all",
+                "targetSessionIds": [child.id],
+                "checkInAt": 1_000 + 4 * HOUR,
+                "armedAt": 1_000,
+            },
+        })
+    );
 }
 
 // =============================================================================

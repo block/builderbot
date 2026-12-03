@@ -170,9 +170,9 @@ pub struct SessionStatusEvent {
     /// resume, and terminal emits alike — and a project-session event never
     /// does, because project sessions don't run on a branch.
     /// `activeSessionIds.ts` keys the child-badge query set on its presence, so
-    /// a repo-session emit site that omits it silently regresses to a
-    /// per-child, always-empty `listChildSessions` round-trip. Also what lets
-    /// the frontend register the session and refresh the branch timeline.
+    /// a repo-session emit site that omits it silently regresses to asking
+    /// for each repo session's own children, which is always empty. Also what
+    /// lets the frontend register the session and refresh the branch timeline.
     pub branch_id: Option<String>,
     pub project_id: Option<String>,
     pub session_type: Option<String>,

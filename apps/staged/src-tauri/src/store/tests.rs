@@ -1117,7 +1117,7 @@ fn test_session_started_by_round_trips_and_defaults_to_none() {
 
 /// Fixture for the child-session badge query: a project with one repo, one
 /// branch on it, and a parent project session.
-fn child_session_fixture(store: &Store) -> (Project, Branch, ProjectRepo, Session) {
+pub(super) fn child_session_fixture(store: &Store) -> (Project, Branch, ProjectRepo, Session) {
     let project = Project::new("test-owner/test-repo");
     store.create_project(&project).unwrap();
     let repo = ProjectRepo::new(&project.id, "test-owner/test-repo", "main", None);
@@ -1135,7 +1135,12 @@ fn child_session_fixture(store: &Store) -> (Project, Branch, ProjectRepo, Sessio
 /// Every child is stamped with the same `created_at`, which is what real
 /// back-to-back `start_repo_session` calls produce at `now_timestamp`'s
 /// millisecond precision: ordering has to fall through to the tie-break.
-fn child_session(store: &Store, parent_id: &str, branch_id: &str, kind: &str) -> Session {
+pub(super) fn child_session(
+    store: &Store,
+    parent_id: &str,
+    branch_id: &str,
+    kind: &str,
+) -> Session {
     let mut session = Session::new_queued(kind).with_parent_session(parent_id);
     session.created_at = 1_000;
     store.create_session(&session).unwrap();

@@ -53,6 +53,7 @@ use crate::pipeline_dependency::DependencyGate;
 use crate::session_runner::{self, SessionConfig};
 use crate::store::{self, Store};
 
+pub(crate) mod child_sessions;
 mod convert;
 mod delivered_row;
 mod independent;

@@ -243,9 +243,11 @@ const OFFLOADED_COMMANDS: &[(&str, &str)] = &[
     ("note_commands.rs", "set_note_read"),
     ("session_commands.rs", "mark_session_chat_read"),
     ("session_commands.rs", "queue_session_message"),
-    // A session's wake-up: one store read, and a delete with the read its
-    // event is built from. Asked for whenever a project is shown.
+    // A session's wake-up: one store read (for one session, or for every
+    // session a client shows), and a delete with the read its event is
+    // built from. Asked for whenever a project is shown.
     ("session_wakeups/commands.rs", "get_session_wakeup"),
+    ("session_wakeups/commands.rs", "get_session_wakeups"),
     ("session_wakeups/commands.rs", "cancel_session_wakeup"),
     // Every other command that reached the store, a child process or the
     // filesystem from the main thread. What is still a plain `fn` is in
@@ -303,6 +305,10 @@ const OFFLOADED_COMMANDS: &[(&str, &str)] = &[
     // Sessions. `queue_branch_session` can discover the installed agents
     // through login shells.
     ("session_commands.rs", "list_child_sessions"),
+    (
+        "session_commands/child_sessions.rs",
+        "list_child_sessions_by_parent",
+    ),
     ("session_commands.rs", "get_session_acp_metadata_messages"),
     (
         "session_commands.rs",

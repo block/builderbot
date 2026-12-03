@@ -72,7 +72,7 @@ function createFakeWorkflowStore(
 describe('sessionStatusListener busy-state hydration', () => {
   let getActiveSessions: ReturnType<typeof vi.fn>;
   let getSessionReconcileStates: ReturnType<typeof vi.fn>;
-  let getSessionWakeup: ReturnType<typeof vi.fn>;
+  let getSessionWakeups: ReturnType<typeof vi.fn>;
   let getSession: ReturnType<typeof vi.fn>;
   let invalidateBranchTimeline: ReturnType<typeof vi.fn>;
   let getFreshSessionMessages: ReturnType<typeof vi.fn>;
@@ -115,13 +115,8 @@ describe('sessionStatusListener busy-state hydration', () => {
     vi.stubGlobal('$state', (value: unknown) => value);
     getActiveSessions = vi.fn().mockResolvedValue([]);
     getSessionReconcileStates = vi.fn().mockResolvedValue([]);
-    getSessionWakeup = vi.fn().mockResolvedValue({
-      armed: false,
-      mode: null,
-      targetSessionIds: [],
-      checkInAt: null,
-      armedAt: null,
-    });
+    // The armed wake-ups among the sessions asked about: none.
+    getSessionWakeups = vi.fn().mockResolvedValue({});
     getSession = vi.fn().mockResolvedValue(null);
     invalidateBranchTimeline = vi.fn();
     getFreshSessionMessages = vi.fn().mockResolvedValue([]);
@@ -176,7 +171,7 @@ describe('sessionStatusListener busy-state hydration', () => {
     vi.doMock('../commands', () => ({
       getActiveSessions,
       getSessionReconcileStates,
-      getSessionWakeup,
+      getSessionWakeups,
       invalidateBranchTimeline,
       getSession,
       getFreshSessionMessages,
@@ -924,7 +919,8 @@ describe('sessionStatusListener busy-state hydration', () => {
       emit({ sessionId: 'project-session-1', projectId: 'project-1', ...none });
       expect(store.get('project-session-1')).toBeNull();
       // The events were enough: nothing was asked for.
-      expect(getSessionWakeup).not.toHaveBeenCalled();
+      await Promise.resolve();
+      expect(getSessionWakeups).not.toHaveBeenCalled();
     });
 
     it('asks again about the sessions it knows each time the listener is established', async () => {
@@ -937,11 +933,10 @@ describe('sessionStatusListener busy-state hydration', () => {
       });
 
       // The stream dropped, and the wake-up was delivered while it was down.
-      getSessionWakeup.mockResolvedValue(none);
       const call = listenToEvent.mock.calls.find(([event]) => event === 'session-wakeup-changed');
       call?.[2]?.onEstablished?.();
       await vi.waitFor(() => expect(store.get('project-session-1')).toBeNull());
-      expect(getSessionWakeup.mock.calls).toEqual([['project-session-1']]);
+      expect(getSessionWakeups.mock.calls).toEqual([[['project-session-1']]]);
     });
 
     // A desktop window establishes its listener once, before any wake-up is
@@ -954,21 +949,21 @@ describe('sessionStatusListener busy-state hydration', () => {
       const emit = eventCallbacks.get('session-wakeup-changed')!;
       emit({ sessionId: 'waiting', projectId: 'project-1', ...armed });
       emit({ sessionId: 'not-waiting', projectId: 'project-1', ...none });
-      expect(getSessionWakeup).not.toHaveBeenCalled();
+      await Promise.resolve();
+      expect(getSessionWakeups).not.toHaveBeenCalled();
 
       // Delivered by another instance: no event reaches this one.
-      getSessionWakeup.mockResolvedValue(none);
       await hydrateActiveSessions();
       await vi.waitFor(() => expect(store.get('waiting')).toBeNull());
       // Only the session that was waiting is asked about.
-      expect(getSessionWakeup.mock.calls).toEqual([['waiting']]);
+      expect(getSessionWakeups.mock.calls).toEqual([[['waiting']]]);
 
       // Nothing armed, nothing asked; and nothing after the listener is gone.
       await hydrateActiveSessions();
       emit({ sessionId: 'waiting', projectId: 'project-1', ...armed });
       stop();
       await hydrateActiveSessions();
-      expect(getSessionWakeup).toHaveBeenCalledTimes(1);
+      expect(getSessionWakeups).toHaveBeenCalledTimes(1);
     });
   });
 

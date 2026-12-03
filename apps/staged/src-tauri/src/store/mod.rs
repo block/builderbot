@@ -22,11 +22,13 @@ mod branches;
 pub(crate) mod call_watch;
 pub(crate) mod caller;
 mod checkpointer;
+mod child_sessions;
 mod commits;
 mod connections;
 mod control_grants;
 mod deferred_log;
 mod diagnostics;
+mod id_lists;
 pub mod images;
 mod independent_sessions;
 mod messages;
@@ -70,6 +72,8 @@ mod workdirs;
 mod write_queue;
 
 #[cfg(test)]
+mod child_sessions_tests;
+#[cfg(test)]
 mod images_tests;
 #[cfg(test)]
 mod independent_sessions_feed_tests;
@@ -111,6 +115,7 @@ mod tool_image_settle_tests;
 // Re-export all model types for backwards compatibility.
 pub use blocking::{store_blocking, store_blocking_background, StoreLane};
 pub use branch_move::{BranchMove, RepoPlacement, WorkdirMove};
+pub use child_sessions::ChildSessionInfo;
 pub use control_grants::{renewed_expiry, ControlGrantRecord, CONTROL_GRANT_LIFETIME_MS};
 pub use messages::{TranscriptWindow, CONFIG_OPTION_FALLBACK_EVENT, KEPT_WORK_NOTE_EVENT};
 pub use models::*;
@@ -133,7 +138,6 @@ pub use session_titles::{
 pub use session_wakeups::{
     SessionWakeup, WakeupArming, WakeupArtifactKind, WakeupMode, WakeupSnapshot, WakeupTarget,
 };
-pub use sessions::ChildSessionInfo;
 pub use tag_import::{
     parse_legacy_status_options, LegacyImportOutcome, LegacyStatusOption, LegacyStatusOptions,
     LEGACY_DEFAULT_STATUSES, LEGACY_STATUS_GROUP_ID, LEGACY_STATUS_OPTIONS_KEY,

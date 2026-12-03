@@ -11,10 +11,10 @@
  *   child finishes the id contents are unchanged and only the reassignment
  *   triggers the refresh that drops its badge.
  *
- * - Repo sessions stay **out** of the set: each would add a
- *   `listChildSessions` round-trip that always comes back empty, since a repo
- *   session's own children never surface as badges. The fresh Set alone is
- *   what makes a parent re-query and pick its new child up.
+ * - Repo sessions stay **out** of the set: each would be one more parent in
+ *   the child-session request, read for an answer that is always empty, since
+ *   a repo session's own children never surface as badges. The fresh Set
+ *   alone is what makes a parent re-query and pick its new child up.
  *
  * `branchId` is what marks a repo session — they run on a branch, project
  * sessions never do. Not `sessionType`: a resumed project-note session's

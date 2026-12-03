@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use rusqlite::params;
 
+use super::id_lists::IDS_PER_STATEMENT;
 use super::models::*;
 use super::{SessionWakeup, Store, StoreError, WakeupArtifactKind, WakeupMode, WakeupTarget};
 
@@ -603,4 +604,100 @@ fn the_wakeup_claim_takes_a_completed_row_with_that_arming_and_nothing_else() {
     // Claiming does not remove the wake-up; the delivery does, once the
     // resume is launched.
     assert!(store.get_session_wakeup(&waiting.id).unwrap().is_some());
+}
+
+// =============================================================================
+// Many sessions in one read
+// =============================================================================
+
+#[test]
+fn the_wake_ups_of_many_sessions_are_read_under_one_reader() {
+    let store = Store::in_memory().unwrap();
+    let repo = running_session(&store, "repo work");
+    let first = running_session(&store, "first project");
+    let second = running_session(&store, "second project");
+    let idle = running_session(&store, "waits on nothing");
+    let unasked = running_session(&store, "not asked about");
+    arm(&store, &wakeup(&first, &[&repo], 1_000));
+    let mut any = wakeup(&second, &[&repo, &idle], 2_000);
+    any.mode = WakeupMode::Any;
+    any.check_in_at = None;
+    arm(&store, &any);
+    arm(&store, &wakeup(&unasked, &[&repo], 3_000));
+
+    let asked = vec![
+        idle.id.clone(),
+        second.id.clone(),
+        "no-such-session".to_string(),
+        first.id.clone(),
+        // Named twice: read once.
+        second.id.clone(),
+    ];
+    let watcher = store.watch_calls();
+    let armed = store.get_session_wakeups(&asked).unwrap();
+    let at_once = watcher.calls();
+    for session_id in &asked {
+        store.get_session_wakeup(session_id).unwrap();
+    }
+    let one_at_a_time = watcher.calls();
+    drop(watcher);
+
+    // The armed ones among those asked about, each as the one-session read
+    // gives it.
+    let mut sessions: Vec<_> = armed.keys().cloned().collect();
+    sessions.sort();
+    let mut expected = vec![first.id.clone(), second.id.clone()];
+    expected.sort();
+    assert_eq!(sessions, expected);
+    for session_id in &expected {
+        assert_eq!(
+            armed.get(session_id),
+            store.get_session_wakeup(session_id).unwrap().as_ref()
+        );
+    }
+    assert_eq!(armed[&second.id], any);
+
+    assert_eq!(at_once.len(), 1, "{at_once:?}");
+    assert!(!at_once[0].write, "{at_once:?}");
+    assert!(
+        at_once[0].at.contains("store/session_wakeups.rs"),
+        "{at_once:?}"
+    );
+    // What the same answer cost before: a reader per session.
+    assert_eq!(one_at_a_time.len(), asked.len(), "{one_at_a_time:?}");
+}
+
+#[test]
+fn asking_about_no_session_takes_no_connection() {
+    let store = Store::in_memory().unwrap();
+    let watcher = store.watch_calls();
+
+    assert!(store.get_session_wakeups(&[]).unwrap().is_empty());
+
+    assert_eq!(watcher.calls(), vec![]);
+}
+
+/// More sessions than one statement is given are read in several, on the
+/// reader the first one took.
+#[test]
+fn more_sessions_than_one_statement_takes_are_still_one_reader() {
+    let store = Store::in_memory().unwrap();
+    let repo = running_session(&store, "repo work");
+    let first = running_session(&store, "first asked about");
+    let last = running_session(&store, "last asked about");
+    arm(&store, &wakeup(&first, &[&repo], 1_000));
+    arm(&store, &wakeup(&last, &[&repo], 2_000));
+
+    let mut asked = vec![first.id.clone()];
+    asked.extend((0..IDS_PER_STATEMENT * 2).map(|n| format!("no-such-session-{n}")));
+    asked.push(last.id.clone());
+
+    let watcher = store.watch_calls();
+    let armed = store.get_session_wakeups(&asked).unwrap();
+    let calls = watcher.calls();
+
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(armed.len(), 2);
+    assert_eq!(armed[&first.id].created_at, 1_000);
+    assert_eq!(armed[&last.id].created_at, 2_000);
 }

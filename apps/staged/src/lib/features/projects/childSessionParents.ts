@@ -1,11 +1,12 @@
 /**
  * Which of a project's sessions ProjectSection asks for their in-flight repo
- * sessions (`listChildSessions`, one request per session).
+ * sessions (`loadChildSessions`: one request for all of them, which reads a
+ * row per session asked about).
  *
  * A running project session is always asked: it is the one starting them. A
  * finished one can still have children going, and its row says so, but most
  * finished sessions have none and a project keeps every note it ever wrote.
- * Asking all of them on every status event would be a request per note for
+ * Asking all of them on every status event would be a lookup per note for
  * an answer that is nearly always empty, so a finished session is asked:
  *
  * - while it has a wake-up armed, because what it waits on is the point of

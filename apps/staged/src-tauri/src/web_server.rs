@@ -1261,10 +1261,9 @@ pub(crate) async fn dispatch(
             let store = get_store(store_mutex)?;
             let request = match &caller {
                 // A control caller has no form to check what it typed, so
-                // the checks run here, ahead of any write: the creator's
-                // limit, `sq` for a remote project, then the repository.
-                // The project records the caller as its creator, which is
-                // what a session's limit is counted from.
+                // the checks run here, ahead of any write: `sq` for a remote
+                // project, then the repository. The project records the
+                // caller as its creator.
                 DispatchCaller::Control(grant) => {
                     crate::project_commands::control_create_project_request(
                         Arc::clone(&store),
@@ -5167,8 +5166,7 @@ mod tests {
     /// A project made through the control server records who made it, and
     /// its request is checked in the app first, since no form checked it.
     /// A project made in the desktop window or a browser is the user's own:
-    /// it names no creator, so `projects.created_by` stays NULL and it
-    /// counts toward no session's limit.
+    /// it names no creator, so `projects.created_by` stays NULL.
     #[test]
     fn only_a_control_caller_creates_a_project_with_a_creator() {
         let arm = dispatch_arm_body(include_str!("web_server.rs"), "create_project");

@@ -8,8 +8,6 @@
 //! - The repository is resolved by [`resolve_repo_spec`]: its name as GitHub
 //!   spells it, the subpath, the monorepo rule, the pull request and the
 //!   base branch.
-//! - A session and the sessions in its chain may hold only so many created
-//!   projects between them ([`CREATED_PROJECT_LIMIT`], `creation_limit`).
 //! - A project name already in use is refused here when that is certain
 //!   before the repository is resolved. The shared body checks again with
 //!   the name as it will be stored.
@@ -38,34 +36,16 @@ use super::repo_spec::{
     normalize_subpath, resolve_repo_spec, GitHubCli, RepoHost, RepoSpecRequest, ResolvedRepoSpec,
 };
 use crate::blox;
-use crate::control_server::{Actor, ControlGrant};
+use crate::control_server::ControlGrant;
 use crate::store::Store;
 
-/// The most projects one session may hold at once. The allowance is shared
-/// with the sessions in its chain: the session that started it, and so on
-/// up, and every session started from those (see `creation_limit`). A
-/// runaway stops here, whether it creates projects itself or starts sessions
-/// that do. Deleting a created project in the app frees a slot.
-///
-/// The limit is on the actor and not on the grant's scope. A session's
-/// grant reaches every project, as a connected app's approved for every
-/// project does, and the app is not limited: the user runs it, where a
-/// session is an agent that can start more agents.
-pub(crate) const CREATED_PROJECT_LIMIT: usize = 10;
-
 impl ProjectCreator {
-    /// The creator a control grant is. A session is limited, whatever its
-    /// grant reaches. A connected app is not: one approved for every project
-    /// may create freely, and the scope check refuses `create_project` to one
-    /// confined to a single project.
+    /// The creator a control grant is: its actor, a session or a connected
+    /// app. Either may create any number of projects. The scope check
+    /// refuses `create_project` to an app confined to a single project.
     pub(crate) fn for_grant(grant: &ControlGrant) -> Self {
-        let limit = match grant.actor {
-            Actor::Session { .. } => Some(CREATED_PROJECT_LIMIT),
-            Actor::App { .. } => None,
-        };
         Self {
             actor: grant.actor.started_by(),
-            limit,
         }
     }
 }
@@ -122,13 +102,11 @@ pub(crate) async fn control_add_repo_request(
 
 /// The create-project request a control caller's ask becomes. The checks run
 /// cheapest first, so nothing asks GitHub about a request that is refused
-/// anyway: the name, the creator's limit, a name already in use, `sq` for a
-/// remote project, then the repository.
+/// anyway: the name, a name already in use, `sq` for a remote project, then
+/// the repository.
 ///
-/// The limit is checked again when the project row is written, under a lock
-/// (see `create::insert_project_within_limit`). This check only saves the
-/// lookups. So does the name check: it refuses a taken name only when every
-/// name the project could be stored under is taken
+/// The name check only saves the lookups. It refuses a taken name only when
+/// every name the project could be stored under is taken
 /// (`create::ensure_a_name_is_free`), and the shared body checks the name as
 /// it will be stored.
 fn create_project_request(
@@ -140,7 +118,6 @@ fn create_project_request(
 ) -> Result<CreateProjectRequest, String> {
     let ControlCreateProject { name, remote, repo } = ask;
     let trimmed = required_name(&name)?;
-    creator.ensure_within_limit(store)?;
     let subpath = repo
         .as_ref()
         .and_then(|repo| normalize_subpath(repo.subpath.as_deref()));

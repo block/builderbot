@@ -58,10 +58,10 @@
 //! approved for a client outside any session. A session's grant already
 //! reaches every project, so this is not about reach. A class B grant is
 //! durable where a session's ends with its run, it is attributed to the
-//! client and not to the session, and it is free of the two rules that ask
-//! whether the actor is a session (`open_project`, and the limit on created
-//! projects). Asking for one would also put a consent prompt in front of the
-//! user on an agent's initiative. The
+//! client and not to the session, and it is free of the one rule that asks
+//! whether the actor is a session (the `open_project` refusal). Asking for
+//! one would also put a consent prompt in front of the user on an agent's
+//! initiative. The
 //! ancestry check is best effort (same-uid processes are not a hard
 //! security boundary): it never refuses an unrelated user process, and the
 //! agent-facing docs state the rule as a rule, not as a sandbox.
@@ -77,8 +77,7 @@
 //! app by deleting the project or removing the repo. Both do more than
 //! write rows: they clone the repo into a worktree and run its setup
 //! actions, or provision a remote workspace. A session already runs
-//! commands as the user, so that adds no reach to the machine, and a
-//! session may hold only a fixed number of created projects. A caller's
+//! commands as the user, so that adds no reach to the machine. A caller's
 //! request is checked in the app the way the desktop forms check theirs
 //! (`project_commands::control`).
 //!

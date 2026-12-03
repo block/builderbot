@@ -322,14 +322,8 @@ it exists.
 
 A session may create projects, and its credential covers them as it
 covers every other project: it can add repos to a created project, read
-it and start sessions in it. What is limited is how many it may hold.
-The allowance is shared along a chain of sessions: a session, the
-sessions it starts and the sessions those start in turn may together
-hold at most 10 created projects at a time. It makes no difference how
-a session was started: with `stagedctl session start`, or by a project
-session handing work to a repo session. Deleting one of those projects
-in Staged frees a slot. A connected app approved for every project may
-create without that limit. One approved for a single project may not
+it and start sessions in it. A connected app approved for every project
+may create projects too. One approved for a single project may not
 create (exit 4, `scope_denied`): reconnect without --project.
 
 The project shows at once in the app's sidebar, where the user can

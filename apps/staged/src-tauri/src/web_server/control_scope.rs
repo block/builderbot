@@ -22,8 +22,7 @@
 //! any project's ids, and its listings are not filtered. The one confined
 //! credential is a connected app approved for a single project (`stagedctl
 //! connect --project`). A session is told apart from an unconfined app in
-//! one row only, `open_project` (see "Table shape"), and in the arm of
-//! `create_project`, which limits how many projects it may hold.
+//! one row only, `open_project` (see "Table shape").
 //!
 //! # Reach
 //!
@@ -35,8 +34,7 @@
 //! Who created a project does not enter into it. `projects.created_by`
 //! records the control actor behind a project, as the string
 //! [`Actor::started_by`](crate::control_server::Actor::started_by) gives, for
-//! attribution and for the limit on what a session creates (see "Creating a
-//! project"). No reach test reads it. Only an unconfined credential can
+//! attribution. No reach test reads it. Only an unconfined credential can
 //! create a project, so no project names a confined one as its creator.
 //!
 //! # Creating a project
@@ -47,10 +45,7 @@
 //! for every project: both hold an unconfined credential. A confined one may
 //! not, whoever holds it. The one minted is a connected app approved for one
 //! project, and the user's consent named that project. The arm stamps the
-//! new project with the caller's actor string and holds a session to a limit
-//! on how many it may hold (`project_commands::control`). The limit is
-//! counted from that stamp. It guards against a runaway agent and has
-//! nothing to do with reach.
+//! new project with the caller's actor string (`project_commands::control`).
 //! `add_project_repo` is an ordinary `projectId` command, so a session may
 //! add repos to any project.
 //!
@@ -1591,7 +1586,7 @@ mod tests {
     fn a_session_and_an_all_projects_grant_may_create_a_project() {
         let f = fixture();
         let args = json!({ "name": "gamma" });
-        // A session may, and how many it may hold is the arm's to limit.
+        // A session may.
         check_with_store(
             "create_project",
             &args,

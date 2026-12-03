@@ -96,10 +96,9 @@ emptying `$STAGEDCTL_LOCK` to reach the instance file, and not by using a
 connected-app grant the user approved for something else. None of them
 would reach further.
 
-Three things stay closed to a session, and none of them is about which
-project is named: `stagedctl project open` (see "Showing a project in the
-app"), `stagedctl connect` and `disconnect`, and holding more than a fixed
-number of created projects (see "Safety invariant").
+Two things stay closed to a session, and neither is about which project
+is named: `stagedctl project open` (see "Showing a project in the app"),
+and `stagedctl connect` and `disconnect`.
 
 The rule against obtaining another credential is one the app does
 enforce, where it can see the attempt: `stagedctl connect` and
@@ -177,15 +176,9 @@ Create a project only when the task calls for one. The app checks the repo
 before it writes anything: it must exist on GitHub, a subpath must be a
 directory in it, and the root of a monorepo is refused unless
 `--allow-monorepo-root` is passed (prefer a subpath). A project name
-already in use is refused. The allowance is shared along a chain of
-sessions: a session and every session started from it, directly or through
-another, may together hold at most 10 created projects, and the user frees
-a slot by deleting one of them in the app. Starting a session to create
-more does not help, whether with `stagedctl session start` or with a
-project session's `start_repo_session` tool: both are in the starter's
-chain. The limit is on creating, not on reach: a session may add a repo to
-any project. A connected app approved for one project can add repos to
-that project and cannot create projects.
+already in use is refused. A session may add a repo to any project. A
+connected app approved for one project can add repos to that project and
+cannot create projects.
 
 Moving and copying a note (`stagedctl note move`, `stagedctl note copy`)
 fit the invariant: they are "Move to project" and "Copy to project" in a

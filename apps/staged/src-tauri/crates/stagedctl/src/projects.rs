@@ -2,11 +2,11 @@
 //! request each sends, the re-read after it, and the rendering.
 //!
 //! Like [`crate::commands`], this is a flag→JSON mapper. The app checks the
-//! repository, the project name and the creator's limit
-//! (`project_commands::control` in the app), and its refusals pass through
-//! verbatim. Two things are decided here: which flags go together, and
-//! whether a repo and subpath is already attached, which is answered from a
-//! read the caller can make anyway and names the branch it has.
+//! repository and the project name (`project_commands::control` in the
+//! app), and its refusals pass through verbatim. Two things are decided
+//! here: which flags go together, and whether a repo and subpath is already
+//! attached, which is answered from a read the caller can make anyway and
+//! names the branch it has.
 //!
 //! Each verb is one write followed by reads. A read that fails after the
 //! write landed is a [`CtlError::Partial`], so the caller still learns the

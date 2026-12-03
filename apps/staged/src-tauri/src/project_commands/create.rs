@@ -1,6 +1,6 @@
 //! Creating a project: the store writes, then the background setup.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use super::pr_note::PrNote;
 use super::setup::spawn_project_repo_setup;
@@ -46,18 +46,12 @@ impl CreateProjectRequest {
     }
 }
 
-/// The control-server actor creating a project, and how many it may hold.
-/// Not persisted: only `actor` reaches the store, as `projects.created_by`.
+/// The control-server actor creating a project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProjectCreator {
     /// What `projects.created_by` records: `session:<session-id>` or
     /// `app:<grant-id>`.
     pub actor: String,
-    /// The most projects this actor's chain may hold at once, counted from
-    /// the `created_by` rows, so deleting one in the app frees a slot. A
-    /// session shares the allowance with the sessions under the same root
-    /// (see `creation_limit`). `None` for an actor that is not limited.
-    pub limit: Option<usize>,
 }
 
 /// A project just created.
@@ -203,7 +197,7 @@ pub(crate) fn create_project_impl(
         .as_deref()
         .map(|repo| git::resolve_default_branch(default_branch, repo));
 
-    let initial_repo = write_project_and(&store, &project, created_by.as_ref(), || {
+    let initial_repo = write_project_and(&store, &project, || {
         write_initial_repo(
             &store,
             &project,
@@ -233,9 +227,8 @@ pub(crate) fn create_project_impl(
 /// project row is deleted again, and its repo and branch rows go with it
 /// (the foreign keys cascade).
 ///
-/// A failed create used to leave the project behind with nothing set up.
-/// The caller got an error with no project id, and a project made by a
-/// session went on holding one of its chain's slots.
+/// A failed create used to leave the project behind with nothing set up,
+/// and the caller got an error with no project id.
 ///
 /// The store has no transaction that spans these writes: each store method
 /// takes the connection for itself. Deleting on failure gives a caller the
@@ -243,13 +236,9 @@ pub(crate) fn create_project_impl(
 fn write_project_and<T>(
     store: &Store,
     project: &store::Project,
-    created_by: Option<&ProjectCreator>,
     rest: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    match created_by {
-        Some(creator) => insert_project_within_limit(store, project, creator)?,
-        None => insert_project(store, project)?,
-    }
+    insert_project(store, project)?;
     rest().inspect_err(|e| {
         log::warn!(
             "[create_project] removing project '{}' again, its creation failed part-way: {e}",
@@ -429,22 +418,6 @@ fn insert_project(store: &Store, project: &store::Project) -> Result<(), String>
         })
 }
 
-/// [`insert_project`] for a project with a creator, holding the creator to
-/// its limit. The count and the insert happen under one lock, so creates
-/// racing for a creator's last slot cannot both take it.
-fn insert_project_within_limit(
-    store: &Store,
-    project: &store::Project,
-    creator: &ProjectCreator,
-) -> Result<(), String> {
-    static COUNTING: Mutex<()> = Mutex::new(());
-    let _counting = COUNTING
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    creator.ensure_within_limit(store)?;
-    insert_project(store, project)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,9 +448,8 @@ mod tests {
     }
 
     /// The desktop and browser requests name no creator, so the column stays
-    /// NULL: the project is the user's own and counts toward nobody's limit.
-    /// They write their pull request note themselves, so the body writes
-    /// none.
+    /// NULL: the project is the user's own. They write their pull request
+    /// note themselves, so the body writes none.
     #[test]
     fn a_project_made_in_the_app_has_no_creator_and_no_note() {
         let store = Arc::new(Store::in_memory().unwrap());
@@ -500,62 +472,43 @@ mod tests {
         }
     }
 
-    /// A creator is recorded as given, and its limit is not part of what is
-    /// stored.
+    fn session_creator() -> ProjectCreator {
+        ProjectCreator {
+            actor: "session:s1".to_string(),
+        }
+    }
+
+    /// A creator is recorded as given, on every project it creates.
     #[test]
     fn a_creator_is_recorded_on_the_project_row() {
         let store = Arc::new(Store::in_memory().unwrap());
 
-        let created = create(
-            &store,
-            CreateProjectRequest {
-                created_by: Some(ProjectCreator {
-                    actor: "session:s1".to_string(),
-                    limit: Some(1),
-                }),
-                ..request("Fix login")
-            },
-            false,
-        )
-        .unwrap();
+        for name in ["Fix login", "Fix logout"] {
+            let created = create(
+                &store,
+                CreateProjectRequest {
+                    created_by: Some(session_creator()),
+                    ..request(name)
+                },
+                false,
+            )
+            .unwrap();
 
-        let project = store.get_project(&created.project.id).unwrap().unwrap();
-        assert_eq!(project.created_by.as_deref(), Some("session:s1"));
-        // The one slot is taken now.
-        let err = create(
-            &store,
-            CreateProjectRequest {
-                created_by: Some(ProjectCreator {
-                    actor: "session:s1".to_string(),
-                    limit: Some(1),
-                }),
-                ..request("Fix logout")
-            },
-            false,
-        )
-        .unwrap_err();
-        assert!(err.contains("the limit they share"), "{err}");
-        assert!(store.get_project_by_name("Fix logout").unwrap().is_none());
-    }
-
-    fn limited_creator(limit: usize) -> ProjectCreator {
-        ProjectCreator {
-            actor: "session:s1".to_string(),
-            limit: Some(limit),
+            let project = store.get_project(&created.project.id).unwrap().unwrap();
+            assert_eq!(project.created_by.as_deref(), Some("session:s1"));
         }
     }
 
     /// A create that fails after the project row is written used to leave
-    /// the project behind: no repo set up, no id returned to the caller, and
-    /// one of the creator's slots taken. The row now goes again, with
-    /// whatever was written under it.
+    /// the project behind: no repo set up, and no id returned to the caller.
+    /// The row now goes again, with whatever was written under it.
     #[test]
     fn a_create_that_fails_after_the_insert_leaves_nothing_behind() {
         let store = Arc::new(Store::in_memory().unwrap());
-        let creator = limited_creator(1);
+        let creator = session_creator();
         let project = store::Project::named("Fix login").with_created_by(&creator.actor);
 
-        let err = write_project_and(&store, &project, Some(&creator), || {
+        let err = write_project_and(&store, &project, || {
             // As far as a real create gets before its last write fails.
             let repo =
                 store::ProjectRepo::new(&project.id, "acme/widgets", "fix-login", None).primary();
@@ -575,11 +528,7 @@ mod tests {
             .list_branches_for_project(&project.id)
             .unwrap()
             .is_empty());
-        // The slot is free again, and so is the name.
-        assert!(store
-            .list_project_ids_created_by(&creator.actor)
-            .unwrap()
-            .is_empty());
+        // The name is free again.
         let retried = create(
             &store,
             CreateProjectRequest {
@@ -598,7 +547,7 @@ mod tests {
         let store = Arc::new(Store::in_memory().unwrap());
         let project = store::Project::named("Fix login");
 
-        let err = write_project_and(&store, &project, None, || {
+        let err = write_project_and(&store, &project, || {
             Err::<(), _>("no space left".to_string())
         })
         .unwrap_err();
@@ -608,33 +557,25 @@ mod tests {
     }
 
     /// A create that succeeds keeps its rows, and one refused at the insert
-    /// (a taken name, a full limit) never runs what follows the insert or
-    /// touches the project that holds the name.
+    /// (a taken name) never runs what follows the insert or touches the
+    /// project that holds the name.
     #[test]
     fn only_a_failure_after_the_insert_removes_the_project() {
         let store = Arc::new(Store::in_memory().unwrap());
-        let creator = limited_creator(1);
-        let first = store::Project::named("Fix login").with_created_by(&creator.actor);
+        let first = store::Project::named("Fix login").with_created_by("session:s1");
 
-        let wrote = write_project_and(&store, &first, Some(&creator), || Ok("rows")).unwrap();
+        let wrote = write_project_and(&store, &first, || Ok("rows")).unwrap();
         assert_eq!(wrote, "rows");
         assert!(store.get_project(&first.id).unwrap().is_some());
 
         let ran = std::cell::Cell::new(false);
         let same_name = store::Project::named("Fix login");
-        let err = write_project_and(&store, &same_name, None, || {
+        let err = write_project_and(&store, &same_name, || {
             ran.set(true);
             Ok(())
         })
         .unwrap_err();
         assert_eq!(err, "A project named \"Fix login\" already exists.");
-        let over_limit = store::Project::named("Fix logout").with_created_by(&creator.actor);
-        let err = write_project_and(&store, &over_limit, Some(&creator), || {
-            ran.set(true);
-            Ok(())
-        })
-        .unwrap_err();
-        assert!(err.contains("the limit they share"), "{err}");
 
         assert!(!ran.get(), "nothing follows an insert that was refused");
         assert_eq!(store.list_projects().unwrap().len(), 1);

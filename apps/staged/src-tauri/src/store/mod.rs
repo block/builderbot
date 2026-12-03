@@ -127,7 +127,7 @@ pub use session_titles::{
 pub use session_wakeups::{
     SessionWakeup, WakeupArming, WakeupArtifactKind, WakeupMode, WakeupSnapshot, WakeupTarget,
 };
-pub use sessions::{session_actor_id, ChildSessionInfo};
+pub use sessions::ChildSessionInfo;
 pub use tag_import::{
     parse_legacy_status_options, LegacyImportOutcome, LegacyStatusOption, LegacyStatusOptions,
     LEGACY_DEFAULT_STATUSES, LEGACY_STATUS_GROUP_ID, LEGACY_STATUS_OPTIONS_KEY,

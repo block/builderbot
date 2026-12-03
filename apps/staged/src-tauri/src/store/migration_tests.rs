@@ -2170,16 +2170,12 @@ fn test_project_created_by_migration_leaves_existing_projects_without_a_creator(
     let old = store.get_project("old").unwrap().unwrap();
     assert_eq!(old.name, "Old");
     assert_eq!(old.created_by, None);
-    assert!(store
-        .list_project_ids_created_by("session:s1")
-        .unwrap()
-        .is_empty());
     // A project created after the upgrade keeps the creator it was given.
     let made = super::Project::named("Made").with_created_by("session:s1");
     store.create_project(&made).unwrap();
     assert_eq!(
-        store.list_project_ids_created_by("session:s1").unwrap(),
-        vec![made.id.clone()]
+        store.get_project(&made.id).unwrap().unwrap().created_by,
+        Some("session:s1".to_string())
     );
     drop(store);
 

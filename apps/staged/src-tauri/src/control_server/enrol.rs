@@ -25,8 +25,8 @@
 //! Staged-spawned session (class A) holds a bearer that already covers
 //! every project, so `connect` would gain it no reach. It would gain it a
 //! grant that outlasts the session, where its own is revoked when the run
-//! ends, and one that is not a session's: free of the limit on created
-//! projects and of the `open_project` refusal, and recorded under a client
+//! ends, and one that is not a session's: free of the `open_project`
+//! refusal, and recorded under a client
 //! name in place of the session's id. A prompt-injected agent could ask the
 //! user for that under any name it likes, attributed only to a
 //! `node`/`claude` process.

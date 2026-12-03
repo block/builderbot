@@ -48,6 +48,7 @@ mod network_failure;
 pub(crate) mod reconcile;
 mod run_end;
 mod second_directory;
+mod startup_backoff;
 mod startup_restart;
 
 pub(crate) use disconnect::may_still_run_on_workstation;
@@ -2370,7 +2371,7 @@ pub fn start_session(
             let woken_run =
                 woken_note::run_owes_woken_note(&store, &config.session_id, &config.prompt);
             let mut include_images = true;
-            let mut startup_restarts = startup_restart::StartupRestarts::default();
+            let mut startup_restarts = startup_restart::StartupRestarts::for_driver(&driver);
 
             loop {
                 remote_outbox_collected_for_turn.set(false);
@@ -2607,20 +2608,32 @@ pub fn start_session(
                 // prompt row is already stored, and the agent never got it.
                 // A config fallback its setup announced is not announced
                 // again by the next connection.
-                if startup_restarts
-                    .after_turn(
-                        &config.session_id,
-                        &turn_result,
-                        setup_failure,
-                        cancel_token.is_cancelled()
-                            || reattached.get()
-                            || crate::app_lifecycle::is_quitting(&app_handle),
-                        &mut agent_session_id,
-                        &store,
-                    )
-                    .is_some()
-                {
+                if let Some(restart) = startup_restarts.after_turn(
+                    &config.session_id,
+                    &turn_result,
+                    setup_failure,
+                    cancel_token.is_cancelled()
+                        || reattached.get()
+                        || crate::app_lifecycle::is_quitting(&app_handle),
+                    &mut agent_session_id,
+                    &store,
+                ) {
                     include_images = images_this_attempt;
+                    // The retry of a timed-out setup waits first (see
+                    // `startup_backoff`). The failed connection has settled,
+                    // so the run holds no setup slot and no agent process
+                    // while it does. A Stop ends the wait, and so does a
+                    // quit, which cancels a run with no connection to
+                    // detach; the run then ends as one stopped before it
+                    // launched anything, by the same return as the check at
+                    // the top of the loop.
+                    if startup_restarts
+                        .wait_before(restart, &config.session_id, &cancel_token)
+                        .await
+                        == startup_backoff::BackoffEnd::Stopped
+                    {
+                        return Ok(AgentRunOutcome::Cancelled);
+                    }
                     continue;
                 }
 

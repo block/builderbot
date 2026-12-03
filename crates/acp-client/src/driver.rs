@@ -1244,8 +1244,9 @@ pub struct AcpDriver {
     /// <binary>` to it. This keeps the agent, its per-command shells, pipeline
     /// steps, and git ops all drawing from one env so their resolved
     /// toolchains can't diverge, and skips the per-session interactive-shell
-    /// spawn. `None` (remote sessions, or when the caller couldn't capture a
-    /// snapshot) falls back to the `$SHELL -ils` + `exec` spawn.
+    /// spawn. `None` (remote sessions, or when the caller has no env to
+    /// give) falls back to the `$SHELL -ils` + `exec` spawn; see
+    /// [`Self::launches_through_login_shell`].
     env_snapshot: Option<Vec<(String, String)>>,
     /// Captured home/global environment used only to resolve env-shebang
     /// interpreters for bridge startup.
@@ -1480,6 +1481,19 @@ impl AcpDriver {
             self.env_snapshot = Some(vars);
         }
         self
+    }
+
+    /// Whether [`AgentDriver::run`] starts the agent through the user's
+    /// interactive login shell (`$SHELL -ils`, then `exec <binary>`) rather
+    /// than spawning the binary itself: a local session that was given no
+    /// env with [`Self::with_env_snapshot`].
+    ///
+    /// The shell's rc files then run after the spawn, so their time comes
+    /// out of the setup timeout on `initialize`. A caller that knows they are
+    /// slow (its own capture of this env just timed out) should hand over
+    /// some other env instead of leaving the driver to run them again.
+    pub fn launches_through_login_shell(&self) -> bool {
+        !self.is_remote && self.env_snapshot.is_none()
     }
 
     /// Set the captured home/global environment for env-shebang interpreter lookup.
@@ -2893,10 +2907,13 @@ impl AcpDriver {
         // snapshot propagates into its per-command shells too. It also skips
         // the per-session shell spawn entirely.
         //
-        // When no snapshot is supplied (remote sessions, or a capture failure
-        // upstream) we fall back to the older dance: spawn an interactive login
-        // shell with `-s` (stdin mode) in the working directory with a clean
-        // environment. The shell initialises fully (`.zshrc` installs hooks),
+        // When no snapshot is supplied (remote sessions, or a caller whose
+        // capture failed and left it no env to give) we fall back to the
+        // older dance: spawn an interactive login shell with `-s` (stdin
+        // mode) in the working directory with a clean environment. Its rc
+        // files run inside the setup timeout on `initialize`, so a caller
+        // whose capture *timed out* supplies another env rather than land
+        // here. The shell initialises fully (`.zshrc` installs hooks),
         // `precmd` fires in the working directory (activating Hermit), then we
         // write an `exec <binary>` command to stdin. `exec` replaces the shell
         // with the agent binary so all subsequent stdin/stdout traffic is the
@@ -2905,7 +2922,7 @@ impl AcpDriver {
         // the snapshot path is preferred when available. A login shell known
         // not to be a POSIX shell (fish) gets the same exec line through a
         // fixed `-c` wrapper that runs it in `/bin/sh` — see `LoginShellExec`.
-        let use_shell_spawn = !self.is_remote && self.env_snapshot.is_none();
+        let use_shell_spawn = self.launches_through_login_shell();
         let shell_spawn = use_shell_spawn.then(|| {
             let shell =
                 PathBuf::from(std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string()));

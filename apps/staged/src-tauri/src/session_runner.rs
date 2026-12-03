@@ -43,6 +43,7 @@ mod failed_run;
 mod independent;
 pub(crate) mod integration;
 mod late_stop;
+mod launch_env;
 mod network_failure;
 pub(crate) mod reconcile;
 mod run_end;
@@ -2015,9 +2016,13 @@ pub fn start_session(
             // This lets npm ACP bridges start with the user's global Node even
             // when a repo-local Hermit Node shadows `node` in the execution
             // environment. Remote/workspace sessions proxy through `sq blox
-            // acp` and don't execute locally, so they keep the fallback. A
-            // cwd capture failure is non-fatal: log it and let the driver fall
-            // back to spawning `$SHELL -ils` and exec'ing the agent.
+            // acp` and don't execute locally, so they get neither.
+            //
+            // A cwd capture failure is non-fatal, and `launch_env` settles
+            // what the agent starts with instead: home's env when the capture
+            // timed out, so the slow rc files aren't run a second time inside
+            // the agent's startup timeout, and otherwise the driver's
+            // fallback of spawning `$SHELL -ils` and exec'ing the agent.
             //
             // Both snapshots are shaped through `apply_managed_tools_env`
             // after capture, so the managed ACP bridges win over
@@ -2025,34 +2030,30 @@ pub fn start_session(
             // from the user's shell) for the agent and everything it spawns.
             let driver = if config.workspace_name.is_none() {
                 let cache = shell_env_cache();
-                let mut home_snapshot =
+                let home_env =
                     crate::shell_env::home_env_vars_with_extended_path(cache.as_ref()).await;
-                crate::acp_tools::apply_managed_tools_env(&mut home_snapshot);
-                let driver = driver.with_interpreter_env_snapshot(home_snapshot);
-                match cache.get(&config.working_dir).await {
-                    Ok(snapshot) => {
-                        let mut vars = snapshot.vars().into_owned();
-                        crate::acp_tools::apply_managed_tools_env(&mut vars);
-                        // Put this instance's stagedctl shim dir on the
-                        // agent's PATH so the bare `stagedctl` name resolves
-                        // (STAGEDCTL_BIN above is the exact-path fallback,
-                        // e.g. when this snapshot capture fails). Only for a
-                        // session that holds a credential to use it with.
-                        if control_lease.is_some() {
-                            crate::control_server::apply_stagedctl_path(&mut vars);
-                        }
-                        driver.with_env_snapshot(vars)
+                let agent_env = launch_env::AgentEnv::resolve(
+                    cache.as_ref(),
+                    &config.working_dir,
+                    &home_env,
+                    &config.session_id,
+                )
+                .await;
+                let mut interpreter_env = home_env;
+                crate::acp_tools::apply_managed_tools_env(&mut interpreter_env);
+                let driver = driver.with_interpreter_env_snapshot(interpreter_env);
+                agent_env.apply_to(driver, |vars| {
+                    crate::acp_tools::apply_managed_tools_env(vars);
+                    // Put this instance's stagedctl shim dir on the agent's
+                    // PATH so the bare `stagedctl` name resolves
+                    // (STAGEDCTL_BIN above is the exact-path fallback, e.g.
+                    // when the agent goes through the login shell and its rc
+                    // files rebuild PATH). Only for a session that holds a
+                    // credential to use it with.
+                    if control_lease.is_some() {
+                        crate::control_server::apply_stagedctl_path(vars);
                     }
-                    Err(e) => {
-                        log::warn!(
-                            "Session {}: failed to capture shell env snapshot for {} \
-                             (falling back to interactive-login-shell spawn): {e}",
-                            config.session_id,
-                            config.working_dir.display()
-                        );
-                        driver
-                    }
-                }
+                })
             } else {
                 driver
             };
@@ -10397,6 +10398,8 @@ mod tests {
     mod control_grant;
     mod detached_recovery;
     mod detached_turn_pickup;
+    #[cfg(unix)]
+    mod launch_env;
     mod note_completion;
     mod note_draft;
     #[cfg(unix)]

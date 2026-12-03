@@ -380,7 +380,9 @@ fn wait_summary_counts_every_waiter_once() {
 
     std::thread::sleep(Duration::from_millis(30));
     let finished = Instant::now();
-    promise.set_done(Err("capture failed".to_string()));
+    promise.set_done(Err(CaptureFailure::from(&io::Error::other(
+        "capture failed",
+    ))));
     // Waking after the capture finished doesn't count as giving up.
     drop(stayed);
     drop(joined_late);
@@ -441,9 +443,13 @@ fn hung_shell_is_killed_at_the_capture_timeout() {
     let waited = started.elapsed();
 
     // Waiters get the error as text through the in-flight promise, as for
-    // any failed capture, so its message is what both callers share.
+    // any failed capture, so its message is what both callers share. The
+    // async caller only ever waits on a capture thread, and still has to be
+    // able to tell the timeout from any other failure.
     for error in [&inline_err, &async_err] {
         assert!(error.to_string().contains("still running after"), "{error}");
+        assert!(is_capture_timeout(error), "{error:?}");
+        assert!(!is_recent_timeout(error), "{error:?}");
     }
     assert!(
         waited >= timeouts.shell && waited < timeouts.shell * 3,

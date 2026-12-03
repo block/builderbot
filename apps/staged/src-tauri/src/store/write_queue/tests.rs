@@ -891,3 +891,30 @@ fn a_slow_job_report_gives_its_wait_run_and_cpu_time() {
         format!("Slow store write job queued at {from}: waited 0.000s in the queue, ran 1.000s")
     );
 }
+
+/// The writer thread asks for user-initiated QoS, so the OS runs it ahead
+/// of the default class the agent processes are in. The scheduling
+/// snapshot a slow report prints reads the same class back.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_writer_thread_runs_at_user_initiated_qos() {
+    let (store, _session_id) = store_with_session();
+    let (tx, rx) = std::sync::mpsc::channel();
+    store.queue_write(move |_| {
+        let thread = std::thread::current();
+        let _ = tx.send((
+            thread.name().map(str::to_string),
+            acp_client::current_sched_state().thread_qos,
+        ));
+    });
+    assert_eq!(
+        rx.recv_timeout(WRITER_WAIT).unwrap(),
+        (Some("store-writer".to_string()), Some("user-initiated"))
+    );
+    // The thread that queued it is in another class: the writer's was set,
+    // not inherited.
+    assert_ne!(
+        acp_client::current_sched_state().thread_qos,
+        Some("user-initiated")
+    );
+}

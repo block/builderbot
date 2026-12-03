@@ -19,6 +19,7 @@ mod blocking;
 mod branch_move;
 mod branches;
 pub(crate) mod caller;
+mod checkpointer;
 mod commits;
 mod connections;
 mod control_grants;
@@ -55,6 +56,7 @@ mod session_wakeups;
 mod sessions;
 mod tag_import;
 mod tags;
+mod thread_qos;
 mod timed_lock;
 mod tool_bodies;
 mod tool_image_backfill;
@@ -415,6 +417,11 @@ pub struct Store {
     /// thread of its own (see `tool_image_sweep`). Shared with every view
     /// of the store.
     image_sweep: Arc<tool_image_sweep::ImageSweep>,
+    /// The write connection's checkpoints (see [`checkpointer`]), for
+    /// tests to watch. The connection owns the checkpoint thread; this
+    /// keeps nothing alive.
+    #[cfg(test)]
+    checkpoints: Arc<checkpointer::Checkpoints>,
     /// The directory a test store's database lives in, removed with it.
     /// Last, so it goes after the connections close.
     #[cfg(test)]
@@ -436,7 +443,8 @@ impl Store {
         // reports say how late this thread has been waking.
         diagnostics::heartbeat::start();
         let mut conn = Connection::open(path)?;
-        let wal = connections::configure_writer(&mut conn)?;
+        let writer = connections::configure_writer(&mut conn)?;
+        let wal = writer.wal;
         let conn = TimedMutex::new(conn, "the write connection")
             .counting_pages_read(connections::pages_read)
             .recovering_from_poison(connections::recover_writer);
@@ -452,6 +460,8 @@ impl Store {
             is_writer_view: false,
             tool_image_dir: tool_image_files::ToolImageDir::beside(path),
             image_sweep: Arc::default(),
+            #[cfg(test)]
+            checkpoints: writer.checkpoints,
             #[cfg(test)]
             temp_dir: None,
         };

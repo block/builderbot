@@ -1268,7 +1268,7 @@ fn metadata_for_state(state: &RateLimitAutoRecovery) -> serde_json::Value {
 /// rows written before normalization existed — is accepted here as epoch
 /// seconds or millis, split by magnitude: epoch seconds passed 10^11 around
 /// year 5138, while millis crossed it in 1973.
-fn parse_reset_timestamp_millis(value: &str) -> Option<i64> {
+pub(crate) fn parse_reset_timestamp_millis(value: &str) -> Option<i64> {
     let value = value.trim();
     if let Ok(epoch) = value.parse::<i64>() {
         if epoch <= 0 {

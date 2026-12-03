@@ -48,6 +48,7 @@ pub(crate) mod reconcile;
 mod run_end;
 mod second_directory;
 mod startup_restart;
+mod usage_limit_reset;
 
 pub(crate) use disconnect::may_still_run_on_workstation;
 pub(crate) mod remote_note_watchdog;
@@ -6406,11 +6407,18 @@ fn rate_limit_recovery_details(
         // read here in order of preference:
         //
         // 1. `data.rateLimit` on the failed prompt's error: the failing
-        //    turn's latest info, and the only copy a turn refused before its
-        //    first model response gets, which is every message sent while
-        //    already over the limit and every refused auto-resume.
+        //    turn's latest info, which the bridge attaches only when the SDK
+        //    sent a `rate_limit_event` during the turn.
         // 2. `_meta["_claude/rateLimit"]` on a `usage_update`, which the
         //    bridge sends only once the turn has usage to report.
+        //
+        // A turn refused by a freshly started agent process has neither: the
+        // CLI turns the prompt away from its own saved limit state without
+        // calling the API, so no `rate_limit_event` is sent and the error is
+        // a bare `{ errorKind: "rate_limit" }`. Every message sent to an idle
+        // session while over the limit and every refused auto-resume starts
+        // such a process. For those the reset is read from the message text
+        // below instead.
         //
         // Each field is taken from the first place that has it. Info that
         // does not say a limit was reached is skipped in both places (see
@@ -6454,13 +6462,54 @@ fn rate_limit_recovery_details(
         error_kind = data.and_then(|data| string_field(data, &["errorKind", "kind", "type"]));
     }
 
+    let usage_limit_message = usage_limit_message(error, provider_metadata);
+
+    // The reset a usage-limit message prints (`resets 4:10pm
+    // (Australia/Melbourne)`) stands in for a structured reset that is
+    // missing, or already past when the printed one is still ahead: a stale
+    // `rejected` info would otherwise send the pause to the minute-scale
+    // backoff. A structured reset still ahead always wins, and the parsed
+    // one goes through the same allowance check below.
+    //
+    // A printed reset that replaces a stale structured one also drops the
+    // limit type that came with it: that info describes a window that has
+    // since reset, and naming its kind (`five_hour`) beside the printed
+    // reset of another (`weekly limit · resets Dec 8 at 2am`) would put the
+    // wrong limit in the pause copy and the auto-resume prompt. The kind then
+    // falls back to the wording below.
+    let printed_reset_millis = usage_limit_message.as_deref().and_then(|message| {
+        usage_limit_reset::reset_millis_from_usage_limit_message(message, now_millis)
+    });
+    let replaces_stale_reset = details.resets_at.is_some();
+    let use_printed_reset = match details.resets_at.as_deref() {
+        None => true,
+        Some(structured) => {
+            crate::rate_limit_scheduler::parse_reset_timestamp_millis(structured)
+                .is_some_and(|millis| millis <= now_millis)
+                && printed_reset_millis.is_some_and(|millis| millis > now_millis)
+        }
+    };
+    if let Some(resets_at) = printed_reset_millis
+        .filter(|_| use_printed_reset)
+        .and_then(|millis| epoch_to_rfc3339_utc(millis, now_millis))
+    {
+        details.resets_at = Some(resets_at);
+        if replaces_stale_reset {
+            limit_type = None;
+        }
+    }
+
     // The kind is the limit type the bridge reported. Failing that, a
     // message worded as a reached usage limit names one (`USAGE_LIMIT_KIND`),
     // which is what tells a subscription limit from an API 429 when neither
     // a type nor a reset arrives. Then a bare `status`, the error's own
     // kind, and last the error text.
     details.kind = limit_type
-        .or_else(|| usage_limit_kind_from_message(error, provider_metadata))
+        .or_else(|| {
+            usage_limit_message
+                .as_ref()
+                .map(|_| crate::rate_limit_scheduler::USAGE_LIMIT_KIND.to_string())
+        })
         .or(status)
         .or(error_kind)
         .or_else(|| {
@@ -6521,20 +6570,21 @@ fn rate_limit_info_reports_a_reached_limit(rate_limit: &serde_json::Value) -> bo
         })
 }
 
-/// [`USAGE_LIMIT_KIND`](crate::rate_limit_scheduler::USAGE_LIMIT_KIND) when
-/// the failed prompt's message is worded as a reached subscription usage
-/// limit, for a failure that reported no limit type.
+/// The failed prompt's message when it is worded as a reached subscription
+/// usage limit. It names the kind
+/// ([`USAGE_LIMIT_KIND`](crate::rate_limit_scheduler::USAGE_LIMIT_KIND)) of
+/// a failure that reported no limit type, and its printed reset stands in
+/// for one that reported no reset.
 ///
 /// A subscription limit and an API rate limit can arrive with the same
-/// structured kind (`rate_limit`) and no reset: a Claude bridge older than
-/// claude-agent-acp #1610 sends nothing else for a turn refused before its
-/// first model response, and Codex sends text alone. They need different
-/// waits (hours against seconds), and the wording is what is left to tell
-/// them apart. This does not read the reset out of the text.
+/// structured kind (`rate_limit`) and no reset: claude-agent-acp sends
+/// nothing else for a turn a freshly started agent process refuses, and
+/// Codex sends text alone. They need different waits (hours against
+/// seconds), and the wording is what is left to tell them apart.
 ///
 /// A structured kind other than `rate_limit` stands: an `overloaded`
 /// failure is never a usage limit, whatever its text says.
-fn usage_limit_kind_from_message(
+fn usage_limit_message(
     error: &str,
     provider_metadata: Option<&serde_json::Value>,
 ) -> Option<String> {
@@ -6556,8 +6606,7 @@ fn usage_limit_kind_from_message(
         .map(str::to_string)
         .or_else(|| innermost_error_sentence(error))
         .unwrap_or_else(|| error.to_string());
-    has_usage_limit_wording(&message.to_lowercase())
-        .then(|| crate::rate_limit_scheduler::USAGE_LIMIT_KIND.to_string())
+    has_usage_limit_wording(&message.to_lowercase()).then_some(message)
 }
 
 /// Whether lowercased error text is worded as a subscription usage limit
@@ -11879,20 +11928,23 @@ draft file (its path is in your instructions), counting from the first non-blank
     }
 
     #[test]
-    fn rate_limit_recovery_details_has_no_reset_for_a_bare_error_kind() {
-        // A turn refused before its first usage by a bridge that sends no
-        // `rateLimit` (before claude-agent-acp #1610, or with no
-        // `rate_limit_event` in the turn): there is nothing structured to
-        // read, and the reset in the message text is not parsed. The
-        // message's wording still names it a usage limit, which is what
-        // keeps it off the backoff of an API `rate_limit`.
+    fn rate_limit_recovery_details_reads_the_printed_reset_of_a_bare_error_kind() {
+        // A turn refused by a freshly started agent process: the SDK sent
+        // no `rate_limit_event`, so the bridge sends no `rateLimit` and
+        // there is nothing structured to read. The message's wording names
+        // it a usage limit, which keeps it off the backoff of an API
+        // `rate_limit`, and the reset it prints is the one waited for.
         let metadata = claude_limit_metadata(None, None);
         let error = "Prompt failed: You've hit your session limit · resets 3:45pm (UTC)";
         assert!(is_rate_limit_error(error, Some(&metadata)));
 
         let details = rate_limit_recovery_details(error, Some(&metadata), RESET_TEST_NOW_MILLIS);
 
-        assert_eq!(details.resets_at, None);
+        // The end of the printed minute.
+        assert_eq!(
+            details.resets_at.as_deref(),
+            Some("2026-06-24T15:46:00.000Z")
+        );
         assert_eq!(details.kind.as_deref(), Some("usage_limit"));
     }
 

@@ -253,7 +253,8 @@ mod tests {
     /// auto-resume. The bridge sends no `usage_update` for such a turn, so
     /// the row holds the prompt error alone. `rate_limit` is the error's
     /// `data.rateLimit`, which a bridge older than claude-agent-acp #1610
-    /// does not send.
+    /// does not send, and no bridge sends for a turn a freshly started agent
+    /// process refuses.
     fn session_refused_before_usage(rate_limit: Option<serde_json::Value>) -> Session {
         let mut metadata = prompt_error_metadata("rate_limit", LIMIT_MESSAGE);
         if let Some(rate_limit) = rate_limit {
@@ -374,11 +375,12 @@ mod tests {
 
     const MINUTE_MS: i64 = 60_000;
 
-    /// The subscription case with no structured reset: a bridge older than
-    /// claude-agent-acp #1610 sends the error kind and the message, nothing
-    /// else. The wording names it a usage limit.
+    /// The subscription case with no structured reset: a turn a freshly
+    /// started agent process refuses gets the error kind and the message,
+    /// nothing else. The wording names it a usage limit, and the reset it
+    /// prints stands in for the missing one.
     #[test]
-    fn a_turn_refused_before_usage_with_no_reset_is_named_a_usage_limit() {
+    fn a_turn_refused_before_usage_with_no_structured_reset_takes_the_one_in_its_message() {
         let session = session_refused_before_usage(None);
 
         let decision = decide_failed_run(
@@ -393,26 +395,131 @@ mod tests {
         assert_eq!(
             decision.recovery,
             Some(RateLimitRecovery {
-                resets_at: None,
+                resets_at: Some("2026-11-12T11:01:00.000Z".to_string()),
                 kind: Some("usage_limit".to_string()),
             })
         );
     }
 
-    /// And it is parked on the slow schedule, not the minute-scale backoff
-    /// that used to spend its attempts long before the limit reset.
+    /// And it is parked for that reset, as a structured one would be, not
+    /// on the slow schedule that retried 40–50 minutes after it.
     #[test]
-    fn a_usage_limit_with_no_reset_parks_the_row_on_the_slow_schedule() {
+    fn a_bare_usage_limit_with_a_printed_reset_parks_the_row_for_it() {
         let store = Store::in_memory().unwrap();
         let session = session_refused_before_usage(None).with_agent("agent-1");
 
         let bookkeeping = park_failed_run(&store, &session, LIMIT_MESSAGE);
 
+        let parked = store.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(parked.rate_limit_kind.as_deref(), Some("usage_limit"));
+        assert_eq!(
+            parked.rate_limit_resets_at.as_deref(),
+            Some("2026-11-12T11:01:00.000Z")
+        );
         assert_eq!(bookkeeping.attempt, 1);
-        assert_eq!(bookkeeping.reason.as_deref(), Some("usage_limit_backoff"));
+        assert_eq!(bookkeeping.reason.as_deref(), Some("reset_at"));
         let retry_at = bookkeeping.next_retry_at.expect("a retry is scheduled");
-        let waits = (NOW_MS + 40 * MINUTE_MS)..=(NOW_MS + 50 * MINUTE_MS);
-        assert!(waits.contains(&retry_at), "{}", retry_at - NOW_MS);
+        // The printed 11am is taken as its minute's end, 11:01.
+        let reset_at = LIMIT_RESETS_AT_SECS * 1_000 + MINUTE_MS;
+        assert!(
+            (reset_at..=reset_at + 6 * MINUTE_MS).contains(&retry_at),
+            "the retry follows the end of the printed minute: {}",
+            retry_at - reset_at
+        );
+    }
+
+    /// A refused auto-resume starts a new agent process too, so its error is
+    /// as bare as the first. Here the session window reopened but the weekly
+    /// one closed: the retry is parked for the weekly reset its message
+    /// prints, on the same retry budget.
+    #[test]
+    fn a_refused_auto_resume_with_a_bare_error_waits_for_the_reset_in_its_message() {
+        const WEEKLY_BARE_MESSAGE: &str =
+            "Internal error: You've hit your weekly limit · resets Nov 14 at 2am (UTC)";
+        let store = Store::in_memory().unwrap();
+        let session = session_refused_before_usage(None).with_agent("agent-1");
+        let first = park_failed_run(&store, &session, LIMIT_MESSAGE);
+        let retry_now = first.next_retry_at.expect("a retry is scheduled");
+
+        // The scheduler's claim keeps the bookkeeping; the resumed turn's
+        // prompt error replaces the last one.
+        let parked = store.get_session(&session.id).unwrap().unwrap();
+        let mut metadata = parked.provider_metadata.clone().unwrap();
+        metadata["acp"]["promptError"] =
+            prompt_error_metadata("rate_limit", WEEKLY_BARE_MESSAGE)["acp"]["promptError"].clone();
+        assert!(store
+            .transition_to_running_with_provider_metadata(&session.id, Some(&metadata))
+            .unwrap());
+        let row = store.get_session(&session.id).unwrap().unwrap();
+
+        let decision = decide_failed_run(
+            Some(&row),
+            None,
+            &driver_error(WEEKLY_BARE_MESSAGE),
+            true,
+            retry_now,
+        );
+        let recovery = decision.recovery.expect("the refused resume pauses");
+        assert_eq!(
+            recovery,
+            RateLimitRecovery {
+                resets_at: Some("2026-11-14T02:01:00.000Z".to_string()),
+                kind: Some("usage_limit".to_string()),
+            }
+        );
+        assert!(crate::rate_limit_scheduler::pause_for_rate_limit(
+            &store,
+            None,
+            &session.id,
+            Some(WEEKLY_BARE_MESSAGE),
+            recovery.resets_at.as_deref(),
+            recovery.kind.as_deref(),
+            retry_now,
+        )
+        .unwrap());
+
+        let reparked = store.get_session(&session.id).unwrap().unwrap();
+        let bookkeeping = crate::rate_limit_scheduler::auto_recovery_from_metadata(
+            reparked.provider_metadata.as_ref(),
+        )
+        .expect("the pause writes retry bookkeeping");
+        assert_eq!(bookkeeping.attempt, 2);
+        assert_eq!(bookkeeping.reason.as_deref(), Some("reset_at"));
+        // 2026-11-14T02:01:00Z, the end of the printed minute.
+        let reset_at = 1_794_621_660_000;
+        let retry_at = bookkeeping.next_retry_at.expect("a retry is scheduled");
+        assert!(
+            (reset_at..=reset_at + 6 * MINUTE_MS).contains(&retry_at),
+            "the retry follows the weekly reset: {}",
+            retry_at - reset_at
+        );
+    }
+
+    /// A usage limit whose message prints no reset this can read is parked
+    /// on the slow schedule, not the minute-scale backoff that used to spend
+    /// its attempts long before the limit reset.
+    #[test]
+    fn a_usage_limit_with_no_reset_parks_the_row_on_the_slow_schedule() {
+        for message in [
+            "Internal error: You've hit your session limit",
+            "Internal error: You've hit your session limit · resets 11am (Nowhere/Special)",
+        ] {
+            let store = Store::in_memory().unwrap();
+            let mut session = session_refused_before_usage(None).with_agent("agent-1");
+            session.provider_metadata.as_mut().unwrap()["acp"]["promptError"]["message"] =
+                json!(message);
+
+            let bookkeeping = park_failed_run(&store, &session, message);
+
+            let parked = store.get_session(&session.id).unwrap().unwrap();
+            assert_eq!(parked.rate_limit_kind.as_deref(), Some("usage_limit"));
+            assert_eq!(parked.rate_limit_resets_at, None, "{message}");
+            assert_eq!(bookkeeping.attempt, 1);
+            assert_eq!(bookkeeping.reason.as_deref(), Some("usage_limit_backoff"));
+            let retry_at = bookkeeping.next_retry_at.expect("a retry is scheduled");
+            let waits = (NOW_MS + 40 * MINUTE_MS)..=(NOW_MS + 50 * MINUTE_MS);
+            assert!(waits.contains(&retry_at), "{}", retry_at - NOW_MS);
+        }
     }
 
     /// 2026-11-18T08:00:00Z in epoch seconds, six days after [`NOW_MS`].

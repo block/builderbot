@@ -37,6 +37,7 @@
 //!   `log::error!`, so FK failures are swallowed gracefully.
 
 pub(crate) mod attachments;
+mod auth_resume;
 mod connection_turn;
 mod disconnect;
 mod failed_run;
@@ -2383,6 +2384,10 @@ pub fn start_session(
                 woken_note::run_owes_woken_note(&store, &config.session_id, &config.prompt);
             let mut include_images = true;
             let mut startup_restarts = startup_restart::StartupRestarts::for_driver(&driver);
+            let mut auth_resumes = auth_resume::AuthResumes::for_run(
+                config.workspace_name.is_some(),
+                config.provider.as_deref(),
+            );
 
             loop {
                 remote_outbox_collected_for_turn.set(false);
@@ -2475,6 +2480,9 @@ pub fn start_session(
                 prompt_failed.set(false);
                 background_work_left.set(false);
                 reattached.set(false);
+                // What the agent records from here on is this turn's (see
+                // `auth_resume`).
+                let turn_began_at = crate::store::now_timestamp();
                 let turn = connection_turn::run_connection_turn(
                     &driver,
                     connection_turn::ConnectionTurnRequest {
@@ -2618,6 +2626,12 @@ pub fn start_session(
                 }
                 let turn_result = picked_up.result;
 
+                // A Stop, a quit and a reattached turn are not failures to
+                // start over or resume from.
+                let failure_ruled_out = cancel_token.is_cancelled()
+                    || reattached.get()
+                    || crate::app_lifecycle::is_quitting(&app_handle);
+
                 // A connection that failed before its prompt went out is
                 // started over once (see `startup_restart`): its turn's
                 // prompt row is already stored, and the agent never got it.
@@ -2627,9 +2641,7 @@ pub fn start_session(
                     &config.session_id,
                     &turn_result,
                     setup_failure,
-                    cancel_token.is_cancelled()
-                        || reattached.get()
-                        || crate::app_lifecycle::is_quitting(&app_handle),
+                    failure_ruled_out,
                     &mut agent_session_id,
                     &store,
                 ) {
@@ -2649,6 +2661,43 @@ pub fn start_session(
                     {
                         return Ok(AgentRunOutcome::Cancelled);
                     }
+                    continue;
+                }
+
+                // A turn the agent ended with `auth_required`, part-way
+                // through and with other sessions of the same agent still
+                // working, is resumed once (see `auth_resume`): the agent's
+                // processes share a credential, and a refresh that failed
+                // for several of them at once has passed after a wait. The
+                // wait is the startup retry's, with the same standing: the
+                // failed connection has settled, so the run holds no setup
+                // slot and no agent process, and a Stop or a quit ends it
+                // and the run. The resume is then a turn of this run, like
+                // the `write_note` follow-up below: its prompt row is
+                // stored, and the next connection loads the agent's session.
+                // A second `auth_required` falls through to the error.
+                if let Some(resume) = auth_resumes.after_turn(
+                    &store,
+                    &config.session_id,
+                    auth_resume::EndedTurn {
+                        result: &turn_result,
+                        prompt_failed: prompt_failed.get(),
+                        began_at: turn_began_at,
+                        ruled_out: failure_ruled_out,
+                    },
+                    |session_id| registry.is_running(session_id),
+                ) {
+                    if auth_resumes
+                        .wait_before(&config.session_id, &cancel_token)
+                        .await
+                        == startup_backoff::BackoffEnd::Stopped
+                    {
+                        return Ok(AgentRunOutcome::Cancelled);
+                    }
+                    prompt = auth_resumes
+                        .store_prompt(&store, &config.session_id)?
+                        .to_string();
+                    agent_session_id = Some(resume.agent_session_id);
                     continue;
                 }
 
@@ -10427,6 +10476,8 @@ pub fn emit_session_running(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    mod auth_resume_connection;
     mod control_grant;
     mod detached_recovery;
     mod detached_turn_pickup;

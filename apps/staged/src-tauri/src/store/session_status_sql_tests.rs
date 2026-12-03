@@ -97,6 +97,29 @@ fn test_status_polls_query_plans_use_the_status_index() {
     assert_status_reads_use_the_index(&conn);
 }
 
+/// The clustering check of a turn that failed with `auth_required` finds the
+/// running rows through the status index and each one's branch by its key.
+#[test]
+fn test_other_running_local_sessions_query_plan_uses_the_status_index() {
+    let store = Store::in_memory().unwrap();
+    let conn = store.conn.lock().unwrap();
+    let plan = query_plan(
+        &conn,
+        sql::other_running_local_session_ids_of_provider_sql(),
+        params!["claude", "session"],
+    );
+    assert!(
+        plan.contains("SEARCH s USING INDEX idx_sessions_status (status=?)"),
+        "{plan}"
+    );
+    assert!(
+        !plan
+            .lines()
+            .any(|line| line.ends_with("SCAN s") || line.ends_with("SCAN b")),
+        "{plan}"
+    );
+}
+
 /// The launch pass that looks for integrations a quit cut short reads the
 /// rows by status too, one search of the index for each half of its `OR`,
 /// and never the table from end to end.

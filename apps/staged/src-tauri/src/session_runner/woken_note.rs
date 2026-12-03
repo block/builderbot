@@ -25,6 +25,7 @@ use crate::rate_limit_scheduler::{AUTO_RETRY_RESUME_PROMPT, NETWORK_RESUME_PROMP
 use crate::session_wakeups::message::is_wake_up_message;
 use crate::store::{MessageRole, Store};
 
+use super::auth_resume::AUTH_RESUME_PROMPT;
 use super::{
     note_write_followup_due, note_write_followup_prompt, stored_note_has_body,
     woken_note_followup_prompt,
@@ -32,9 +33,11 @@ use super::{
 
 /// Whether `prompt` is one Staged sends to carry an interrupted turn on: the
 /// automatic resume after a rate-limit or network pause (which is also what
-/// every Resume button sends), or the resume of a session that was running
-/// when Staged was closed. The app keeps the same list
-/// (`stagedResumePrompts.ts`).
+/// every Resume button sends), the resume of a session that was running
+/// when Staged was closed, or the resume of a turn the agent ended with a
+/// transient `auth_required` (`auth_resume`; sent inside the run, so no run
+/// starts on it, but a later run finds it in the transcript). The app keeps
+/// the same list (`stagedResumePrompts.ts`).
 ///
 /// Such a prompt asks for nothing new. The turn it starts is the turn that
 /// was cut short, and owes what that one owed.
@@ -45,6 +48,7 @@ pub(super) fn is_resume_prompt(prompt: &str) -> bool {
         REPO_SESSION_RESUME_PROMPT,
         PROJECT_SESSION_RESUME_PROMPT,
         PROJECT_SESSION_WAITING_RESUME_PROMPT,
+        AUTH_RESUME_PROMPT,
     ]
     .contains(&prompt.trim())
 }

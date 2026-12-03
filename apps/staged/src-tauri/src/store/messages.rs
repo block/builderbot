@@ -1089,6 +1089,28 @@ impl Store {
         .map_err(Into::into)
     }
 
+    /// Whether the session's transcript holds a user message whose text is
+    /// exactly `content`.
+    ///
+    /// A prompt Staged sends on its own is stored as a plain user row, so
+    /// this is how a caller asks whether a session was ever sent one (see
+    /// `session_runner::auth_resume`).
+    pub fn session_has_user_message(
+        &self,
+        session_id: &str,
+        content: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.read_conn();
+        conn.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM session_messages
+               WHERE session_id = ?1 AND role = 'user' AND content = ?2)",
+            params![session_id, content],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+    }
+
     /// Whether a session's agent reached its model provider at or after
     /// `since`: the session recorded a tool call or its result, a result the
     /// agent did not mark as an error, or a prompt response.

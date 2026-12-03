@@ -759,6 +759,26 @@ impl Store {
         Ok(sessions)
     }
 
+    /// The ids of the other sessions of `provider` that are `running` on
+    /// this machine, oldest first: every `running` row of that agent but
+    /// `except`, left out when its branch is on a remote workspace.
+    ///
+    /// A row says a session is running, not that a process still runs it;
+    /// the caller checks the ids against the session registry.
+    pub fn other_running_local_session_ids_of_provider(
+        &self,
+        provider: &str,
+        except: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let conn = self.read_conn();
+        let mut stmt =
+            conn.prepare(session_status_sql::other_running_local_session_ids_of_provider_sql())?;
+        let ids = stmt
+            .query_map(params![provider, except], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
     /// Sessions parked in `error`/[`CompletionReason::Detached`]: remote
     /// sessions Staged lost while their agent may still have been working.
     /// The dead-owner sweep re-polls the remote note sessions among them for

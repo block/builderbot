@@ -226,7 +226,11 @@ impl StartupRestarts {
         cancel: &CancellationToken,
     ) -> BackoffEnd {
         match restart {
-            StartupRestart::RetryTimedOutSetup => self.retry_backoff.wait(session_id, cancel).await,
+            StartupRestart::RetryTimedOutSetup => {
+                self.retry_backoff
+                    .wait(session_id, cancel, "retrying its timed-out ACP setup")
+                    .await
+            }
             StartupRestart::StartFresh => BackoffEnd::Elapsed,
         }
     }

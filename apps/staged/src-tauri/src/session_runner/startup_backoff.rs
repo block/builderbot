@@ -1,30 +1,37 @@
-//! The wait before a timed-out startup is retried.
+//! The wait before a run makes another connection after one that failed.
 //!
-//! A setup step that timed out is retried once on a fresh agent process (see
-//! `startup_restart`). That retry used to start at once. A setup times out
-//! when the machine is too busy to start an agent within a step's deadline,
-//! and it is no less busy the moment after: on 2026-12-02, 12 of the 13
-//! sessions whose `initialize` timed out timed out a second time, each
-//! having added one more agent process to the load that stalled the first.
+//! Two failures are followed by a second connection, and each waits first:
 //!
-//! So the retry waits first: [`RetryBackoff::DEFAULT`], half a minute to a
-//! minute. The length is picked at random within that, so the sessions that
-//! timed out together (they were started together) do not all come back in
-//! the same instant.
+//! - A setup step that timed out is retried once on a fresh agent process
+//!   (see `startup_restart`). That retry used to start at once. A setup
+//!   times out when the machine is too busy to start an agent within a
+//!   step's deadline, and it is no less busy the moment after: on
+//!   2026-12-02, 12 of the 13 sessions whose `initialize` timed out timed
+//!   out a second time, each having added one more agent process to the
+//!   load that stalled the first.
+//! - A turn the agent ended with `auth_required` while other sessions of
+//!   the same agent worked on is resumed once (see `auth_resume`). The
+//!   credential event behind it (a token refresh or a keychain read the
+//!   agent's processes share) takes a moment to pass.
+//!
+//! So the next connection waits first: [`RetryBackoff::DEFAULT`], half a
+//! minute to a minute. The length is picked at random within that, so the
+//! sessions that failed together (they were started together, or share the
+//! credential) do not all come back in the same instant.
 //!
 //! The wait is between connections. The failed one has settled and its agent
 //! process is gone, so the run holds no setup slot (`acp_client::SetupGate`)
-//! while it waits, and other sessions launch meanwhile; the retry queues for
-//! a slot like any launch once the wait is over. A Stop, or a quit, ends the
-//! wait at once, and the run then ends as one stopped before it launched
-//! anything.
+//! while it waits, and other sessions launch meanwhile; the next connection
+//! queues for a slot like any launch once the wait is over. A Stop, or a
+//! quit, ends the wait at once, and the run then ends cancelled with no
+//! further agent started.
 
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-/// How long a run waits before it retries a setup that timed out: between
-/// `min` and `max`, evenly spread.
+/// How long a run waits before the connection that follows a failed one:
+/// between `min` and `max`, evenly spread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RetryBackoff {
     pub(super) min: Duration,
@@ -35,6 +42,8 @@ impl RetryBackoff {
     /// Long enough for a burst of launches to get through setup (three at a
     /// time, see `acp_client::SetupGate`) before the retry adds to it, and
     /// short next to the two setup timeouts the run sits through either way.
+    /// A resume after `auth_required` waits as long: a token refresh that
+    /// failed under load has been tried again by then.
     pub(super) const DEFAULT: Self = Self {
         min: Duration::from_secs(30),
         max: Duration::from_secs(60),
@@ -47,11 +56,17 @@ impl RetryBackoff {
     }
 
     /// Wait out one backoff for `session_id`, unless `cancel` fires first (a
-    /// cancel already in before the call included).
-    pub(super) async fn wait(&self, session_id: &str, cancel: &CancellationToken) -> BackoffEnd {
+    /// cancel already in before the call included). `ahead_of` says, for the
+    /// log, what the run does once the wait is over.
+    pub(super) async fn wait(
+        &self,
+        session_id: &str,
+        cancel: &CancellationToken,
+        ahead_of: &str,
+    ) -> BackoffEnd {
         let delay = self.delay(rand::random());
         log::info!(
-            "Session {session_id}: waiting {:.1}s before retrying its timed-out ACP setup",
+            "Session {session_id}: waiting {:.1}s before {ahead_of}",
             delay.as_secs_f64()
         );
         let waiting_since = tokio::time::Instant::now();
@@ -59,8 +74,8 @@ impl RetryBackoff {
             biased;
             _ = cancel.cancelled() => {
                 log::info!(
-                    "Session {session_id}: stopped {:.1}s into the wait before its ACP setup \
-                     retry; no agent is started",
+                    "Session {session_id}: stopped {:.1}s into the wait before {ahead_of}; no \
+                     agent is started",
                     waiting_since.elapsed().as_secs_f64()
                 );
                 BackoffEnd::Stopped
@@ -76,7 +91,7 @@ impl Default for RetryBackoff {
     }
 }
 
-/// How a wait before a restart ended.
+/// How a wait before the next connection ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BackoffEnd {
     /// It ran out, or there was none to sit out: make the next connection.
@@ -90,6 +105,7 @@ mod tests {
     use super::*;
 
     const SESSION: &str = "session";
+    const AHEAD_OF: &str = "retrying";
 
     #[test]
     fn the_default_wait_is_between_half_a_minute_and_a_minute() {
@@ -135,7 +151,9 @@ mod tests {
         let backoff = RetryBackoff::default();
         let started = tokio::time::Instant::now();
 
-        let end = backoff.wait(SESSION, &CancellationToken::new()).await;
+        let end = backoff
+            .wait(SESSION, &CancellationToken::new(), AHEAD_OF)
+            .await;
 
         assert_eq!(end, BackoffEnd::Elapsed);
         let waited = started.elapsed();
@@ -156,7 +174,7 @@ mod tests {
             stop.cancel();
         });
 
-        let end = backoff.wait(SESSION, &cancel).await;
+        let end = backoff.wait(SESSION, &cancel, AHEAD_OF).await;
 
         assert_eq!(end, BackoffEnd::Stopped);
         assert_eq!(started.elapsed(), Duration::from_secs(7));
@@ -168,7 +186,9 @@ mod tests {
         cancel.cancel();
         let started = tokio::time::Instant::now();
 
-        let end = RetryBackoff::default().wait(SESSION, &cancel).await;
+        let end = RetryBackoff::default()
+            .wait(SESSION, &cancel, AHEAD_OF)
+            .await;
 
         assert_eq!(end, BackoffEnd::Stopped);
         assert_eq!(started.elapsed(), Duration::ZERO);
@@ -182,8 +202,14 @@ mod tests {
             max: Duration::ZERO,
         };
         let cancel = CancellationToken::new();
-        assert_eq!(none.wait(SESSION, &cancel).await, BackoffEnd::Elapsed);
+        assert_eq!(
+            none.wait(SESSION, &cancel, AHEAD_OF).await,
+            BackoffEnd::Elapsed
+        );
         cancel.cancel();
-        assert_eq!(none.wait(SESSION, &cancel).await, BackoffEnd::Stopped);
+        assert_eq!(
+            none.wait(SESSION, &cancel, AHEAD_OF).await,
+            BackoffEnd::Stopped
+        );
     }
 }

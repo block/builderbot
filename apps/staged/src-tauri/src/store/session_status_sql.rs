@@ -21,6 +21,23 @@ pub(super) fn running_sessions_sql() -> String {
     )
 }
 
+/// [`super::Store::other_running_local_session_ids_of_provider`]. `?1` is the
+/// provider and `?2` the session left out.
+///
+/// The ids of the `running` sessions of one agent that run on this machine:
+/// a session with no branch (a project session, a Pikchr sub-session) or on
+/// a branch with no workspace. Asked when a turn fails with `auth_required`
+/// (`session_runner::auth_resume`), not on a timer. The running rows come
+/// from the status index, and each one's branch from its primary key.
+pub(super) fn other_running_local_session_ids_of_provider_sql() -> &'static str {
+    "SELECT s.id
+     FROM sessions s
+     LEFT JOIN branches b ON b.id = s.branch_id
+     WHERE s.status = 'running' AND s.provider = ?1 AND s.id <> ?2
+       AND b.workspace_name IS NULL
+     ORDER BY s.created_at ASC"
+}
+
 /// [`super::Store::get_detached_sessions`]. `?1` is the completion reason.
 pub(super) fn detached_sessions_sql() -> String {
     format!(

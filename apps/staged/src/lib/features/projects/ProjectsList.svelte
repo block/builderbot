@@ -72,6 +72,8 @@
   import type { RepoSelection } from '../../shared/githubUrl';
   import { viewport } from '../../shared/viewport.svelte';
   import TopBarPortal from '../layout/TopBarPortal.svelte';
+  import { springLoadTargets } from '../branches/springLoadTarget';
+  import type { SpringLoadTarget } from '../../shared/springLoad';
 
   // Data comes from the shared projectsData store — returning to the landing
   // page paints instantly from memory while the store revalidates in the
@@ -417,6 +419,22 @@
     selectProject(projectId);
   }
 
+  // A file drag from the OS that rests on a card opens its project, so the
+  // drag can carry on to one of its branch cards: on this page there is no
+  // sidebar to do it from. No card here is ever the open project, since
+  // opening one leaves the page. (The board's cards do the same, in
+  // ProjectsBoard.)
+  function springLoadCardAt(hit: Element): SpringLoadTarget | null {
+    const card = hit.closest<HTMLElement>('.project-card[data-project-id]');
+    const projectId = card?.dataset.projectId;
+    if (!card || !projectId || isProjectDeleting(projectId)) return null;
+    return {
+      key: `grid-project:${projectId}`,
+      element: card,
+      open: () => openProject(projectId),
+    };
+  }
+
   function verifyCommandKeyState(e: KeyboardEvent | MouseEvent) {
     // Verify the command key is actually held down by checking the event's metaKey/ctrlKey
     const actuallyHeld = e.metaKey || e.ctrlKey;
@@ -602,7 +620,11 @@
             onOpen={openProject}
           />
         {:else}
-          <div class="projects-grid" onpointerdowncapture={cardOrder.rowsPointerdown}>
+          <div
+            class="projects-grid"
+            onpointerdowncapture={cardOrder.rowsPointerdown}
+            use:springLoadTargets={springLoadCardAt}
+          >
             {#each cardOrder.rows as project (project.id)}
               {@const status = getProjectStatus(
                 project.id,
@@ -631,7 +653,11 @@
               >
                 <ContextMenu.Root>
                   <ContextMenu.Trigger class="contents">
-                    <button class="project-card" onclick={() => openProject(project.id)}>
+                    <button
+                      class="project-card"
+                      data-project-id={project.id}
+                      onclick={() => openProject(project.id)}
+                    >
                       {#if viewport.showShortcutHints && isCommandKeyHeld && shortcut !== undefined}
                         <div class="keyboard-shortcut-overlay">
                           <span class="command-icon">⌘</span>
@@ -867,6 +893,14 @@
     .project-card:hover {
       background-color: var(--bg-hover);
     }
+  }
+
+  /* A file drag resting on a card (shared/springLoad.ts): the fill a press
+     would land on, ringed so it reads against the page, and blinked off and
+     on before the card opens. The attribute is set from script. */
+  .project-card:global([data-spring-loaded='on']) {
+    background-color: var(--bg-hover);
+    box-shadow: inset 0 0 0 1px var(--ui-accent);
   }
 
   .card-header {

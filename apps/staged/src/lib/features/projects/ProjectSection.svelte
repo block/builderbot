@@ -60,6 +60,7 @@
   import { projectDisplayName } from '../../shared/utils';
   import ProjectTagPills from './ProjectTagPills.svelte';
   import { Button } from '$lib/components/ui/button';
+  import { springLoadTarget } from '../branches/springLoadTarget';
   import Spinner from '../../shared/Spinner.svelte';
   import {
     navigation,
@@ -1270,7 +1271,12 @@
     {/if}
 
     <div class="project-session-footer" class:empty={projectNotes.length === 0}>
-      <span class={projectNotes.length === 0 ? 'inline-flex flex-1' : 'inline-flex'}>
+      <!-- A file drag from the OS that rests on the button opens the dialog,
+           which takes the drop: the project header takes none itself. -->
+      <span
+        class={projectNotes.length === 0 ? 'inline-flex flex-1' : 'inline-flex'}
+        use:springLoadTarget={{ open: openProjectSessionModal }}
+      >
         <Button
           variant="ghost"
           onclick={openProjectSessionModal}
@@ -1536,6 +1542,16 @@
   .project-session-footer.empty {
     padding: 0;
     margin: 0;
+  }
+
+  /* A file drag resting on the New project note button (shared/springLoad.ts):
+     the look of its hover plus a ring, blinked off and on before the dialog
+     opens. The wrapper carries the attribute, set from script. */
+  .project-session-footer > :global(span[data-spring-loaded='on'] [data-slot='button']) {
+    border-color: var(--note-color);
+    background-color: var(--note-bg);
+    color: var(--note-color);
+    box-shadow: 0 0 0 1px var(--note-color);
   }
 
   /* A taller New-note control on a touch screen (as in BranchTimeline's

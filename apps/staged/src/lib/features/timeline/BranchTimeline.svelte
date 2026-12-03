@@ -87,6 +87,7 @@
   } from './independentSessionCopy';
   import { isImplementingPhase } from '../../shared/independentPhase';
   import { parallelSlotFree } from '../branches/branchSessionQueue';
+  import { springLoadTarget } from '../branches/springLoadTarget';
   import { disconnectedSessionsStore } from '../../stores/disconnectedSessions.svelte';
   import { disconnectedLabel } from '../../shared/disconnectedSession';
   import { resumeButtonLabel } from '../../shared/resumeLabel';
@@ -1166,6 +1167,14 @@
     items.length === 0 && pendingAdds.length === 0 && pendingItems.length === 0
   );
 
+  // The new-session buttons open their dialogs under a resting file drag
+  // (shared/springLoad.ts), but not while they are enlarged. They sit inside
+  // the branch card, which takes file drops itself, and on an empty timeline
+  // they fill the footer row: that is where a file meant for the card comes to
+  // rest, and a pause there would open a dialog and send the drop into a
+  // new-session prompt instead of onto the timeline.
+  let newSessionSpringLoadOff = $derived(newSessionDisabled || actionButtonsEnlarged);
+
   // ── Footer overflow ───────────────────────────────────────────────────
   //
   // The label tiers are container queries, but the `…` menu's content is
@@ -1593,7 +1602,16 @@
             class:footer-left-actions-enlarged={actionButtonsEnlarged}
           >
             {#if onNewNote && !footerOverflow.note}
-              <span class={actionButtonsEnlarged ? 'inline-flex flex-1' : 'inline-flex'}>
+              <span
+                class={[
+                  'spring-load-note',
+                  actionButtonsEnlarged ? 'inline-flex flex-1' : 'inline-flex',
+                ]}
+                use:springLoadTarget={{
+                  open: () => onNewNote?.(),
+                  disabled: newSessionSpringLoadOff,
+                }}
+              >
                 <Button
                   variant="ghost"
                   onclick={onNewNote}
@@ -1633,7 +1651,16 @@
               </span>
             {/if}
             {#if onNewCommit && !footerOverflow.commit}
-              <span class={actionButtonsEnlarged ? 'inline-flex flex-1' : 'inline-flex'}>
+              <span
+                class={[
+                  'spring-load-commit',
+                  actionButtonsEnlarged ? 'inline-flex flex-1' : 'inline-flex',
+                ]}
+                use:springLoadTarget={{
+                  open: () => onNewCommit?.(),
+                  disabled: newSessionSpringLoadOff,
+                }}
+              >
                 <Button
                   variant="ghost"
                   onclick={onNewCommit}
@@ -1673,7 +1700,16 @@
               </span>
             {/if}
             {#if onNewReview && !footerOverflow.review}
-              <span class={actionButtonsEnlarged ? 'inline-flex flex-1' : 'inline-flex'}>
+              <span
+                class={[
+                  'spring-load-review',
+                  actionButtonsEnlarged ? 'inline-flex flex-1' : 'inline-flex',
+                ]}
+                use:springLoadTarget={{
+                  open: () => onNewReview?.(),
+                  disabled: newSessionSpringLoadOff,
+                }}
+              >
                 <Button
                   variant="ghost"
                   onclick={(e) => onNewReview?.(e)}
@@ -1850,6 +1886,33 @@
   .footer-left-actions-enlarged {
     gap: 10px;
     flex: 1;
+  }
+
+  /* A file drag from the OS that rests on a new-session button opens its
+     dialog, which takes the drop (shared/springLoad.ts), except while the
+     buttons are enlarged (newSessionSpringLoadOff). The wrapper carries
+     the attribute, set from script, and the button takes the look of its own
+     hover plus a ring, blinked off and on before the dialog opens. */
+  .spring-load-note {
+    --spring-load-color: var(--note-color);
+    --spring-load-bg: var(--note-bg);
+  }
+
+  .spring-load-commit {
+    --spring-load-color: var(--commit-color);
+    --spring-load-bg: var(--commit-bg);
+  }
+
+  .spring-load-review {
+    --spring-load-color: var(--review-color);
+    --spring-load-bg: var(--review-bg);
+  }
+
+  .footer-left-actions > :global(span[data-spring-loaded='on'] [data-slot='button']) {
+    border-color: var(--spring-load-color);
+    background-color: var(--spring-load-bg);
+    color: var(--spring-load-color);
+    box-shadow: 0 0 0 1px var(--spring-load-color);
   }
 
   /* Taller footer controls on a touch screen rather than `touch-hit` areas,

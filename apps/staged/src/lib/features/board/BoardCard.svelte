@@ -156,6 +156,13 @@
     }
   }
 
+  /* A file drag resting on the card (shared/springLoad.ts; ProjectsBoard
+     registers the cards), as on the grid's cards. Set from script. */
+  .board-card:global([data-spring-loaded='on']) {
+    background-color: var(--bg-hover);
+    box-shadow: inset 0 0 0 1px var(--ui-accent);
+  }
+
   /* Left behind while its copy is in hand (BoardDragGhost). */
   .board-card.dragging {
     opacity: 0.4;

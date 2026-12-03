@@ -888,12 +888,31 @@
     if (openNote) void loadChildHashtagItems(openNote.noteId, true);
   }
 
+  /**
+   * Whether the note itself is finished: written, by a session that is not in
+   * a turn. Asked without the wake-up, unlike `projectNoteRowPhase`. A
+   * session waiting to be woken reads as running on its row, but the note it
+   * wrote is as finished as any: it can be referred to and marked read or
+   * unread, and its chat's replies and reply draft show on its row.
+   */
   function isCompletedProjectNote(note: ProjectNote): boolean {
-    return projectNoteRowPhase(note) === 'done';
+    return noteRowPhase(note) === 'done';
   }
 
+  /** The read state the note's context menu offers to toggle, if any. */
   function projectNoteReadState(note: ProjectNote) {
     return isCompletedProjectNote(note) ? noteReadState(note) : null;
+  }
+
+  /**
+   * Whether the note's row carries the unread dot. Only a row that reads as
+   * finished does: a written note whose session is in a turn shows none, and
+   * neither does one whose session reads as running while it waits to be
+   * woken. The note stays unread, and the dot is back when the row is the
+   * finished note's again.
+   */
+  function showsNoteUnread(note: ProjectNote): boolean {
+    return projectNoteRowPhase(note) === 'done' && projectNoteReadState(note) === 'unread';
   }
 
   function setProjectNoteRead(noteId: string, read: boolean) {
@@ -1245,7 +1264,9 @@
                  keeps those of children still going, and the map holds only
                  the sessions that were asked. A session waiting to be woken
                  when they end reads as running, so a click on its row opens
-                 its chat, which says what it waits on. -->
+                 its chat, which says what it waits on. What belongs to a
+                 note it has written stays: its chat's replies and reply
+                 draft here, and its context-menu actions. -->
             <TimelineRow
               type={row.type}
               title={row.title}
@@ -1255,9 +1276,9 @@
               deleting={isDeleting}
               isLast={false}
               sessionId={note.sessionId ?? undefined}
-              chatState={row.type === 'note' ? noteChatState(note) : 'none'}
-              unread={projectNoteReadState(note) === 'unread'}
-              hasDraft={row.type === 'note' && replyDraftPresence.has(note.sessionId)}
+              chatState={isCompletedProjectNote(note) ? noteChatState(note) : 'none'}
+              unread={showsNoteUnread(note)}
+              hasDraft={isCompletedProjectNote(note) && replyDraftPresence.has(note.sessionId)}
               onItemClick={row.type === 'note'
                 ? // A finished note opens on the note.
                   () => openProjectNote(note)

@@ -118,7 +118,7 @@ export function runningSecondaryMeta(
  *
  * A session that did ask is not a finished row: it reads as running
  * (`noteRowPhase`) and shows its badges with no line ahead of them
- * (`runningSecondaryMeta`).
+ * (`projectNoteRow`).
  */
 export function finishedSecondaryMeta(badges: ChildSessionBadgeProps[]): string | undefined {
   return badges.length > 0 ? stillRunningLabel(badges.length) : undefined;

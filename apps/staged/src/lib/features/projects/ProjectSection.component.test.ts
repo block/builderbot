@@ -50,6 +50,10 @@ const {
     ),
     deleteProjectNote: vi.fn(async (_noteId: string): Promise<void> => {}),
     cancelSession: vi.fn(async (_sessionId: string): Promise<void> => {}),
+    // "Mark as read" on a note's context menu.
+    setProjectNoteRead: vi.fn(
+      async (_noteId: string, _read: boolean): Promise<ProjectNote | null> => null
+    ),
     listChildSessions: vi.fn(async (_sessionId: string): Promise<ChildSessionInfo[]> => []),
     // What the note dialog's `#note:` references are built from once it opens.
     listChildNotes: vi.fn(async (_projectNoteId: string) => []),
@@ -149,6 +153,7 @@ vi.mock('../../commands', async (importOriginal) => ({
 import ProjectSection from './ProjectSection.svelte';
 import { reactiveProps } from '../sessions/testStubs/reactiveProps.svelte';
 import { sessionWakeupsStore } from '../../stores/sessionWakeups.svelte';
+import { replyDraftPresence } from '../sessions/replyDrafts';
 
 const project = {
   id: 'project-1',
@@ -294,6 +299,23 @@ function rowFor(sessionId: string): HTMLElement {
   );
   if (!row) throw new Error(`no row for ${sessionId}`);
   return row;
+}
+
+/** What the context menu holds for a session's row, found by the row's menu key. */
+function menuActionFor(sessionId: string): HTMLElement {
+  const key = rowFor(sessionId).dataset.contextMenuKey;
+  const action = document.querySelector<HTMLElement>(
+    `[data-testid="context-menu-action"][data-key="${key}"]`
+  );
+  if (!action) throw new Error(`no context-menu action for ${sessionId}`);
+  return action;
+}
+
+/** The row's menu item marking its note `state`, when the menu offers it. */
+function menuMarkButton(sessionId: string, state: 'read' | 'unread'): HTMLButtonElement | null {
+  return menuActionFor(sessionId).querySelector<HTMLButtonElement>(
+    `[data-testid="menu-mark-${state}"]`
+  );
 }
 
 function resumeButton(sessionId: string): HTMLButtonElement | null {
@@ -1050,6 +1072,125 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
     await emitWakeup('session-1', NO_WAKEUP);
     expect(rowFor('session-1').dataset.type).toBe('note');
 
+    unmount(section);
+  });
+
+  it('dates a written note’s waiting row as the finished note’s is when it has no badges', async () => {
+    listNotes(completedNote);
+    const section = mountSection();
+    await settle();
+    // The finished note's subtitle: when it was written.
+    const dated = rowFor('session-1').dataset.secondaryMeta;
+    expect(dated).toBeTruthy();
+
+    // It waits on a repo session that is not among its children: the
+    // children have not been read, or the target is between states.
+    await emitWakeup('session-1', armedWakeup('child-1'));
+
+    const row = rowFor('session-1');
+    expect(row.dataset.type).toBe('generating-note');
+    expect(row.dataset.title).toBe('A finished note');
+    expect(row.dataset.childBadges).toBe('');
+    // No turn is running and the note is written: nothing is being generated.
+    expect(row.dataset.secondaryMeta).toBe(dated);
+    expect(rowText(row)).not.toMatch(/generating|waiting/i);
+
+    unmount(section);
+  });
+
+  it('keeps a written note’s menu actions, chat state and reply draft while its session waits', async () => {
+    // Unread, with a reply in its chat the user has not seen and one of the
+    // user's own left unsent.
+    listNotes(noteWith({ readAt: null, lastChatMessageAt: 5, chatReadAt: null }));
+    listChildren({ 'session-1': [childSession('child-1')] });
+    replyDraftPresence.preview('session-1', { quotes: [], text: 'An unsent reply' });
+    commandMocks.setProjectNoteRead.mockImplementation(async (noteId, read) =>
+      noteWith({ id: noteId, readAt: read ? 9 : null })
+    );
+    const section = mountSection();
+    await settle();
+    // The finished note: all of it shows, the unread dot included.
+    expect(rowFor('session-1').dataset).toMatchObject({
+      type: 'note',
+      unread: 'true',
+      chatState: 'unread',
+      hasDraft: 'true',
+    });
+
+    await emitWakeup('session-1', armedWakeup('child-1'));
+
+    // The row reads as running, and like any running row carries no unread
+    // dot. What belongs to the note is still there.
+    const row = rowFor('session-1');
+    expect(row.dataset).toMatchObject({
+      type: 'generating-note',
+      unread: 'false',
+      chatState: 'unread',
+      hasDraft: 'true',
+    });
+    expect(row.dataset.childBadges).toBe('child-1:running');
+    expect(resumeButton('session-1')).toBeNull();
+    // The note is still unread, so the menu marks it read,
+    expect(menuMarkButton('session-1', 'unread')).toBeNull();
+    menuMarkButton('session-1', 'read')!.click();
+    await settle();
+    expect(commandMocks.setProjectNoteRead.mock.calls).toEqual([['note-1', true]]);
+    // and it can be referred to from a new session.
+    expect(menuActionFor('session-1').dataset.hashtagRef).toBe(REF);
+    writer.saveNow.mockClear();
+    writer.scheduleSave.mockClear();
+    loadDraftMock.mockImplementation(async () => null);
+    clickReferring();
+    await settle();
+    expect(promptInput()).not.toBeNull();
+    expect(savedPrompts().some((prompt) => prompt.includes(REF))).toBe(true);
+
+    replyDraftPresence.preview('session-1', { quotes: [], text: '' });
+    unmount(section);
+  });
+
+  it('offers to mark a read note unread while its session waits', async () => {
+    listNotes(noteWith({ readAt: 5 }));
+    commandMocks.getSessionWakeup.mockImplementation(async () => armedWakeup('child-1'));
+    const section = mountSection();
+    await settle();
+
+    const row = rowFor('session-1');
+    expect(row.dataset).toMatchObject({
+      type: 'generating-note',
+      unread: 'false',
+      chatState: 'none',
+      hasDraft: 'false',
+    });
+    expect(menuMarkButton('session-1', 'read')).toBeNull();
+    expect(menuMarkButton('session-1', 'unread')).not.toBeNull();
+
+    unmount(section);
+  });
+
+  // What the waiting row's unread dot is matched to: a written note whose
+  // session is in a turn carries none. Unlike a waiting one it is not a
+  // finished note meanwhile, so its menu offers neither the reference nor
+  // the read marks, and its row shows no chat state or reply draft.
+  it('shows no unread dot or note actions on a written note whose session is in a turn', async () => {
+    listNotes(
+      noteWith({ sessionStatus: 'running', readAt: null, lastChatMessageAt: 5, chatReadAt: null })
+    );
+    replyDraftPresence.preview('session-1', { quotes: [], text: 'An unsent reply' });
+    const section = mountSection();
+    await settle();
+
+    expect(rowFor('session-1').dataset).toMatchObject({
+      type: 'generating-note',
+      unread: 'false',
+      chatState: 'none',
+      hasDraft: 'false',
+    });
+    expect(menuActionFor('session-1').dataset.hashtagRef).toBe('');
+    expect(menuMarkButton('session-1', 'read')).toBeNull();
+    expect(menuMarkButton('session-1', 'unread')).toBeNull();
+
+    replyDraftPresence.preview('session-1', { quotes: [], text: '' });
     unmount(section);
   });
 

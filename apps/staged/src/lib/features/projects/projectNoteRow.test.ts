@@ -159,16 +159,56 @@ describe('projectNoteRow', () => {
       title: 'A finished note',
       secondaryMeta: undefined,
     });
-    // An untitled note has nothing to keep.
-    expect(
-      projectNoteRow(note({ title: ' ' }), { deleting: false, nowMs: NOW, wakeup: armed }).title
-    ).toBe('Generating note…');
     // Delivered or stopped, it is the finished note again.
     expect(projectNoteRow(note(), { deleting: false, nowMs: NOW, childBadges: [] })).toEqual({
       type: 'note',
       title: 'A finished note',
       secondaryMeta: '5m ago',
     });
+  });
+
+  it('dates a written note whose session is waiting when it has no badges to show', () => {
+    // Before the badges are read, or with none in flight. No turn is running
+    // and the note is written, so the row does not say one is being generated.
+    expect(projectNoteRow(note(), { deleting: false, nowMs: NOW, wakeup: armed })).toEqual({
+      type: 'generating-note',
+      title: 'A finished note',
+      secondaryMeta: '5m ago',
+    });
+    expect(
+      projectNoteRow(note({ updatedAt: 8 * 60_000 }), {
+        deleting: false,
+        nowMs: NOW,
+        wakeup: armed,
+        childBadges: [],
+      }).secondaryMeta
+    ).toBe('Updated 2m ago');
+    // Untitled, it is titled as the finished note's row is.
+    expect(
+      projectNoteRow(note({ title: '' }), { deleting: false, nowMs: NOW, wakeup: armed })
+    ).toEqual({
+      type: 'generating-note',
+      title: 'Untitled note',
+      secondaryMeta: '5m ago',
+    });
+    // A stream title or hint left over from its turn is not shown.
+    expect(
+      projectNoteRow(note(), {
+        deleting: false,
+        nowMs: NOW,
+        wakeup: armed,
+        liveTitle: 'Plan the rollout',
+        liveHint: 'Reading the deploy docs',
+      })
+    ).toEqual({
+      type: 'generating-note',
+      title: 'A finished note',
+      secondaryMeta: '5m ago',
+    });
+    // Being deleted, it says so like any row.
+    expect(
+      projectNoteRow(note(), { deleting: true, nowMs: NOW, wakeup: armed }).secondaryMeta
+    ).toBe('Deleting...');
   });
 
   it('never says a waiting session is waiting, in its title or its subtitle', () => {
@@ -184,6 +224,10 @@ describe('projectNoteRow', () => {
           expect(row.type).toBe('generating-note');
           expect(row.title).not.toMatch(/waiting/i);
           expect(row.secondaryMeta ?? '').not.toMatch(/waiting/i);
+          // Nor that a note it has already written is being generated.
+          if (source.content) {
+            expect(`${row.title} ${row.secondaryMeta ?? ''}`).not.toMatch(/generating/i);
+          }
         }
       }
     }

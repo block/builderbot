@@ -19,8 +19,12 @@
 //!   failure. It may yet be answered, or refused.
 //! - Waiting: it was refused and has started nothing since, and it still
 //!   runs: it is sitting out the wait this session sat out.
+//! - Resume failed: it was resumed, and its run then failed with nothing
+//!   from its provider recorded: its fresh agent was refused during setup
+//!   (`session/load`, `session/new`, `authenticate`), which leaves no
+//!   prompt error in the transcript, or never started.
 //! - Refused: it was refused and will not be resumed: it failed, or its
-//!   resume ended with nothing shown.
+//!   resume was stopped or finished with nothing shown.
 //! - Gone: it stopped running with nothing recorded either way.
 //!
 //! The reading, by the first of these that holds:
@@ -32,19 +36,29 @@
 //!    next decides, and the session asks again.
 //! 4. No peer was refused: there is nothing to wait for, and nothing that
 //!    says the refusal was anything but the agent's own.
-//! 5. Every peer still running was refused and waits. When sessions are
+//! 5. A peer's resume failed: the session fails with its agent's error.
+//!    The launch that was to find out has been made and found nothing, and
+//!    the session does not take that peer's place. Without this rule the
+//!    failed peer would read as one more that was refused, the session
+//!    refused next would be the probe by rule 6, and an agent that refuses
+//!    a signed-out user during setup would be launched once per session.
+//! 6. Every peer still running was refused and waits. When sessions are
 //!    refused together none of them makes a request, so none can show the
 //!    others anything, and one has to try: the probe. It is the one refused
 //!    first, by the id of the row that records its refusal, which orders
 //!    the refusals the same way for every session that reads them. The
 //!    probe is resumed; the rest are unsettled and ask again, and get their
-//!    answer from the probe's fresh agent by rule 1 or 2.
+//!    answer from the probe's fresh agent by rule 1, 2 or 5.
 //!
 //! A sign-out therefore costs the sessions it refuses together one agent
-//! launch between them, the probe's. After a refresh that failed for all of
-//! them at once, the probe finds the credential working and every one of
-//! them is resumed.
-//! Rule 3 comes before rule 5 so that the probe starts only once every peer
+//! launch between them, the probe's, whether its fresh agent is refused at
+//! the prompt or before it. After a refresh that failed for all of them at
+//! once, the probe finds the credential working and every one of them is
+//! resumed.
+//! Rule 5 comes after rules 1 and 3: a peer's answer is evidence whatever
+//! became of another's resume, and a peer still working or resuming may
+//! yet give one.
+//! Rule 3 comes before rule 6 so that the probe starts only once every peer
 //! that still runs has been refused: its fresh agent's answer is then later
 //! than each of their failures, and speaks for all of them.
 
@@ -55,9 +69,22 @@ use crate::store::{CredentialSigns, SinceRefusal};
 pub(super) struct Peer {
     pub(super) session_id: String,
     pub(super) signs: CredentialSigns,
-    /// Whether the session still runs: its row is `running` and this
-    /// process has a run for it.
-    pub(super) running: bool,
+    pub(super) run: PeerRun,
+}
+
+/// What has become of a peer's run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PeerRun {
+    /// The session still runs: its row is `running` and this process has a
+    /// run for it.
+    Running,
+    /// Its run failed: the row's status is `error`. A peer is a session
+    /// that was working when this session's turn failed, or still is, so
+    /// the run failed after that.
+    Failed,
+    /// It ended any other way (completed, stopped, paused), or its row is
+    /// `running` with no run of this process behind it.
+    Ended,
 }
 
 /// What the peers show (see the module docs).
@@ -67,6 +94,9 @@ pub(super) enum Reading {
     SeenWorking { by: String },
     /// Session `by` was resumed after the failure and refused again.
     RefusedAgain { by: String },
+    /// Session `by` was resumed and its run failed with nothing from its
+    /// provider recorded: the launch that was to find out is spent.
+    ResumeFailed { by: String },
     /// Every peer still running was refused, and this session first: it is
     /// the one to find out. `refused` is how many peers were.
     Probe { refused: usize },
@@ -113,6 +143,7 @@ enum Standing {
     /// By the id of the second refusal's row.
     RefusedAgain(i64),
     Resuming,
+    ResumeFailed,
     Working,
     /// By the id of the refusal's row.
     Waiting(i64),
@@ -124,21 +155,32 @@ fn standing(peer: &Peer, failed_at: i64) -> Standing {
     let Some(refusal) = peer.signs.refused else {
         return match peer.signs.answered {
             Some(answer) if answer.created_at >= failed_at => Standing::Answered(answer.id),
-            _ if peer.running => Standing::Working,
+            _ if peer.run == PeerRun::Running => Standing::Working,
             _ => Standing::Gone,
         };
     };
     if refusal.of_prompt && refusal.at.created_at >= failed_at {
         return Standing::RefusedAgain(refusal.at.id);
     }
-    match (refusal.since, peer.running) {
-        (SinceRefusal::PromptSent, true) => Standing::Resuming,
-        (SinceRefusal::OtherMessage, true) => Standing::Working,
+    match (refusal.since, peer.run) {
+        (SinceRefusal::PromptSent, PeerRun::Running) => Standing::Resuming,
+        // The resume's run failed, and the transcript holds nothing of its
+        // fresh agent: no answer (the refusal would not be reported) and
+        // no refusal of the resume prompt (`of_prompt`, above, when it
+        // came after this session's failure, which a peer's run failing
+        // does). A resume that was stopped, or finished without a row that
+        // counts as an answer, found nothing out either, but by no fault
+        // of the credential or the launch: the next session in line may
+        // still find out.
+        (SinceRefusal::PromptSent, PeerRun::Failed) => Standing::ResumeFailed,
+        (SinceRefusal::OtherMessage, PeerRun::Running) => Standing::Working,
         // A message that was not the resume began a turn of the user's
         // own, which ended with nothing recorded.
-        (SinceRefusal::OtherMessage, false) => Standing::Gone,
+        (SinceRefusal::OtherMessage, PeerRun::Failed | PeerRun::Ended) => Standing::Gone,
         // A session resumed once already has no second resume to wait for.
-        (SinceRefusal::Nothing, true) if !refusal.of_prompt => Standing::Waiting(refusal.at.id),
+        (SinceRefusal::Nothing, PeerRun::Running) if !refusal.of_prompt => {
+            Standing::Waiting(refusal.at.id)
+        }
         (SinceRefusal::Nothing | SinceRefusal::PromptSent, _) => Standing::Refused,
     }
 }
@@ -157,6 +199,7 @@ pub(super) fn read(failed_at: i64, own_refusal: Option<i64>, peers: &[Peer]) -> 
     let mut answered: Option<(i64, &Peer)> = None;
     let mut refused_again: Option<(i64, &Peer)> = None;
     let mut resuming: Option<&Peer> = None;
+    let mut resume_failed: Option<&Peer> = None;
     let mut working = 0;
     let mut first_waiting: Option<(i64, &Peer)> = None;
     let mut refused = 0;
@@ -165,6 +208,10 @@ pub(super) fn read(failed_at: i64, own_refusal: Option<i64>, peers: &[Peer]) -> 
             Standing::Answered(id) => keep_newest(&mut answered, id, peer),
             Standing::RefusedAgain(id) => keep_newest(&mut refused_again, id, peer),
             Standing::Resuming => resuming = resuming.or(Some(peer)),
+            Standing::ResumeFailed => {
+                refused += 1;
+                resume_failed = resume_failed.or(Some(peer));
+            }
             Standing::Working => working += 1,
             Standing::Waiting(id) => {
                 refused += 1;
@@ -201,6 +248,11 @@ pub(super) fn read(failed_at: i64, own_refusal: Option<i64>, peers: &[Peer]) -> 
     if refused == 0 {
         return Reading::NothingToWaitFor;
     }
+    if let Some(peer) = resume_failed {
+        return Reading::ResumeFailed {
+            by: peer.session_id.clone(),
+        };
+    }
     match first_waiting {
         Some((first, peer)) if first < own_refusal.unwrap_or(i64::MAX) => {
             Reading::Unsettled(Unsettled::Following {
@@ -232,7 +284,20 @@ mod tests {
         Peer {
             session_id: name.to_string(),
             signs,
-            running,
+            run: if running {
+                PeerRun::Running
+            } else {
+                PeerRun::Ended
+            },
+        }
+    }
+
+    /// A peer that was refused at row `id`, was sent its resume prompt, and
+    /// whose run then failed with nothing more in its transcript.
+    fn resume_failed(name: &str, id: i64) -> Peer {
+        Peer {
+            run: PeerRun::Failed,
+            ..peer(name, false, refused(id, false, SinceRefusal::PromptSent))
         }
     }
 
@@ -358,7 +423,16 @@ mod tests {
         // Still running, it has spent its resume and is not waited for.
         assert_eq!(
             reading(&[Peer {
-                running: true,
+                run: PeerRun::Running,
+                ..earlier.clone()
+            }]),
+            Reading::Probe { refused: 1 }
+        );
+        // Nor does its run having failed since make it a resume that
+        // found nothing: the refusal is what it found, and when.
+        assert_eq!(
+            reading(&[Peer {
+                run: PeerRun::Failed,
                 ..earlier
             }]),
             Reading::Probe { refused: 1 }
@@ -375,14 +449,73 @@ mod tests {
                 session_id: "a".to_string()
             }
         );
-        // One whose resume ended with nothing shown is not: the next
-        // session in line finds out.
+        // One whose resume was stopped, or finished with nothing shown, is
+        // not: the next session in line finds out.
         assert_eq!(
             reading(&[Peer {
-                running: false,
+                run: PeerRun::Ended,
                 ..resuming
             }]),
             Reading::Probe { refused: 1 }
+        );
+    }
+
+    /// The probe's fresh agent was refused during setup, or never started:
+    /// its run failed and its transcript holds the resume prompt and
+    /// nothing after it. The session refused next does not become the
+    /// probe.
+    #[test]
+    fn a_peer_whose_resume_failed_with_nothing_shown_does_not_hand_the_probe_on() {
+        let failed = Reading::ResumeFailed {
+            by: "a".to_string(),
+        };
+
+        assert_eq!(reading(&[resume_failed("a", 40)]), failed);
+        // With others still waiting, whichever was refused first: none of
+        // them is the next probe, and nor is this session.
+        assert_eq!(reading(&[resume_failed("a", 40), waiting("b", 60)]), failed);
+        assert_eq!(reading(&[resume_failed("a", 40), waiting("b", 45)]), failed);
+        assert_eq!(
+            read(FAILED_AT, None, &[resume_failed("a", 40), waiting("b", 45)]),
+            failed
+        );
+    }
+
+    #[test]
+    fn a_failed_resume_does_not_outweigh_an_answer_or_end_the_wait_for_one() {
+        let failed = resume_failed("a", 40);
+
+        // A peer's answer after the failure is evidence whatever became
+        // of another's resume.
+        assert_eq!(
+            reading(&[failed.clone(), peer("c", true, answered(60))]),
+            Reading::SeenWorking {
+                by: "c".to_string()
+            }
+        );
+        // A peer still working, or one being resumed, may yet give one.
+        assert_eq!(
+            unsettled(&[failed.clone(), peer("c", true, answered(49))]),
+            Unsettled::Working { count: 1 }
+        );
+        assert_eq!(
+            unsettled(&[
+                failed.clone(),
+                peer("d", true, refused(45, false, SinceRefusal::PromptSent))
+            ]),
+            Unsettled::Resuming {
+                session_id: "d".to_string()
+            }
+        );
+        // A second refusal says more than a launch that found nothing.
+        assert_eq!(
+            reading(&[
+                failed,
+                peer("d", false, refused(70, true, SinceRefusal::Nothing))
+            ]),
+            Reading::RefusedAgain {
+                by: "d".to_string()
+            }
         );
     }
 
@@ -400,7 +533,19 @@ mod tests {
             reading(&[
                 waiting("b", 60),
                 Peer {
-                    running: false,
+                    run: PeerRun::Ended,
+                    ..new_turn.clone()
+                }
+            ]),
+            Reading::Probe { refused: 1 }
+        );
+        // Failed, the same: the turn that failed was the user's own, not
+        // a resume.
+        assert_eq!(
+            reading(&[
+                waiting("b", 60),
+                Peer {
+                    run: PeerRun::Failed,
                     ..new_turn
                 }
             ]),

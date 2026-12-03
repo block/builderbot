@@ -47,7 +47,11 @@
 //!     makes a request while it waits, so none can show the others
 //!     anything. The session refused first is resumed alone, as the probe,
 //!     and the rest wait for what its fresh agent gets: an answer resumes
-//!     them, a second refusal fails them with no agent started. So a
+//!     them, a second refusal fails them with no agent started. So does
+//!     the probe's run failing before its agent gets that far, refused
+//!     during setup or not started at all: the probe is not handed on to
+//!     the session refused next, which an agent that refuses a signed-out
+//!     user at `session/load` would turn into a launch per session. So a
 //!     sign-out costs the sessions it refuses together one agent launch
 //!     between them, and after a refresh that failed for all of them at
 //!     once every one of them is resumed.
@@ -71,6 +75,13 @@
 //! leaves its fresh agent a minute and a half to start and be answered. A
 //! session whose time runs out fails with the agent's error.
 //!
+//! Each ask reads the store on the blocking pool (`store_blocking`), not
+//! on the session's thread. On the machine this is for, a read can wait
+//! ten seconds and more for a store reader, and a read made inline would
+//! keep the run from seeing a Stop, or the end of its two minutes, for as
+//! long. Handed off, the ask is given up the moment either comes; the read
+//! runs to its end on the pool and its answer is dropped.
+//!
 //! The failed connection has settled before any of this and its agent
 //! process is gone, so the run holds no setup slot and no agent while it
 //! waits or asks. A Stop or a quit ends the wait, and the asking, at once
@@ -84,14 +95,17 @@
 
 mod cluster;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use acp_client::AgentRunOutcome;
 use tokio_util::sync::CancellationToken;
 
-use self::cluster::{Peer, Reading};
+use self::cluster::{Peer, PeerRun, Reading};
 use super::startup_backoff::{BackoffEnd, RetryBackoff};
-use crate::store::{MessageRole, Store};
+use crate::store::{
+    store_blocking, CredentialSigns, MessageRole, SessionStatus, SinceRefusal, Store,
+};
 
 /// The prompt that resumes a turn cut off by a transient `auth_required`.
 ///
@@ -153,6 +167,9 @@ pub(super) enum Declined {
     /// Another of the agent's sessions was resumed after the turn's failure
     /// and its fresh agent was refused as well.
     CredentialRefusedAgain,
+    /// Another of the agent's sessions was resumed and its run failed
+    /// before its fresh agent was answered or refused at the prompt.
+    ResumeFoundNothing,
     /// The agent has no stored session to load.
     NoAgentSession,
     /// The store could not answer one of the questions above.
@@ -173,6 +190,11 @@ impl Declined {
             Self::CredentialRefusedAgain => {
                 "another session of the agent was resumed since the turn failed and was \
                  refused again"
+            }
+            Self::ResumeFoundNothing => {
+                "another session of the agent was resumed and its run failed before its \
+                 agent was answered by its provider, so nothing was found out, and the \
+                 agent is not launched a second time to find out"
             }
             Self::NoAgentSession => "the agent has no stored session to load",
             Self::StoreUnread => "the store could not be read to decide",
@@ -207,7 +229,8 @@ impl Asking {
     /// and its fresh agent then has to get a setup slot, start, load the
     /// session and be answered. It is also all the longer a sign-out is
     /// reported late to a session with another still working beside it.
-    /// Each ask is two short store reads on the session's own thread.
+    /// Each ask is two short store reads, and one more for a session whose
+    /// resume has ended, made on the blocking pool.
     pub(super) const DEFAULT: Self = Self {
         every: Duration::from_secs(5),
         within: Duration::from_secs(120),
@@ -225,6 +248,20 @@ pub(super) enum Confirmed {
     Declined,
     /// The session was stopped while it asked: make no further connection.
     Stopped,
+}
+
+/// What one ask read from the store ([`AuthResumes::read_signs`]).
+#[derive(Debug)]
+struct Surveyed {
+    /// The agent's other sessions whose rows are `running` on this machine.
+    running_rows: Vec<String>,
+    /// The sessions read: this one first, then the others.
+    ids: Vec<String>,
+    /// What the transcript of each of `ids` last says of the credential.
+    signs: Vec<CredentialSigns>,
+    /// Those of `ids` that were sent their resume prompt and whose row has
+    /// since ended in `error`.
+    failed: Vec<String>,
 }
 
 /// A run's resumes after `auth_required`: at most one.
@@ -353,26 +390,24 @@ impl AuthResumes {
         })
     }
 
-    /// What the agent's other sessions show of its credential now, for the
-    /// turn of `resume` (see `cluster`): one reading, from two store reads.
+    /// What one ask reads from the store, for [`Self::reading`]: the store
+    /// half of an ask, with nothing of the run in it, so that it can be
+    /// made on the blocking pool.
     ///
-    /// The sessions read are those that were working when the turn failed,
-    /// whatever became of them since (one that finished its turn in the
-    /// wait was answered to its end), and the agent's sessions running on
-    /// this machine now, which adds one started during the wait: a first
-    /// request that got through is the plainest sign there is. A row
-    /// recorded after the failure is evidence whoever wrote it, so an
-    /// answer counts from a row no run of this process stands behind. Such
-    /// a row counts for nothing else: left `running` by a process that
-    /// died, it is not a session still working, and what it was last
-    /// refused has nothing to do with this turn.
-    fn survey(
-        &self,
+    /// The sessions read are this one, those that were working when the
+    /// turn failed, whatever became of them since (one that finished its
+    /// turn in the wait was answered to its end), and the agent's sessions
+    /// running on this machine now, which adds one started during the wait:
+    /// a first request that got through is the plainest sign there is.
+    ///
+    /// How a session's run ended is read only for one that was sent its
+    /// resume prompt and no longer runs, which is the one case where it
+    /// matters (`cluster::PeerRun::Failed`): at most the probe, as a rule.
+    fn read_signs(
         store: &Store,
         session_id: &str,
         resume: &AuthResume,
-        is_running: &impl Fn(&str) -> bool,
-    ) -> Result<Reading, Declined> {
+    ) -> Result<Surveyed, Declined> {
         let unread = |what: &str, e: crate::store::StoreError| {
             log::warn!("Session {session_id}: could not read {what} ({e})");
             Declined::StoreUnread
@@ -395,6 +430,52 @@ impl AuthResumes {
                     e,
                 )
             })?;
+        let mut failed = Vec::new();
+        for (id, signs) in ids.iter().zip(&signs).skip(1) {
+            let resumed = signs
+                .refused
+                .is_some_and(|refusal| refusal.since == SinceRefusal::PromptSent);
+            if !resumed || running_rows.contains(id) {
+                continue;
+            }
+            let ended = store
+                .get_session(id)
+                .map_err(|e| unread("how a resumed session's run ended", e))?;
+            if ended.is_some_and(|session| session.status == SessionStatus::Error) {
+                failed.push(id.clone());
+            }
+        }
+        Ok(Surveyed {
+            running_rows,
+            ids,
+            signs,
+            failed,
+        })
+    }
+
+    /// What the agent's other sessions show of its credential, for the
+    /// turn of `resume` (see `cluster`): the reading of what one ask read.
+    ///
+    /// A row recorded after the failure is evidence whoever wrote it, so an
+    /// answer counts from a row no run of this process stands behind. Such
+    /// a row counts for nothing else: left `running` by a process that
+    /// died, it is not a session still working, and what it was last
+    /// refused has nothing to do with this turn.
+    ///
+    /// A session whose run failed is a peer only if it was working when
+    /// this turn failed (a row that is not `running` is read for no other
+    /// reason), so its run failed after this turn did.
+    fn reading(
+        resume: &AuthResume,
+        surveyed: Surveyed,
+        is_running: &impl Fn(&str) -> bool,
+    ) -> Reading {
+        let Surveyed {
+            running_rows,
+            ids,
+            signs,
+            failed,
+        } = surveyed;
         let own_refusal = signs
             .first()
             .and_then(|own| own.refused)
@@ -410,14 +491,21 @@ impl AuthResumes {
                         .answered
                         .is_some_and(|answer| answer.created_at >= resume.failed_at);
                 let known = running || resume.others_working.contains(&id);
+                let run = if running {
+                    PeerRun::Running
+                } else if failed.contains(&id) {
+                    PeerRun::Failed
+                } else {
+                    PeerRun::Ended
+                };
                 (known || answered_since).then_some(Peer {
                     session_id: id,
                     signs,
-                    running,
+                    run,
                 })
             })
             .collect();
-        Ok(cluster::read(resume.failed_at, own_refusal, &peers))
+        cluster::read(resume.failed_at, own_refusal, &peers)
     }
 
     /// The runner's decision once a connection's turn has ended:
@@ -467,9 +555,12 @@ impl AuthResumes {
     ///
     /// While nothing shows either way it asks again, every
     /// [`Asking::every`] for at most [`Asking::within`], and `cancel`, the
-    /// session's Stop, ends that at once. Call it where
-    /// [`Self::wait_before`] is called: the run holds no setup slot and no
-    /// agent process while it asks.
+    /// session's Stop, ends that at once. Both hold however long the store
+    /// takes: each ask reads on the blocking pool, and an ask still waiting
+    /// for the store when the Stop comes, or when the time runs out, is
+    /// given up. The last ask is the last to begin before the time runs
+    /// out. Call it where [`Self::wait_before`] is called: the run holds no
+    /// setup slot and no agent process while it asks.
     ///
     /// [`Confirmed::Resume`] spends the session's one resume, and the
     /// caller stores the prompt row and connects. On
@@ -480,26 +571,70 @@ impl AuthResumes {
     /// no further connection.
     pub(super) async fn confirm(
         &mut self,
-        store: &Store,
+        store: &Arc<Store>,
         session_id: &str,
         resume: &AuthResume,
         is_running: impl Fn(&str) -> bool,
         cancel: &CancellationToken,
     ) -> Confirmed {
         let asking_since = tokio::time::Instant::now();
-        let mut waiting_for = None;
+        let asking_until = asking_since + self.asking.within;
+        let stopped = || {
+            log::info!(
+                "Session {session_id}: stopped {:.1}s into asking whether to resume the turn \
+                 its agent ended with auth_required; no agent is started",
+                asking_since.elapsed().as_secs_f64()
+            );
+            Confirmed::Stopped
+        };
+        let mut waiting_for: Option<cluster::Unsettled> = None;
         loop {
             if cancel.is_cancelled() {
-                log::info!(
-                    "Session {session_id}: stopped {:.1}s into asking whether to resume the \
-                     turn its agent ended with auth_required; no agent is started",
-                    asking_since.elapsed().as_secs_f64()
-                );
-                return Confirmed::Stopped;
+                return stopped();
             }
-            let reading = match self.survey(store, session_id, resume, &is_running) {
-                Ok(reading) => reading,
-                Err(why) => return Self::declined(session_id, why),
+            if tokio::time::Instant::now() >= asking_until {
+                log::warn!(
+                    "Session {session_id}: {:.0}s after its wait, {}",
+                    self.asking.within.as_secs_f64(),
+                    waiting_for.as_ref().map_or_else(
+                        || "nothing has been read of the agent's other sessions".to_string(),
+                        cluster::Unsettled::describe
+                    )
+                );
+                return Self::declined(session_id, Declined::CredentialNotSeenWorking);
+            }
+            // The store half of the ask, off this thread: a read that waits
+            // for a store reader must not keep the run from its Stop or
+            // from the end of its time to ask.
+            let read = store_blocking({
+                let store = Arc::clone(store);
+                let session_id = session_id.to_string();
+                let resume = resume.clone();
+                move || Self::read_signs(&store, &session_id, &resume)
+            });
+            let surveyed = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return stopped(),
+                surveyed = read => surveyed,
+                _ = tokio::time::sleep_until(asking_until) => {
+                    log::warn!(
+                        "Session {session_id}: {:.0}s after its wait, its last ask was still \
+                         waiting for the store",
+                        self.asking.within.as_secs_f64()
+                    );
+                    return Self::declined(session_id, Declined::CredentialNotSeenWorking);
+                }
+            };
+            let reading = match surveyed {
+                Ok(Ok(surveyed)) => Self::reading(resume, surveyed, &is_running),
+                Ok(Err(why)) => return Self::declined(session_id, why),
+                Err(e) => {
+                    log::warn!(
+                        "Session {session_id}: the read of the agent's other sessions did \
+                         not finish ({e})"
+                    );
+                    return Self::declined(session_id, Declined::StoreUnread);
+                }
             };
             let unsettled = match reading {
                 Reading::SeenWorking { by } => {
@@ -529,20 +664,20 @@ impl AuthResumes {
                     );
                     return Self::declined(session_id, Declined::CredentialRefusedAgain);
                 }
+                Reading::ResumeFailed { by } => {
+                    log::warn!(
+                        "Session {session_id}: session {by} was resumed and its run failed \
+                         with nothing recorded of its fresh agent's provider: refused during \
+                         setup, or not started"
+                    );
+                    return Self::declined(session_id, Declined::ResumeFoundNothing);
+                }
                 Reading::NothingToWaitFor => {
                     return Self::declined(session_id, Declined::CredentialNotSeenWorking);
                 }
                 Reading::Unsettled(unsettled) => unsettled,
             };
-            let left = self.asking.within.saturating_sub(asking_since.elapsed());
-            if left.is_zero() {
-                log::warn!(
-                    "Session {session_id}: {:.0}s after its wait, {}",
-                    self.asking.within.as_secs_f64(),
-                    unsettled.describe()
-                );
-                return Self::declined(session_id, Declined::CredentialNotSeenWorking);
-            }
+            let left = asking_until.saturating_duration_since(tokio::time::Instant::now());
             if waiting_for.as_ref() != Some(&unsettled) {
                 log::info!(
                     "Session {session_id}: not resuming the turn its agent ended with \
@@ -553,7 +688,8 @@ impl AuthResumes {
                 );
                 waiting_for = Some(unsettled);
             }
-            // A Stop ends the sleep, and the top of the loop ends the run.
+            // A Stop ends the sleep, and the top of the loop ends the run,
+            // as it does once the time to ask has run out.
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {}

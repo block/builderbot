@@ -14,7 +14,7 @@ const PROMPT_ERROR: &str = "ACP authentication is required to run the prompt. Si
 /// other Claude session still running, whose last tool call was before
 /// that.
 struct Scene {
-    store: Store,
+    store: Arc<Store>,
     session_id: String,
     other_id: String,
     /// When the failed turn's connection began.
@@ -94,7 +94,7 @@ fn still_working(count: usize) -> Reading {
 
 impl Scene {
     fn new() -> Self {
-        let store = Store::in_memory().expect("store");
+        let store = Arc::new(Store::in_memory().expect("store"));
         let session_id = running_session(&store, "claude").id;
         let other_id = running_session(&store, "claude").id;
         let began_at = crate::store::now_timestamp();
@@ -136,9 +136,7 @@ impl Scene {
 
     /// What one ask after the wait finds, with a run behind every row.
     fn reading(&self) -> Reading {
-        local()
-            .survey(&self.store, &self.session_id, &self.resume(), &|_| true)
-            .expect("the store is read")
+        ask(&self.store, &self.session_id, &self.resume())
     }
 
     /// The confirmation of `resume`, with a run behind every row and no
@@ -196,10 +194,26 @@ impl Scene {
 
     /// What one ask by the other session's run finds.
     fn others_reading(&self, resume: &AuthResume) -> Reading {
-        local()
-            .survey(&self.store, &self.other_id, resume, &|_| true)
-            .expect("the store is read")
+        ask(&self.store, &self.other_id, resume)
     }
+}
+
+/// One ask by the run of `session_id`: the store read `confirm` hands to
+/// the blocking pool and the reading it makes of it, made here on the
+/// test's thread. `is_running` is the registry's answer.
+fn survey(
+    store: &Store,
+    session_id: &str,
+    resume: &AuthResume,
+    is_running: &impl Fn(&str) -> bool,
+) -> Result<Reading, Declined> {
+    let surveyed = AuthResumes::read_signs(store, session_id, resume)?;
+    Ok(AuthResumes::reading(resume, surveyed, is_running))
+}
+
+/// [`survey`] with a run behind every `running` row.
+fn ask(store: &Store, session_id: &str, resume: &AuthResume) -> Reading {
+    survey(store, session_id, resume, &|_| true).expect("the store is read")
 }
 
 fn local() -> AuthResumes {
@@ -659,7 +673,7 @@ async fn a_cancelled_turns_prompt_response_does_not_confirm_the_resume() {
         .expect("the other session is stopped");
     let asked_at = tokio::time::Instant::now();
     assert_eq!(
-        local().survey(&scene.store, &scene.session_id, &resume, &|_| true),
+        survey(&scene.store, &scene.session_id, &resume, &|_| true),
         Ok(Reading::NothingToWaitFor)
     );
     assert_eq!(
@@ -748,7 +762,7 @@ fn a_session_that_ended_during_the_wait_still_confirms() {
         .expect("the other session ends");
 
     assert_eq!(
-        local().survey(&scene.store, &scene.session_id, &resume, &|_| true),
+        survey(&scene.store, &scene.session_id, &resume, &|_| true),
         Ok(seen_working(&scene.other_id))
     );
 }
@@ -761,7 +775,7 @@ fn a_session_that_ended_during_the_wait_still_confirms() {
 fn a_session_started_during_the_wait_confirms_if_it_shares_the_credential() {
     let scene = Scene::new();
     let resume = scene.resume();
-    let seen = || local().survey(&scene.store, &scene.session_id, &resume, &|_| true);
+    let seen = || survey(&scene.store, &scene.session_id, &resume, &|_| true);
 
     let other_agent = running_session(&scene.store, "goose");
     tool_call(&scene.store, &other_agent.id);
@@ -795,7 +809,7 @@ fn a_running_row_with_no_run_behind_it_counts_only_for_an_answer() {
     record_prompt_error(&scene.store, &left_behind.id, AUTH_REQUIRED_CODE);
     let other_id = scene.other_id.clone();
     let reading = || {
-        local().survey(&scene.store, &scene.session_id, &resume, &|id| {
+        survey(&scene.store, &scene.session_id, &resume, &|id| {
             id == other_id
         })
     };
@@ -981,6 +995,260 @@ async fn a_probe_refused_again_fails_the_session_that_waited_for_it_with_nothing
     );
 }
 
+/// The probe's fresh agent does not get as far as the prompt: it is
+/// refused during setup (`session/load`, as an agent that checks the
+/// credential there refuses a signed-out user), or it never starts. The
+/// driver stores a prompt error only for a refused prompt, so the probe's
+/// transcript ends at its resume prompt, and its run fails. The sessions
+/// that waited for it fail at their next ask and none of them takes its
+/// place: the cluster's one launch has been made.
+#[tokio::test(start_paused = true)]
+async fn a_probe_whose_run_fails_before_its_agent_is_answered_is_not_replaced() {
+    let scene = Scene::new();
+    let resume = scene.resume();
+    let others = scene.refuse_the_other();
+    let third = running_session(&scene.store, "claude");
+    tool_call(&scene.store, &third.id);
+    record_prompt_error(&scene.store, &third.id, AUTH_REQUIRED_CODE);
+    let thirds = AuthResume {
+        others_working: vec![scene.session_id.clone(), scene.other_id.clone()],
+        failed_at: later(),
+        ..others.clone()
+    };
+    let mut resumes = local();
+    let mut others_resumes = local();
+    assert_eq!(
+        scene.confirm(&mut resumes, &resume).await,
+        Confirmed::Resume { probe: true }
+    );
+    let asked_at = tokio::time::Instant::now();
+
+    let probe = async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        resumes
+            .store_prompt(&scene.store, &scene.session_id)
+            .expect("prompt row");
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        // While it runs it is waited for, by both.
+        let resuming = Reading::Unsettled(cluster::Unsettled::Resuming {
+            session_id: scene.session_id.clone(),
+        });
+        assert_eq!(scene.others_reading(&others), resuming);
+        assert_eq!(ask(&scene.store, &third.id, &thirds), resuming);
+        // The setup failed: the run's error, and no row in the transcript.
+        scene
+            .store
+            .update_session_status(
+                &scene.session_id,
+                SessionStatus::Error,
+                Some("ACP authentication is required to load the session"),
+                None,
+            )
+            .expect("the probe's run fails");
+    };
+    let (confirmed, ()) = tokio::join!(
+        scene.confirm_for(&scene.other_id, &mut others_resumes, &others),
+        probe
+    );
+
+    // Its first ask after the probe's run failed, with nothing started.
+    assert_eq!(confirmed, Confirmed::Declined);
+    assert_eq!(asked_at.elapsed(), Duration::from_secs(10));
+    let found_nothing = Reading::ResumeFailed {
+        by: scene.session_id.clone(),
+    };
+    assert_eq!(scene.others_reading(&others), found_nothing);
+    assert!(!scene
+        .store
+        .session_has_user_message(&scene.other_id, AUTH_RESUME_PROMPT)
+        .expect("read"));
+    assert!(matches!(
+        others_resumes.judge(&scene.store, &scene.other_id, scene.turn(), |_| true),
+        Verdict::Resume(_)
+    ));
+
+    // Nor is the third the probe, before the second has failed or after:
+    // refused last, it would have been next in line once the second went.
+    assert_eq!(ask(&scene.store, &third.id, &thirds), found_nothing);
+    scene
+        .store
+        .update_session_status(&scene.other_id, SessionStatus::Error, Some("refused"), None)
+        .expect("the second session fails");
+    assert_eq!(ask(&scene.store, &third.id, &thirds), found_nothing);
+    assert_eq!(
+        scene.confirm_for(&third.id, &mut local(), &thirds).await,
+        Confirmed::Declined
+    );
+}
+
+/// What does still hand the probe on: a probe its user stopped, which
+/// found nothing out and failed at nothing. And what outweighs a failed
+/// probe: another session's answer since.
+#[test]
+fn a_stopped_probe_is_replaced_and_an_answer_outweighs_a_failed_one() {
+    let scene = Scene::new();
+    let others = scene.refuse_the_other();
+    assert_eq!(scene.reading(), Reading::Probe { refused: 1 });
+    local()
+        .store_prompt(&scene.store, &scene.session_id)
+        .expect("prompt row");
+
+    scene
+        .store
+        .update_session_status(&scene.session_id, SessionStatus::Cancelled, None, None)
+        .expect("the probe is stopped");
+    assert_eq!(scene.others_reading(&others), Reading::Probe { refused: 1 });
+
+    scene
+        .store
+        .update_session_status(&scene.session_id, SessionStatus::Error, Some("x"), None)
+        .expect("the probe's run fails");
+    assert_eq!(
+        scene.others_reading(&others),
+        Reading::ResumeFailed {
+            by: scene.session_id.clone()
+        }
+    );
+    let started = running_session(&scene.store, "claude");
+    tool_call(&scene.store, &started.id);
+    assert_eq!(scene.others_reading(&others), seen_working(&started.id));
+}
+
+/// Every store reader held on a thread of its own, as long reads hold
+/// them on a loaded machine, until released (or dropped), and for
+/// `at_most` whatever happens: a read made meanwhile waits that long.
+struct HeldReaders {
+    release: std::sync::mpsc::Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HeldReaders {
+    fn hold(store: &Arc<Store>, at_most: Duration) -> Self {
+        let (holding, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let store = Arc::clone(store);
+        let thread = std::thread::spawn(move || {
+            let readers = store.hold_readers();
+            holding.send(()).expect("the test waits");
+            let _ = released.recv_timeout(at_most);
+            drop(readers);
+        });
+        held.recv().expect("the readers are held");
+        Self {
+            release,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for HeldReaders {
+    fn drop(&mut self) {
+        let _ = self.release.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// How long the readers are held in the tests below, and how soon the
+/// confirmation has to have ended for it not to have waited for them.
+const READERS_HELD: Duration = Duration::from_secs(8);
+const NOT_HELD_UP: Duration = Duration::from_secs(3);
+
+/// A Stop while an ask waits for a store reader ends the confirmation at
+/// once: the read is on the blocking pool, and is given up. Made on the
+/// session's thread, it kept the run from its Stop until a reader came
+/// free, which took 10 to 24 s on 2026-12-02.
+#[tokio::test]
+async fn a_stop_ends_an_ask_that_is_waiting_for_a_store_reader() {
+    let scene = Scene::new();
+    let resume = scene.resume();
+    let mut resumes = local();
+    let cancel = CancellationToken::new();
+    let held = HeldReaders::hold(&scene.store, READERS_HELD);
+    let asked_at = std::time::Instant::now();
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cancel.cancel();
+    };
+
+    let (confirmed, ()) = tokio::join!(
+        resumes.confirm(&scene.store, &scene.session_id, &resume, |_| true, &cancel),
+        stop
+    );
+    let took = asked_at.elapsed();
+
+    assert_eq!(confirmed, Confirmed::Stopped);
+    assert!(
+        took < NOT_HELD_UP,
+        "the Stop waited {took:?} for a store reader"
+    );
+    drop(held);
+    assert!(scene.has_its_resume(&scene.session_id));
+}
+
+/// The time to ask runs out on an ask that is waiting for a store reader
+/// as it does between asks: the session fails then, with nothing spent,
+/// and not when the store gets round to answering.
+#[tokio::test]
+async fn the_time_to_ask_runs_out_on_an_ask_that_is_waiting_for_a_store_reader() {
+    let scene = Scene::new();
+    let others = scene.refuse_the_other();
+    let within = Duration::from_millis(400);
+    let mut resumes = local().with_asking(Asking {
+        every: Duration::from_millis(50),
+        within,
+    });
+    let held = HeldReaders::hold(&scene.store, READERS_HELD);
+    let asked_at = std::time::Instant::now();
+
+    let confirmed = scene
+        .confirm_for(&scene.other_id, &mut resumes, &others)
+        .await;
+    let took = asked_at.elapsed();
+
+    assert_eq!(confirmed, Confirmed::Declined);
+    assert!(took >= within, "it asked for {took:?}");
+    assert!(
+        took < NOT_HELD_UP,
+        "the session waited {took:?} for a store reader"
+    );
+    drop(held);
+    assert!(scene.has_its_resume(&scene.other_id));
+}
+
+/// Every read an ask makes is made on the blocking pool, in the lane of
+/// reads somebody is waiting on, and none on the session's thread.
+#[tokio::test]
+async fn an_ask_reads_the_store_on_the_blocking_pool() {
+    let scene = Scene::new();
+    let others = scene.refuse_the_other();
+    local()
+        .store_prompt(&scene.store, &scene.session_id)
+        .expect("prompt row");
+    scene
+        .store
+        .update_session_status(&scene.session_id, SessionStatus::Error, Some("x"), None)
+        .expect("the probe's run fails");
+    let watcher = scene.store.watch_calls();
+
+    // The running rows, the transcripts, and how the resumed session's run
+    // ended: every read an ask can make.
+    assert_eq!(
+        scene
+            .confirm_for(&scene.other_id, &mut local(), &others)
+            .await,
+        Confirmed::Declined
+    );
+
+    let calls = watcher.calls();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    for call in &calls {
+        assert!(call.on_blocking_pool && !call.in_async_task, "{call:?}");
+        assert!(!call.write && !call.background_lane, "{call:?}");
+    }
+}
+
 /// Only one session is the probe, whichever asks first: the one refused
 /// second never reads itself as it while the first waits or is being
 /// resumed, and the first reads itself as it only while every other
@@ -1026,22 +1294,36 @@ async fn a_session_that_hears_nothing_from_the_probe_fails_when_its_time_to_ask_
     assert_eq!(asked_at.elapsed(), Duration::from_secs(120));
     assert!(scene.has_its_resume(&scene.other_id));
 
-    // The bound is the run's to set, and the last ask is made at it.
-    let mut brief = local().with_asking(Asking {
+    // The bound is the run's to set. The last ask is the last to begin
+    // before it: at 8 s here, so an answer recorded at 9 s comes too late,
+    // and the session fails at 10 s.
+    let brief = Asking {
         every: Duration::from_secs(4),
         within: Duration::from_secs(10),
-    });
+    };
     let asked_at = tokio::time::Instant::now();
     let late = async {
         tokio::time::sleep(Duration::from_secs(9)).await;
         tool_call(&scene.store, &scene.session_id);
     };
+    let mut asking = local().with_asking(brief);
     let (confirmed, ()) = tokio::join!(
-        scene.confirm_for(&scene.other_id, &mut brief, &others),
+        scene.confirm_for(&scene.other_id, &mut asking, &others),
         late
     );
-    assert_eq!(confirmed, Confirmed::Resume { probe: false });
+    assert_eq!(confirmed, Confirmed::Declined);
     assert_eq!(asked_at.elapsed(), Duration::from_secs(10));
+    assert!(scene.has_its_resume(&scene.other_id));
+
+    // The same answer in time for that ask resumes the session at it.
+    let asked_at = tokio::time::Instant::now();
+    assert_eq!(
+        scene
+            .confirm_for(&scene.other_id, &mut local().with_asking(brief), &others)
+            .await,
+        Confirmed::Resume { probe: false }
+    );
+    assert_eq!(asked_at.elapsed(), Duration::ZERO);
 }
 
 /// A Stop, or a quit, ends the asking as it ends the wait before it: at

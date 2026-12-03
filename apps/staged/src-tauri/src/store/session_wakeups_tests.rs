@@ -887,6 +887,88 @@ fn a_row_that_cannot_be_decoded_is_left_out_of_the_list_and_logged() {
     assert_eq!(store.list_session_wakeups().unwrap().last(), Some(&rearmed));
 }
 
+/// The row is met by every pass and by every request that names its
+/// session, for as long as it is there. It is logged by the first read that
+/// meets it and by no read after, whichever kind; another such row gets a
+/// line of its own; and a session that arms again and whose new row cannot
+/// be decoded either is reported again, since that is another row.
+#[test]
+fn a_row_that_cannot_be_decoded_is_logged_once_however_often_it_is_read() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::deferred_log::capture;
+
+    let store = Store::in_memory().unwrap();
+    let repo = running_session(&store, "repo work");
+    let broken = running_session(&store, "its row cannot be decoded");
+    let other = running_session(&store, "nor can this one's");
+    let fine = running_session(&store, "armed");
+    let armed = wakeup(&fine, &[&repo], 3_000);
+    arm(&store, &wakeup(&broken, &[&repo], 1_000));
+    arm(&store, &wakeup(&other, &[&repo], 2_000));
+    arm(&store, &armed);
+    // Text that is no number stays text in an INTEGER column.
+    let break_row = |session_id: &str| {
+        store
+            .hold_connection()
+            .execute(
+                "UPDATE session_wakeups SET created_at = 'yesterday' WHERE session_id = ?1",
+                params![session_id],
+            )
+            .unwrap();
+    };
+    break_row(&broken.id);
+
+    let written: Rc<RefCell<Vec<(log::Level, String)>>> = Rc::default();
+    let capturing = capture::lines({
+        let written = Rc::clone(&written);
+        move |level, line| written.borrow_mut().push((level, line.to_string()))
+    });
+    let lines_about = |session_id: &str| {
+        written
+            .borrow()
+            .iter()
+            .filter(|(_, line)| line.contains(session_id))
+            .count()
+    };
+    let asked = vec![broken.id.clone(), other.id.clone(), fine.id.clone()];
+
+    // Passes and list requests, as they come: every one leaves the row out.
+    for _ in 0..3 {
+        assert_eq!(store.list_session_wakeups().unwrap().len(), 2);
+        assert_eq!(store.get_session_wakeups(&asked).unwrap().len(), 2);
+    }
+    assert_eq!(lines_about(&broken.id), 1, "{:?}", written.borrow());
+    assert_eq!(lines_about(&other.id), 0, "{:?}", written.borrow());
+
+    // A second row is a second line, and one line only.
+    break_row(&other.id);
+    for _ in 0..3 {
+        assert_eq!(store.get_session_wakeups(&asked).unwrap().len(), 1);
+        assert_eq!(store.list_session_wakeups().unwrap(), vec![armed.clone()]);
+    }
+    assert_eq!(lines_about(&broken.id), 1, "{:?}", written.borrow());
+    assert_eq!(lines_about(&other.id), 1, "{:?}", written.borrow());
+
+    // Arming again replaces the row. If the new one cannot be decoded, it
+    // is a row this process has not reported.
+    arm(&store, &wakeup(&broken, &[&repo], 4_000));
+    assert_eq!(store.list_session_wakeups().unwrap().len(), 2);
+    assert_eq!(lines_about(&broken.id), 1, "{:?}", written.borrow());
+    break_row(&broken.id);
+    for _ in 0..2 {
+        assert_eq!(store.list_session_wakeups().unwrap(), vec![armed.clone()]);
+    }
+    assert_eq!(lines_about(&broken.id), 2, "{:?}", written.borrow());
+    drop(capturing);
+
+    for (level, line) in written.borrow().iter() {
+        assert_eq!(*level, log::Level::Warn, "{line}");
+        assert!(line.contains("cannot be decoded"), "{line}");
+    }
+}
+
 #[test]
 fn asking_about_no_session_takes_no_connection() {
     let store = Store::in_memory().unwrap();

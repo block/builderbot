@@ -166,12 +166,23 @@ async fn run_app_pass(
     app_handle: &tauri::AppHandle,
     check_ins_from: i64,
 ) -> PassReport {
+    // Taken before the pass reads the rows: a wake-up armed while it runs
+    // holds the process activity from that moment (`arm::arm`), and a count
+    // the pass made without it must not let that hold go.
+    let activity = crate::process_activity::observe_armed_wakeups();
     let env = PassEnv {
         now: crate::store::now_timestamp(),
         check_ins_from,
         gate: || crate::launch_resume::answer_gate(app_handle),
         note_guidance: |session: &Session| note_guidance_for(app_handle, session),
         quitting: || crate::app_lifecycle::is_quitting(app_handle),
+        // An armed wake-up is work due later, so the process stays out of
+        // App Nap while there is one, and goes back to it when the last is
+        // delivered or removed. This is also what takes the hold for the
+        // wake-ups an earlier run of the app left armed.
+        left_armed: |armed: usize| {
+            crate::process_activity::settle_armed_wakeups(activity, armed > 0)
+        },
     };
     let report = run_pass(store, registry, env, |claim, message| {
         crate::session_commands::resume_claimed_session_for_store(
@@ -186,9 +197,27 @@ async fn run_app_pass(
         )
     })
     .await;
-    // Either way the session is no longer waiting as it was.
-    for session_id in report.delivered.iter().chain(&report.dropped) {
-        changed::emit_changed(app_handle, store, session_id);
+    // Either way the session is no longer waiting as it was. Telling
+    // clients reads the store, so it is handed over like the pass's own
+    // store work.
+    let no_longer_waiting: Vec<String> = report
+        .delivered
+        .iter()
+        .chain(&report.dropped)
+        .cloned()
+        .collect();
+    if !no_longer_waiting.is_empty() {
+        let store = Arc::clone(store);
+        let app_handle = app_handle.clone();
+        if let Err(e) = crate::store::store_blocking_background(move || {
+            for session_id in &no_longer_waiting {
+                changed::emit_changed(&app_handle, &store, session_id);
+            }
+        })
+        .await
+        {
+            log::warn!("[session_wakeups] clients were not told what the pass changed: {e}");
+        }
     }
     report
 }

@@ -94,10 +94,20 @@ async fn sync_loop(store: Arc<Store>, app_handle: tauri::AppHandle) {
         tokio::time::sleep(std::time::Duration::from_secs(TICK_INTERVAL_SECS)).await;
 
         // Re-classify repos on every tick so tier transitions are immediate.
-        let repos = match store.list_repos_for_sync() {
-            Ok(r) => r,
-            Err(e) => {
+        // The read runs off the async workers and in the background lane:
+        // nobody is waiting on the tick.
+        let listed = {
+            let store = Arc::clone(&store);
+            crate::store::store_blocking_background(move || store.list_repos_for_sync()).await
+        };
+        let repos = match listed {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
                 log::warn!("[background_sync] failed to list repos: {e}");
+                continue;
+            }
+            Err(e) => {
+                log::warn!("[background_sync] the tick's read did not finish: {e}");
                 continue;
             }
         };
@@ -152,8 +162,9 @@ async fn sync_loop(store: Arc<Store>, app_handle: tauri::AppHandle) {
             let app_handle_clone = app_handle.clone();
 
             // Run the sync on a blocking thread so git commands don't block
-            // the async executor.
-            let result = tauri::async_runtime::spawn_blocking(move || {
+            // the async executor, with its store reads in the background
+            // lane like the tick's own.
+            let result = crate::store::store_blocking_background(move || {
                 sync_repo(
                     &clone_path_clone,
                     &github_repo_clone,
@@ -177,7 +188,7 @@ async fn sync_loop(store: Arc<Store>, app_handle: tauri::AppHandle) {
                 }
                 Err(e) => {
                     log::warn!(
-                        "[background_sync] spawn_blocking panicked for {}: {e}",
+                        "[background_sync] sync did not finish for {}: {e}",
                         github_repo
                     );
                 }
@@ -447,4 +458,38 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    /// The sync loop is a task on the runtime, and nobody waits on it: the
+    /// tick's read of the repos and each repo's sync reach the store on the
+    /// blocking pool, through the background lane's helper and no other.
+    #[test]
+    fn the_sync_loop_reaches_the_store_through_the_background_lane() {
+        let source = include_str!("background_sync.rs");
+        let code = &source[..source.find("#[cfg(test)]").expect("this module")];
+        let sync_loop = &code[code.find("async fn sync_loop(").expect("the loop")..];
+        let sync_loop = &sync_loop[..sync_loop.find("\n}\n").expect("the loop's end")];
+
+        let tick = sync_loop
+            .find("store_blocking_background(move || store.list_repos_for_sync())")
+            .expect("the tick's read is handed off");
+        let sync = sync_loop[tick..]
+            .find("store_blocking_background(move || {\n                sync_repo(")
+            .expect("each repo's sync is handed off");
+        assert!(sync > 0);
+        assert_eq!(sync_loop.matches("store_blocking_background(").count(), 2);
+        for other in ["spawn_blocking(", "store_blocking("] {
+            assert!(
+                !sync_loop.contains(other),
+                "the loop hands off through {other}"
+            );
+        }
+        assert_eq!(
+            sync_loop.matches("store.").count(),
+            1,
+            "the loop's one direct store call is the read it hands off"
+        );
+    }
 }

@@ -18,12 +18,18 @@ mod actions;
 mod blocking;
 mod branch_move;
 mod branches;
+#[cfg(test)]
+pub(crate) mod call_watch;
 pub(crate) mod caller;
+mod checkpointer;
+mod child_sessions;
 mod commits;
 mod connections;
 mod control_grants;
+mod credential_signs;
 mod deferred_log;
 mod diagnostics;
+mod id_lists;
 pub mod images;
 mod independent_sessions;
 mod messages;
@@ -55,6 +61,7 @@ mod session_wakeups;
 mod sessions;
 mod tag_import;
 mod tags;
+mod thread_qos;
 mod timed_lock;
 mod tool_bodies;
 mod tool_image_backfill;
@@ -65,6 +72,12 @@ mod tool_images;
 mod workdirs;
 mod write_queue;
 
+#[cfg(test)]
+mod artifact_session_index_tests;
+#[cfg(test)]
+mod child_sessions_tests;
+#[cfg(test)]
+mod credential_signs_tests;
 #[cfg(test)]
 mod images_tests;
 #[cfg(test)]
@@ -77,6 +90,8 @@ mod migration_tests;
 mod note_session_index_tests;
 #[cfg(test)]
 mod note_versions_tests;
+#[cfg(test)]
+mod project_search_index_tests;
 #[cfg(test)]
 mod read_lane_tests;
 #[cfg(test)]
@@ -103,9 +118,12 @@ mod tool_image_backfill_tests;
 mod tool_image_settle_tests;
 
 // Re-export all model types for backwards compatibility.
-pub use blocking::{store_blocking, store_blocking_background};
+pub use blocking::{store_blocking, store_blocking_background, StoreLane};
 pub use branch_move::{BranchMove, RepoPlacement, WorkdirMove};
+pub use child_sessions::ChildSessionInfo;
 pub use control_grants::{renewed_expiry, ControlGrantRecord, CONTROL_GRANT_LIFETIME_MS};
+pub use credential_signs::{CredentialRefusal, CredentialSigns, RowMark, SinceRefusal};
+pub use id_lists::{check_id_count, MAX_IDS_PER_REQUEST};
 pub use messages::{TranscriptWindow, CONFIG_OPTION_FALLBACK_EVENT, KEPT_WORK_NOTE_EVENT};
 pub use models::*;
 pub use note_transfer::{no_media_retargeted, ChildNoteMove, MediaRetarget};
@@ -127,7 +145,6 @@ pub use session_titles::{
 pub use session_wakeups::{
     SessionWakeup, WakeupArming, WakeupArtifactKind, WakeupMode, WakeupSnapshot, WakeupTarget,
 };
-pub use sessions::ChildSessionInfo;
 pub use tag_import::{
     parse_legacy_status_options, LegacyImportOutcome, LegacyStatusOption, LegacyStatusOptions,
     LEGACY_DEFAULT_STATUSES, LEGACY_STATUS_GROUP_ID, LEGACY_STATUS_OPTIONS_KEY,
@@ -413,6 +430,11 @@ pub struct Store {
     /// thread of its own (see `tool_image_sweep`). Shared with every view
     /// of the store.
     image_sweep: Arc<tool_image_sweep::ImageSweep>,
+    /// The write connection's checkpoints (see [`checkpointer`]), for
+    /// tests to watch. The connection owns the checkpoint thread; this
+    /// keeps nothing alive.
+    #[cfg(test)]
+    checkpoints: Arc<checkpointer::Checkpoints>,
     /// The directory a test store's database lives in, removed with it.
     /// Last, so it goes after the connections close.
     #[cfg(test)]
@@ -434,10 +456,16 @@ impl Store {
         // reports say how late this thread has been waking.
         diagnostics::heartbeat::start();
         let mut conn = Connection::open(path)?;
-        let wal = connections::configure_writer(&mut conn)?;
+        let writer = connections::configure_writer(&mut conn)?;
+        let wal = writer.wal;
         let conn = TimedMutex::new(conn, "the write connection")
             .counting_pages_read(connections::pages_read)
             .recovering_from_poison(connections::recover_writer);
+        // One watch for the store's reads and writes (see `call_watch`).
+        #[cfg(test)]
+        let watch = Arc::new(call_watch::CallWatch::default());
+        #[cfg(test)]
+        let conn = conn.watched_by(Arc::clone(&watch));
         #[cfg(feature = "perf-harness")]
         let conn = conn.recording_perf_metrics();
         let mut store = Self {
@@ -451,11 +479,16 @@ impl Store {
             tool_image_dir: tool_image_files::ToolImageDir::beside(path),
             image_sweep: Arc::default(),
             #[cfg(test)]
+            checkpoints: writer.checkpoints,
+            #[cfg(test)]
             temp_dir: None,
         };
         store.init_schema()?;
         if wal {
-            store.readers = Arc::new(ReadPool::open(path, connections::READERS));
+            let readers = ReadPool::open(path, connections::READERS);
+            #[cfg(test)]
+            let readers = readers.watched_by(watch);
+            store.readers = Arc::new(readers);
         } else {
             log::warn!("The store database is not in WAL mode; reads share the write connection");
         }
@@ -523,6 +556,16 @@ impl Store {
         (0..self.readers.len())
             .map(|_| self.readers.checkout().expect("the pool has readers"))
             .collect()
+    }
+
+    /// Record every call made on this store's connections, by any view of
+    /// it and on any thread, until the watcher is dropped: which store
+    /// method, on what kind of thread, in which lane. For tests of code
+    /// that must keep its store work off the runtime's workers or in the
+    /// background lane.
+    #[cfg(test)]
+    pub(crate) fn watch_calls(&self) -> call_watch::CallWatcher {
+        call_watch::CallWatcher::start(Arc::clone(self.readers.watch()))
     }
 
     /// A connection for a plain read: a read-only one when the store has

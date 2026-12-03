@@ -1,28 +1,80 @@
-//! Keeps macOS from throttling Staged while any session runs.
+//! Keeps macOS from throttling Staged while it is working, serving, or
+//! waiting to act.
 //!
-//! Every session's agent I/O, setup timer and MCP servers run on that
-//! session's own thread in this process. When macOS puts the process into App
-//! Nap or background throttling, those threads drop to priority 4 and on a
-//! loaded machine get almost no CPU: the agent's answer sits unread in the
-//! pipe and the setup timer fires late. The ACP startup timeouts were traced
-//! to exactly that kind of stall.
+//! When macOS puts the process into App Nap or background throttling, its
+//! threads drop to priority 4 and its timers are coalesced. On a loaded
+//! machine that is close to a stop. A session's agent answer sits unread in
+//! the pipe and its setup timer fires late: the ACP startup timeouts were
+//! traced to exactly that kind of stall. With no session running it is worse:
+//! the backend has gone silent for 23 and then 49 minutes with the machine
+//! awake, a 90 s timeout firing 49 minutes late, while a browser client
+//! waited on it.
 //!
 //! An `NSProcessInfo` activity tells the system the process is doing work the
-//! user asked for, which opts it out of both. One activity is held from the
-//! first running session to the last: each [`SessionRegistry`] entry holds a
-//! [`SessionActivity`] guard, and the activity begins when the first guard is
-//! taken and ends when the last is dropped. Tying it to the registry entry
-//! covers every kind of run (a direct start, a pipeline, a reattach, a Pikchr
-//! child session), and dropping the entry on any path, a panic's unwinding
-//! included, releases it.
+//! user asked for, which opts it out of both. One activity is shared by
+//! everything that needs the process responsive ([`HoldReason`]): it begins
+//! with the first holder and ends when the last lets go.
+//!
+//! - **A running session.** Every session's agent I/O, setup timer and MCP
+//!   servers run on that session's own thread in this process. Each
+//!   [`SessionRegistry`] entry holds an [`ActivityHold`]. Tying it to the
+//!   registry entry covers every kind of run (a direct start, a pipeline, a
+//!   reattach, a Pikchr child session), and dropping the entry on any path,
+//!   a panic's unwinding included, releases it.
+//! - **The web server.** With the server enabled the process answers a
+//!   browser whenever one asks, and nothing on this side knows when the next
+//!   request is due. Held from setup for the life of the process
+//!   ([`hold_for_web_server`]).
+//! - **A connected web client.** Each `/api/events` socket holds an
+//!   [`ActivityHold`] for as long as it is open, whatever is serving it.
+//! - **An armed wake-up.** A wake-up is a promise to start a session later,
+//!   when the sessions it waits on end or its check-in falls due, and the
+//!   service that keeps the promise runs on a timer
+//!   (`session_wakeups::spawn`). Held from the moment a wake-up is armed
+//!   until a pass of that service finds none left ([`wakeup_armed`],
+//!   [`settle_armed_wakeups`]).
+//!
+//! The first and third are entered and left, so they are counted: a guard
+//! each. The other two are conditions that are read, so each is an
+//! [`ActivityLatch`]: one hold that is on or off.
 //!
 //! The activity allows idle system sleep and display sleep: those are not
-//! what stalls a session thread, and a session should not keep a laptop
-//! awake. Other platforms have no equivalent here and take no action.
+//! what stalls a thread here, and Staged should not keep a laptop awake.
+//! (Nor does keeping the machine awake help: `caffeinate -i` stops idle
+//! sleep and leaves App Nap alone.) Other platforms have no equivalent and
+//! take no action.
 //!
 //! [`SessionRegistry`]: crate::session_runner::SessionRegistry
 
+mod latch;
+#[cfg(test)]
+mod tests;
+
 use std::sync::{Mutex, MutexGuard};
+
+pub(crate) use latch::{ActivityLatch, Observed};
+
+/// Why the process activity is held: what Staged is doing, or waiting to
+/// do, that throttling would stall. See the module docs for each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoldReason {
+    Session,
+    WebServer,
+    WebClient,
+    ArmedWakeup,
+}
+
+impl HoldReason {
+    /// The holder, as the log names it.
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Session => "a running session",
+            Self::WebServer => "the web server being enabled",
+            Self::WebClient => "a connected web client",
+            Self::ArmedWakeup => "an armed wake-up",
+        }
+    }
+}
 
 /// What the refcount begins and ends. A trait so the counting can be tested
 /// without the real `NSProcessInfo`.
@@ -60,31 +112,37 @@ impl<B: ActivityBackend> ActivityRefcount<B> {
         }
     }
 
-    /// Take a holder, beginning the activity if this is the first.
-    pub(crate) fn acquire(&self) -> ActivityGuard<'_, B> {
+    /// Take a holder for `reason`, beginning the activity if this is the
+    /// first.
+    pub(crate) fn acquire(&self, reason: HoldReason) -> ActivityGuard<'_, B> {
         let mut state = self.lock();
         state.holders += 1;
         if state.holders == 1 {
             state.token = self.backend.begin();
             if state.token.is_some() {
                 log::info!(
-                    "Began the macOS process activity: a session is running, so App Nap \
-                     and background throttling are off until the last one ends"
+                    "Began the macOS process activity for {}: App Nap and background \
+                     throttling are off until nothing holds it",
+                    reason.describe()
                 );
             }
         }
-        ActivityGuard { refcount: self }
+        ActivityGuard {
+            refcount: self,
+            reason,
+        }
     }
 
-    fn release(&self) {
+    fn release(&self, reason: HoldReason) {
         let mut state = self.lock();
         state.holders = state.holders.saturating_sub(1);
         if state.holders == 0 {
             if let Some(token) = state.token.take() {
                 self.backend.end(token);
                 log::info!(
-                    "Ended the macOS process activity: no session is running, so App Nap \
-                     and background throttling apply again"
+                    "Ended the macOS process activity: {} was the last thing holding it, \
+                     so App Nap and background throttling apply again",
+                    reason.describe()
                 );
             }
         }
@@ -109,11 +167,12 @@ impl<B: ActivityBackend> ActivityRefcount<B> {
 #[must_use = "the activity is held only while the guard is alive"]
 pub(crate) struct ActivityGuard<'a, B: ActivityBackend> {
     refcount: &'a ActivityRefcount<B>,
+    reason: HoldReason,
 }
 
 impl<B: ActivityBackend> Drop for ActivityGuard<'_, B> {
     fn drop(&mut self) {
-        self.refcount.release();
+        self.refcount.release(self.reason);
     }
 }
 
@@ -129,7 +188,7 @@ mod platform {
     /// media-style timing precision, and the stall it addresses is the
     /// throttled priority band, which `UserInitiated` already leaves.
     const OPTIONS: NSActivityOptions = NSActivityOptions::UserInitiatedAllowingIdleSystemSleep;
-    const REASON: &str = "Staged is running agent sessions";
+    const REASON: &str = "Staged is running agent sessions or serving its clients";
 
     pub(crate) struct ProcessInfoActivity;
 
@@ -144,7 +203,8 @@ mod platform {
         type Token = ActivityToken;
 
         fn begin(&self) -> Option<ActivityToken> {
-            // Session threads have no autorelease pool of their own.
+            // The threads that get here (a session's, a runtime worker) have
+            // no autorelease pool of their own.
             autoreleasepool(|_| {
                 let reason = NSString::from_str(REASON);
                 let activity =
@@ -178,170 +238,72 @@ mod platform {
     }
 }
 
-static SESSIONS: ActivityRefcount<platform::ProcessInfoActivity> =
-    ActivityRefcount::new(platform::ProcessInfoActivity);
+type Platform = platform::ProcessInfoActivity;
 
-/// A running session's hold on the process activity.
-pub(crate) type SessionActivity = ActivityGuard<'static, platform::ProcessInfoActivity>;
+static ACTIVITY: ActivityRefcount<Platform> = ActivityRefcount::new(platform::ProcessInfoActivity);
+static WEB_SERVER: ActivityLatch<'static, Platform> =
+    ActivityLatch::new(&ACTIVITY, HoldReason::WebServer);
+static ARMED_WAKEUPS: ActivityLatch<'static, Platform> =
+    ActivityLatch::new(&ACTIVITY, HoldReason::ArmedWakeup);
+
+/// One counted hold on the process activity; dropping it lets go.
+pub(crate) type ActivityHold = ActivityGuard<'static, Platform>;
 
 /// Hold the process activity for one running session. Cheap after the first
 /// holder: a mutex and a counter.
-pub(crate) fn hold_for_session() -> SessionActivity {
-    SESSIONS.acquire()
+pub(crate) fn hold_for_session() -> ActivityHold {
+    ACTIVITY.acquire(HoldReason::Session)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+/// Hold the process activity for one connected web client, for as long as
+/// its event socket is open.
+///
+/// While the web server's own hold stands ([`hold_for_web_server`]) this
+/// one changes nothing. It is kept for the day that one is given up.
+pub(crate) fn hold_for_web_client() -> ActivityHold {
+    ACTIVITY.acquire(HoldReason::WebClient)
+}
 
-    #[derive(Default)]
-    struct FakeBackend {
-        begun: AtomicUsize,
-        ended: AtomicUsize,
-        /// Refuse this many `begin`s before succeeding.
-        refusals: AtomicUsize,
-    }
+/// Hold the process activity for the rest of the process's life: the web
+/// server is enabled. Calling it again does nothing.
+///
+/// Nothing lowers this latch, so with the web server on the activity is
+/// held whether or not a client is connected, and each client's own hold
+/// ([`hold_for_web_client`]) is redundant.
+///
+/// A change that lets this hold go while no client is connected makes the
+/// clients' holds the only ones, and has to give `web_server::handle_ws` a
+/// ping of its own or an idle timeout in the same change. The socket's
+/// loop answers a client's pings and heartbeats, sends none itself, and
+/// ends on no length of silence: a client that went away without closing
+/// (a phone that left Wi-Fi) keeps its socket, and with it its hold, until
+/// a send to it fails, and a process with nothing to send would hold the
+/// activity for good. `the_web_server_hold_is_never_lowered` fails on such
+/// a change.
+pub(crate) fn hold_for_web_server() {
+    WEB_SERVER.raise();
+}
 
-    impl FakeBackend {
-        fn begun(&self) -> usize {
-            self.begun.load(Ordering::SeqCst)
-        }
-        fn ended(&self) -> usize {
-            self.ended.load(Ordering::SeqCst)
-        }
-    }
+/// A wake-up has just been armed: hold the process activity until a pass of
+/// the wake-up service finds none armed ([`settle_armed_wakeups`]).
+///
+/// The session that armed it is about to end its turn and let go of its own
+/// hold, so this cannot wait for the service's next pass to notice the row.
+pub(crate) fn wakeup_armed() {
+    ARMED_WAKEUPS.raise();
+}
 
-    impl ActivityBackend for FakeBackend {
-        /// Which `begin` this was, so a test can see the right one ended.
-        type Token = usize;
+/// Take a reading of the armed wake-ups' hold before reading the rows it
+/// stands for, to give back to [`settle_armed_wakeups`].
+pub(crate) fn observe_armed_wakeups() -> Observed {
+    ARMED_WAKEUPS.observe()
+}
 
-        fn begin(&self) -> Option<usize> {
-            // Only ever called under the refcount's lock, so no race here.
-            if self.refusals.load(Ordering::SeqCst) > 0 {
-                self.refusals.fetch_sub(1, Ordering::SeqCst);
-                return None;
-            }
-            Some(self.begun.fetch_add(1, Ordering::SeqCst))
-        }
-
-        fn end(&self, token: usize) {
-            assert_eq!(token + 1, self.begun(), "ended a stale activity");
-            self.ended.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    #[test]
-    fn begins_on_first_holder_and_ends_on_last() {
-        let refcount = ActivityRefcount::new(FakeBackend::default());
-
-        let first = refcount.acquire();
-        assert_eq!((refcount.backend.begun(), refcount.backend.ended()), (1, 0));
-
-        let second = refcount.acquire();
-        let third = refcount.acquire();
-        assert_eq!(refcount.holders(), 3);
-        assert_eq!(refcount.backend.begun(), 1, "later holders share it");
-
-        drop(first);
-        drop(third);
-        assert_eq!(refcount.backend.ended(), 0, "a holder is still alive");
-
-        drop(second);
-        assert_eq!(refcount.holders(), 0);
-        assert_eq!((refcount.backend.begun(), refcount.backend.ended()), (1, 1));
-    }
-
-    #[test]
-    fn begins_again_after_going_idle() {
-        let refcount = ActivityRefcount::new(FakeBackend::default());
-
-        drop(refcount.acquire());
-        drop(refcount.acquire());
-        assert_eq!((refcount.backend.begun(), refcount.backend.ended()), (2, 2));
-    }
-
-    #[test]
-    fn handing_over_between_holders_keeps_one_activity() {
-        // The pipeline handoff: the replacement entry is registered before
-        // the one it replaces is dropped.
-        let refcount = ActivityRefcount::new(FakeBackend::default());
-
-        let pipeline = refcount.acquire();
-        let agent = refcount.acquire();
-        drop(pipeline);
-        assert_eq!((refcount.backend.begun(), refcount.backend.ended()), (1, 0));
-
-        drop(agent);
-        assert_eq!(refcount.backend.ended(), 1);
-    }
-
-    #[test]
-    fn a_refused_begin_counts_holders_and_retries_on_the_next_first() {
-        let refcount = ActivityRefcount::new(FakeBackend {
-            refusals: AtomicUsize::new(1),
-            ..FakeBackend::default()
-        });
-
-        let refused = refcount.acquire();
-        let sharing = refcount.acquire();
-        assert_eq!(refcount.holders(), 2);
-        assert_eq!(refcount.backend.begun(), 0, "not retried while held");
-        drop(refused);
-        drop(sharing);
-        assert_eq!(refcount.backend.ended(), 0, "nothing to end");
-
-        let retried = refcount.acquire();
-        assert_eq!(refcount.backend.begun(), 1);
-        drop(retried);
-        assert_eq!(refcount.backend.ended(), 1);
-    }
-
-    #[test]
-    fn a_panicking_holder_still_releases() {
-        let refcount = ActivityRefcount::new(FakeBackend::default());
-
-        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _held = refcount.acquire();
-            panic!("session thread panicked");
-        }));
-        assert!(unwound.is_err());
-        assert_eq!(refcount.holders(), 0);
-        assert_eq!((refcount.backend.begun(), refcount.backend.ended()), (1, 1));
-    }
-
-    #[test]
-    fn concurrent_holders_begin_and_end_once() {
-        let refcount = ActivityRefcount::new(FakeBackend::default());
-        let outer = refcount.acquire();
-
-        std::thread::scope(|scope| {
-            for _ in 0..8 {
-                scope.spawn(|| {
-                    for _ in 0..200 {
-                        drop(refcount.acquire());
-                    }
-                });
-            }
-        });
-        assert_eq!(refcount.holders(), 1);
-        assert_eq!((refcount.backend.begun(), refcount.backend.ended()), (1, 0));
-
-        drop(outer);
-        assert_eq!(refcount.backend.ended(), 1);
-    }
-
-    #[test]
-    fn the_platform_activity_begins_and_ends() {
-        // On macOS this calls the real NSProcessInfo; elsewhere it is a no-op.
-        let refcount = ActivityRefcount::new(platform::ProcessInfoActivity);
-        let held = refcount.acquire();
-        assert_eq!(
-            refcount.lock().token.is_some(),
-            cfg!(target_os = "macos"),
-            "macOS begins a real activity; other platforms have none"
-        );
-        drop(held);
-        assert!(refcount.lock().token.is_none());
-    }
+/// The wake-up service read the rows after `observed` was taken and found
+/// that wake-ups are (`armed`) or are not armed: hold or let go to match.
+///
+/// A "none armed" that is older than a [`wakeup_armed`] is ignored: the rows
+/// were read before that wake-up was written, and the next pass counts it.
+pub(crate) fn settle_armed_wakeups(observed: Observed, armed: bool) {
+    ARMED_WAKEUPS.settle(observed, armed);
 }

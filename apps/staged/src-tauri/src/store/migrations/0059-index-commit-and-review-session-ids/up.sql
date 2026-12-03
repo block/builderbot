@@ -1,0 +1,77 @@
+-- The badges under a project session's row list the repo sessions it started
+-- and has not seen end (`list_active_child_sessions` and
+-- `list_active_child_sessions_by_parent`, store/child_sessions.rs). The
+-- statement finds each child's artifact by joining `commits`, `notes` and
+-- `reviews` on `session_id`.
+--
+-- `notes` has had an index for that join since 0056. `commits` and `reviews`
+-- had none, so SQLite built one for each, in memory, every time the
+-- statement ran and found a child: it read both tables from end to end,
+-- sorted what it read, used the result for that one statement and threw it
+-- away (`AUTOMATIC COVERING INDEX` in the query plan), all with a store
+-- reader held. The notes list asks each time it refreshes, for every project
+-- session it shows; on 2026-12-02, with the machine overloaded, the slow
+-- store-lock log had 55 lines for this read.
+--
+-- With these two indexes the statement looks each child's commit and review
+-- up directly. Measured on a copy-on-write clone of a 5.9 GB store (6,389
+-- sessions, 1,046 commits and 289 reviews, every one of them written by a
+-- session), pages read from the file by a fresh connection, 10 of which are
+-- the schema:
+--
+--   one parent, one child in flight        133 -> 26
+--   six parents, seven children in flight  178 -> 77
+--   commit by session                       86 -> 14
+--   review by session                       45 -> 14
+--   deleting one note                      408 -> 301  (mean of four notes,
+--                                                       each rolled back)
+--
+-- and the 1,333 rows a statement copied into its two throwaway indexes
+-- become none. What the child-session read still reads is `sessions`: the
+-- children's rows with their prompts, and, for a parent whose children have
+-- all ended, each of those rows to see its status (327 pages for the parent
+-- with the most, before and after). That is for the `sessions` indexes to
+-- fix and is left as it is here.
+--
+-- The statement is unchanged. Its plans, for one parent and for many, are
+-- pinned by store/artifact_session_index_tests.rs, which fails if either
+-- join goes back to an automatic index.
+--
+-- The other statements that find a commit or a review by its session read
+-- every row before and search the index now (checked on the clone):
+--
+--   - `get_commit_by_session` and `get_review_by_session`, which starting,
+--     resuming and finishing a session all ask;
+--   - `delete_pending_commit_for_session`, on the write connection;
+--   - the independent-session statements that ask whether a session's commit
+--     has landed, and the note transfer's check that a displaced session has
+--     no artifact left;
+--   - the five `trg_cleanup_session_after_*_delete` triggers, which ask both
+--     tables whether a session still has an artifact before deleting it.
+--     They only ask whether a row exists, so the index answers alone. What a
+--     delete still reads is mostly the same question asked of `images`, which
+--     has no `session_id` index and is left as it is here.
+--
+-- No statement's plan changes otherwise. `list_project_activity` filters
+-- reviews on `session_id IS NOT NULL` and keeps the plan it had.
+--
+-- The indexes hold `session_id` alone. The child-session statement also
+-- reads the artifact's branch, and a review's title, from the row the index
+-- points to: one row per child. Adding those columns would save that row's
+-- page and make every entry wider, for a statement that finds a handful of
+-- children.
+--
+-- They are not partial (`WHERE session_id IS NOT NULL`), as in 0056: every
+-- commit and review on that store has a session, so that would save nothing.
+--
+-- The cost is on writes: one more index entry per commit and per review,
+-- written when the row is created and removed when it is deleted. No store
+-- write changes a row's `session_id` after that, so no later write to a row
+-- touches its entry.
+--
+-- Building the two indexes reads both tables once, when the store is opened
+-- during launch, the first time a build with this migration runs: 0.04 s on
+-- the clone with the pages cached. They are small: 52 KB and 20 KB there.
+
+CREATE INDEX idx_commits_session ON commits(session_id);
+CREATE INDEX idx_reviews_session ON reviews(session_id);

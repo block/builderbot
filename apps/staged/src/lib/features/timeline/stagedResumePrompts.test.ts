@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import launchResumePlanSource from '../../../../src-tauri/src/launch_resume/plan.rs?raw';
 import rateLimitSchedulerSource from '../../../../src-tauri/src/rate_limit_scheduler.rs?raw';
 import restartSource from '../../../../src-tauri/src/session_commands/restart.rs?raw';
+import authResumeSource from '../../../../src-tauri/src/session_runner/auth_resume.rs?raw';
 import integrationPromptSource from '../../../../src-tauri/src/session_runner/integration/prompt.rs?raw';
 import { RESUME_PROMPT } from '../../shared/resumePrompt';
 import { RESUME_ROW_PROMPT } from './sessionRowState';
@@ -44,11 +45,13 @@ describe('STAGED_RESUME_PROMPTS', () => {
     backend = {
       ...rustResumePrompts(rateLimitSchedulerSource),
       ...rustResumePrompts(launchResumePlanSource),
+      ...rustResumePrompts(authResumeSource),
     };
   });
 
   it('finds the resume prompts in the Rust sources', () => {
     expect(Object.keys(backend).sort()).toEqual([
+      'AUTH_RESUME_PROMPT',
       'AUTO_RETRY_RESUME_PROMPT',
       'NETWORK_RESUME_PROMPT',
       'PROJECT_SESSION_RESUME_PROMPT',

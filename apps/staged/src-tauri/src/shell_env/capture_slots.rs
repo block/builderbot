@@ -7,13 +7,14 @@
 //! capture stays near its standalone cost.
 //!
 //! Waiting captures sit in two tiers. A capture moves to the front tier once
-//! a caller waits on it without a bound (`get`, `get_blocking`): a session
-//! start, a pipeline step, a fetch or a commit. The back tier holds captures
-//! nobody is blocked on: prewarms, and captures started by bounded reads,
-//! which give up within their bound whatever the queue does. Each tier goes
-//! in arrival order, and the front tier always goes first. So the burst of
-//! prewarms and bounded reads the home page starts at launch, one per cold
-//! worktree, can't hold up the capture a session start needs. A steady
+//! a caller waits on it without a bound (`get`, `get_blocking`), or with one
+//! that counts only once its shell is running (`get_within_shell_bound`): a
+//! session start, a pipeline step, a fetch or a commit. The back tier holds
+//! captures nobody is blocked on: prewarms, and captures started by bounded
+//! reads, which give up within their bound whatever the queue does. Each tier
+//! goes in arrival order, and the front tier always goes first. So the burst
+//! of prewarms and bounded reads the home page starts at launch, one per
+//! cold worktree, can't hold up the capture a session start needs. A steady
 //! stream of front-tier captures could keep the back tier waiting, but there
 //! is at most one capture per env root per cache TTL.
 //!

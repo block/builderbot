@@ -42,21 +42,26 @@
 //!   for commands (see [`super::read_lane`]).
 //! - **The writer thread.** Its reads take the write connection, not a
 //!   reader (see [`super::Store::read_conn`]).
-//! - **Checkpoints.** The write connection checkpoints the WAL at commit as
-//!   SQLite does by default, through a hook that times it (see
-//!   [`super::diagnostics::checkpoint`]).
+//! - **Checkpoints.** The WAL is checkpointed by a thread with a connection
+//!   of its own, not inside the commit that fills it as SQLite does by
+//!   default, so a write does not wait for the copy and the sync. A commit
+//!   checkpoints only once the WAL has outgrown what that thread keeps it
+//!   to (see [`super::checkpointer`]).
 
 use std::ops::Deref;
 use std::panic::Location;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::Arc;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags};
 
+use super::checkpointer;
 use super::deferred_log::store_log;
-use super::diagnostics::checkpoint;
+use super::diagnostics::checkpoint::SLOW_CHECKPOINT;
 use super::read_lane::{BackgroundLane, LanePlace, ReadLane};
 use super::timed_lock::{PoolWait, TimedGuard, TimedMutex, WaitStart};
 use super::StoreError;
@@ -79,12 +84,28 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// machine) for as long as the app runs.
 const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 
-/// Pages of WAL that trigger a passive checkpoint at commit. SQLite's
-/// default for its automatic checkpoint, which [`checkpoint::install`]
-/// stands in for. A passive checkpoint never waits for readers; it copies
+/// Pages of WAL that trigger a passive checkpoint. SQLite's default for
+/// its automatic checkpoint, which [`checkpointer::install`] stands in
+/// for: the checkpoint thread makes a pass each time this many pages have
+/// been appended. A passive checkpoint never waits for readers; it copies
 /// what no reader still needs and leaves the rest for the next one, which
 /// is fine while read transactions stay short.
-const WAL_AUTOCHECKPOINT_PAGES: i64 = 1000;
+const WAL_AUTOCHECKPOINT_PAGES: u32 = 1000;
+
+/// Pages of WAL at which a commit checkpoints it itself, with the write
+/// connection held, as every commit past [`WAL_AUTOCHECKPOINT_PAGES`] used
+/// to. The checkpoint thread normally has the WAL starting again long
+/// before this (16 MB), and the commit that reaches it has little left to
+/// copy. It is the bound on the WAL when the thread is behind: three
+/// passes' worth of room before a write waits on a checkpoint again.
+const WAL_COMMIT_CHECKPOINT_PAGES: u32 = 4 * WAL_AUTOCHECKPOINT_PAGES;
+
+/// How long after a pass the checkpoint thread makes the next one, while
+/// the WAL still holds pages the last did not copy (see
+/// `checkpointer/schedule.rs`). Each pass syncs the WAL and the database
+/// file, so this is also the most often the thread syncs them while a
+/// session streams without a pause.
+const CHECKPOINT_FOLLOW_UP: Duration = Duration::from_secs(1);
 
 /// What a wait for whichever reader frees first is called in the log.
 const ANY_READER: &str = "any store reader";
@@ -96,8 +117,16 @@ const STILL_WAITING_AFTER: Duration = Duration::from_secs(2);
 /// How often a read still waiting for a reader says so again.
 const STILL_WAITING_EVERY: Duration = Duration::from_secs(10);
 
-/// Settings for the write connection, before the schema is touched. Whether
-/// the database ended up in WAL mode, which readers need.
+/// What [`configure_writer`] found and set up.
+pub(super) struct WriterSetup {
+    /// Whether the database ended up in WAL mode, which readers need.
+    pub(super) wal: bool,
+    /// The write connection's checkpoints, for tests to watch.
+    #[cfg(test)]
+    pub(super) checkpoints: Arc<checkpointer::Checkpoints>,
+}
+
+/// Settings for the write connection, before the schema is touched.
 ///
 /// `synchronous=NORMAL` is the setting SQLite recommends for WAL: a commit
 /// no longer waits on an fsync (the WAL is synced at checkpoints), which
@@ -105,18 +134,43 @@ const STILL_WAITING_EVERY: Duration = Duration::from_secs(10);
 /// corrupt the database; a power loss (not an app crash) can lose the last
 /// commits before a checkpoint.
 ///
-/// The automatic checkpoint is replaced by a hook that does the same and
-/// times it. `PRAGMA wal_autocheckpoint` would put SQLite's own back, so
-/// nothing may run it on this connection afterwards.
-pub(super) fn configure_writer(conn: &mut Connection) -> Result<bool, StoreError> {
+/// The automatic checkpoint is replaced by a hook that hands the checkpoint
+/// to a thread with its own connection to the same file (see
+/// [`checkpointer`]). `PRAGMA wal_autocheckpoint` would put SQLite's own
+/// back, so nothing may run it on this connection afterwards. A database
+/// with no file (`:memory:`) has no WAL and nothing to checkpoint.
+pub(super) fn configure_writer(conn: &mut Connection) -> Result<WriterSetup, StoreError> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
     let mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
     conn.execute_batch(&format!(
         "PRAGMA synchronous=NORMAL;
          PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT_BYTES};"
     ))?;
-    checkpoint::install(conn, WAL_AUTOCHECKPOINT_PAGES)?;
-    Ok(mode.eq_ignore_ascii_case("wal"))
+    let wal = mode.eq_ignore_ascii_case("wal");
+    // The file as SQLite names it, which is what a second connection in
+    // this process has to open to share the WAL.
+    let database = conn
+        .path()
+        .filter(|path| wal && !path.is_empty())
+        .map(PathBuf::from);
+    let _checkpoints = checkpointer::install(
+        conn,
+        database,
+        checkpointer::Settings {
+            limits: checkpointer::Limits {
+                pass_frames: WAL_AUTOCHECKPOINT_PAGES,
+                commit_frames: WAL_COMMIT_CHECKPOINT_PAGES,
+                follow_up: CHECKPOINT_FOLLOW_UP,
+            },
+            slow: SLOW_CHECKPOINT,
+            busy_timeout: BUSY_TIMEOUT,
+        },
+    )?;
+    Ok(WriterSetup {
+        wal,
+        #[cfg(test)]
+        checkpoints: _checkpoints,
+    })
 }
 
 /// Put the write connection back in order after a thread panicked while it
@@ -205,6 +259,10 @@ pub(super) struct ReadPool {
     /// The still-waiting reports made so far.
     #[cfg(test)]
     still_waiting_reports: Mutex<Vec<String>>,
+    /// Told of each checkout, for a test watching where a store's reads
+    /// are made (see [`super::call_watch`]).
+    #[cfg(test)]
+    watch: std::sync::Arc<super::call_watch::CallWatch>,
 }
 
 /// A reader checked out of a [`ReadPool`]. Dropping it releases the
@@ -268,6 +326,8 @@ impl ReadPool {
             still_waiting_every: STILL_WAITING_EVERY,
             #[cfg(test)]
             still_waiting_reports: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            watch: std::sync::Arc::default(),
         }
     }
 
@@ -303,6 +363,23 @@ impl ReadPool {
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.readers.len()
+    }
+
+    /// Tell `watch` of each read, in place of the pool's own watch: the one
+    /// the store's write connection tells of each write.
+    #[cfg(test)]
+    pub(super) fn watched_by(
+        mut self,
+        watch: std::sync::Arc<super::call_watch::CallWatch>,
+    ) -> Self {
+        self.watch = watch;
+        self
+    }
+
+    /// The watch this pool tells of each read.
+    #[cfg(test)]
+    pub(super) fn watch(&self) -> &std::sync::Arc<super::call_watch::CallWatch> {
+        &self.watch
     }
 
     /// Report a wait that is still going on after `every`, and again each
@@ -344,6 +421,8 @@ impl ReadPool {
             return None;
         }
         let caller = Location::caller();
+        #[cfg(test)]
+        self.watch.note_read(caller, lane);
         let start = WaitStart::now();
         let (lane, lane_wait) = match lane {
             ReadLane::Foreground => (None, None),
@@ -738,8 +817,8 @@ mod tests {
             pragma(&writer, "journal_size_limit"),
             JOURNAL_SIZE_LIMIT_BYTES.to_string()
         );
-        // SQLite's automatic checkpoint is off: the timing hook stands in
-        // for it (the pragma reports 0 when the WAL hook is not its own).
+        // SQLite's automatic checkpoint is off: the store's own hook stands
+        // in for it (the pragma reports 0 when the WAL hook is not its own).
         assert_eq!(pragma(&writer, "wal_autocheckpoint"), "0");
         assert_eq!(pragma(&writer, "busy_timeout"), "5000");
         drop(writer);

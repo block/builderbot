@@ -44,7 +44,7 @@ pub use driver::{
     BasicMessageWriter, CancelOutcome, DetachHandle, LatestPrompt, MessageWriter,
     OutOfTurnPermissionPolicy, PromptImage, ReattachTurn, RecordedTurn, RemoteProcess,
     RemoteProcessStatus, ReplayBoundary, SessionConnection, SessionLifetime, SessionSettleReason,
-    SessionSettled, SetupFailure, SteerError, SteerOutcome, Store, TransportLoss,
+    SessionSettled, SetupFailure, SetupGate, SteerError, SteerOutcome, Store, TransportLoss,
     TransportLossPhase, TurnControlHandle, TurnResult, BACKGROUND_CONTINUATION_ORIGIN,
     INTERRUPT_ACK_TIMEOUT,
 };

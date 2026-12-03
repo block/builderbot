@@ -7,10 +7,17 @@
 //!   start is tried once more on a fresh agent process: on a machine where
 //!   the session's thread was not scheduled for a minute and a half, the
 //!   next attempt usually goes through, and otherwise the session ends in
-//!   `error` exactly as before, one attempt later. The user sees nothing
-//!   twice: the turn's prompt row is stored before the loop and the retry
-//!   sends the same prompt, and a config fallback notice the first attempt
-//!   wrote (its setup got as far as a substituted model) is not written
+//!   `error` exactly as before, one attempt later. The retry waits first
+//!   ([`StartupRestarts::wait_before`], see `startup_backoff`): a machine
+//!   too busy to start the agent in time is as busy the moment after. An
+//!   agent started through the user's interactive login shell
+//!   (`AcpDriver::launches_through_login_shell`) is not retried at all: the
+//!   shell's rc files run inside the timeout, a retry runs them again, and
+//!   a shell that never reaches its `exec` only gets a second one to wait
+//!   out. The user sees nothing twice: the turn's prompt row is stored
+//!   before the loop and the retry sends the same prompt, and a config
+//!   fallback notice the first attempt wrote (its setup got as far as a
+//!   substituted model) is not written
 //!   again when the retry applies the same selections
 //!   (`MessageWriter::with_shown_config_fallbacks`): the notices one
 //!   connection showed are handed to the connection that starts it over
@@ -36,8 +43,10 @@
 //! connections before it gives up.
 
 use acp_client::SetupFailure;
+use tokio_util::sync::CancellationToken;
 
-use crate::agent::{MessageWriter, ShownConfigFallbacks};
+use super::startup_backoff::{BackoffEnd, RetryBackoff};
+use crate::agent::{AcpDriver, MessageWriter, ShownConfigFallbacks};
 
 /// How to start a failed connection over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +63,12 @@ pub(super) enum StartupRestart {
 pub(super) struct StartupRestarts {
     timeout_retried: bool,
     started_fresh: bool,
+    /// Whether the run's agent is started through the user's interactive
+    /// login shell, in which case a setup timeout is not retried (see the
+    /// module docs).
+    through_login_shell: bool,
+    /// How long the retry of a timed-out setup waits first.
+    retry_backoff: RetryBackoff,
     /// The config fallback notices shown by the connection last handed a
     /// set ([`Self::take_shown_config_fallbacks`]).
     config_fallbacks: ShownConfigFallbacks,
@@ -63,6 +78,22 @@ pub(super) struct StartupRestarts {
 }
 
 impl StartupRestarts {
+    /// The restart state of a run whose connections `driver` makes.
+    pub(super) fn for_driver(driver: &AcpDriver) -> Self {
+        Self {
+            through_login_shell: driver.launches_through_login_shell(),
+            ..Self::default()
+        }
+    }
+
+    /// Wait `backoff` before a timed-out setup's retry, in place of
+    /// [`RetryBackoff::DEFAULT`].
+    #[cfg(test)]
+    pub(super) fn with_retry_backoff(mut self, backoff: RetryBackoff) -> Self {
+        self.retry_backoff = backoff;
+        self
+    }
+
     /// The writer for the next connection of `session_id`, built at the top
     /// of each pass of the turn loop. Its config fallback notices start from
     /// [`Self::take_shown_config_fallbacks`], so a connection that starts
@@ -107,7 +138,7 @@ impl StartupRestarts {
         agent_output_recorded: impl FnOnce() -> bool,
     ) -> Option<StartupRestart> {
         if setup_failure == Some(SetupFailure::TimedOut) {
-            if self.timeout_retried {
+            if self.timeout_retried || self.through_login_shell {
                 return None;
             }
             self.timeout_retried = true;
@@ -129,9 +160,9 @@ impl StartupRestarts {
     /// one, unless `ruled_out` (a Stop, a quit or a reattached turn). Logs
     /// the restart and, for [`StartupRestart::StartFresh`], clears
     /// `agent_session_id` so the next connection sends `session/new`. The
-    /// caller sends the same prompt again on a fresh connection, whose
-    /// writer gets the failed connection's set from the next
-    /// [`Self::take_shown_config_fallbacks`].
+    /// caller waits out [`Self::wait_before`] and then sends the same prompt
+    /// again on a fresh connection, whose writer gets the failed
+    /// connection's set from the next [`Self::take_shown_config_fallbacks`].
     pub(super) fn after_turn(
         &mut self,
         session_id: &str,
@@ -150,11 +181,21 @@ impl StartupRestarts {
         let restart =
             self.after_failed_connection(setup_failure, agent_session_id.is_some(), || {
                 agent_output_recorded_or_assumed(store, session_id)
-            })?;
+            });
+        let Some(restart) = restart else {
+            if setup_failure == Some(SetupFailure::TimedOut) && self.through_login_shell {
+                log::warn!(
+                    "Session {session_id}: ACP setup timed out with the agent started through \
+                     an interactive login shell; not retrying, which would run the same rc \
+                     files inside the startup timeout again: {error}"
+                );
+            }
+            return None;
+        };
         match restart {
             StartupRestart::RetryTimedOutSetup => log::warn!(
                 "Session {session_id}: ACP setup timed out before the prompt was sent; retrying \
-                 once on a fresh agent process: {error}"
+                 once on a fresh agent process, after a wait: {error}"
             ),
             StartupRestart::StartFresh => {
                 log::warn!(
@@ -167,6 +208,31 @@ impl StartupRestarts {
         }
         self.carry_config_fallbacks = true;
         Some(restart)
+    }
+
+    /// Sit out what `restart` waits for before its connection is made: the
+    /// backoff ahead of a timed-out setup's retry (see `startup_backoff`),
+    /// which `cancel`, the session's Stop, ends at once. A fresh start
+    /// waits for nothing: the agent answered, and with a refusal that
+    /// waiting does not change.
+    ///
+    /// Call it between connections, with the failed one settled: the run
+    /// then holds no setup slot while it waits. On [`BackoffEnd::Stopped`]
+    /// the caller makes no further connection.
+    pub(super) async fn wait_before(
+        &self,
+        restart: StartupRestart,
+        session_id: &str,
+        cancel: &CancellationToken,
+    ) -> BackoffEnd {
+        match restart {
+            StartupRestart::RetryTimedOutSetup => {
+                self.retry_backoff
+                    .wait(session_id, cancel, "retrying its timed-out ACP setup")
+                    .await
+            }
+            StartupRestart::StartFresh => BackoffEnd::Elapsed,
+        }
     }
 }
 
@@ -215,6 +281,68 @@ mod tests {
             restarts.after_failed_connection(TIMEOUT, true, || unreachable!()),
             Some(StartupRestart::RetryTimedOutSetup)
         );
+    }
+
+    /// The login shell's rc files ran inside the timeout, and a retry would
+    /// run them again.
+    #[test]
+    fn a_setup_timeout_through_the_login_shell_is_not_retried() {
+        let mut restarts = StartupRestarts {
+            through_login_shell: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            restarts.after_failed_connection(TIMEOUT, false, || unreachable!()),
+            None
+        );
+        // What it does not rule out: the agent refusing a stored id is not
+        // about how long the shell took.
+        assert_eq!(
+            restarts.after_failed_connection(NOT_FOUND, true, || false),
+            Some(StartupRestart::StartFresh)
+        );
+        assert_eq!(
+            restarts.after_failed_connection(TIMEOUT, false, || unreachable!()),
+            None
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_retry_of_a_timed_out_setup_waits() {
+        let restarts = StartupRestarts::default();
+        let cancel = CancellationToken::new();
+        let started = tokio::time::Instant::now();
+
+        let end = restarts
+            .wait_before(StartupRestart::StartFresh, "session", &cancel)
+            .await;
+        assert_eq!(end, BackoffEnd::Elapsed);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+
+        let end = restarts
+            .wait_before(StartupRestart::RetryTimedOutSetup, "session", &cancel)
+            .await;
+        assert_eq!(end, BackoffEnd::Elapsed);
+        let waited = started.elapsed();
+        assert!(
+            (RetryBackoff::DEFAULT.min..=RetryBackoff::DEFAULT.max).contains(&waited),
+            "waited {waited:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_the_wait_before_a_retry() {
+        let restarts = StartupRestarts::default();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let started = tokio::time::Instant::now();
+
+        let end = restarts
+            .wait_before(StartupRestart::RetryTimedOutSetup, "session", &cancel)
+            .await;
+
+        assert_eq!(end, BackoffEnd::Stopped);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
     }
 
     #[test]

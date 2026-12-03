@@ -452,6 +452,7 @@ async fn session_loop_finishes_successfully_for_initial_and_background_artifacts
                     &pending_reply,
                     None,
                     crate::driver::ACP_SETUP_STEP_TIMEOUT,
+                    None,
                     &setup_failure,
                 );
                 let complete_background = async {

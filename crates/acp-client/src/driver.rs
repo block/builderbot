@@ -61,6 +61,7 @@ mod remote_process;
 mod remote_routing;
 mod response_completion;
 pub(crate) mod sched_state;
+mod setup_gate;
 mod setup_timing;
 mod transport_loss;
 
@@ -82,6 +83,8 @@ pub use transport_loss::{
 };
 
 use remote_routing::RemoteLoss;
+pub use setup_gate::SetupGate;
+use setup_gate::SetupSlot;
 use setup_timing::{timed, SetupStep, SetupTimeline};
 
 static PERMISSION_REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -1245,8 +1248,9 @@ pub struct AcpDriver {
     /// <binary>` to it. This keeps the agent, its per-command shells, pipeline
     /// steps, and git ops all drawing from one env so their resolved
     /// toolchains can't diverge, and skips the per-session interactive-shell
-    /// spawn. `None` (remote sessions, or when the caller couldn't capture a
-    /// snapshot) falls back to the `$SHELL -ils` + `exec` spawn.
+    /// spawn. `None` (remote sessions, or when the caller has no env to
+    /// give) falls back to the `$SHELL -ils` + `exec` spawn; see
+    /// [`Self::launches_through_login_shell`].
     env_snapshot: Option<Vec<(String, String)>>,
     /// Captured home/global environment used only to resolve env-shebang
     /// interpreters for bridge startup.
@@ -1291,6 +1295,9 @@ pub struct AcpDriver {
     /// Each session setup step's deadline (see [`ACP_SETUP_STEP_TIMEOUT`]
     /// and [`AcpDriver::with_setup_step_timeout`]).
     setup_step_timeout: Duration,
+    /// Admits this driver's local launches a few at a time; see
+    /// [`setup_gate`] and [`AcpDriver::with_setup_gate`].
+    setup_gate: Arc<SetupGate>,
     /// Directories beyond the working directory the session may work in,
     /// sent with `session/new` and `session/load`; see
     /// [`AcpDriver::with_additional_directories`].
@@ -1305,7 +1312,9 @@ const REMOTE_ACP_MAX_PENDING_LINE_BYTES: usize = 256 * 1024;
 /// `session/load`, `session/set_mode`, each `session/set_config_option`, and
 /// the store writes between them (see [`setup_timing`]). Setup as a whole has
 /// no deadline, so an answer that arrived late is never thrown away because
-/// the steps before it used up a shared budget.
+/// the steps before it used up a shared budget. The first step's starts once
+/// the agent is spawned, so a local session's wait to be admitted to set up
+/// (see [`setup_gate`]) is not counted.
 const ACP_SETUP_STEP_TIMEOUT: Duration = Duration::from_secs(90);
 /// What a session setup step's timeout error starts with.
 const ACP_SETUP_TIMEOUT_HEADLINE: &str = "Timed out waiting for ACP protocol startup";
@@ -1333,6 +1342,7 @@ impl AcpDriver {
                 steering_disabled: false,
                 unattended_session_mode: None,
                 setup_step_timeout: ACP_SETUP_STEP_TIMEOUT,
+                setup_gate: SetupGate::for_new_driver(),
                 additional_directories: Vec::new(),
                 blox_process: None,
             })
@@ -1358,6 +1368,7 @@ impl AcpDriver {
                 steering_disabled: false,
                 unattended_session_mode: None,
                 setup_step_timeout: ACP_SETUP_STEP_TIMEOUT,
+                setup_gate: SetupGate::for_new_driver(),
                 additional_directories: Vec::new(),
                 blox_process: None,
             })
@@ -1386,6 +1397,7 @@ impl AcpDriver {
             steering_disabled: false,
             unattended_session_mode: None,
             setup_step_timeout: ACP_SETUP_STEP_TIMEOUT,
+            setup_gate: SetupGate::for_new_driver(),
             additional_directories: Vec::new(),
             blox_process: None,
         }
@@ -1450,6 +1462,7 @@ impl AcpDriver {
                 .and_then(blox_unattended_session_mode)
                 .map(str::to_string),
             setup_step_timeout: ACP_SETUP_STEP_TIMEOUT,
+            setup_gate: SetupGate::for_new_driver(),
             additional_directories: Vec::new(),
             blox_process: Some(BloxProcess::new(workspace_name, command)),
         }
@@ -1481,6 +1494,19 @@ impl AcpDriver {
             self.env_snapshot = Some(vars);
         }
         self
+    }
+
+    /// Whether [`AgentDriver::run`] starts the agent through the user's
+    /// interactive login shell (`$SHELL -ils`, then `exec <binary>`) rather
+    /// than spawning the binary itself: a local session that was given no
+    /// env with [`Self::with_env_snapshot`].
+    ///
+    /// The shell's rc files then run after the spawn, so their time comes
+    /// out of the setup timeout on `initialize`. A caller that knows they are
+    /// slow (its own capture of this env just timed out) should hand over
+    /// some other env instead of leaving the driver to run them again.
+    pub fn launches_through_login_shell(&self) -> bool {
+        !self.is_remote && self.env_snapshot.is_none()
     }
 
     /// Set the captured home/global environment for env-shebang interpreter lookup.
@@ -1576,6 +1602,14 @@ impl AcpDriver {
     /// setup to time out without waiting a minute and a half.
     pub fn with_setup_step_timeout(mut self, timeout: Duration) -> Self {
         self.setup_step_timeout = timeout;
+        self
+    }
+
+    /// Admit this driver's local launches through `gate` instead of the
+    /// process's shared one ([`SetupGate::shared`]). For tests and harnesses
+    /// that need a limit of their own, or one nothing else is holding.
+    pub fn with_setup_gate(mut self, gate: Arc<SetupGate>) -> Self {
+        self.setup_gate = gate;
         self
     }
 
@@ -2717,6 +2751,50 @@ impl SessionConnection {
         }
     }
 
+    /// The connection of a session stopped while it waited to launch its
+    /// agent (see [`setup_gate`]): nothing was spawned, and it settles
+    /// cancelled at once, as a session stopped during setup does.
+    ///
+    /// Must be called from within a Tokio `LocalSet`, like
+    /// [`AcpDriver::connect`].
+    fn stopped_before_launch(writer: &Arc<dyn MessageWriter>) -> Self {
+        // No receiver is kept for any of these: a prompt gets the task's
+        // result, and the handles refuse at once (`connection_alive` and
+        // `hold_active` are both off).
+        let (prompt_tx, _) = mpsc::unbounded_channel();
+        let (hold_control_tx, _) = mpsc::unbounded_channel();
+        let (turn_control_tx, _) = mpsc::unbounded_channel();
+        let (settled_tx, settled_rx) = oneshot::channel();
+        let writer = Arc::clone(writer);
+        let connection_task = tokio::task::spawn_local(async move {
+            // What the connection task does at teardown, less the agent.
+            writer.finalize().await;
+            writer.wait_until_stored().await;
+            let outcome = Ok(AgentRunOutcome::Cancelled);
+            let _ = settled_tx.send(SessionSettled {
+                outcome: outcome.clone(),
+                reason: SessionSettleReason::Cancelled,
+                transport_loss: None,
+                cancel_unacknowledged: false,
+                background_work_left: false,
+                prompt_failed: false,
+                setup_failure: None,
+            });
+            outcome
+        });
+        Self {
+            prompt_tx,
+            hold_control_tx,
+            hold_active: Arc::new(AtomicBool::new(false)),
+            turn_control_tx,
+            connection_alive: Arc::new(AtomicBool::new(false)),
+            connection_task: Some(connection_task),
+            exit_result: None,
+            settled_rx: Some(settled_rx),
+            transport: TransportMonitor::new(),
+        }
+    }
+
     async fn wait_for_exit(&mut self) -> Result<AgentRunOutcome, String> {
         if self.exit_result.is_none() {
             let result = match self.connection_task.take() {
@@ -2739,6 +2817,11 @@ impl AcpDriver {
     /// Spawns the agent child process and a connection task that owns both
     /// the child and the ACP connection for the life of the session. Prompt
     /// turns are then sent with [`SessionConnection::prompt`].
+    ///
+    /// A local agent is spawned only once the session is admitted to set up:
+    /// a few sessions set up at a time and the rest wait here, outside their
+    /// setup deadlines (see [`SetupGate`]). A session cancelled while it
+    /// waits gets a connection that spawned nothing and settles cancelled.
     ///
     /// Must be called from within a Tokio `LocalSet`: the ACP connection uses
     /// `!Send` futures, and the connection task is spawned with
@@ -2862,6 +2945,19 @@ impl AcpDriver {
         auth_selection: Option<&AcpAuthenticationSelection>,
         reattach: Option<&ReattachTurn>,
     ) -> Result<SessionConnection, String> {
+        // A local agent is launched only once the session has a setup slot
+        // (see `setup_gate`), which it holds until its setup ends. Nothing is
+        // spawned before that, and setup's deadlines are counted from after
+        // the spawn, so the wait costs the session none of them. A session
+        // stopped while it waits never launches an agent at all.
+        let setup_slot = if self.is_remote {
+            None
+        } else {
+            match self.setup_gate.admit(session_id, cancel_token).await {
+                Some(slot) => Some(slot),
+                None => return Ok(SessionConnection::stopped_before_launch(writer)),
+            }
+        };
         let spawn_working_dir = resolve_spawn_working_dir(working_dir, self.is_remote);
         let acp_working_dir = resolve_acp_working_dir(
             working_dir,
@@ -2894,10 +2990,13 @@ impl AcpDriver {
         // snapshot propagates into its per-command shells too. It also skips
         // the per-session shell spawn entirely.
         //
-        // When no snapshot is supplied (remote sessions, or a capture failure
-        // upstream) we fall back to the older dance: spawn an interactive login
-        // shell with `-s` (stdin mode) in the working directory with a clean
-        // environment. The shell initialises fully (`.zshrc` installs hooks),
+        // When no snapshot is supplied (remote sessions, or a caller whose
+        // capture failed and left it no env to give) we fall back to the
+        // older dance: spawn an interactive login shell with `-s` (stdin
+        // mode) in the working directory with a clean environment. Its rc
+        // files run inside the setup timeout on `initialize`, so a caller
+        // whose capture *timed out* supplies another env rather than land
+        // here. The shell initialises fully (`.zshrc` installs hooks),
         // `precmd` fires in the working directory (activating Hermit), then we
         // write an `exec <binary>` command to stdin. `exec` replaces the shell
         // with the agent binary so all subsequent stdin/stdout traffic is the
@@ -2906,7 +3005,7 @@ impl AcpDriver {
         // the snapshot path is preferred when available. A login shell known
         // not to be a POSIX shell (fish) gets the same exec line through a
         // fixed `-c` wrapper that runs it in `/bin/sh` — see `LoginShellExec`.
-        let use_shell_spawn = !self.is_remote && self.env_snapshot.is_none();
+        let use_shell_spawn = self.launches_through_login_shell();
         let shell_spawn = use_shell_spawn.then(|| {
             let shell =
                 PathBuf::from(std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string()));
@@ -3315,6 +3414,7 @@ impl AcpDriver {
                         &pending_reply,
                         reattached_turn,
                         setup_step_timeout,
+                        setup_slot,
                         &setup_failure,
                     )
                     .await;
@@ -7215,8 +7315,11 @@ async fn run_acp_session(
     pending_reply: &RefCell<Option<oneshot::Sender<SessionTurnResult>>>,
     reattached_turn: Option<remote_process::ReattachedTurn>,
     setup_step_timeout: Duration,
+    setup_slot: Option<SetupSlot>,
     setup_failure: &Cell<Option<SetupFailure>>,
 ) -> Result<(AgentRunOutcome, SessionSettleReason), String> {
+    // Setup's clock starts here: the agent is spawned, which a local one is
+    // only once the session was admitted to set up (`setup_slot`).
     let timeline = SetupTimeline::start(
         our_session_id,
         ACP_SETUP_TIMEOUT_HEADLINE,
@@ -7267,6 +7370,9 @@ async fn run_acp_session(
             }
         }
     };
+    // Setup is over, whichever way it went: the next session waiting to
+    // launch may. (The returns above gave the slot back by returning.)
+    drop(setup_slot);
     let mut setup = setup_result.inspect_err(|error| {
         timeline.failed(error);
         if formatted_error_is_transport_closed(error) {
@@ -9647,6 +9753,8 @@ mod tests {
     mod settlement;
     #[cfg(unix)]
     mod setup_failure;
+    #[cfg(unix)]
+    mod setup_gate;
     mod transport_loss;
     mod turn_control;
 
@@ -12095,6 +12203,7 @@ agent: http=false, sse=false). Select a provider that supports MCP over HTTP/SSE
             steering_disabled: false,
             unattended_session_mode: None,
             setup_step_timeout: crate::driver::ACP_SETUP_STEP_TIMEOUT,
+            setup_gate: crate::driver::SetupGate::for_new_driver(),
             additional_directories: Vec::new(),
             blox_process: None,
         }
@@ -12115,6 +12224,7 @@ agent: http=false, sse=false). Select a provider that supports MCP over HTTP/SSE
             steering_disabled: false,
             unattended_session_mode: None,
             setup_step_timeout: crate::driver::ACP_SETUP_STEP_TIMEOUT,
+            setup_gate: crate::driver::SetupGate::for_new_driver(),
             additional_directories: Vec::new(),
             blox_process: None,
         }
@@ -12146,6 +12256,7 @@ agent: http=false, sse=false). Select a provider that supports MCP over HTTP/SSE
             steering_disabled: false,
             unattended_session_mode: None,
             setup_step_timeout: crate::driver::ACP_SETUP_STEP_TIMEOUT,
+            setup_gate: crate::driver::SetupGate::for_new_driver(),
             additional_directories: Vec::new(),
             blox_process: None,
         }
@@ -12166,6 +12277,7 @@ agent: http=false, sse=false). Select a provider that supports MCP over HTTP/SSE
             steering_disabled: false,
             unattended_session_mode: None,
             setup_step_timeout: crate::driver::ACP_SETUP_STEP_TIMEOUT,
+            setup_gate: crate::driver::SetupGate::for_new_driver(),
             additional_directories: Vec::new(),
             blox_process: None,
         }

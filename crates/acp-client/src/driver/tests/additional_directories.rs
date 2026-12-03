@@ -164,6 +164,7 @@ mod fake_agent {
             steering_disabled: false,
             unattended_session_mode: None,
             setup_step_timeout: crate::driver::ACP_SETUP_STEP_TIMEOUT,
+            setup_gate: crate::driver::SetupGate::for_new_driver(),
             additional_directories: Vec::new(),
             blox_process: None,
         }

@@ -38,12 +38,23 @@ pub(super) fn spawn_project_repo_setup(
     tauri::async_runtime::spawn(async move {
         crate::web_server::emit_to_all(&app_handle, "project-setup-progress", project_id.clone());
 
-        let branch = match store.list_branches_for_project(&project_id) {
-            Ok(branches) => branches
+        // This task runs on a runtime worker: the read goes to the blocking
+        // pool, in the foreground lane, as the user is waiting on the setup.
+        let listed = {
+            let store = Arc::clone(&store);
+            let project_id = project_id.clone();
+            crate::store::store_blocking(move || store.list_branches_for_project(&project_id)).await
+        };
+        let branch = match listed {
+            Ok(Ok(branches)) => branches
                 .into_iter()
                 .find(|b| b.project_repo_id.as_deref() == Some(repo_id.as_str())),
-            Err(e) => {
+            Ok(Err(e)) => {
                 log::warn!("[{log_tag}] failed to list branches: {e}");
+                return;
+            }
+            Err(e) => {
+                log::warn!("[{log_tag}] listing branches did not finish: {e}");
                 return;
             }
         };

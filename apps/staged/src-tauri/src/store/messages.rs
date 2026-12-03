@@ -63,6 +63,45 @@ const AGENT_OUTPUT_FILTER: &str = "acp_origin IS NULL
              AND (acp_event_kind IS NULL
                   OR acp_event_kind IN ('agent_message_chunk', 'plan_update',
                                         'response_result', 'prompt_response'))))";
+/// The rows only an answer from the agent's model provider produces: a tool
+/// call, the turn's prompt response, or a result the agent did not mark as
+/// an error. The alternatives of an `OR`; the caller adds the session, the
+/// time and `acp_origin IS NULL`. `$prompt_response` is what more a prompt
+/// response has to satisfy, so the two lists below are one piece of SQL.
+macro_rules! provider_answer_rows {
+    ($prompt_response:literal) => {
+        concat!(
+            "role = 'tool_call'
+    OR (role = 'assistant' AND acp_event_kind = 'prompt_response'",
+            $prompt_response,
+            ")
+    OR (role = 'assistant' AND acp_event_kind = 'response_result'
+        AND CASE WHEN json_valid(acp_content)
+                 THEN json_extract(acp_content, '$.is_error') = 0
+                 ELSE 0 END)"
+        )
+    };
+}
+/// [`provider_answer_rows`] with any prompt response: what
+/// [`Store::session_reached_provider_since`] counts, beside the tool result.
+const PROVIDER_ANSWER_ROWS: &str = provider_answer_rows!("");
+/// [`provider_answer_rows`] less the prompt response of a turn that was
+/// cancelled: the rows that show the agent's credential was taken, which is
+/// what `store::credential_signs` reads.
+///
+/// The driver records a prompt response for any stop reason: the answer to
+/// a Stop, and to the cancel that makes way for a message steered into a
+/// busy session, is one too, with `stopReason: "cancelled"`. The agent
+/// gives that answer itself, with or without a provider that would take its
+/// credential, so stopping or messaging a session must not read as its
+/// provider answering. Every other stop reason is the provider's. A
+/// response whose stop reason cannot be read is not counted.
+pub(super) const CREDENTIAL_ANSWER_ROWS: &str = provider_answer_rows!(
+    "
+        AND CASE WHEN json_valid(acp_content)
+                 THEN json_extract(acp_content, '$.stopReason') <> 'cancelled'
+                 ELSE 0 END"
+);
 /// ACP rows the transcript needs on top of [`Store::get_session_messages`]:
 /// hidden rows of the kinds the frontend reads (`acpTranscript.ts`,
 /// `acpConfigMetadata.ts`), plus visible tool rows still in flight — the
@@ -1089,6 +1128,28 @@ impl Store {
         .map_err(Into::into)
     }
 
+    /// Whether the session's transcript holds a user message whose text is
+    /// exactly `content`.
+    ///
+    /// A prompt Staged sends on its own is stored as a plain user row, so
+    /// this is how a caller asks whether a session was ever sent one (see
+    /// `session_runner::auth_resume`).
+    pub fn session_has_user_message(
+        &self,
+        session_id: &str,
+        content: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.read_conn();
+        conn.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM session_messages
+               WHERE session_id = ?1 AND role = 'user' AND content = ?2)",
+            params![session_id, content],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+    }
+
     /// Whether a session's agent reached its model provider at or after
     /// `since`: the session recorded a tool call or its result, a result the
     /// agent did not mark as an error, or a prompt response.
@@ -1109,15 +1170,12 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let conn = self.read_conn();
         conn.query_row(
-            "SELECT EXISTS(
-               SELECT 1 FROM session_messages
-               WHERE session_id = ?1 AND created_at >= ?2 AND acp_origin IS NULL
-                 AND (role IN ('tool_call', 'tool_result')
-                      OR (role = 'assistant' AND acp_event_kind = 'prompt_response')
-                      OR (role = 'assistant' AND acp_event_kind = 'response_result'
-                          AND CASE WHEN json_valid(acp_content)
-                                   THEN json_extract(acp_content, '$.is_error') = 0
-                                   ELSE 0 END)))",
+            &format!(
+                "SELECT EXISTS(
+                   SELECT 1 FROM session_messages
+                   WHERE session_id = ?1 AND created_at >= ?2 AND acp_origin IS NULL
+                     AND (role = 'tool_result' OR {PROVIDER_ANSWER_ROWS}))"
+            ),
             params![session_id, since],
             |row| row.get(0),
         )

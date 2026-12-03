@@ -5,13 +5,20 @@
  * and ask Staged to start a new one when they end. While it waits it is
  * `completed`, not in a status of its own, so the wait is reported beside the
  * status: by `session-wakeup-changed` when it changes, and by
- * `get_session_wakeup` for a client that was not listening when it did.
+ * `get_session_wakeups` for a client that was not listening when it did.
  *
  * This is where both land. The event carries the wake-up as it is now, so an
  * event replaces whatever was known. A snapshot is asked for per session, by
  * the surfaces that show a session which may be waiting (a project's notes
  * list, a chat pane), and an event that lands while one is in flight wins
  * over it: the event is the newer of the two.
+ *
+ * Asked for per session, sent together. A notes list asks about each of its
+ * finished sessions, and a listener that has come back about every session
+ * known, so the sessions asked about in one tick go out as one request,
+ * which the backend answers under one store reader (`requests`). What is
+ * kept per session is unchanged: which request is its latest, and whether
+ * an event overtook it.
  *
  * Only armed wake-ups are kept. A session that was asked about and has none
  * is remembered as asked, so the notes list asks once per session and not on
@@ -29,7 +36,8 @@
  * session it was made for and not to whichever pane made it.
  */
 
-import { cancelSessionWakeup, getSessionWakeup } from '../commands';
+import { cancelSessionWakeup, getSessionWakeups } from '../commands';
+import { createTickBatch } from '../shared/tickBatch';
 import type { SessionWakeup, SessionWakeupPayload } from '../types';
 
 /** Whether two armed wake-ups say the same thing. */
@@ -54,6 +62,16 @@ class SessionWakeupsStore {
   private inFlight = new Map<string, Promise<void>>();
   /** Sessions with a Stop waiting request in flight. */
   private stopping = new Set<string>();
+  /**
+   * The requests themselves: one for all the sessions asked about in a tick.
+   * A failed one is logged here, once, and not by each session in it.
+   */
+  private requests = createTickBatch<SessionWakeup>((sessionIds) =>
+    getSessionWakeups(sessionIds).catch((e) => {
+      console.error('Failed to fetch session wake-ups:', e);
+      throw e;
+    })
+  );
 
   /** A `session-wakeup-changed` event: the session's wake-up as it is now. */
   applyEvent(payload: SessionWakeupPayload): void {
@@ -100,8 +118,9 @@ class SessionWakeupsStore {
   }
 
   /**
-   * Ask again about every session known so far. For a listener that has just
-   * been (re)established: whatever changed while it was down was not heard.
+   * Ask again about every session known so far, in one request. For a
+   * listener that has just been (re)established: whatever changed while it
+   * was down was not heard.
    *
    * A request already in flight is not joined but replaced. It may have been
    * answered before the listener went down, and its answer would overwrite
@@ -115,7 +134,8 @@ class SessionWakeupsStore {
    * Ask again about every session with an armed wake-up. For the moments the
    * page re-reads its sessions: a wake-up another Staged instance delivered,
    * or one whose removal was never announced, would otherwise read as
-   * waiting until restart. They are few, so this is cheap to do often.
+   * waiting until restart. They are few and share a request, so this is
+   * cheap to do often.
    */
   refreshArmed(): void {
     for (const sessionId of [...this.armed.keys()]) void this.refresh(sessionId);
@@ -160,9 +180,10 @@ class SessionWakeupsStore {
   }
 
   /**
-   * Send a request for the session's wake-up, replacing any in flight: only
-   * the latest request's answer is applied, and only if no event landed
-   * after it was sent.
+   * Ask for the session's wake-up, replacing any request in flight for it:
+   * only the latest one's answer is applied, and only if no event landed
+   * after it was asked for. It is sent with whatever else is asked about in
+   * this tick; a session the answer does not name has no wake-up armed.
    */
   private ask(sessionId: string): Promise<void> {
     this.known.add(sessionId);
@@ -172,12 +193,12 @@ class SessionWakeupsStore {
     const current = () =>
       this.inFlight.get(sessionId) === request &&
       (this.eventCounts.get(sessionId) ?? 0) === eventsBefore;
-    const request: Promise<void> = getSessionWakeup(sessionId)
-      .then((wakeup) => {
-        if (current()) this.set(sessionId, wakeup);
+    const request: Promise<void> = this.requests
+      .ask([sessionId])
+      .then((armed) => {
+        if (current()) this.set(sessionId, armed[sessionId] ?? null);
       })
-      .catch((e) => {
-        console.error('Failed to fetch session wake-up:', e);
+      .catch(() => {
         if (current()) this.known.delete(sessionId);
       })
       .finally(() => {

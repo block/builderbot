@@ -1573,7 +1573,7 @@ export interface SessionBackgroundHoldPayload extends SessionBackgroundHoldSnaps
 }
 
 /**
- * A session's wake-up, as `get_session_wakeup` answers it: whether Staged
+ * A session's wake-up, as `get_session_wakeups` answers it: whether Staged
  * will start a new turn in the session when the repo sessions it named have
  * ended. Mirrors `SessionWakeupState` in
  * `src-tauri/src/session_wakeups/changed.rs`.

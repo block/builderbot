@@ -465,21 +465,25 @@ pub(crate) async fn resolve_remote_branch(store: &Arc<Store>, branch: &store::Br
     let Some(ws_name) = branch.workspace_name.clone() else {
         return fallback;
     };
-    let repo_subpath = match resolve_branch_workspace_subpath(store, branch) {
-        Ok(subpath) => subpath,
-        Err(e) => {
-            log::warn!("Could not resolve the workspace subpath of '{fallback}': {e}");
-            return fallback;
-        }
-    };
-    let local = branch.branch_name.clone();
-    let base_branch = branch.base_branch.clone();
+    // The subpath is a store read: with the workspace exec, off the runtime.
+    let store = Arc::clone(store);
+    let branch = branch.clone();
     run_blox_blocking(move || {
+        let repo_subpath = match resolve_branch_workspace_subpath(&store, &branch) {
+            Ok(subpath) => subpath,
+            Err(e) => {
+                log::warn!(
+                    "Could not resolve the workspace subpath of '{}': {e}",
+                    branch.branch_name
+                );
+                return Ok(branch.branch_name.clone());
+            }
+        };
         Ok(workspace_upstream_branch_name(
             &ws_name,
             repo_subpath.as_deref(),
-            &local,
-            &base_branch,
+            &branch.branch_name,
+            &branch.base_branch,
         ))
     })
     .await

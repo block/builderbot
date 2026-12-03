@@ -325,22 +325,34 @@ pub(crate) fn settle_all(
     settled
 }
 
-/// The `poll_workspace_status` command and web arm.
+/// The `poll_workspace_status` command and web arm. The store is read and
+/// written on the blocking pool, either side of the `ws info`.
 pub(crate) async fn poll_workspace_status(
     store: &Arc<Store>,
     app_handle: &AppHandle,
     branch_id: &str,
 ) -> Result<PollWorkspaceResult, String> {
-    let branch = store
-        .get_branch(branch_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
-    let workspace = branch
-        .workspace_name
-        .clone()
-        .ok_or("Branch is not a remote workspace branch")?;
+    let read = {
+        let store = Arc::clone(store);
+        let branch_id = branch_id.to_string();
+        crate::store::store_blocking(move || -> Result<_, String> {
+            let branch = store
+                .get_branch(&branch_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
+            let workspace = branch
+                .workspace_name
+                .clone()
+                .ok_or("Branch is not a remote workspace branch")?;
+            let held = is_secondary_clone_setup(&store, &branch)?;
+            Ok((branch, workspace, held))
+        })
+        .await
+        .map_err(|e| format!("poll_workspace_status read failed: {e}"))?
+    };
+    let (branch, workspace, held) = read?;
 
-    if is_secondary_clone_setup(store, &branch)? {
+    if held {
         log::debug!(
             "[workspace_poll] branch={branch_id} ws={workspace} held at Starting for secondary clone setup"
         );
@@ -352,17 +364,24 @@ pub(crate) async fn poll_workspace_status(
         move || blox::ws_info(&workspace)
     })
     .await;
-    let reported = info.as_ref().map(|info| Reported {
-        status: info.status.as_deref(),
-        workstation_id: info.workstation_id,
-    });
-    settle_one(
-        store,
-        &branch,
-        &workspace,
-        reported,
-        &app_effects(store, app_handle),
-    )
+    let store = Arc::clone(store);
+    let app_handle = app_handle.clone();
+    crate::store::store_blocking(move || {
+        let (store, app_handle) = (&store, &app_handle);
+        let reported = info.as_ref().map(|info| Reported {
+            status: info.status.as_deref(),
+            workstation_id: info.workstation_id,
+        });
+        settle_one(
+            store,
+            &branch,
+            &workspace,
+            reported,
+            &app_effects(store, app_handle),
+        )
+    })
+    .await
+    .map_err(|e| format!("poll_workspace_status settle failed: {e}"))?
 }
 
 /// The `poll_all_workspace_statuses` command and web arm.
@@ -382,10 +401,27 @@ pub(crate) async fn poll_all_workspace_statuses(
             }
         })?;
 
+    // Every branch's row is read here, and some written: on the blocking
+    // pool, like the `ws list` before it.
     let BatchSettled {
         results,
         starting_workspaces,
-    } = settle_all(store, branch_ids, &entries, &app_effects(store, app_handle));
+    } = {
+        let store = Arc::clone(store);
+        let app_handle = app_handle.clone();
+        let branch_ids = branch_ids.to_vec();
+        crate::store::store_blocking(move || {
+            let (store, app_handle) = (&store, &app_handle);
+            settle_all(
+                store,
+                &branch_ids,
+                &entries,
+                &app_effects(store, app_handle),
+            )
+        })
+        .await
+        .map_err(|e| format!("poll_all_workspace_statuses settle failed: {e}"))?
+    };
 
     // For workspaces that are still starting, fetch bootstrap command
     // progress and emit events so the UI can show which step is running. On

@@ -14,7 +14,7 @@ const SESSION_ID = 'waiting-session';
 const { state, commandMocks } = vi.hoisted(() => ({
   state: { transcript: [] as SessionMessage[], status: 'completed' },
   commandMocks: {
-    getSessionWakeup: vi.fn<(sessionId: string) => Promise<SessionWakeup>>(),
+    getSessionWakeups: vi.fn<(sessionIds: string[]) => Promise<Record<string, SessionWakeup>>>(),
     cancelSessionWakeup: vi.fn<(sessionId: string) => Promise<boolean>>(),
     listChildSessions: vi.fn<(sessionId: string) => Promise<ChildSessionInfo[]>>(),
   },
@@ -131,6 +131,11 @@ function stopButton(): HTMLButtonElement {
   return found;
 }
 
+/** Every session asked about has the wake-up armed. */
+async function armedForAll(sessionIds: string[]): Promise<Record<string, SessionWakeup>> {
+  return Object.fromEntries(sessionIds.map((id) => [id, ARMED]));
+}
+
 describe('SessionChatPane for a session waiting on repo sessions', () => {
   let pane: ReturnType<typeof mount> | null = null;
 
@@ -159,7 +164,7 @@ describe('SessionChatPane for a session waiting on repo sessions', () => {
       row(2, 'assistant', 'Both are running.'),
     ];
     for (const mock of Object.values(commandMocks)) mock.mockReset();
-    commandMocks.getSessionWakeup.mockImplementation(async () => NO_WAKEUP);
+    commandMocks.getSessionWakeups.mockImplementation(async () => ({}));
     commandMocks.cancelSessionWakeup.mockImplementation(async () => true);
     commandMocks.listChildSessions.mockImplementation(async () => []);
   });
@@ -175,12 +180,12 @@ describe('SessionChatPane for a session waiting on repo sessions', () => {
   it('shows no notice for a finished session that asked for no wake-up', async () => {
     await mountPane();
     // Asked on open: a wake-up armed before the pane listened is not announced again.
-    expect(commandMocks.getSessionWakeup.mock.calls).toEqual([[SESSION_ID]]);
+    expect(commandMocks.getSessionWakeups.mock.calls).toEqual([[[SESSION_ID]]]);
     expect(notice()).toBeNull();
   });
 
   it('says what a waiting session waits on, having asked for its wake-up on open', async () => {
-    commandMocks.getSessionWakeup.mockImplementation(async () => ARMED);
+    commandMocks.getSessionWakeups.mockImplementation(armedForAll);
     await mountPane();
     expect(noticeMessage()).toBe('Waiting on 2 repo sessions');
   });
@@ -201,13 +206,13 @@ describe('SessionChatPane for a session waiting on repo sessions', () => {
   it('does not call a session waiting while its turn is still running', async () => {
     // The wake-up is armed mid-turn; the wait starts when the turn ends.
     state.status = 'running';
-    commandMocks.getSessionWakeup.mockImplementation(async () => ARMED);
+    commandMocks.getSessionWakeups.mockImplementation(armedForAll);
     await mountPane();
     expect(notice()).toBeNull();
   });
 
   it('removes the wake-up and nothing else on Stop waiting', async () => {
-    commandMocks.getSessionWakeup.mockImplementation(async () => ARMED);
+    commandMocks.getSessionWakeups.mockImplementation(armedForAll);
     await mountPane();
 
     stopButton().click();
@@ -220,7 +225,7 @@ describe('SessionChatPane for a session waiting on repo sessions', () => {
   });
 
   it('keeps the notice and says why when Stop waiting fails', async () => {
-    commandMocks.getSessionWakeup.mockImplementation(async () => ARMED);
+    commandMocks.getSessionWakeups.mockImplementation(armedForAll);
     commandMocks.cancelSessionWakeup.mockImplementation(async () => {
       throw new Error('backend unavailable');
     });
@@ -238,7 +243,7 @@ describe('SessionChatPane for a session waiting on repo sessions', () => {
   // the session it showed before must not disable the next session's button.
   it('keeps Stop waiting available for another session while one is being stopped', async () => {
     const OTHER_ID = 'other-waiting-session';
-    commandMocks.getSessionWakeup.mockImplementation(async () => ARMED);
+    commandMocks.getSessionWakeups.mockImplementation(armedForAll);
     let finishStop!: (removed: boolean) => void;
     commandMocks.cancelSessionWakeup.mockImplementationOnce(
       () => new Promise<boolean>((resolve) => (finishStop = resolve))
@@ -274,7 +279,7 @@ describe('SessionChatPane for a session waiting on repo sessions', () => {
   // written to the pane whichever session it showed by then.
   it('does not report a failed Stop waiting on the session the pane moved on to', async () => {
     const OTHER_ID = 'other-waiting-session';
-    commandMocks.getSessionWakeup.mockImplementation(async () => ARMED);
+    commandMocks.getSessionWakeups.mockImplementation(armedForAll);
     let failStop!: (error: Error) => void;
     commandMocks.cancelSessionWakeup.mockImplementationOnce(
       () => new Promise<boolean>((_resolve, reject) => (failStop = reject))

@@ -555,11 +555,14 @@ async fn tick(
         let semaphore = Arc::clone(semaphore);
 
         tauri::async_runtime::spawn(async move {
+            // Nobody is waiting on a poll: its store work is in the
+            // background lane, like the tick's own reads.
             let result = crate::prs::refresh_project_pr_statuses(
                 &store,
                 &app_handle,
                 &project_id,
                 semaphore,
+                crate::store::StoreLane::Background,
             )
             .await;
             let now = crate::store::now_timestamp();

@@ -40,7 +40,7 @@ fn lines(path: &Path) -> Vec<String> {
         .collect()
 }
 
-fn launch_dirs(log: &Path) -> Vec<PathBuf> {
+pub(super) fn launch_dirs(log: &Path) -> Vec<PathBuf> {
     lines(&log.join("launches"))
         .iter()
         .map(|line| canonical(Path::new(line)))
@@ -55,12 +55,12 @@ fn peak(log: &Path) -> usize {
         .unwrap_or(0)
 }
 
-fn canonical(path: &Path) -> PathBuf {
+pub(super) fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// A capture directory under `scratch` whose shell sleeps `delay` seconds.
-fn dir_with_delay(scratch: &Path, name: &str, delay: &str) -> PathBuf {
+pub(super) fn dir_with_delay(scratch: &Path, name: &str, delay: &str) -> PathBuf {
     let dir = scratch.join(name);
     std::fs::create_dir_all(&dir).expect("mkdir");
     std::fs::write(dir.join(".delay"), delay).expect("write .delay");
@@ -71,12 +71,12 @@ fn dir_with_delay(scratch: &Path, name: &str, delay: &str) -> PathBuf {
 /// scratch dir keeps the env-root walk inside it, so directories beneath it
 /// are their own keys whatever checkout `TMPDIR` sits in. Hold the returned
 /// shell for the test's lifetime.
-fn tracking_cache(log: &Path, home: &Path) -> (Arc<ShellEnvCache>, tempfile::TempPath) {
+pub(super) fn tracking_cache(log: &Path, home: &Path) -> (Arc<ShellEnvCache>, tempfile::TempPath) {
     tracking_cache_with(log, home, |cache| cache)
 }
 
 /// [`tracking_cache`], adjusted by `configure`.
-fn tracking_cache_with(
+pub(super) fn tracking_cache_with(
     log: &Path,
     home: &Path,
     configure: impl FnOnce(ShellEnvCache) -> ShellEnvCache,
@@ -87,7 +87,7 @@ fn tracking_cache_with(
     (Arc::new(configure(cache)), shell)
 }
 
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+pub(super) fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
@@ -96,20 +96,20 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 /// Take every capture slot, as captures of other directories would.
-fn hold_every_slot(cache: &ShellEnvCache) -> Vec<capture_slots::CaptureSlot<'_>> {
+pub(super) fn hold_every_slot(cache: &ShellEnvCache) -> Vec<capture_slots::CaptureSlot<'_>> {
     (0..CAPTURE_LIMIT)
         .map(|_| cache.slots.acquire(&Urgency::default()))
         .collect()
 }
 
-fn entry_is_ready(cache: &ShellEnvCache, key: &Path) -> bool {
+pub(super) fn entry_is_ready(cache: &ShellEnvCache, key: &Path) -> bool {
     matches!(
         cache.inner.lock().unwrap().get(key),
         Some(CachedEntry::Ready(_))
     )
 }
 
-fn entry_is_in_flight(cache: &ShellEnvCache, key: &Path) -> bool {
+pub(super) fn entry_is_in_flight(cache: &ShellEnvCache, key: &Path) -> bool {
     matches!(
         cache.inner.lock().unwrap().get(key),
         Some(CachedEntry::InFlight(_))
@@ -123,7 +123,7 @@ fn group_exists(group: libc::pid_t) -> bool {
 }
 
 /// [`tracking_cache_with`] with `timeouts`.
-fn timing_out_cache(
+pub(super) fn timing_out_cache(
     log: &Path,
     home: &Path,
     timeouts: CaptureTimeouts,
@@ -131,7 +131,7 @@ fn timing_out_cache(
     tracking_cache_with(log, home, |cache| cache.with_capture_timeouts(timeouts))
 }
 
-fn in_flight_promise(cache: &ShellEnvCache, key: &Path) -> Arc<InFlightPromise> {
+pub(super) fn in_flight_promise(cache: &ShellEnvCache, key: &Path) -> Arc<InFlightPromise> {
     match cache.inner.lock().unwrap().get(key) {
         Some(CachedEntry::InFlight(handle)) => handle.promise.clone(),
         _ => panic!("{} has no capture in flight", key.display()),
@@ -380,7 +380,9 @@ fn wait_summary_counts_every_waiter_once() {
 
     std::thread::sleep(Duration::from_millis(30));
     let finished = Instant::now();
-    promise.set_done(Err("capture failed".to_string()));
+    promise.set_done(Err(CaptureFailure::from(&io::Error::other(
+        "capture failed",
+    ))));
     // Waking after the capture finished doesn't count as giving up.
     drop(stayed);
     drop(joined_late);
@@ -441,9 +443,13 @@ fn hung_shell_is_killed_at_the_capture_timeout() {
     let waited = started.elapsed();
 
     // Waiters get the error as text through the in-flight promise, as for
-    // any failed capture, so its message is what both callers share.
+    // any failed capture, so its message is what both callers share. The
+    // async caller only ever waits on a capture thread, and still has to be
+    // able to tell the timeout from any other failure.
     for error in [&inline_err, &async_err] {
         assert!(error.to_string().contains("still running after"), "{error}");
+        assert!(is_capture_timeout(error), "{error:?}");
+        assert!(!is_recent_timeout(error), "{error:?}");
     }
     assert!(
         waited >= timeouts.shell && waited < timeouts.shell * 3,

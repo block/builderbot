@@ -5,7 +5,7 @@
  *
  * Waiting is deliberately not a `SessionStatus`. The session is `completed`,
  * and the backend reports the wake-up separately (`session-wakeup-changed`,
- * `get_session_wakeup`), as it reports the background hold beside `running`.
+ * `get_session_wakeups`), as it reports the background hold beside `running`.
  * These helpers turn that report into what the surfaces showing the session
  * say.
  *

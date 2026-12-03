@@ -56,6 +56,7 @@
   import { buildChildSessionBadges, runningChildSessionIds } from '../timeline/childSessionBadges';
   import { nextActiveSessionIds } from './activeSessionIds';
   import { childSessionParents, recordChildlessParents } from './childSessionParents';
+  import { loadChildSessions } from './childSessionsRequest';
   import { projectNoteRow } from './projectNoteRow';
   import { projectDisplayName } from '../../shared/utils';
   import ProjectTagPills from './ProjectTagPills.svelte';
@@ -369,17 +370,16 @@
     const generation = ++childSessionsGeneration;
     childParentsAsked = parentIds.length;
     try {
-      const entries = await Promise.all(
-        parentIds.map(
-          async (id) => [id, await commands.listChildSessions(id)] as [string, ChildSessionInfo[]]
-        )
-      );
+      // One request for all of them, shared with the other sections that
+      // ask in this tick, where it was one per session.
+      const byParent = await loadChildSessions(parentIds);
       // A newer refresh already landed; its result is the current one.
       if (generation !== childSessionsGeneration) return;
 
       const next: Record<string, ChildSessionInfo[]> = {};
-      for (const [id, children] of entries) {
-        if (children.length > 0) next[id] = children;
+      for (const id of parentIds) {
+        const children = byParent[id];
+        if (children && children.length > 0) next[id] = children;
       }
       recordChildlessParents(childlessParents, finishedIds, next);
       childSessionsBySession = next;

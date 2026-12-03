@@ -7,8 +7,11 @@ use std::time::Duration;
 
 use rusqlite::params;
 
+use super::id_lists::IDS_PER_STATEMENT;
 use super::models::*;
-use super::{SessionWakeup, Store, StoreError, WakeupArtifactKind, WakeupMode, WakeupTarget};
+use super::{
+    SessionWakeup, Store, StoreError, WakeupArtifactKind, WakeupMode, WakeupSnapshot, WakeupTarget,
+};
 
 // =============================================================================
 // Helpers
@@ -539,6 +542,11 @@ fn removing_a_queued_follow_up_raises_the_status_signal() {
 // The delivery claim
 // =============================================================================
 
+/// A delivery whose decision still stands, whatever the rows say now.
+fn as_decided(_: &WakeupSnapshot) -> bool {
+    true
+}
+
 /// The claim a delivery makes takes the row only as the delivery was decided:
 /// still `completed`, with the same arming still armed.
 #[test]
@@ -551,7 +559,7 @@ fn the_wakeup_claim_takes_a_completed_row_with_that_arming_and_nothing_else() {
     let waiting = running_session(&store, "project");
     arm(&store, &wakeup(&waiting, &[&child], 1_000));
     assert!(!store
-        .transition_to_running_for_wakeup(&waiting.id, None, 1_000)
+        .transition_to_running_for_wakeup(&waiting.id, None, 1_000, as_decided)
         .unwrap());
 
     // Ended stopped or failed since the decision was read: the plain claim
@@ -567,7 +575,7 @@ fn the_wakeup_claim_takes_a_completed_row_with_that_arming_and_nothing_else() {
             .unwrap());
         assert!(
             !store
-                .transition_to_running_for_wakeup(&waiting.id, None, 1_000)
+                .transition_to_running_for_wakeup(&waiting.id, None, 1_000, as_decided)
                 .unwrap(),
             "{ended:?}"
         );
@@ -581,11 +589,11 @@ fn the_wakeup_claim_takes_a_completed_row_with_that_arming_and_nothing_else() {
     arm(&store, &wakeup(&waiting, &[&child], 1_000));
     assert!(store.delete_session_wakeup(&waiting.id).unwrap());
     assert!(!store
-        .transition_to_running_for_wakeup(&waiting.id, None, 1_000)
+        .transition_to_running_for_wakeup(&waiting.id, None, 1_000, as_decided)
         .unwrap());
     arm(&store, &wakeup(&waiting, &[&child], 2_000));
     assert!(!store
-        .transition_to_running_for_wakeup(&waiting.id, None, 1_000)
+        .transition_to_running_for_wakeup(&waiting.id, None, 1_000, as_decided)
         .unwrap());
     assert_eq!(status(&waiting.id), SessionStatus::Completed);
 
@@ -593,7 +601,7 @@ fn the_wakeup_claim_takes_a_completed_row_with_that_arming_and_nothing_else() {
     // the write announced.
     let before = store.session_status_signal().raises();
     assert!(store
-        .transition_to_running_for_wakeup(&waiting.id, None, 2_000)
+        .transition_to_running_for_wakeup(&waiting.id, None, 2_000, as_decided)
         .unwrap());
     assert!(store.session_status_signal().raises() > before);
     let claimed = store.get_session(&waiting.id).unwrap().unwrap();
@@ -603,4 +611,395 @@ fn the_wakeup_claim_takes_a_completed_row_with_that_arming_and_nothing_else() {
     // Claiming does not remove the wake-up; the delivery does, once the
     // resume is launched.
     assert!(store.get_session_wakeup(&waiting.id).unwrap().is_some());
+}
+
+/// The claim asks the delivery whether it is still due, on the wake-up's
+/// snapshot as it is at the claim and not as the delivery first read it: a
+/// message queued for the session since is in it. A delivery that says no
+/// claims nothing.
+#[test]
+fn the_wakeup_claim_asks_the_delivery_again_on_the_rows_as_they_are_now() {
+    let store = Store::in_memory().unwrap();
+    let child = running_session(&store, "one");
+    let waiting = running_session(&store, "project");
+    complete(&store, &waiting.id);
+    let armed = wakeup(&waiting, &[&child], 1_000);
+    arm(&store, &armed);
+    let decided_on = store.session_wakeup_snapshot(&waiting.id).unwrap().unwrap();
+    assert!(!decided_on.has_queued_message);
+    assert_eq!(decided_on.message_claimed_at, None);
+
+    // After the decision: a reply to the session is queued for it (held,
+    // as one sent during a project transfer is), its send begins, and the
+    // target finishes.
+    let queued = store
+        .add_queued_session_message_held_for_transfer(&waiting.id, "one more thing", &[], None)
+        .unwrap();
+    let claimed_at = store
+        .claim_queued_session_message(&queued.id)
+        .unwrap()
+        .expect("the message is claimed for sending")
+        .claimed_at;
+    assert!(claimed_at.is_some());
+    complete(&store, &child.id);
+
+    let before = store.session_status_signal().raises();
+    let mut asked = 0;
+    let claimed = store
+        .transition_to_running_for_wakeup(&waiting.id, None, 1_000, |snapshot| {
+            asked += 1;
+            assert_eq!(snapshot.wakeup, armed);
+            assert!(snapshot.has_queued_message);
+            assert_eq!(snapshot.message_claimed_at, claimed_at);
+            assert_eq!(
+                snapshot.targets[0].as_ref().map(|target| &target.status),
+                Some(&SessionStatus::Completed)
+            );
+            assert_eq!(
+                snapshot.session.as_ref().map(|session| &session.status),
+                Some(&SessionStatus::Completed)
+            );
+            false
+        })
+        .unwrap();
+    assert_eq!(asked, 1);
+    assert!(!claimed);
+    assert_eq!(
+        store.get_session(&waiting.id).unwrap().unwrap().status,
+        SessionStatus::Completed
+    );
+    assert_eq!(store.session_status_signal().raises(), before);
+    assert_eq!(store.get_session_wakeup(&waiting.id).unwrap(), Some(armed));
+
+    // The write connection was let go of: the store still writes.
+    assert!(store
+        .release_queued_session_message(&queued.id, None)
+        .unwrap());
+}
+
+/// A delivery is not asked about a wake-up that is gone, or about another
+/// arming than the one it decided on: there is nothing of its own to judge.
+#[test]
+fn the_wakeup_claim_does_not_ask_about_another_arming() {
+    let store = Store::in_memory().unwrap();
+    let child = running_session(&store, "one");
+    let waiting = running_session(&store, "project");
+    complete(&store, &waiting.id);
+    let not_asked = |_: &WakeupSnapshot| -> bool { panic!("asked about another arming") };
+
+    assert!(!store
+        .transition_to_running_for_wakeup(&waiting.id, None, 1_000, not_asked)
+        .unwrap());
+    arm(&store, &wakeup(&waiting, &[&child], 2_000));
+    assert!(!store
+        .transition_to_running_for_wakeup(&waiting.id, None, 1_000, not_asked)
+        .unwrap());
+    assert_eq!(
+        store.get_session(&waiting.id).unwrap().unwrap().status,
+        SessionStatus::Completed
+    );
+}
+
+// =============================================================================
+// Many sessions in one read
+// =============================================================================
+
+#[test]
+fn the_wake_ups_of_many_sessions_are_read_under_one_reader() {
+    let store = Store::in_memory().unwrap();
+    let repo = running_session(&store, "repo work");
+    let first = running_session(&store, "first project");
+    let second = running_session(&store, "second project");
+    let idle = running_session(&store, "waits on nothing");
+    let unasked = running_session(&store, "not asked about");
+    arm(&store, &wakeup(&first, &[&repo], 1_000));
+    let mut any = wakeup(&second, &[&repo, &idle], 2_000);
+    any.mode = WakeupMode::Any;
+    any.check_in_at = None;
+    arm(&store, &any);
+    arm(&store, &wakeup(&unasked, &[&repo], 3_000));
+
+    let asked = vec![
+        idle.id.clone(),
+        second.id.clone(),
+        "no-such-session".to_string(),
+        first.id.clone(),
+        // Named twice: read once.
+        second.id.clone(),
+    ];
+    let watcher = store.watch_calls();
+    let armed = store.get_session_wakeups(&asked).unwrap();
+    let at_once = watcher.calls();
+    for session_id in &asked {
+        store.get_session_wakeup(session_id).unwrap();
+    }
+    let one_at_a_time = watcher.calls();
+    drop(watcher);
+
+    // The armed ones among those asked about, each as the one-session read
+    // gives it.
+    let mut sessions: Vec<_> = armed.keys().cloned().collect();
+    sessions.sort();
+    let mut expected = vec![first.id.clone(), second.id.clone()];
+    expected.sort();
+    assert_eq!(sessions, expected);
+    for session_id in &expected {
+        assert_eq!(
+            armed.get(session_id),
+            store.get_session_wakeup(session_id).unwrap().as_ref()
+        );
+    }
+    assert_eq!(armed[&second.id], any);
+
+    assert_eq!(at_once.len(), 1, "{at_once:?}");
+    assert!(!at_once[0].write, "{at_once:?}");
+    assert!(
+        at_once[0].at.contains("store/session_wakeups.rs"),
+        "{at_once:?}"
+    );
+    // What the same answer cost before: a reader per session.
+    assert_eq!(one_at_a_time.len(), asked.len(), "{one_at_a_time:?}");
+}
+
+/// One row this build cannot decode costs its own session its answer and no
+/// other: a list that asks about its sessions together still hears about the
+/// rest, as it did when it asked about each on its own. Asked about alone,
+/// the row is still an error.
+#[test]
+fn a_row_that_cannot_be_decoded_is_left_out_of_a_batch_and_logged() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::deferred_log::capture;
+
+    let store = Store::in_memory().unwrap();
+    let repo = running_session(&store, "repo work");
+    let first = running_session(&store, "first asked about");
+    let broken = running_session(&store, "its row cannot be decoded");
+    let last = running_session(&store, "last asked about");
+    arm(&store, &wakeup(&first, &[&repo], 1_000));
+    arm(&store, &wakeup(&broken, &[&repo], 2_000));
+    arm(&store, &wakeup(&last, &[&repo], 3_000));
+    // Text that is no number stays text in an INTEGER column.
+    store
+        .hold_connection()
+        .execute(
+            "UPDATE session_wakeups SET created_at = 'yesterday' WHERE session_id = ?1",
+            params![broken.id],
+        )
+        .unwrap();
+    assert!(store.get_session_wakeup(&broken.id).is_err());
+
+    let written: Rc<RefCell<Vec<(log::Level, String)>>> = Rc::default();
+    let capturing = capture::lines({
+        let written = Rc::clone(&written);
+        move |level, line| written.borrow_mut().push((level, line.to_string()))
+    });
+    let asked = vec![first.id.clone(), broken.id.clone(), last.id.clone()];
+    let armed = store
+        .get_session_wakeups(&asked)
+        .expect("the sessions whose rows can be read are answered for");
+    drop(capturing);
+
+    let mut sessions: Vec<_> = armed.keys().cloned().collect();
+    sessions.sort();
+    let mut expected = vec![first.id.clone(), last.id.clone()];
+    expected.sort();
+    assert_eq!(sessions, expected);
+    for session_id in &expected {
+        assert_eq!(
+            armed.get(session_id),
+            store.get_session_wakeup(session_id).unwrap().as_ref()
+        );
+    }
+    // The row is named, so the gap in the list can be traced to it.
+    let written = written.borrow();
+    let about_the_row: Vec<_> = written
+        .iter()
+        .filter(|(_, line)| line.contains(&broken.id))
+        .collect();
+    assert_eq!(about_the_row.len(), 1, "{written:?}");
+    assert_eq!(about_the_row[0].0, log::Level::Warn, "{written:?}");
+    assert!(
+        about_the_row[0].1.contains("cannot be decoded"),
+        "{written:?}"
+    );
+}
+
+/// The list a pass works from leaves the same row out. Failing on it, the
+/// list failed every pass, and no session at all was woken for as long as
+/// the row was there.
+#[test]
+fn a_row_that_cannot_be_decoded_is_left_out_of_the_list_and_logged() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::deferred_log::capture;
+
+    let store = Store::in_memory().unwrap();
+    let repo = running_session(&store, "repo work");
+    let first = running_session(&store, "armed first");
+    let broken = running_session(&store, "its row cannot be decoded");
+    let last = running_session(&store, "armed last");
+    let earliest = wakeup(&first, &[&repo], 1_000);
+    let latest = wakeup(&last, &[&repo], 3_000);
+    arm(&store, &earliest);
+    arm(&store, &wakeup(&broken, &[&repo], 2_000));
+    arm(&store, &latest);
+    // Text that is no number stays text in an INTEGER column.
+    store
+        .hold_connection()
+        .execute(
+            "UPDATE session_wakeups SET check_in_at = 'tomorrow' WHERE session_id = ?1",
+            params![broken.id],
+        )
+        .unwrap();
+    assert!(store.get_session_wakeup(&broken.id).is_err());
+
+    let written = Rc::new(RefCell::new(Vec::new()));
+    let capturing = capture::lines({
+        let written = Rc::clone(&written);
+        move |level, line| written.borrow_mut().push((level, line.to_string()))
+    });
+    let listed = store
+        .list_session_wakeups()
+        .expect("the wake-ups whose rows can be read are listed");
+    drop(capturing);
+
+    // The rest, oldest first, as a pass takes them.
+    assert_eq!(listed, vec![earliest, latest]);
+    let written = written.borrow();
+    let about_the_row: Vec<_> = written
+        .iter()
+        .filter(|(_, line)| line.contains(&broken.id))
+        .collect();
+    assert_eq!(about_the_row.len(), 1, "{written:?}");
+    assert_eq!(about_the_row[0].0, log::Level::Warn, "{written:?}");
+    assert!(
+        about_the_row[0].1.contains("cannot be decoded")
+            && about_the_row[0].1.contains("the list of armed wake-ups"),
+        "{written:?}"
+    );
+
+    // Arming again writes every column, and the session is listed.
+    let rearmed = wakeup(&broken, &[&repo], 4_000);
+    arm(&store, &rearmed);
+    assert_eq!(store.list_session_wakeups().unwrap().last(), Some(&rearmed));
+}
+
+/// The row is met by every pass and by every request that names its
+/// session, for as long as it is there. It is logged by the first read that
+/// meets it and by no read after, whichever kind; another such row gets a
+/// line of its own; and a session that arms again and whose new row cannot
+/// be decoded either is reported again, since that is another row.
+#[test]
+fn a_row_that_cannot_be_decoded_is_logged_once_however_often_it_is_read() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::deferred_log::capture;
+
+    let store = Store::in_memory().unwrap();
+    let repo = running_session(&store, "repo work");
+    let broken = running_session(&store, "its row cannot be decoded");
+    let other = running_session(&store, "nor can this one's");
+    let fine = running_session(&store, "armed");
+    let armed = wakeup(&fine, &[&repo], 3_000);
+    arm(&store, &wakeup(&broken, &[&repo], 1_000));
+    arm(&store, &wakeup(&other, &[&repo], 2_000));
+    arm(&store, &armed);
+    // Text that is no number stays text in an INTEGER column.
+    let break_row = |session_id: &str| {
+        store
+            .hold_connection()
+            .execute(
+                "UPDATE session_wakeups SET created_at = 'yesterday' WHERE session_id = ?1",
+                params![session_id],
+            )
+            .unwrap();
+    };
+    break_row(&broken.id);
+
+    let written: Rc<RefCell<Vec<(log::Level, String)>>> = Rc::default();
+    let capturing = capture::lines({
+        let written = Rc::clone(&written);
+        move |level, line| written.borrow_mut().push((level, line.to_string()))
+    });
+    let lines_about = |session_id: &str| {
+        written
+            .borrow()
+            .iter()
+            .filter(|(_, line)| line.contains(session_id))
+            .count()
+    };
+    let asked = vec![broken.id.clone(), other.id.clone(), fine.id.clone()];
+
+    // Passes and list requests, as they come: every one leaves the row out.
+    for _ in 0..3 {
+        assert_eq!(store.list_session_wakeups().unwrap().len(), 2);
+        assert_eq!(store.get_session_wakeups(&asked).unwrap().len(), 2);
+    }
+    assert_eq!(lines_about(&broken.id), 1, "{:?}", written.borrow());
+    assert_eq!(lines_about(&other.id), 0, "{:?}", written.borrow());
+
+    // A second row is a second line, and one line only.
+    break_row(&other.id);
+    for _ in 0..3 {
+        assert_eq!(store.get_session_wakeups(&asked).unwrap().len(), 1);
+        assert_eq!(store.list_session_wakeups().unwrap(), vec![armed.clone()]);
+    }
+    assert_eq!(lines_about(&broken.id), 1, "{:?}", written.borrow());
+    assert_eq!(lines_about(&other.id), 1, "{:?}", written.borrow());
+
+    // Arming again replaces the row. If the new one cannot be decoded, it
+    // is a row this process has not reported.
+    arm(&store, &wakeup(&broken, &[&repo], 4_000));
+    assert_eq!(store.list_session_wakeups().unwrap().len(), 2);
+    assert_eq!(lines_about(&broken.id), 1, "{:?}", written.borrow());
+    break_row(&broken.id);
+    for _ in 0..2 {
+        assert_eq!(store.list_session_wakeups().unwrap(), vec![armed.clone()]);
+    }
+    assert_eq!(lines_about(&broken.id), 2, "{:?}", written.borrow());
+    drop(capturing);
+
+    for (level, line) in written.borrow().iter() {
+        assert_eq!(*level, log::Level::Warn, "{line}");
+        assert!(line.contains("cannot be decoded"), "{line}");
+    }
+}
+
+#[test]
+fn asking_about_no_session_takes_no_connection() {
+    let store = Store::in_memory().unwrap();
+    let watcher = store.watch_calls();
+
+    assert!(store.get_session_wakeups(&[]).unwrap().is_empty());
+
+    assert_eq!(watcher.calls(), vec![]);
+}
+
+/// More sessions than one statement is given are read in several, on the
+/// reader the first one took.
+#[test]
+fn more_sessions_than_one_statement_takes_are_still_one_reader() {
+    let store = Store::in_memory().unwrap();
+    let repo = running_session(&store, "repo work");
+    let first = running_session(&store, "first asked about");
+    let last = running_session(&store, "last asked about");
+    arm(&store, &wakeup(&first, &[&repo], 1_000));
+    arm(&store, &wakeup(&last, &[&repo], 2_000));
+
+    let mut asked = vec![first.id.clone()];
+    asked.extend((0..IDS_PER_STATEMENT * 2).map(|n| format!("no-such-session-{n}")));
+    asked.push(last.id.clone());
+
+    let watcher = store.watch_calls();
+    let armed = store.get_session_wakeups(&asked).unwrap();
+    let calls = watcher.calls();
+
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(armed.len(), 2);
+    assert_eq!(armed[&first.id].created_at, 1_000);
+    assert_eq!(armed[&last.id].created_at, 2_000);
 }

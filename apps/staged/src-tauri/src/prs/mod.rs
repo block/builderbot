@@ -53,8 +53,8 @@ pub(crate) use git_pipeline::start_queued_git_pipeline_for_branch;
 pub use pipeline::BranchPipelineResponse;
 pub(crate) use pipeline::{branch_work_in_flight, BranchWorkInFlight};
 pub(crate) use pr_status::{
-    clear_branch_pr_status_impl, refresh_pr_status_impl, refresh_project_pr_statuses,
-    PrStatusEvent, PR_REFRESH_CONCURRENCY,
+    branches_to_refresh, clear_branch_pr_status_impl, record_pr_status, refresh_pr_status_impl,
+    refresh_project_pr_statuses, PrBranch, PR_REFRESH_CONCURRENCY,
 };
 pub(crate) use pull::pull_or_queue_branch_for_branch;
 #[cfg(test)]

@@ -10,6 +10,9 @@ import { RESUME_PROMPT } from '../../shared/resumePrompt';
  *   (`rate_limit_scheduler.rs`): the automatic resume after a rate-limit or
  *   network pause. The first is also what every Resume button sends
  *   (`RESUME_PROMPT`).
+ * - `AUTH_RESUME_PROMPT` (`session_runner/auth_resume.rs`): the one resume of
+ *   a turn the agent ended with `auth_required` while its other sessions
+ *   worked on. Sent inside the run, so the session never left `running`.
  * - `REPO_SESSION_RESUME_PROMPT`, `PROJECT_SESSION_RESUME_PROMPT`,
  *   `PROJECT_SESSION_WAITING_RESUME_PROMPT` (`launch_resume/plan.rs`): the
  *   resume of a session that was running when Staged was closed. A project
@@ -24,6 +27,8 @@ export const STAGED_RESUME_PROMPTS: Readonly<Record<string, string>> = {
   AUTO_RETRY_RESUME_PROMPT: RESUME_PROMPT,
   NETWORK_RESUME_PROMPT:
     'Your previous turn was cut off by a network error before it finished. Check the state of your work, then continue where you left off.',
+  AUTH_RESUME_PROMPT:
+    'Your previous turn was cut off by an authentication error before it finished. Check the state of your work, then continue where you left off.',
   REPO_SESSION_RESUME_PROMPT:
     'Staged was closed and relaunched while you were working, so your previous turn was interrupted. Check the working tree (for example `git status` and `git log -1`) before continuing, then continue where you left off.',
   PROJECT_SESSION_RESUME_PROMPT:

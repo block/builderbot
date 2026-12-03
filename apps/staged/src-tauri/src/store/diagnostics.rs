@@ -6,7 +6,9 @@
 //!
 //! - **The hold itself** ([`HoldBaseline`], [`HoldStats`]): the thread's CPU
 //!   time during it, the pages SQLite read into its cache, and the time
-//!   spent in WAL checkpoints. A hold of 26 s with 0.02 s on CPU was not
+//!   its commits spent checkpointing the WAL, which they do only when the
+//!   checkpoint thread has not kept the WAL down (see
+//!   [`super::checkpointer`]). A hold of 26 s with 0.02 s on CPU was not
 //!   computing.
 //! - **The thread** ([`thread`]): its name, and whether the call ran inside
 //!   an async task (where it stalls a runtime thread) or on the blocking
@@ -29,8 +31,9 @@
 //! wakes ten times a second, whatever the store is doing. Everything else
 //! here runs once something is already slow.
 //!
-//! Also here: the timing of each WAL checkpoint ([`checkpoint`]) and the
-//! database's size when the store opens ([`database`]).
+//! Also here: what each WAL checkpoint cost and how its log line reads
+//! ([`checkpoint`]), and the database's size when the store opens
+//! ([`database`]).
 
 pub(super) mod checkpoint;
 pub(super) mod database;
@@ -91,7 +94,8 @@ pub(super) struct HoldStats {
     /// Pages SQLite read into its page cache (its cache misses). Each was a
     /// read from the file, which the OS may or may not have had in memory.
     pub(super) pages_read: Option<u64>,
-    /// WAL checkpoints run by commits during the hold.
+    /// WAL checkpoints its commits ran themselves during the hold. The
+    /// checkpoint thread's are not in any hold.
     pub(super) checkpoints: CheckpointTotals,
 }
 

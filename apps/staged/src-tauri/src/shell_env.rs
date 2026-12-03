@@ -30,6 +30,10 @@
 //! runs it on its own thread. A caller that stops waiting, by timeout or by
 //! being dropped, leaves the capture running to fill the cache for everyone
 //! else.
+//!
+//! A session start waits for its directory's capture through the queue, and
+//! then only so long once the capture's shell is running (see
+//! `shell_bound.rs`).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -46,9 +50,12 @@ use tokio::sync::watch;
 mod capture_slots;
 mod env_root;
 mod leftover_group;
+mod shell_bound;
 
 #[cfg(all(test, unix))]
 mod capture_limit_tests;
+#[cfg(all(test, unix))]
+mod shell_bound_tests;
 #[cfg(all(test, unix))]
 mod wait_out_tests;
 
@@ -56,6 +63,7 @@ use capture_slots::{CaptureSlots, Urgency, CAPTURE_LIMIT};
 pub(crate) use env_root::env_root_inputs;
 use env_root::resolve_env_root;
 use leftover_group::{LeftoverState, Leftovers};
+pub use shell_bound::ShellBounded;
 
 /// Default cache TTL — long enough that pipeline runs amortise the capture
 /// cost, short enough that edits to `~/.zshrc` or `bin/activate-hermit` are
@@ -525,6 +533,46 @@ pub fn is_recent_timeout(error: &io::Error) -> bool {
         .is_some_and(|inner| inner.is::<RecentTimeout>())
 }
 
+/// Whether `error` says the directory's shell env capture ran out its
+/// timeout: the capture this caller ran or waited on was killed at
+/// [`SHELL_CAPTURE_TIMEOUT`], or the lookup failed at once because the last
+/// one was ([`is_recent_timeout`]). Either way the directory's rc files are
+/// too slow to sit through right now, so a caller shouldn't go on to run
+/// them again itself. Any other failure (the shell wouldn't start, or exited
+/// with an error) says nothing about how long they take.
+pub fn is_capture_timeout(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::TimedOut
+}
+
+/// A failed capture as its waiters get it: the capturer's `io::Error` isn't
+/// `Clone`, so they share its message, and whether it was the timeout
+/// ([`is_capture_timeout`]).
+#[derive(Clone, Debug)]
+struct CaptureFailure {
+    timed_out: bool,
+    message: String,
+}
+
+impl From<&io::Error> for CaptureFailure {
+    fn from(error: &io::Error) -> Self {
+        Self {
+            timed_out: is_capture_timeout(error),
+            message: error.to_string(),
+        }
+    }
+}
+
+impl From<CaptureFailure> for io::Error {
+    fn from(failure: CaptureFailure) -> Self {
+        let kind = if failure.timed_out {
+            io::ErrorKind::TimedOut
+        } else {
+            io::ErrorKind::Other
+        };
+        io::Error::new(kind, failure.message)
+    }
+}
+
 /// A callback for when a capture lands; see [`ShellEnvCache::after_capture`].
 type AfterCapture = Box<dyn FnOnce() + Send>;
 
@@ -534,7 +582,7 @@ type AfterCapture = Box<dyn FnOnce() + Send>;
 #[derive(Clone)]
 struct InFlightHandle {
     promise: Arc<InFlightPromise>,
-    async_rx: watch::Receiver<Option<Result<ShellEnv, String>>>,
+    async_rx: watch::Receiver<Option<Result<ShellEnv, CaptureFailure>>>,
 }
 
 struct InFlightPromise {
@@ -549,6 +597,10 @@ struct InFlightPromise {
     /// Set once a caller waits on this capture without a bound, which moves
     /// it ahead of prewarms and bounded reads in the slot queue.
     urgency: Urgency,
+    /// When this capture's shell was started, once it has its slot: `None`
+    /// while it is queued. A wait bounded from the shell's start reads it
+    /// (see [`ShellEnvCache::get_within_shell_bound`]).
+    shell_started: watch::Sender<Option<Instant>>,
     /// Run when the capture lands, dropped if it fails. `None` once it has
     /// finished either way (see [`InFlightPromise::after_landing`]).
     after: Mutex<Option<Vec<AfterCapture>>>,
@@ -558,7 +610,7 @@ enum InFlightState {
     Pending,
     /// Capturer published a result (success or capture-time failure). Waiters
     /// take this clone and return it directly.
-    Done(Result<ShellEnv, String>),
+    Done(Result<ShellEnv, CaptureFailure>),
     /// Capturer dropped without publishing (panic, or its thread couldn't
     /// start). Waiters fall through to retry the outer cache lookup.
     Cancelled,
@@ -566,7 +618,7 @@ enum InFlightState {
 
 /// How a bounded wait on an [`InFlightPromise`] ended.
 enum Waited {
-    Done(Result<ShellEnv, String>),
+    Done(Result<ShellEnv, CaptureFailure>),
     Cancelled,
     TimedOut,
 }
@@ -634,6 +686,7 @@ impl InFlightPromise {
             bound_expired: AtomicBool::new(false),
             waits: Mutex::new(WaitStats::default()),
             urgency: Urgency::default(),
+            shell_started: watch::Sender::new(None),
             after: Mutex::new(Some(Vec::new())),
         })
     }
@@ -684,7 +737,7 @@ impl InFlightPromise {
         }
     }
 
-    fn set_done(&self, result: Result<ShellEnv, String>) {
+    fn set_done(&self, result: Result<ShellEnv, CaptureFailure>) {
         {
             let mut g = self.state.lock().unwrap();
             *g = InFlightState::Done(result);
@@ -705,7 +758,7 @@ impl InFlightPromise {
 
     /// Block the current thread until the promise transitions out of
     /// `Pending`. Returns `Some(result)` on `Done`, `None` on `Cancelled`.
-    fn wait_blocking(&self) -> Option<Result<ShellEnv, String>> {
+    fn wait_blocking(&self) -> Option<Result<ShellEnv, CaptureFailure>> {
         let mut g = self.state.lock().unwrap();
         while matches!(*g, InFlightState::Pending) {
             g = self.cv.wait(g).unwrap();
@@ -747,7 +800,8 @@ impl InFlightPromise {
     }
 
     /// [`register_waiter`] for a caller that waits for the result however
-    /// long it takes, which moves the capture to the front of `slots`' queue.
+    /// long it takes, or at least however long the capture is queued, which
+    /// moves the capture to the front of `slots`' queue.
     ///
     /// [`register_waiter`]: InFlightPromise::register_waiter
     fn register_unbounded_waiter(self: &Arc<Self>, slots: &CaptureSlots) -> Waiter {
@@ -867,7 +921,7 @@ struct CaptureJob {
     /// `$HOME`'s capture runs without waiting for a slot.
     priority: bool,
     handle: InFlightHandle,
-    tx: watch::Sender<Option<Result<ShellEnv, String>>>,
+    tx: watch::Sender<Option<Result<ShellEnv, CaptureFailure>>>,
     /// When the `InFlight` entry was published; queue time counts from here.
     created: Instant,
     published: bool,
@@ -899,6 +953,10 @@ impl CaptureJob {
         // soon as it exits or is killed.
         let slot = (!self.priority).then(|| self.slots.acquire(&self.handle.promise.urgency));
         let started = Instant::now();
+        self.handle
+            .promise
+            .shell_started
+            .send_replace(Some(started));
         let leftovers = Arc::new(Leftovers::new(started + self.timeouts.group));
         let outcome = capture_shell_env(
             &self.key,
@@ -942,7 +1000,7 @@ impl CaptureJob {
             // and may since hold a newer capture. Either way this result is
             // only for the callers already waiting on it.
         }
-        let published = result.as_ref().cloned().map_err(ToString::to_string);
+        let published = result.as_ref().cloned().map_err(CaptureFailure::from);
         self.published = true;
         self.handle.promise.set_done(published.clone());
         let _ = self.tx.send(Some(published));
@@ -1213,7 +1271,7 @@ impl ShellEnvCache {
             }
             let final_value = rx.borrow().clone();
             if let Some(result) = final_value {
-                return result.map_err(io::Error::other);
+                return result.map_err(io::Error::from);
             }
             // The capture died without publishing — retry.
         }
@@ -1248,7 +1306,7 @@ impl ShellEnvCache {
             let _waiter = promise.register_unbounded_waiter(&self.slots);
             match promise.wait_blocking() {
                 Some(Ok(env)) => return Ok(env),
-                Some(Err(msg)) => return Err(io::Error::other(msg)),
+                Some(Err(failure)) => return Err(failure.into()),
                 None => continue, // Capturer cancelled — retry.
             }
         }
@@ -1304,10 +1362,10 @@ impl ShellEnvCache {
             let waiter = promise.register_waiter();
             match promise.wait_blocking_until(deadline) {
                 Waited::Done(Ok(env)) => return Ok(BoundedEnv::Ready(env)),
-                Waited::Done(Err(msg)) => {
+                Waited::Done(Err(failure)) => {
                     return Err(match self.live_timeout(key) {
                         Some(timed_out) => timed_out.into(),
-                        None => io::Error::other(msg),
+                        None => failure.into(),
                     });
                 }
                 Waited::Cancelled => continue, // Capturer cancelled — retry.

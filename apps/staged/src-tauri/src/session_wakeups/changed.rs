@@ -6,11 +6,14 @@
 //! that is `running`. So it travels the same way: `session-wakeup-changed`
 //! is emitted when a session's wake-up is armed, replaced, delivered or
 //! removed, and `get_session_wakeup` answers for a client that was not
-//! listening when that happened.
+//! listening when that happened (`get_session_wakeups`, for all the sessions
+//! such a client shows in one read).
 //!
 //! The event carries the wake-up as it is when the event is built, read from
 //! the store, not a description of what changed. Whoever changed it only has
 //! to say which session.
+
+use std::collections::HashMap;
 
 use serde::Serialize;
 
@@ -77,6 +80,28 @@ pub(crate) fn wakeup_state(store: &Store, session_id: &str) -> Result<SessionWak
         .get_session_wakeup(session_id)
         .map(Into::into)
         .map_err(|e| e.to_string())
+}
+
+/// The wake-ups armed among `session_ids` as a client sees them, keyed by
+/// session, read under one store reader. A session with none armed has no
+/// entry: the cleared default is what [`wakeup_state`] would answer for it,
+/// and most sessions asked about have none.
+///
+/// A list longer than one request may name is refused before the store is
+/// asked anything (`store::MAX_IDS_PER_REQUEST`). This is the body of the
+/// command and of the web route, so both refuse it.
+pub(crate) fn wakeup_states(
+    store: &Store,
+    session_ids: &[String],
+) -> Result<HashMap<String, SessionWakeupState>, String> {
+    crate::store::check_id_count("sessionIds", session_ids.len())?;
+    let armed = store
+        .get_session_wakeups(session_ids)
+        .map_err(|e| e.to_string())?;
+    Ok(armed
+        .into_iter()
+        .map(|(session_id, wakeup)| (session_id, Some(wakeup).into()))
+        .collect())
 }
 
 /// Tell clients that the session's wake-up changed, with what it is now.

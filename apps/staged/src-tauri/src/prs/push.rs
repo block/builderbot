@@ -304,8 +304,19 @@ pub(crate) async fn has_unpushed_commits_impl(
     store: Arc<Store>,
     branch_id: String,
 ) -> Result<bool, String> {
+    // The store reads and the git (or SSH) calls share one trip to the
+    // blocking pool: neither a slow store nor a slow cold `git` may hold a
+    // runtime worker, and with it every other command's timers and sockets.
+    store::store_blocking(move || has_unpushed_commits_blocking(&store, &branch_id))
+        .await
+        .map_err(|e| format!("has_unpushed_commits task failed: {e}"))?
+}
+
+/// [`has_unpushed_commits_impl`]'s work. Reads the store and waits on git,
+/// so not for a runtime worker.
+fn has_unpushed_commits_blocking(store: &Arc<Store>, branch_id: &str) -> Result<bool, String> {
     let branch = store
-        .get_branch(&branch_id)
+        .get_branch(branch_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
 
@@ -313,64 +324,43 @@ pub(crate) async fn has_unpushed_commits_impl(
         let workspace_name = branch
             .workspace_name
             .as_deref()
-            .ok_or_else(|| format!("Branch has no workspace name: {branch_id}"))?
-            .to_string();
-        let repo_subpath = crate::branches::resolve_branch_workspace_subpath(&store, &branch)?;
-        let local_branch = branch.branch_name.clone();
-        let base_branch = branch.base_branch.clone();
-
-        // Run the blocking SSH calls on a background thread so we don't
-        // block the Tauri IPC thread and freeze the UI.
-        let result = tauri::async_runtime::spawn_blocking(move || {
-            let remote_branch = crate::branches::workspace_upstream_branch_name(
-                &workspace_name,
-                repo_subpath.as_deref(),
-                &local_branch,
-                &base_branch,
-            );
-            let remote_ref = format!("origin/{remote_branch}");
-            // Remote tracking branch doesn't exist — all commits are unpushed
-            if crate::branches::run_workspace_git(
-                &workspace_name,
-                repo_subpath.as_deref(),
-                &["rev-parse", "--verify", &remote_ref],
-            )
-            .is_err()
-            {
-                return Ok(true);
-            }
-            let rev_range = format!("{remote_ref}..HEAD");
-            let output = crate::branches::run_workspace_git(
-                &workspace_name,
-                repo_subpath.as_deref(),
-                &["rev-list", &rev_range],
-            )
-            .map_err(|e| e.to_string())?;
-            Ok(!output.trim().is_empty())
-        })
-        .await
-        .map_err(|e| format!("has_unpushed_commits task failed: {e}"))?;
-        return result;
+            .ok_or_else(|| format!("Branch has no workspace name: {branch_id}"))?;
+        let repo_subpath = crate::branches::resolve_branch_workspace_subpath(store, &branch)?;
+        let remote_branch = crate::branches::workspace_upstream_branch_name(
+            workspace_name,
+            repo_subpath.as_deref(),
+            &branch.branch_name,
+            &branch.base_branch,
+        );
+        let remote_ref = format!("origin/{remote_branch}");
+        // Remote tracking branch doesn't exist — all commits are unpushed
+        if crate::branches::run_workspace_git(
+            workspace_name,
+            repo_subpath.as_deref(),
+            &["rev-parse", "--verify", &remote_ref],
+        )
+        .is_err()
+        {
+            return Ok(true);
+        }
+        let rev_range = format!("{remote_ref}..HEAD");
+        let output = crate::branches::run_workspace_git(
+            workspace_name,
+            repo_subpath.as_deref(),
+            &["rev-list", &rev_range],
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(!output.trim().is_empty());
     }
 
     let workdir = store
-        .get_workdir_for_branch(&branch_id)
+        .get_workdir_for_branch(branch_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("No worktree for branch: {branch_id}"))?;
-
-    // Run the blocking git subprocesses on a background thread so a slow cold
-    // `git` invocation can't block the Tauri IPC thread and freeze the UI,
-    // matching the remote path above.
-    let path = workdir.path.clone();
-    let local_branch = branch.branch_name.clone();
-    let base_branch = branch.base_branch.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let worktree = Path::new(&path);
-        let remote_branch = git::upstream_branch_name(worktree, &local_branch, &base_branch);
-        git::has_unpushed_commits(worktree, &remote_branch).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| format!("has_unpushed_commits task failed: {e}"))?
+    let worktree = Path::new(&workdir.path);
+    let remote_branch =
+        git::upstream_branch_name(worktree, &branch.branch_name, &branch.base_branch);
+    git::has_unpushed_commits(worktree, &remote_branch).map_err(|e| e.to_string())
 }
 
 /// Push a branch to its remote by kicking off an agent session, or queue the

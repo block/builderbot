@@ -53,6 +53,7 @@ use crate::pipeline_dependency::DependencyGate;
 use crate::session_runner::{self, SessionConfig};
 use crate::store::{self, Store};
 
+pub(crate) mod child_sessions;
 mod convert;
 mod delivered_row;
 mod independent;
@@ -2239,42 +2240,27 @@ async fn prepare_resume(
         pending_branch_start_agent_id(session.agent_id.as_deref()).map(ToString::to_string);
     let agent_session_id = resumable_agent_session_id(session.agent_id.as_deref());
     let working_dir = PathBuf::from(&session.working_dir);
-    let effective_acp_config_selection =
-        resolve_resume_acp_config_selection(store, session, acp_config_selection);
-
-    // Check if this session is linked to a project note — if so, we need
-    // to start the MCP server so the agent has access to project tools.
-    let project_note = store
-        .get_project_note_by_session(&session_id)
-        .ok()
-        .flatten();
-    let mcp_project_id = project_note.as_ref().map(|note| note.project_id.clone());
-    let linked_commit = store.get_commit_by_session(&session_id).ok().flatten();
-    let linked_note = store.get_note_by_session(&session_id).ok().flatten();
-    let linked_review = store.get_review_by_session(&session_id).ok().flatten();
-
-    // If a branch_id is provided, look up the branch to get workspace_name
-    // and resolve remote_working_dir. This takes priority over the
-    // commit-based fallback below.
-    let branch_from_id = branch_id
-        .as_deref()
-        .and_then(|bid| store.get_branch(bid).ok().flatten());
-
-    let linked_branch = if branch_from_id.is_some() {
-        branch_from_id.clone()
-    } else if let Some(commit) = &linked_commit {
-        store.get_branch(&commit.branch_id).ok().flatten()
-    } else if let Some(note) = &linked_note {
-        store.get_branch(&note.branch_id).ok().flatten()
-    } else if let Some(review) = &linked_review {
-        store.get_branch(&review.branch_id).ok().flatten()
-    } else if let Some(session_branch_id) = &session.branch_id {
-        // Pipeline (pr/push) sessions link no artifact; the session row
-        // carries their branch.
-        store.get_branch(session_branch_id).ok().flatten()
-    } else {
-        None
+    // Everything the preparation reads from the store, in one trip to the
+    // blocking pool: a runtime worker that waits for a reader here holds up
+    // every task queued behind it. Foreground lane, since this is the path a
+    // user's message takes.
+    let ResumeLinks {
+        effective_acp_config_selection,
+        project_note,
+        linked_commit,
+        linked_note,
+        linked_review,
+        linked_branch,
+    } = {
+        let store = Arc::clone(store);
+        let session = session.clone();
+        store::store_blocking(move || {
+            read_resume_links(&store, &session, branch_id.as_deref(), acp_config_selection)
+        })
+        .await
+        .map_err(|e| format!("Session {session_id} cannot be resumed: reading it failed: {e}"))?
     };
+    let mcp_project_id = project_note.as_ref().map(|note| note.project_id.clone());
 
     let session_type = if project_note.is_some() {
         // Project notes and branch notes intentionally share the "note"
@@ -2377,6 +2363,65 @@ async fn prepare_resume(
         workspace_name,
         remote_working_dir,
     })
+}
+
+/// What [`prepare_resume`] reads from the store about the session it resumes.
+struct ResumeLinks {
+    effective_acp_config_selection: Option<store::AcpConfigSelection>,
+    project_note: Option<store::ProjectNote>,
+    linked_commit: Option<store::Commit>,
+    linked_note: Option<store::Note>,
+    linked_review: Option<store::Review>,
+    linked_branch: Option<store::Branch>,
+}
+
+/// Read [`ResumeLinks`] for `session`. Blocking: store reads only.
+fn read_resume_links(
+    store: &Store,
+    session: &store::Session,
+    branch_id: Option<&str>,
+    acp_config_selection: Option<store::AcpConfigSelection>,
+) -> ResumeLinks {
+    let session_id = session.id.as_str();
+    let effective_acp_config_selection =
+        resolve_resume_acp_config_selection(store, session, acp_config_selection);
+
+    // Check if this session is linked to a project note — if so, we need
+    // to start the MCP server so the agent has access to project tools.
+    let project_note = store.get_project_note_by_session(session_id).ok().flatten();
+    let linked_commit = store.get_commit_by_session(session_id).ok().flatten();
+    let linked_note = store.get_note_by_session(session_id).ok().flatten();
+    let linked_review = store.get_review_by_session(session_id).ok().flatten();
+
+    // If a branch_id is provided, look up the branch to get workspace_name
+    // and resolve remote_working_dir. This takes priority over the
+    // commit-based fallback below.
+    let branch_from_id = branch_id.and_then(|bid| store.get_branch(bid).ok().flatten());
+
+    let linked_branch = if branch_from_id.is_some() {
+        branch_from_id
+    } else if let Some(commit) = &linked_commit {
+        store.get_branch(&commit.branch_id).ok().flatten()
+    } else if let Some(note) = &linked_note {
+        store.get_branch(&note.branch_id).ok().flatten()
+    } else if let Some(review) = &linked_review {
+        store.get_branch(&review.branch_id).ok().flatten()
+    } else if let Some(session_branch_id) = &session.branch_id {
+        // Pipeline (pr/push) sessions link no artifact; the session row
+        // carries their branch.
+        store.get_branch(session_branch_id).ok().flatten()
+    } else {
+        None
+    };
+
+    ResumeLinks {
+        effective_acp_config_selection,
+        project_note,
+        linked_commit,
+        linked_note,
+        linked_review,
+        linked_branch,
+    }
 }
 
 /// The runner config for reattaching to `session`, a remote session whose
@@ -3257,16 +3302,25 @@ pub(crate) fn direct_restart_gate(
 
 /// [`continue_resume_gate`] for the resume that delivers a wake-up: the same
 /// checks under the same lock, with a claim that also requires what the
-/// delivery was decided on to still hold, the row `completed` and the
-/// wake-up armed at `armed_at` still armed
-/// (`Store::transition_to_running_for_wakeup`). A delivery decides from a
-/// snapshot, and a run that ended stopped or failed, or a "Stop waiting",
-/// can land before the claim; either refuses it, and nothing is resumed.
+/// delivery was decided on to still hold
+/// (`Store::transition_to_running_for_wakeup`): the row `completed`, the
+/// wake-up armed at `armed_at` still armed, and `still_due` saying of the
+/// wake-up's rows as they are at the claim that it is still to be
+/// delivered.
+///
+/// A delivery decides from a snapshot, and its claim comes after the
+/// checks here, each a store read that can wait. A run that ended stopped
+/// or failed, a "Stop waiting", a message the user sent the session or a
+/// check-in that was moved on can all land before the claim; each refuses
+/// it, and nothing is resumed. `still_due` is asked last of all, in the
+/// transaction that claims, with the write connection held: it must not
+/// call the store.
 pub(crate) fn wakeup_resume_gate(
     store: &Arc<Store>,
     registry: &Arc<session_runner::SessionRegistry>,
     session: store::Session,
     armed_at: i64,
+    still_due: impl Fn(&store::WakeupSnapshot) -> bool,
 ) -> Result<Result<ClaimedResume, ContinueOutcome>, String> {
     resume_gate(
         store,
@@ -3274,9 +3328,14 @@ pub(crate) fn wakeup_resume_gate(
         session,
         RestartRequest::InQueueOrder,
         |session_id, agent_id_to_clear| {
-            store.transition_to_running_for_wakeup(session_id, agent_id_to_clear, armed_at)
+            store.transition_to_running_for_wakeup(
+                session_id,
+                agent_id_to_clear,
+                armed_at,
+                &still_due,
+            )
         },
-        "the session is no longer idle with this wake-up armed",
+        "the session is no longer idle with this wake-up armed and due",
     )
 }
 
@@ -9954,6 +10013,35 @@ mod tests {
             !body.contains("tokio::time::timeout("),
             "no bound around the whole preparation: a slow HEAD read must not fail the resume"
         );
+    }
+
+    /// The preparation's store reads (the config the session last
+    /// discovered, what it is linked to, its branch) are made in one handoff
+    /// to the blocking pool, in the foreground lane: a resume is a user's
+    /// message, or a wake-up taking the path one takes.
+    #[tokio::test]
+    async fn resume_preparation_reads_the_store_off_the_runtime() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let project = store::Project::new("owner/repo");
+        store.create_project(&project).unwrap();
+        let branch = store::Branch::new(&project.id, "feature", "main");
+        store.create_branch(&branch).unwrap();
+        let session = store::Session::new_running("write it up", &std::env::temp_dir())
+            .with_branch(&branch.id);
+        store.create_session(&session).unwrap();
+        let note = store::Note::new(&branch.id, "Findings", "").with_session(&session.id);
+        store.create_note(&note).unwrap();
+
+        let watcher = store.watch_calls();
+        let plan = prepare_resume(&store, &session, None, None).await.unwrap();
+        let calls = watcher.calls();
+        drop(watcher);
+
+        assert!(plan.linked_note);
+        assert_eq!(plan.event_branch_id.as_deref(), Some(branch.id.as_str()));
+        assert_eq!(plan.session_type.as_deref(), Some("note"));
+        crate::store::call_watch::assert_offloaded(&calls, false, "a resume's preparation");
+        assert!(calls.iter().all(|call| !call.write), "{calls:?}");
     }
 
     /// The bound itself: a read that finishes is the snapshot, one that

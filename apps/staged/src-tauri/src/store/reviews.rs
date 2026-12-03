@@ -7,6 +7,14 @@ use crate::git::Span;
 use super::models::{Comment, CommentType, Review, ReviewScope};
 use super::{now_timestamp, Store, StoreChange, StoreError};
 
+/// The review a session wrote or is writing, by the session's id. It finds
+/// the row through `idx_reviews_session` (migration 0059); the text is here
+/// so `artifact_session_index_tests.rs` can ask SQLite for the plan of what
+/// the store runs.
+pub(super) const REVIEW_BY_SESSION_SQL: &str =
+    "SELECT id, branch_id, commit_sha, scope, session_id, title, created_at, updated_at, completed_at
+     FROM reviews WHERE session_id = ?1";
+
 impl Store {
     /// Create a new review.
     pub fn create_review(&self, review: &Review) -> Result<(), StoreError> {
@@ -369,8 +377,7 @@ impl Store {
         let conn = self.read_conn();
         let review = conn
             .query_row(
-                "SELECT id, branch_id, commit_sha, scope, session_id, title, created_at, updated_at, completed_at
-                 FROM reviews WHERE session_id = ?1",
+                REVIEW_BY_SESSION_SQL,
                 params![session_id],
                 Self::row_to_review_header,
             )

@@ -9,6 +9,7 @@ use crate::launch_resume::plan::{
     REPO_SESSION_RESUME_PROMPT,
 };
 use crate::rate_limit_scheduler::{AUTO_RETRY_RESUME_PROMPT, NETWORK_RESUME_PROMPT};
+use crate::session_runner::auth_resume::AUTH_RESUME_PROMPT;
 use crate::session_runner::woken_note::{is_resume_prompt, run_owes_woken_note, turn_followup};
 use crate::session_wakeups::message::WAKE_UP_TAG;
 use crate::store::{
@@ -79,6 +80,7 @@ fn the_prompts_staged_resumes_a_turn_with_are_recognised() {
         REPO_SESSION_RESUME_PROMPT,
         PROJECT_SESSION_RESUME_PROMPT,
         PROJECT_SESSION_WAITING_RESUME_PROMPT,
+        AUTH_RESUME_PROMPT,
     ] {
         assert!(is_resume_prompt(prompt), "{prompt}");
         assert!(is_resume_prompt(&format!("  {prompt}\n")), "{prompt}");
@@ -93,7 +95,7 @@ fn the_prompts_staged_resumes_a_turn_with_are_recognised() {
 /// `is_resume_prompt` lists the resume prompts by name. A new one is found
 /// here by the naming rule the app's own list relies on
 /// (`stagedResumePrompts.test.ts`): a `…RESUME_PROMPT` constant in one of
-/// the two files that hold them.
+/// the three files that hold them.
 #[test]
 fn every_resume_prompt_constant_is_one_is_resume_prompt_knows() {
     let declared = |source: &str| {
@@ -107,10 +109,12 @@ fn every_resume_prompt_constant_is_one_is_resume_prompt_knows() {
     };
     let mut names = declared(include_str!("../../rate_limit_scheduler.rs"));
     names.extend(declared(include_str!("../../launch_resume/plan.rs")));
+    names.extend(declared(include_str!("../auth_resume.rs")));
     names.sort();
     assert_eq!(
         names,
         [
+            "AUTH_RESUME_PROMPT",
             "AUTO_RETRY_RESUME_PROMPT",
             "NETWORK_RESUME_PROMPT",
             "PROJECT_SESSION_RESUME_PROMPT",
@@ -151,9 +155,12 @@ fn a_run_that_carries_a_woken_turn_on_owes_what_the_turn_owed() {
 
     // Cut short and carried on, by each of the ways that happens. The
     // run's prompt is stored before the run reads the transcript, or
-    // after: either way it is passed over.
+    // after: either way it is passed over. The resume after `auth_required`
+    // is sent inside a run, so a later run only ever finds its row; passing
+    // over that row is what the last three rounds check.
     for resume in [
         AUTO_RETRY_RESUME_PROMPT,
+        AUTH_RESUME_PROMPT,
         NETWORK_RESUME_PROMPT,
         PROJECT_SESSION_RESUME_PROMPT,
         PROJECT_SESSION_WAITING_RESUME_PROMPT,

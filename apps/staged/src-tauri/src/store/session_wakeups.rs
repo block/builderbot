@@ -14,14 +14,23 @@
 //! - [`Store::session_wakeup_snapshot`] reads a row, its session, its
 //!   targets and its follow-up queue under one read snapshot, so the service
 //!   decides on a state that existed at one moment.
+//! - [`Store::transition_to_running_for_wakeup`] reads that snapshot again
+//!   and claims the session in one transaction, so the service's decision is
+//!   asked for once more on the rows the claim is made on, and nothing lands
+//!   between that answer and the claim.
 //!
 //! Arming, replacing and clearing a row raise the store's session status
 //! signal (see [`super::session_signal`]): they change what the service has
 //! to do exactly as a status write does.
 
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Mutex, PoisonError};
+
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
+use super::deferred_log::store_log;
+use super::id_lists::{distinct, placeholders, IDS_PER_STATEMENT};
 use super::models::{QueuedSessionMessageStatus, Session};
 use super::sessions::RESUME_CLAIM_UPDATE;
 use super::{now_timestamp, Store, StoreError};
@@ -206,6 +215,12 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        // Whatever row the session had is gone or rewritten: one that
+        // cannot be decoded after this is another row, and is reported.
+        REPORTED_UNDECODABLE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&wakeup.session_id);
         self.status_signal.raise();
         Ok(WakeupArming { armed, targets })
     }
@@ -219,16 +234,75 @@ impl Store {
         get_wakeup(&conn, session_id)
     }
 
+    /// The armed wake-ups among `session_ids`, keyed by session, all from
+    /// one reader and one snapshot. A session with none armed has no entry.
+    ///
+    /// For a client catching up on many sessions at once (a project's notes
+    /// list, a reconnected socket): one read per session was one reader
+    /// checkout per row for an answer that is nearly always "none".
+    ///
+    /// An id given twice is read once.
+    ///
+    /// A row that cannot be decoded (a column holding a value of another
+    /// type) is left out, and logged the first time this process meets it
+    /// ([`decodable`]), and the rest are returned. Read one at
+    /// a time, such a row failed its own session's request and no other;
+    /// failing the statement here would take the answer away from every
+    /// session asked about with it, on every request the list makes.
+    ///
+    /// To a client a row left out is a session with no entry, and the
+    /// client's store reads a session with no entry as one with no wake-up
+    /// armed. So the session shows as not waiting wherever this client shows
+    /// it: no badge on its row in a notes list, and no waiting notice or
+    /// "Stop waiting" in its chat pane, which asks through the same request.
+    /// Nothing tells the client that the answer was incomplete; the one log
+    /// line is the only trace. That matches what happens to the session: a
+    /// pass leaves the same row out ([`Self::list_session_wakeups`]), so it
+    /// is not going to be woken. Only a client that still asks about one
+    /// session at a time (a web shell cached from an older build) gets the
+    /// row's error, from [`Self::get_session_wakeup`].
+    pub fn get_session_wakeups(
+        &self,
+        session_ids: &[String],
+    ) -> Result<HashMap<String, SessionWakeup>, StoreError> {
+        let sessions = distinct(session_ids);
+        let mut armed = HashMap::new();
+        if sessions.is_empty() {
+            return Ok(armed);
+        }
+        let conn = self.read_conn();
+        for sessions in sessions.chunks(IDS_PER_STATEMENT) {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {WAKEUP_COLUMNS} FROM session_wakeups WHERE session_id IN ({})",
+                placeholders(sessions.len())
+            ))?;
+            let mut rows = stmt.query(params_from_iter(sessions.iter()))?;
+            let asked = format!("a read of {} session(s)", sessions.len());
+            for wakeup in decodable(&mut rows, &asked)? {
+                armed.insert(wakeup.session_id.clone(), wakeup);
+            }
+        }
+        Ok(armed)
+    }
+
     /// Every armed wake-up, oldest first.
+    ///
+    /// A row that cannot be decoded is left out, as
+    /// [`Self::get_session_wakeups`] leaves it out, and the rest are
+    /// returned. This is the list a pass of the wake-up service works from:
+    /// failing it on one such row ended every pass at "could not list
+    /// wake-ups", so no session was woken at all for as long as the row was
+    /// there. Left out, that row's session is the only one not woken. The
+    /// row stays, and every list leaves it out, until its session arms
+    /// another wake-up, which replaces every column of it. It is logged
+    /// once ([`decodable`]), not by every list.
     pub fn list_session_wakeups(&self) -> Result<Vec<SessionWakeup>, StoreError> {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {WAKEUP_COLUMNS} FROM session_wakeups ORDER BY created_at ASC, session_id ASC"
         ))?;
-        let wakeups = stmt
-            .query_map([], row_to_wakeup)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(wakeups)
+        let mut rows = stmt.query([])?;
+        decodable(&mut rows, "the list of armed wake-ups")
     }
 
     /// The session's armed wake-up with its session, its targets and whether
@@ -239,24 +313,7 @@ impl Store {
         session_id: &str,
     ) -> Result<Option<WakeupSnapshot>, StoreError> {
         let conn = self.read_conn();
-        let Some(wakeup) = get_wakeup(&conn, session_id)? else {
-            return Ok(None);
-        };
-        let session = Self::get_session_with_conn(&conn, session_id)?;
-        let targets = read_targets(&conn, &wakeup.targets)?;
-        let unsent = Self::list_queued_session_messages_with_conn(&conn, session_id)?;
-        let message_claimed_at = unsent
-            .iter()
-            .filter(|message| message.status == QueuedSessionMessageStatus::Sending)
-            .filter_map(|message| message.claimed_at)
-            .max();
-        Ok(Some(WakeupSnapshot {
-            wakeup,
-            session,
-            targets,
-            has_queued_message: !unsent.is_empty(),
-            message_claimed_at,
-        }))
+        read_snapshot(&conn, session_id)
     }
 
     /// Move the session's check-in to `not_before` (ms) if it is due sooner.
@@ -279,24 +336,53 @@ impl Store {
 
     /// Claim the session for the resume that delivers its wake-up: the
     /// `running` write of [`Self::transition_to_running_clearing_agent_id`],
-    /// made only if the row is still `completed` and the wake-up armed at
-    /// `armed_at` is still there. Returns whether the row was claimed.
+    /// made only if the wake-up armed at `armed_at` is still there, the row
+    /// is still `completed`, and `still_due` says of the wake-up's snapshot
+    /// as it is now that it is still to be delivered. Returns whether the
+    /// row was claimed.
     ///
-    /// A delivery decides from a snapshot and claims afterwards. The plain
-    /// claim takes any row that is not running, so what happened in between
-    /// would be lost on it: a run that ended `cancelled` or `error` since
-    /// would be woken although its wake-up is to be removed, and a "Stop
-    /// waiting" that removed the wake-up would be answered with the turn it
-    /// was meant to prevent. Here both are part of the one statement that
-    /// claims.
+    /// A delivery decides from a snapshot and claims afterwards, with other
+    /// work in between that can wait a long time on a loaded machine. The
+    /// plain claim takes any row that is not running, so what happened in
+    /// between would be lost on it:
+    ///
+    /// - a run that ended `cancelled` or `error` since would be woken
+    ///   although its wake-up is to be removed, and a "Stop waiting" that
+    ///   removed the wake-up would be answered with the turn it was meant to
+    ///   prevent. Both are conditions of the statement that claims.
+    /// - whatever else the decision read may have moved: a message the user
+    ///   sent the session since, which is to go first, a check-in that was
+    ///   moved on, a target that is running again. Those are `still_due`'s
+    ///   to judge, since what they mean for a wake-up is the service's rule
+    ///   and not the store's.
+    ///
+    /// The snapshot is read and the row claimed in one transaction on the
+    /// write connection, which takes the database's write lock at its start,
+    /// as [`Self::arm_session_wakeup_unless`] does. So nothing this process
+    /// or another writes can land between the read `still_due` judges and
+    /// the claim: a message queued for the session, say, was either there
+    /// to be read, or is queued for a session that is already `running`.
+    ///
+    /// `still_due` runs with the write connection held, so it must not call
+    /// the store. It is not asked when the wake-up is gone or is another
+    /// arming.
     pub fn transition_to_running_for_wakeup(
         &self,
         id: &str,
         agent_id_to_clear: Option<&str>,
         armed_at: i64,
+        still_due: impl FnOnce(&WakeupSnapshot) -> bool,
     ) -> Result<bool, StoreError> {
-        let conn = self.conn.lock().unwrap();
-        let rows = conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let due = match read_snapshot(&tx, id)? {
+            Some(snapshot) if snapshot.wakeup.created_at == armed_at => still_due(&snapshot),
+            _ => false,
+        };
+        if !due {
+            return Ok(false);
+        }
+        let rows = tx.execute(
             &format!(
                 "{RESUME_CLAIM_UPDATE}
                  WHERE id = ?4 AND status = 'completed'
@@ -313,6 +399,7 @@ impl Store {
                 armed_at
             ],
         )?;
+        tx.commit()?;
         Ok(self.mark_session_status_written(id, rows))
     }
 
@@ -362,6 +449,88 @@ fn get_wakeup(conn: &Connection, session_id: &str) -> Result<Option<SessionWakeu
     )
     .optional()
     .map_err(Into::into)
+}
+
+/// [`Store::session_wakeup_snapshot`] on `conn`: under one read snapshot
+/// when `conn` is a reader, inside the caller's transaction when it is the
+/// write connection.
+fn read_snapshot(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<WakeupSnapshot>, StoreError> {
+    let Some(wakeup) = get_wakeup(conn, session_id)? else {
+        return Ok(None);
+    };
+    let session = Store::get_session_with_conn(conn, session_id)?;
+    let targets = read_targets(conn, &wakeup.targets)?;
+    let unsent = Store::list_queued_session_messages_with_conn(conn, session_id)?;
+    let message_claimed_at = unsent
+        .iter()
+        .filter(|message| message.status == QueuedSessionMessageStatus::Sending)
+        .filter_map(|message| message.claimed_at)
+        .max();
+    Ok(Some(WakeupSnapshot {
+        wakeup,
+        session,
+        targets,
+        has_queued_message: !unsent.is_empty(),
+        message_claimed_at,
+    }))
+}
+
+/// The sessions whose wake-up row this process has reported as one it
+/// cannot decode ([`decodable`]). A session leaves when it arms again
+/// ([`Store::arm_session_wakeup_unless`]), which replaces the row.
+///
+/// Kept for the process, not per store or per read: the row is met by
+/// every pass of the wake-up service (one each 30 s, and one per session
+/// status signal) and by every request a list makes that names its
+/// session, and it stays until its session arms again. Nothing in the app
+/// can remove it sooner, since the session shows as not waiting. Logged
+/// each time, one row wrote some 2,880 lines a day.
+static REPORTED_UNDECODABLE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Whether this process is finding out for the first time that the wake-up
+/// row of `session_id` cannot be decoded.
+fn first_met_undecodable(session_id: &str) -> bool {
+    REPORTED_UNDECODABLE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(session_id.to_string())
+}
+
+/// The wake-ups of `rows` that can be decoded, in the order read. One that
+/// cannot (a column holding a value of another type) is left out and the
+/// rest are returned. An error stepping the statement still fails the read.
+///
+/// Such a row is logged once per process: by the first read to meet it,
+/// naming its session and `asked`, the read it is being left out of. Every
+/// later read leaves it out without a line. Rows whose session id cannot
+/// be read either share one line between them.
+fn decodable(rows: &mut rusqlite::Rows<'_>, asked: &str) -> Result<Vec<SessionWakeup>, StoreError> {
+    let mut wakeups = Vec::new();
+    while let Some(row) = rows.next()? {
+        match row_to_wakeup(row) {
+            Ok(wakeup) => wakeups.push(wakeup),
+            Err(e) => {
+                let session_id = row
+                    .get_ref(0)
+                    .ok()
+                    .and_then(|id| id.as_str().ok())
+                    .unwrap_or("(unreadable id)");
+                if first_met_undecodable(session_id) {
+                    store_log!(
+                        Warn,
+                        "Leaving the wake-up of session {session_id} out of {asked}, and of \
+                         every read after it: its row cannot be decoded: {e}. The session is \
+                         not woken and shows as not waiting until it arms a wake-up again. \
+                         This is logged once."
+                    );
+                }
+            }
+        }
+    }
+    Ok(wakeups)
 }
 
 fn read_targets(

@@ -126,7 +126,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
-use super::{arg, control_create_image_args, get_store, opt_arg, DispatchCaller};
+use super::{arg, control_create_image_args, opt_arg, DispatchCaller};
 use crate::control_server::{Access, Actor, ControlGrant};
 use crate::note_media::refs;
 use crate::store::Store;
@@ -319,22 +319,12 @@ pub(super) fn reach(caller: &DispatchCaller) -> Reach {
 }
 
 /// Refuse `cmd` for `grant` unless it stays within the grant's scope and
-/// access. Resolves the store from `dispatch`'s state; see
-/// [`check_with_store`].
-pub(super) fn check(
-    cmd: &str,
-    args: &Value,
-    grant: &ControlGrant,
-    store_mutex: &Mutex<Option<Arc<Store>>>,
-) -> Result<(), String> {
-    let store = get_store(store_mutex)?;
-    check_with_store(cmd, args, grant, &store)
-}
-
-/// The scope decision. Store reads here are single-row lookups, since this
-/// runs inline on the runtime, ahead of the arm. The one exception is a
-/// project-note move, which lists the note's child notes: their bodies
-/// travel with it.
+/// access.
+///
+/// The scope decision reads the store, so `dispatch` runs it on the
+/// blocking pool, ahead of the arm. The reads are single-row lookups, with
+/// one exception: a project-note move lists the note's child notes, whose
+/// bodies travel with it.
 pub(crate) fn check_with_store(
     cmd: &str,
     args: &Value,
@@ -778,8 +768,8 @@ mod tests {
     fn dispatch_consults_the_scope_check_before_its_arm_table() {
         let source = include_str!("../web_server.rs");
         let check_at = source
-            .find("control_scope::check(command, &args, grant, store_mutex)")
-            .expect("dispatch should call control_scope::check");
+            .find("control_scope::check_with_store(&command, &args, &grant, &store)")
+            .expect("dispatch should call control_scope::check_with_store");
         let arms_at = source
             .find(&format!("match {} {{", "command"))
             .expect("dispatch should have an arm table");

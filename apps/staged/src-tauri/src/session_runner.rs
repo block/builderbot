@@ -37,16 +37,19 @@
 //!   `log::error!`, so FK failures are swallowed gracefully.
 
 pub(crate) mod attachments;
+mod auth_resume;
 mod connection_turn;
 mod disconnect;
 mod failed_run;
 mod independent;
 pub(crate) mod integration;
 mod late_stop;
+mod launch_env;
 mod network_failure;
 pub(crate) mod reconcile;
 mod run_end;
 mod second_directory;
+mod startup_backoff;
 mod startup_restart;
 mod usage_limit_reset;
 
@@ -169,9 +172,9 @@ pub struct SessionStatusEvent {
     /// resume, and terminal emits alike — and a project-session event never
     /// does, because project sessions don't run on a branch.
     /// `activeSessionIds.ts` keys the child-badge query set on its presence, so
-    /// a repo-session emit site that omits it silently regresses to a
-    /// per-child, always-empty `listChildSessions` round-trip. Also what lets
-    /// the frontend register the session and refresh the branch timeline.
+    /// a repo-session emit site that omits it silently regresses to asking
+    /// for each repo session's own children, which is always empty. Also what
+    /// lets the frontend register the session and refresh the branch timeline.
     pub branch_id: Option<String>,
     pub project_id: Option<String>,
     pub session_type: Option<String>,
@@ -360,7 +363,7 @@ struct RunningSession {
     /// This entry's hold on the process activity that keeps macOS from
     /// throttling Staged while any session runs (see [`crate::process_activity`]).
     /// Released when the entry is dropped, on whatever path removes it.
-    _activity: crate::process_activity::SessionActivity,
+    _activity: crate::process_activity::ActivityHold,
 }
 
 impl RunningSession {
@@ -2016,9 +2019,19 @@ pub fn start_session(
             // This lets npm ACP bridges start with the user's global Node even
             // when a repo-local Hermit Node shadows `node` in the execution
             // environment. Remote/workspace sessions proxy through `sq blox
-            // acp` and don't execute locally, so they keep the fallback. A
-            // cwd capture failure is non-fatal: log it and let the driver fall
-            // back to spawning `$SHELL -ils` and exec'ing the agent.
+            // acp` and don't execute locally, so they get neither.
+            //
+            // A cwd capture failure is non-fatal, and `launch_env` settles
+            // what the agent starts with instead: home's env when the capture
+            // timed out, so the slow rc files aren't run a second time inside
+            // the agent's startup timeout, and otherwise the driver's
+            // fallback of spawning `$SHELL -ils` and exec'ing the agent.
+            //
+            // Nor does the session wait a capture out. Once the capture's
+            // shell has run for `CAPTURE_WAIT` the agent starts with home's
+            // env as well, and the capture is left to land for the sessions
+            // after this one. A Stop during either wait ends the run here,
+            // before anything is stood up for an agent that won't start.
             //
             // Both snapshots are shaped through `apply_managed_tools_env`
             // after capture, so the managed ACP bridges win over
@@ -2026,34 +2039,35 @@ pub fn start_session(
             // from the user's shell) for the agent and everything it spawns.
             let driver = if config.workspace_name.is_none() {
                 let cache = shell_env_cache();
-                let mut home_snapshot =
-                    crate::shell_env::home_env_vars_with_extended_path(cache.as_ref()).await;
-                crate::acp_tools::apply_managed_tools_env(&mut home_snapshot);
-                let driver = driver.with_interpreter_env_snapshot(home_snapshot);
-                match cache.get(&config.working_dir).await {
-                    Ok(snapshot) => {
-                        let mut vars = snapshot.vars().into_owned();
-                        crate::acp_tools::apply_managed_tools_env(&mut vars);
-                        // Put this instance's stagedctl shim dir on the
-                        // agent's PATH so the bare `stagedctl` name resolves
-                        // (STAGEDCTL_BIN above is the exact-path fallback,
-                        // e.g. when this snapshot capture fails). Only for a
-                        // session that holds a credential to use it with.
-                        if control_lease.is_some() {
-                            crate::control_server::apply_stagedctl_path(&mut vars);
-                        }
-                        driver.with_env_snapshot(vars)
+                let Some(launch_env::LaunchEnv {
+                    home: mut interpreter_env,
+                    agent: agent_env,
+                }) = launch_env::LaunchEnv::resolve(
+                    cache.as_ref(),
+                    &config.working_dir,
+                    crate::shell_env::home_env_vars_with_extended_path(cache.as_ref()),
+                    &config.session_id,
+                    launch_env::CAPTURE_WAIT,
+                    &cancel_token,
+                )
+                .await
+                else {
+                    return Ok(AgentRunOutcome::Cancelled);
+                };
+                crate::acp_tools::apply_managed_tools_env(&mut interpreter_env);
+                let driver = driver.with_interpreter_env_snapshot(interpreter_env);
+                agent_env.apply_to(driver, |vars| {
+                    crate::acp_tools::apply_managed_tools_env(vars);
+                    // Put this instance's stagedctl shim dir on the agent's
+                    // PATH so the bare `stagedctl` name resolves
+                    // (STAGEDCTL_BIN above is the exact-path fallback, e.g.
+                    // when the agent goes through the login shell and its rc
+                    // files rebuild PATH). Only for a session that holds a
+                    // credential to use it with.
+                    if control_lease.is_some() {
+                        crate::control_server::apply_stagedctl_path(vars);
                     }
-                    Err(e) => {
-                        log::warn!(
-                            "Session {}: failed to capture shell env snapshot for {} \
-                             (falling back to interactive-login-shell spawn): {e}",
-                            config.session_id,
-                            config.working_dir.display()
-                        );
-                        driver
-                    }
-                }
+                })
             } else {
                 driver
             };
@@ -2370,7 +2384,11 @@ pub fn start_session(
             let woken_run =
                 woken_note::run_owes_woken_note(&store, &config.session_id, &config.prompt);
             let mut include_images = true;
-            let mut startup_restarts = startup_restart::StartupRestarts::default();
+            let mut startup_restarts = startup_restart::StartupRestarts::for_driver(&driver);
+            let mut auth_resumes = auth_resume::AuthResumes::for_run(
+                config.workspace_name.is_some(),
+                config.provider.as_deref(),
+            );
 
             loop {
                 remote_outbox_collected_for_turn.set(false);
@@ -2418,28 +2436,36 @@ pub fn start_session(
                 let images_this_attempt = include_images;
                 include_images = false;
 
-                // Last look before an agent process exists. Nothing between the
-                // token's registration and here observes it: first the blocking,
-                // non-token-aware half of startup (driver construction's
-                // login-shell probes, then the env snapshot capture), then a run
-                // of awaits — the project MCP server, the pikchr MCP server, and
-                // reading plus base64-encoding the attached images. So a cancel
-                // that landed anywhere in there — a Stop, or a quit whose
-                // `SHUTDOWN_BUDGET` has since run out — is first observable at
-                // this point. A session cancelled as early as its registration
-                // therefore still stands both localhost MCP servers up on its way
-                // here; they are tasks on this thread's runtime, so they go down
-                // with it once the terminal handling below finishes. `connect`
-                // spawns the child unconditionally: its own check sits *after*
-                // the spawn, ahead of `initialize`, and leaves `graceful_stop`
-                // to take the child back down, which only beats a quit's
+                // Last look before an agent process exists. Between the token's
+                // registration and here only a local session's env lookups
+                // observe it (`launch_env::LaunchEnv::resolve`, which ends the
+                // run on a cancel that is in by then or lands while it waits).
+                // Nothing else does: not the blocking half of startup before
+                // them (driver construction's login-shell probes), and not the
+                // run of awaits after them — the project MCP server, the
+                // pikchr MCP server, and reading plus base64-encoding the
+                // attached images. So a cancel that landed after the env
+                // lookups, or anywhere before this for a remote session, which
+                // makes none — a Stop, or a quit whose `SHUTDOWN_BUDGET` has
+                // since run out — is first observable at this point. Such a
+                // session therefore still stands its localhost MCP servers up
+                // on its way here; they are tasks on this thread's runtime, so
+                // they go down with it once the terminal handling below
+                // finishes. `connect` looks at the token in two places. A
+                // local session may wait there for a setup slot (see
+                // `acp_client::SetupGate`), and a cancel ends that wait with
+                // nothing spawned. Otherwise it spawns the child
+                // unconditionally: its next check sits *after* the spawn,
+                // ahead of `initialize`, and leaves `graceful_stop` to take
+                // the child back down, which only beats a quit's
                 // `app.exit(0)` if the startup fit in the budget too. Bailing
-                // here leaves nothing to take down. The `generate_pikchr` worker
-                // gates its `driver.run` the same way.
+                // here leaves nothing to take down. The `generate_pikchr`
+                // worker gates its `driver.run` the same way.
                 //
-                // Past this check the path is synchronous into `cmd.spawn()`,
-                // so what remains is a cancel landing inside those statements
-                // — and that one the post-spawn check still answers.
+                // Past this check, and past that wait, the path is
+                // synchronous into `cmd.spawn()`, so what remains is a cancel
+                // landing inside those statements — and that one the
+                // post-spawn check still answers.
                 if cancel_token.is_cancelled() {
                     return Ok(AgentRunOutcome::Cancelled);
                 }
@@ -2455,6 +2481,9 @@ pub fn start_session(
                 prompt_failed.set(false);
                 background_work_left.set(false);
                 reattached.set(false);
+                // What the agent records from here on is this turn's (see
+                // `auth_resume`).
+                let turn_began_at = crate::store::now_timestamp();
                 let turn = connection_turn::run_connection_turn(
                     &driver,
                     connection_turn::ConnectionTurnRequest {
@@ -2506,6 +2535,9 @@ pub fn start_session(
                     },
                 )
                 .await;
+                // What another session records from here on came after this
+                // turn's end (see `auth_resume`).
+                let turn_ended_at = crate::store::now_timestamp();
                 // Why setup failed, when a start over can fix it (see
                 // `startup_restart`). Read off the settle: the error text
                 // reaches here wrapped by the SDK.
@@ -2598,26 +2630,107 @@ pub fn start_session(
                 }
                 let turn_result = picked_up.result;
 
+                // A Stop, a quit and a reattached turn are not failures to
+                // start over or resume from.
+                let failure_ruled_out = cancel_token.is_cancelled()
+                    || reattached.get()
+                    || crate::app_lifecycle::is_quitting(&app_handle);
+
                 // A connection that failed before its prompt went out is
                 // started over once (see `startup_restart`): its turn's
                 // prompt row is already stored, and the agent never got it.
                 // A config fallback its setup announced is not announced
                 // again by the next connection.
-                if startup_restarts
-                    .after_turn(
-                        &config.session_id,
-                        &turn_result,
-                        setup_failure,
-                        cancel_token.is_cancelled()
-                            || reattached.get()
-                            || crate::app_lifecycle::is_quitting(&app_handle),
-                        &mut agent_session_id,
-                        &store,
-                    )
-                    .is_some()
-                {
+                if let Some(restart) = startup_restarts.after_turn(
+                    &config.session_id,
+                    &turn_result,
+                    setup_failure,
+                    failure_ruled_out,
+                    &mut agent_session_id,
+                    &store,
+                ) {
                     include_images = images_this_attempt;
+                    // The retry of a timed-out setup waits first (see
+                    // `startup_backoff`). The failed connection has settled,
+                    // so the run holds no setup slot and no agent process
+                    // while it does. A Stop ends the wait, and so does a
+                    // quit, which cancels a run with no connection to
+                    // detach; the run then ends as one stopped before it
+                    // launched anything, by the same return as the check at
+                    // the top of the loop.
+                    if startup_restarts
+                        .wait_before(restart, &config.session_id, &cancel_token)
+                        .await
+                        == startup_backoff::BackoffEnd::Stopped
+                    {
+                        return Ok(AgentRunOutcome::Cancelled);
+                    }
                     continue;
+                }
+
+                // A turn the agent ended with `auth_required`, part-way
+                // through and with other sessions of the same agent still
+                // working, is resumed once (see `auth_resume`): the agent's
+                // processes share a credential, and a refresh that failed
+                // for several of them at once has passed after a wait. The
+                // wait is the startup retry's, with the same standing: the
+                // failed connection has settled, so the run holds no setup
+                // slot and no agent process, and a Stop or a quit ends it
+                // and the run. A sign-out fails every session mid-turn the
+                // same way, so the resume is made only on evidence: another
+                // session has shown the credential works since this turn
+                // failed, or every other was refused too and this one,
+                // refused first, is resumed to find out for all of them.
+                // The confirmation asks until it knows, for two minutes
+                // and the few seconds its last ask may take to read at the
+                // most, on the wait's terms: nothing is held, and a Stop
+                // or a quit ends it and the run. The resume is then a
+                // turn of this run, like the `write_note` follow-up below:
+                // its prompt row is stored, and the next connection loads
+                // the agent's session. A resume that is not confirmed, and
+                // a second `auth_required`, fall through to the error, with
+                // no agent started.
+                if let Some(resume) = auth_resumes.after_turn(
+                    &store,
+                    &config.session_id,
+                    auth_resume::EndedTurn {
+                        result: &turn_result,
+                        prompt_failed: prompt_failed.get(),
+                        began_at: turn_began_at,
+                        ended_at: turn_ended_at,
+                        ruled_out: failure_ruled_out,
+                    },
+                    |session_id| registry.is_running(session_id),
+                ) {
+                    if auth_resumes
+                        .wait_before(&config.session_id, &cancel_token)
+                        .await
+                        == startup_backoff::BackoffEnd::Stopped
+                    {
+                        return Ok(AgentRunOutcome::Cancelled);
+                    }
+                    match auth_resumes
+                        .confirm(
+                            &store,
+                            &config.session_id,
+                            &resume,
+                            |session_id| registry.is_running(session_id),
+                            &cancel_token,
+                        )
+                        .await
+                    {
+                        auth_resume::Confirmed::Stopped => {
+                            return Ok(AgentRunOutcome::Cancelled);
+                        }
+                        auth_resume::Confirmed::Resume { .. } => {
+                            prompt = auth_resumes
+                                .store_prompt(&store, &config.session_id)?
+                                .to_string();
+                            agent_session_id = Some(resume.agent_session_id);
+                            continue;
+                        }
+                        auth_resume::Confirmed::Declined => {}
+                    }
                 }
 
                 if !should_validate_pikchr_after_turn(&turn_result, cancel_token.is_cancelled()) {
@@ -10443,9 +10556,13 @@ pub fn emit_session_running(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    mod auth_resume_connection;
     mod control_grant;
     mod detached_recovery;
     mod detached_turn_pickup;
+    #[cfg(unix)]
+    mod launch_env;
     mod note_completion;
     mod note_draft;
     #[cfg(unix)]

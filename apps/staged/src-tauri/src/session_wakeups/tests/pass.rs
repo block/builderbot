@@ -407,6 +407,7 @@ async fn nothing_is_delivered_while_the_app_is_quitting() {
                 gate: AnswerGate::all_answered,
                 note_guidance: |_: &Session| GUIDANCE.to_string(),
                 quitting: || quitting.load(Ordering::SeqCst),
+                left_armed: |_| {},
             },
             resumes.recorder(),
         )
@@ -442,6 +443,7 @@ async fn a_quit_that_begins_mid_pass_stops_the_delivery() {
             note_guidance: |_: &Session| GUIDANCE.to_string(),
             // Not quitting when the pass starts; quitting from then on.
             quitting: || asked.swap(true, Ordering::SeqCst),
+            left_armed: |_| {},
         },
         resumes.recorder(),
     )
@@ -550,9 +552,277 @@ async fn a_session_that_cannot_be_resumed_loses_its_wake_up() {
     assert_eq!(f.status(&unresumable.id), SessionStatus::Completed);
 }
 
+/// One row this build cannot decode is one session that is not woken. It
+/// used to fail the list a pass works from, so every pass ended there and
+/// nobody was woken for as long as the row was in the table.
+#[tokio::test]
+async fn a_wake_up_row_that_cannot_be_decoded_does_not_stop_the_others_being_delivered() {
+    let f = fixture();
+    let (child, target) = f.note_child();
+    f.arm(WakeupMode::All, &[&target]);
+    // Another project session's wake-up, armed earlier, with text where
+    // its check-in time belongs.
+    let other = Session::new_running("Another project", std::path::Path::new("/tmp"))
+        .with_agent("acp-other");
+    f.store.create_session(&other).unwrap();
+    f.complete(&other.id);
+    let (_other_child, other_target) = f.child_of(&other.id, WakeupArtifactKind::Note);
+    let armed = arm(
+        &f.store,
+        &AnswerGate::all_answered(),
+        super::WakeupRequest {
+            session_id: other.id.clone(),
+            mode: WakeupMode::All,
+            targets: vec![other_target],
+            check_in_after_minutes: None,
+        },
+        store::now_timestamp() - 60_000,
+    );
+    assert!(matches!(armed, Ok(ArmOutcome::Armed { .. })));
+    f.store
+        .hold_connection()
+        .execute(
+            "UPDATE session_wakeups SET check_in_at = 'tomorrow' WHERE session_id = ?1",
+            rusqlite::params![other.id],
+        )
+        .unwrap();
+    assert!(f.store.get_session_wakeup(&other.id).is_err());
+    let resumes = Resumes::default();
+
+    f.complete(&child.id);
+    assert_eq!(f.pass(&resumes).await, delivered_to(&f));
+    assert_eq!(resumes.sessions(), vec![f.parent.id.clone()]);
+    assert_eq!(f.status(&other.id), SessionStatus::Completed);
+}
+
+// =============================================================================
+// Between the decision and the claim
+// =============================================================================
+
+/// A pass finds a wake-up due, then reads what its targets came to, then
+/// claims the session, and waits on the blocking pool before each. A
+/// message of the user's that turns up for the session in that time is to
+/// go first, as one that was there before the pass is: the claim asks for
+/// the decision again, finds the message, and leaves the session to it.
+/// The claim used to check only that the session was still idle with the
+/// wake-up armed, so the wake-up took the row, and the message's own resume
+/// was refused and went a turn late.
+#[tokio::test]
+async fn a_message_that_turns_up_between_the_decision_and_the_claim_goes_before_the_wake_up() {
+    /// How the message turns up.
+    #[derive(Clone, Copy, Debug)]
+    enum Gap {
+        /// A follow-up was left queued with nothing to send it, and the
+        /// wake-up is overdue, so it no longer waits behind it. The user
+        /// presses Send now: the message is claimed for sending, and its
+        /// resume is about to claim the session.
+        SentNow,
+        /// A reply to the session is held for it while its branch's project
+        /// is being transferred: queued, whatever the session's status.
+        HeldReply,
+    }
+    for gap in [Gap::SentNow, Gap::HeldReply] {
+        let f = fixture();
+        let (child, target) = f.note_child();
+        let resumes = Resumes::default();
+        let stuck = match gap {
+            Gap::SentNow => {
+                // Armed five hours ago: the check-in fell due an hour ago.
+                let wakeup = f.arm_at(
+                    WakeupMode::All,
+                    &[&target],
+                    store::now_timestamp() - 5 * 3_600_000,
+                );
+                assert!(wakeup.check_in_at.unwrap() < store::now_timestamp());
+                assert!(f.store.transition_to_running(&f.parent.id).unwrap());
+                let queued = f
+                    .store
+                    .add_queued_session_message(&f.parent.id, "one more thing", &[], None)
+                    .unwrap();
+                f.complete(&f.parent.id);
+                Some(queued)
+            }
+            Gap::HeldReply => {
+                f.arm(WakeupMode::All, &[&target]);
+                None
+            }
+        };
+        f.complete(&child.id);
+
+        let turned_up = std::cell::RefCell::new(None);
+        let report = f
+            .pass_with_gap(&resumes, store::now_timestamp(), || {
+                let message = match &stuck {
+                    Some(queued) => f
+                        .store
+                        .claim_queued_session_message(&queued.id)
+                        .unwrap()
+                        .expect("Send now claims the message"),
+                    None => f
+                        .store
+                        .add_queued_session_message_held_for_transfer(
+                            &f.parent.id,
+                            "one more thing",
+                            &[],
+                            None,
+                        )
+                        .unwrap(),
+                };
+                assert!(
+                    turned_up.replace(Some(message)).is_none(),
+                    "one wake-up was due"
+                );
+            })
+            .await;
+        let message = turned_up
+            .into_inner()
+            .unwrap_or_else(|| panic!("{gap:?}: the wake-up was found due"));
+
+        // Nobody was woken, and the session is the message's to claim.
+        assert_eq!(report, PassReport::default(), "{gap:?}");
+        assert!(resumes.sessions().is_empty(), "{gap:?}");
+        assert_eq!(f.status(&f.parent.id), SessionStatus::Completed, "{gap:?}");
+        assert!(!f.registry.is_live(&f.parent.id), "{gap:?}");
+        assert!(f.armed().is_some(), "{gap:?}");
+
+        // The message's resume claims the row, as it does for any stopped
+        // session. A wake-up that had got there first refused it.
+        if stuck.is_none() {
+            assert!(f
+                .store
+                .claim_queued_session_message(&message.id)
+                .unwrap()
+                .is_some());
+        }
+        let session = f.store.get_session(&f.parent.id).unwrap().unwrap();
+        let claim = crate::session_commands::continue_resume_gate(&f.store, &f.registry, session)
+            .unwrap()
+            .unwrap_or_else(|refused| panic!("{gap:?}: the message's resume: {refused:?}"));
+        let message_id = f
+            .store
+            .add_session_message(&f.parent.id, MessageRole::User, "one more thing")
+            .unwrap();
+        assert!(f
+            .store
+            .mark_queued_session_message_sent(&message.id, message_id)
+            .unwrap());
+        assert_eq!(f.pass(&resumes).await, PassReport::default(), "{gap:?}");
+
+        // The wake-up is delivered after the turn the message started.
+        drop(claim);
+        f.complete(&f.parent.id);
+        assert_eq!(f.pass(&resumes).await, delivered_to(&f), "{gap:?}");
+        assert_eq!(resumes.sessions(), vec![f.parent.id.clone()], "{gap:?}");
+    }
+}
+
+/// An answer to the launch offer restarts sessions and moves the check-ins
+/// that would report them (`sessions_restarting`). One moved while a pass
+/// is between finding it due and claiming its session is not delivered on
+/// the time it had: it waits for the time it was moved to.
+#[tokio::test]
+async fn a_check_in_moved_on_between_the_decision_and_the_claim_is_not_delivered() {
+    let f = fixture();
+    let (child, target) = f.note_child();
+    let wakeup = f.arm(WakeupMode::All, &[&target]);
+    let check_in_at = wakeup.check_in_at.expect("a default check-in");
+    let moved_to = check_in_at + 30 * 60_000;
+    let resumes = Resumes::default();
+
+    let report = f
+        .pass_with_gap(&resumes, check_in_at, || {
+            let moved =
+                super::super::defer_check_ins(&f.store, std::slice::from_ref(&child.id), moved_to);
+            assert_eq!(moved, vec![f.parent.id.clone()]);
+        })
+        .await;
+
+    assert_eq!(report, PassReport::default());
+    assert!(resumes.sessions().is_empty());
+    assert_eq!(f.status(&f.parent.id), SessionStatus::Completed);
+    assert_eq!(
+        f.armed().and_then(|armed| armed.check_in_at),
+        Some(moved_to)
+    );
+
+    // Not before the time it was moved to, and then as the check-in it is.
+    let report = f
+        .pass_with(&resumes, moved_to - 1, AnswerGate::all_answered())
+        .await;
+    assert_eq!(report, PassReport::default());
+    let report = f
+        .pass_with(&resumes, moved_to, AnswerGate::all_answered())
+        .await;
+    assert_eq!(report, delivered_to(&f));
+    assert!(resumes.messages()[0].contains("to check in"));
+}
+
+/// The message a session is woken with says why. A check-in whose sessions
+/// end before the claim is no longer a check-in: delivered as written, it
+/// would report sessions as running that the rows say have ended. It is
+/// left for the next pass, which writes the message for what is true.
+#[tokio::test]
+async fn a_wake_up_due_for_another_reason_at_the_claim_is_left_for_the_next_pass() {
+    let f = fixture();
+    let (child, target) = f.note_child();
+    let wakeup = f.arm(WakeupMode::All, &[&target]);
+    let check_in_at = wakeup.check_in_at.expect("a default check-in");
+    let resumes = Resumes::default();
+
+    let report = f
+        .pass_with_gap(&resumes, check_in_at, || f.complete(&child.id))
+        .await;
+    assert_eq!(report, PassReport::default());
+    assert!(resumes.sessions().is_empty());
+    assert_eq!(f.armed(), Some(wakeup));
+
+    let report = f
+        .pass_with(&resumes, check_in_at, AnswerGate::all_answered())
+        .await;
+    assert_eq!(report, delivered_to(&f));
+    let message = &resumes.messages()[0];
+    assert!(message.contains("every repo session you asked to be woken for has ended"));
+    assert!(!message.contains("to check in"));
+}
+
+/// With nothing changed in between, the second decision is the first, and
+/// the wake-up is delivered: on its condition, and on a check-in.
+#[tokio::test]
+async fn a_wake_up_that_is_still_due_at_the_claim_is_delivered() {
+    let f = fixture();
+    let (child, target) = f.note_child();
+    let wakeup = f.arm(WakeupMode::All, &[&target]);
+    let check_in_at = wakeup.check_in_at.expect("a default check-in");
+    let resumes = Resumes::default();
+    let reached = std::cell::Cell::new(0);
+    let gap = || reached.set(reached.get() + 1);
+
+    assert_eq!(
+        f.pass_with_gap(&resumes, check_in_at, gap).await,
+        delivered_to(&f)
+    );
+    assert!(resumes.messages()[0].contains("to check in"));
+
+    f.complete(&f.parent.id);
+    f.arm(WakeupMode::All, &[&target]);
+    f.complete(&child.id);
+    assert_eq!(
+        f.pass_with_gap(&resumes, store::now_timestamp(), gap).await,
+        delivered_to(&f)
+    );
+    assert!(resumes.messages()[1].contains("has ended"));
+    assert_eq!(reached.get(), 2);
+}
+
 // =============================================================================
 // Delivery
 // =============================================================================
+
+/// A delivery whose decision still stands at the claim, whatever the rows
+/// say by then: these tests are about the claim's own conditions.
+fn as_decided(_: &store::WakeupSnapshot) -> bool {
+    true
+}
 
 /// Something else resumed the session between the decision and the claim
 /// (the user's message, the follow-up drain, another Staged process). The
@@ -573,6 +843,7 @@ async fn a_lost_claim_leaves_the_wake_up_armed() {
         &wakeup,
         decided_on,
         "wake up".to_string(),
+        as_decided,
         resumes.recorder(),
     )
     .await;
@@ -612,6 +883,7 @@ async fn a_session_that_stopped_or_failed_since_the_decision_is_not_woken() {
             &wakeup,
             decided_on,
             "wake up".to_string(),
+            as_decided,
             resumes.recorder(),
         )
         .await;
@@ -645,6 +917,7 @@ async fn stop_waiting_after_the_decision_wins_over_the_delivery() {
         &wakeup,
         decided_on.clone(),
         "wake up".to_string(),
+        as_decided,
         resumes.recorder(),
     )
     .await;
@@ -675,6 +948,7 @@ async fn stop_waiting_after_the_decision_wins_over_the_delivery() {
         &wakeup,
         decided_on,
         "wake up".to_string(),
+        as_decided,
         resumes.recorder(),
     )
     .await;
@@ -698,6 +972,7 @@ async fn a_resume_that_fails_takes_the_wake_up_with_it() {
         &wakeup,
         session,
         "wake up".to_string(),
+        as_decided,
         |claim: ClaimedResume, _message| async move {
             // What the real resume does when it cannot prepare or launch:
             // the failure is recorded on the row.
@@ -737,6 +1012,7 @@ async fn a_wake_up_armed_by_the_woken_turn_survives_the_delivery() {
         &wakeup,
         session,
         "wake up".to_string(),
+        as_decided,
         |_claim: ClaimedResume, _message| {
             let rearmed = arm(
                 &f.store,

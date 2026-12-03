@@ -2502,6 +2502,10 @@ pub fn run() {
                         std::collections::HashSet::new(),
                     )),
                 });
+                // A browser uses this process whether or not a session is
+                // running, and App Nap would otherwise stall it between
+                // sessions: requests, timers and all.
+                process_activity::hold_for_web_server();
             }
 
             app.handle().plugin(app_log::plugin())?;
@@ -2783,6 +2787,7 @@ pub fn run() {
             session_commands::discover_acp_config,
             session_commands::get_active_sessions,
             session_commands::list_child_sessions,
+            session_commands::child_sessions::list_child_sessions_by_parent,
             session_commands::get_session,
             session_commands::get_session_messages,
             session_commands::get_session_acp_metadata_messages,
@@ -2806,6 +2811,7 @@ pub fn run() {
             session_commands::stop_session_async_task,
             session_commands::get_session_background_hold,
             session_wakeups::commands::get_session_wakeup,
+            session_wakeups::commands::get_session_wakeups,
             session_wakeups::commands::cancel_session_wakeup,
             session_runner::reconcile::reconcile_session,
             session_runner::reconcile::get_session_reconcile_states,

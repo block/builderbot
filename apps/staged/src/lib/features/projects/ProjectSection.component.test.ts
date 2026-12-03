@@ -54,16 +54,14 @@ const {
     setProjectNoteRead: vi.fn(
       async (_noteId: string, _read: boolean): Promise<ProjectNote | null> => null
     ),
-    listChildSessions: vi.fn(async (_sessionId: string): Promise<ChildSessionInfo[]> => []),
+    listChildSessionsByParent: vi.fn(
+      async (_parentSessionIds: string[]): Promise<Record<string, ChildSessionInfo[]>> => ({})
+    ),
     // What the note dialog's `#note:` references are built from once it opens.
     listChildNotes: vi.fn(async (_projectNoteId: string) => []),
-    getSessionWakeup: vi.fn(async (_sessionId: string): Promise<SessionWakeup> => ({
-      armed: false,
-      mode: null,
-      targetSessionIds: [],
-      checkInAt: null,
-      armedAt: null,
-    })),
+    getSessionWakeups: vi.fn(
+      async (_sessionIds: string[]): Promise<Record<string, SessionWakeup>> => ({})
+    ),
   },
   noteModal: { props: null as NoteModalProps | null },
   /** The section's transport listeners, keyed by event name. */
@@ -263,14 +261,32 @@ function childSession(
   return { sessionId, sessionType: 'commit', status, title: sessionId, branchId: 'branch-1' };
 }
 
-/** Answer the child query per parent session; a parent not named has none. */
+/**
+ * Answer the child query per parent session, as the backend does: an entry
+ * for each parent asked about that has a child in flight. A parent not named
+ * has none.
+ */
 function listChildren(byParent: Record<string, ChildSessionInfo[]>) {
-  commandMocks.listChildSessions.mockImplementation(async (id) => byParent[id] ?? []);
+  commandMocks.listChildSessionsByParent.mockImplementation(async (ids) =>
+    Object.fromEntries(
+      ids.filter((id) => (byParent[id]?.length ?? 0) > 0).map((id) => [id, byParent[id]])
+    )
+  );
 }
 
-/** The parents the child query was asked about, in order. */
+/** The parents the child query was asked about, in order, over every request. */
 function childQueries(): string[] {
-  return commandMocks.listChildSessions.mock.calls.map(([id]) => id);
+  return commandMocks.listChildSessionsByParent.mock.calls.flatMap(([ids]) => ids);
+}
+
+/**
+ * Answer the wake-up query per session, as the backend does: an entry for
+ * each session asked about that has one armed. A session not named has none.
+ */
+function listWakeups(bySession: Record<string, SessionWakeup>) {
+  commandMocks.getSessionWakeups.mockImplementation(async (ids) =>
+    Object.fromEntries(ids.filter((id) => bySession[id]?.armed).map((id) => [id, bySession[id]]))
+  );
 }
 
 /** A `session-wakeup-changed` event, as the app's listener hands it to the store. */
@@ -369,9 +385,9 @@ beforeEach(() => {
   commandMocks.resumeSession.mockImplementation(async () => ({ outcome: 'started' }));
   commandMocks.deleteProjectNote.mockImplementation(async () => {});
   commandMocks.cancelSession.mockImplementation(async () => {});
-  commandMocks.listChildSessions.mockImplementation(async () => []);
+  commandMocks.listChildSessionsByParent.mockImplementation(async () => ({}));
   commandMocks.listChildNotes.mockImplementation(async () => []);
-  commandMocks.getSessionWakeup.mockImplementation(async () => NO_WAKEUP);
+  commandMocks.getSessionWakeups.mockImplementation(async () => ({}));
   sessionWakeupsStore.reset();
   layerHolder.layer = null;
 });
@@ -957,9 +973,7 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
 
   it('shows a session that waits before writing its note as running, with the badges of what it waits on', async () => {
     listNotes(unwritten);
-    commandMocks.getSessionWakeup.mockImplementation(async () =>
-      armedWakeup('child-1', 'child-2', 'child-3')
-    );
+    listWakeups({ 'session-waiting': armedWakeup('child-1', 'child-2', 'child-3') });
     // The third session it named has already ended.
     listChildren({
       'session-waiting': [childSession('child-1'), childSession('child-2', 'paused')],
@@ -968,7 +982,7 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
     await settle();
 
     // Asked for once: the wake-up was armed before this section was listening.
-    expect(commandMocks.getSessionWakeup.mock.calls).toEqual([['session-waiting']]);
+    expect(commandMocks.getSessionWakeups.mock.calls).toEqual([[['session-waiting']]]);
     const row = rowFor('session-waiting');
     // The row a running session has: the spinner's type, and the badges
     // alone as the subtitle. Nothing on it says the session is waiting.
@@ -992,7 +1006,7 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
 
   it('shows a waiting session as running before its repo sessions are read, and with none in flight', async () => {
     listNotes(unwritten);
-    commandMocks.getSessionWakeup.mockImplementation(async () => armedWakeup('child-1'));
+    listWakeups({ 'session-waiting': armedWakeup('child-1') });
     const section = mountSection();
     await settle();
 
@@ -1007,7 +1021,7 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
 
   it('drops a badge when a session being waited on ends, and stays running', async () => {
     listNotes(unwritten);
-    commandMocks.getSessionWakeup.mockImplementation(async () => armedWakeup('child-1', 'child-2'));
+    listWakeups({ 'session-waiting': armedWakeup('child-1', 'child-2') });
     listChildren({ 'session-waiting': [childSession('child-1'), childSession('child-2')] });
     const section = mountSection();
     await settle();
@@ -1031,7 +1045,7 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
 
   it('stops showing a session as running once its wake-up is gone', async () => {
     listNotes(unwritten);
-    commandMocks.getSessionWakeup.mockImplementation(async () => armedWakeup('child-1'));
+    listWakeups({ 'session-waiting': armedWakeup('child-1') });
     listChildren({ 'session-waiting': [childSession('child-1')] });
     const section = mountSection();
     await settle();
@@ -1155,7 +1169,7 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
 
   it('offers to mark a read note unread while its session waits', async () => {
     listNotes(noteWith({ readAt: 5 }));
-    commandMocks.getSessionWakeup.mockImplementation(async () => armedWakeup('child-1'));
+    listWakeups({ 'session-1': armedWakeup('child-1') });
     const section = mountSection();
     await settle();
 
@@ -1204,9 +1218,7 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
       { ...unwritten, createdAt: 1, updatedAt: 1, completedAt: 1 },
       { ...completedNote, createdAt: 2, updatedAt: 2, completedAt: 2 }
     );
-    commandMocks.getSessionWakeup.mockImplementation(async (sessionId) =>
-      sessionId === 'session-waiting' ? armedWakeup('child-1') : NO_WAKEUP
-    );
+    listWakeups({ 'session-waiting': armedWakeup('child-1') });
     listChildren({ 'session-waiting': [childSession('child-1')] });
     const section = mountSection();
     await settle();
@@ -1234,31 +1246,28 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
       failedNote('crashed', 'crashed'),
       failedNote('cancelled', 'cancelled', 'cancelled')
     );
-    commandMocks.getSessionWakeup.mockImplementation(async (sessionId) =>
-      sessionId === 'session-waiting' ? armedWakeup('child-1') : NO_WAKEUP
-    );
+    listWakeups({ 'session-waiting': armedWakeup('child-1') });
     listChildren({ 'session-waiting': [childSession('child-1')] });
     layerHolder.layer = reactiveProps({ active: true, visible: true, activations: 0 });
     const section = mountSection();
     await settle();
     expect(rowFor('session-waiting').dataset.type).toBe('generating-note');
     expect(rowFor('session-1').dataset.type).toBe('note');
-    commandMocks.getSessionWakeup.mockClear();
+    // Both completed sessions were asked about when the list loaded, in
+    // one request.
+    expect(commandMocks.getSessionWakeups.mock.calls).toEqual([[['session-waiting', 'session-1']]]);
+    commandMocks.getSessionWakeups.mockClear();
 
     // Home covers the project. Another Staged instance delivers the first
     // session's wake-up and the second arms one; neither is announced here.
-    commandMocks.getSessionWakeup.mockImplementation(async (sessionId) =>
-      sessionId === 'session-1' ? armedWakeup('child-2') : NO_WAKEUP
-    );
+    listWakeups({ 'session-1': armedWakeup('child-2') });
     listChildren({ 'session-1': [childSession('child-2')] });
     layerHolder.layer.activations++;
     await settle();
 
-    // The sessions that completed are asked; the ones that did not cannot wait.
-    expect(commandMocks.getSessionWakeup.mock.calls.map(([id]) => id).sort()).toEqual([
-      'session-1',
-      'session-waiting',
-    ]);
+    // The sessions that completed are asked, together; the ones that did
+    // not cannot wait.
+    expect(commandMocks.getSessionWakeups.mock.calls).toEqual([[['session-waiting', 'session-1']]]);
     expect(rowFor('session-waiting').dataset.type).toBe('failed-note');
     expect(rowFor('session-1').dataset.type).toBe('generating-note');
     expect(rowFor('session-1').dataset.childBadges).toBe('child-2:running');
@@ -1271,7 +1280,7 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
     const section = mountSection();
     await settle();
 
-    expect(commandMocks.getSessionWakeup).not.toHaveBeenCalled();
+    expect(commandMocks.getSessionWakeups).not.toHaveBeenCalled();
 
     unmount(section);
   });
@@ -1309,7 +1318,7 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
       branchId: 'branch-1',
     });
     expect(rowFor('session-1').dataset.childBadges).toBe('');
-    commandMocks.listChildSessions.mockClear();
+    commandMocks.listChildSessionsByParent.mockClear();
     await emitSessionStatus({
       sessionId: 'child-of-nobody',
       status: 'completed',
@@ -1338,7 +1347,7 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
     expect(rowFor('session-1').dataset.childBadges).toBe('');
     // Back to the note's own subtitle, and left alone from here on.
     expect(rowFor('session-1').dataset.secondaryMeta).not.toContain('still running');
-    commandMocks.listChildSessions.mockClear();
+    commandMocks.listChildSessionsByParent.mockClear();
     await emitSessionStatus({
       sessionId: 'child-of-nobody',
       status: 'completed',
@@ -1347,6 +1356,98 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
     });
     expect(childQueries()).toEqual([]);
 
+    unmount(section);
+  });
+
+  // A request per session was a store reader per row in the backend, all
+  // taken at once: what a phone sent when it came back to a long notes list.
+  it('asks about every session of its notes list in one request each for repo sessions and wake-ups', async () => {
+    listNotes(
+      unwritten,
+      completedNote,
+      noteWith({ id: 'note-2', sessionId: 'session-2' }),
+      noteWith({ id: 'note-3', sessionId: 'session-3' }),
+      failedNote('crashed', 'crashed')
+    );
+    listChildren({ 'session-2': [childSession('child-1')] });
+    const section = mountSection();
+    await settle();
+
+    expect(commandMocks.listChildSessionsByParent.mock.calls).toEqual([
+      [['session-waiting', 'session-1', 'session-2', 'session-3', 'session-crashed']],
+    ]);
+    // Only a session that completed can be waiting.
+    expect(commandMocks.getSessionWakeups.mock.calls).toEqual([
+      [['session-waiting', 'session-1', 'session-2', 'session-3']],
+    ]);
+    expect(rowFor('session-2').dataset.childBadges).toBe('child-1:running');
+    expect(rowFor('session-3').dataset.childBadges).toBe('');
+
+    unmount(section);
+  });
+
+  // Home shows a section per project, and a change that names no branch
+  // has every one of them ask again at once.
+  it('shares the repo sessions request with another project section asking in the same tick', async () => {
+    const otherProject = { ...project, id: 'project-2', name: 'Other project' };
+    const otherNote = noteWith({
+      id: 'note-b',
+      projectId: otherProject.id,
+      sessionId: 'session-b',
+    });
+    commandMocks.listProjectNotes.mockImplementation(async (projectId) =>
+      projectId === otherProject.id ? [otherNote] : [completedNote]
+    );
+    listChildren({
+      'session-1': [childSession('child-1')],
+      'session-b': [childSession('child-b', 'queued')],
+    });
+    const section = mountSection();
+    const otherSection = mountSection({ project: otherProject });
+    await settle();
+    expect(rowFor('session-1').dataset.childBadges).toBe('child-1:running');
+    expect(rowFor('session-b').dataset.childBadges).toBe('child-b:queued');
+    commandMocks.listChildSessionsByParent.mockClear();
+
+    listChildren({ 'session-b': [childSession('child-b')] });
+    window.dispatchEvent(new CustomEvent('timeline-invalidated', { detail: { branchIds: null } }));
+    await settle();
+
+    // Both sections asked again, about their own sessions, in one request;
+    // each took its own answer from it.
+    expect(commandMocks.listChildSessionsByParent.mock.calls).toHaveLength(1);
+    expect([...childQueries()].sort()).toEqual(['session-1', 'session-b']);
+    expect(rowFor('session-1').dataset.childBadges).toBe('');
+    expect(rowFor('session-b').dataset.childBadges).toBe('child-b:running');
+
+    unmount(section);
+    unmount(otherSection);
+  });
+
+  it('logs a failed repo sessions request and keeps the badges it had', async () => {
+    listNotes(completedNote);
+    listChildren({ 'session-1': [childSession('child-1')] });
+    const section = mountSection();
+    await settle();
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    commandMocks.listChildSessionsByParent.mockImplementation(async () => {
+      throw new Error('offline');
+    });
+    await emitSessionStatus({
+      sessionId: 'child-1',
+      status: 'completed',
+      projectId: project.id,
+      branchId: 'branch-1',
+    });
+
+    expect(logged).toHaveBeenCalledWith(
+      '[ProjectSection] Failed to load child sessions:',
+      expect.any(Error)
+    );
+    expect(rowFor('session-1').dataset.childBadges).toBe('child-1:running');
+
+    logged.mockRestore();
     unmount(section);
   });
 });

@@ -47,6 +47,10 @@
 //!   nothing else in it is idle ([`Store::writes_idle`]) by the time the
 //!   flush returns. Dropping the store drains the queue before the
 //!   connection closes.
+//! - **Priority.** The writer thread runs at user-initiated QoS (see
+//!   [`super::thread_qos`]): the store's other threads and the agent
+//!   processes on the machine are in the default class or below, and
+//!   every session's writes are waiting on this one.
 //! - **Backlog.** The queue has no limit, since a limit would make a
 //!   session thread wait. Writes that cannot fold (tool-call metadata,
 //!   event rows, delivered messages) still pile up while the writer thread
@@ -73,6 +77,7 @@ use tokio::sync::oneshot;
 
 use self::backlog::{Backlog, QueueSnapshot, Report, Running};
 use super::diagnostics::{self, process_usage};
+use super::thread_qos::{self, Qos};
 use super::{AcpMessageMetadata, MessageRole, Store, StoreError};
 
 mod backlog;
@@ -413,7 +418,12 @@ impl WriteQueue {
         let worker_shared = Arc::clone(&shared);
         let spawned = std::thread::Builder::new()
             .name("store-writer".to_string())
-            .spawn(move || drain(&worker_shared, &view));
+            .spawn(move || {
+                // Ahead of the agent processes it shares the disk with:
+                // every session's writes wait on this thread.
+                thread_qos::set_current(Qos::UserInitiated);
+                drain(&worker_shared, &view);
+            });
         match spawned {
             Ok(worker) => Some(Self {
                 shared,
@@ -614,6 +624,8 @@ impl Store {
             is_writer_view,
             tool_image_dir: self.tool_image_dir.clone(),
             image_sweep: Arc::clone(&self.image_sweep),
+            #[cfg(test)]
+            checkpoints: Arc::clone(&self.checkpoints),
             #[cfg(test)]
             temp_dir: None,
         }

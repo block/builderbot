@@ -5,19 +5,17 @@
  * subtitle. When it has repo sessions in flight, those badges say more than
  * the hint does, so they take the subtitle's place until the children finish.
  *
- * A project session that has finished its turn keeps the badges of children
- * still in flight, behind a line saying what they are to it: what it is
- * waiting on, when it armed a wake-up for them, or what it left running,
- * when it did not.
+ * A project session that ended its turn to be woken when its repo sessions
+ * end (it armed a wake-up) reads as running, so its row is a running row:
+ * the badges alone. The row does not say it is waiting.
+ *
+ * A project session that finished its turn without a wake-up keeps the
+ * badges of children still in flight, behind a line saying how many it left
+ * running.
  */
 
-import type { ChildSessionInfo, SessionWakeup } from '../../types';
-import {
-  isWaitingOnWakeup,
-  liveWakeupTargetCount,
-  stillRunningLabel,
-  wakeupWaitLabel,
-} from '../sessions/sessionWakeup';
+import type { ChildSessionInfo } from '../../types';
+import { stillRunningLabel } from '../sessions/sessionWakeup';
 import { sessionRowTitle, truncateTitle, type SessionRowKind } from './sessionRowTitle';
 
 /**
@@ -115,27 +113,13 @@ export function runningSecondaryMeta(
  * their badges; `undefined` when there is nothing to say and the row keeps
  * its own subtitle.
  *
- * - Waiting on a wake-up: what it waits on, counting the targets still in
- *   flight. The badges may be more than that (children it did not name), or
- *   none (see `wakeupWaitLabel`).
- * - No wake-up, children still in flight: how many. The agent ended its turn
- *   without asking to be woken, so nothing will bring it back to them.
+ * It says how many are still in flight. The agent ended its turn without
+ * asking to be woken, so nothing will bring it back to them.
  *
- * `badges` are the row's, keyed by child session id.
+ * A session that did ask is not a finished row: it reads as running
+ * (`noteRowPhase`) and shows its badges with no line ahead of them
+ * (`projectNoteRow`).
  */
-export function finishedSecondaryMeta(
-  sessionStatus: string | null | undefined,
-  wakeup: SessionWakeup | null | undefined,
-  badges: ChildSessionBadgeProps[]
-): string | undefined {
-  if (isWaitingOnWakeup(sessionStatus, wakeup)) {
-    return wakeupWaitLabel(
-      wakeup,
-      liveWakeupTargetCount(
-        wakeup,
-        badges.map((badge) => badge.key)
-      )
-    );
-  }
+export function finishedSecondaryMeta(badges: ChildSessionBadgeProps[]): string | undefined {
   return badges.length > 0 ? stillRunningLabel(badges.length) : undefined;
 }

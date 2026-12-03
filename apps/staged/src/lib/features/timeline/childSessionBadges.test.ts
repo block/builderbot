@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { ChildSessionInfo, SessionWakeup } from '../../types';
+import type { ChildSessionInfo } from '../../types';
 import {
   buildChildSessionBadges,
   CHILD_BADGE_TITLE_MAX_CHARS,
@@ -180,58 +180,24 @@ describe('runningSecondaryMeta', () => {
 });
 
 describe('finishedSecondaryMeta', () => {
-  const armed: SessionWakeup = {
-    armed: true,
-    mode: 'all',
-    targetSessionIds: ['a', 'b', 'c'],
-    checkInAt: null,
-    armedAt: 1,
-  };
   const badges = (...ids: string[]) =>
     buildChildSessionBadges(ids.map((sessionId) => child({ sessionId })));
 
-  it('says nothing for a finished session with no children going and no wake-up', () => {
-    expect(finishedSecondaryMeta('completed', null, [])).toBeUndefined();
-    expect(finishedSecondaryMeta('error', undefined, [])).toBeUndefined();
+  it('says nothing for a finished session with no children going', () => {
+    expect(finishedSecondaryMeta([])).toBeUndefined();
   });
 
-  it('counts the children a session left running when it did not ask to be woken', () => {
-    expect(finishedSecondaryMeta('completed', null, badges('a'))).toBe(
-      '1 repo session still running'
-    );
-    expect(finishedSecondaryMeta('completed', null, badges('a', 'b'))).toBe(
-      '2 repo sessions still running'
-    );
-    // Whatever way the session ended: the children are going all the same.
-    expect(finishedSecondaryMeta('cancelled', null, badges('a'))).toBe(
-      '1 repo session still running'
-    );
+  it('counts the children a finished session left running', () => {
+    expect(finishedSecondaryMeta(badges('a'))).toBe('1 repo session still running');
+    expect(finishedSecondaryMeta(badges('a', 'b'))).toBe('2 repo sessions still running');
   });
 
-  it('says what a waiting session waits on, counting the named sessions still in flight', () => {
-    expect(finishedSecondaryMeta('completed', armed, badges('a', 'b', 'c'))).toBe(
-      'Waiting on 3 repo sessions'
-    );
-    // One of the three has ended.
-    expect(finishedSecondaryMeta('completed', armed, badges('a', 'c'))).toBe(
-      'Waiting on 2 repo sessions'
-    );
-    // A child it did not name is badged but not waited on.
-    expect(finishedSecondaryMeta('completed', armed, badges('a', 'x'))).toBe(
-      'Waiting on 1 repo session'
-    );
-  });
-
-  it('says a waiting session waits even when none of its children is known in flight', () => {
-    expect(finishedSecondaryMeta('completed', armed, [])).toBe('Waiting on 3 repo sessions');
-  });
-
-  it('reads an armed wake-up on a session that is not completed as no wait', () => {
-    // Kept across a rate-limit pause: the row is the pause's, and the
-    // children are simply still running.
-    expect(finishedSecondaryMeta('paused', armed, badges('a'))).toBe(
-      '1 repo session still running'
-    );
-    expect(finishedSecondaryMeta('paused', armed, [])).toBeUndefined();
+  it('never says a session is waiting: a waiting session is a running row, not a finished one', () => {
+    for (const row of [[], badges('a'), badges('a', 'b', 'c')]) {
+      expect(finishedSecondaryMeta(row) ?? '').not.toMatch(/waiting/i);
+      // The running row's subtitle is the badges, or the hint without them.
+      expect(runningSecondaryMeta(row, undefined) ?? '').not.toMatch(/waiting/i);
+    }
+    expect(runningSecondaryMeta(badges('a'), undefined)).toBeUndefined();
   });
 });

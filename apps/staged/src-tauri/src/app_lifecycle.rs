@@ -18,9 +18,12 @@
 //! **Quitting with sessions running asks first, then stops them cleanly.**
 //! [`request_quit`] gates on active sessions and asks; [`shutdown_cleanup`]
 //! cancels sessions with [`CompletionReason::AppQuit`] and stops actions. That
-//! cancel is the only thing that shuts an agent down: ACP children are spawned
-//! with `process_group(0)` and `kill_on_drop`, and `process::exit` runs no
-//! destructors, so a bare exit leaves the agent CLIs running. Blox sessions are
+//! cancel is what shuts an agent down cleanly: local ACP agents run in
+//! sessions of their own, off Staged's terminal, and `process::exit` runs no
+//! destructors. Whatever a quit leaves running — or a death the app never
+//! sees, SIGKILL or a crash — the agent reaper's watchdog stops once the
+//! process is gone (see [`crate::agent_watchdog`]); SIGINT, SIGTERM and SIGHUP
+//! come through here as a quit (see [`exit_signals`]). Blox sessions are
 //! the exception: their agent runs on the workstation, so a quit *detaches*
 //! them instead — it kills only the local `blox acp` proxy, sending no
 //! `session/cancel`, and leaves the row `disconnected` with the turn still
@@ -67,6 +70,8 @@ use crate::session_commands::{self, ActiveSessionInfo};
 use crate::session_runner::SessionRegistry;
 use crate::store::{CompletionReason, Session, SessionStatus, Store};
 
+#[cfg(unix)]
+pub(crate) mod exit_signals;
 pub(crate) mod window_raise;
 pub mod window_reveal;
 pub(crate) mod window_use;

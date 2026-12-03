@@ -148,6 +148,8 @@ type ProxyStreams =
 /// A spawned `sq blox acp` attached to the session's process.
 struct AttachProxy {
     child: tokio::process::Child,
+    /// Registered with the agent reaper while the proxy lives.
+    _group: AgentGroup,
     transport: Arc<TransportMonitor>,
     streams: ProxyStreams,
 }
@@ -213,6 +215,7 @@ impl AcpDriver {
             resolve_acp_working_dir(working_dir, true, self.remote_working_dir.as_deref())?;
         let AttachProxy {
             mut child,
+            _group,
             transport,
             streams,
         } = self.spawn_attach_proxy(session_id, command_id, working_dir)?;
@@ -392,6 +395,7 @@ impl AcpDriver {
         let catch_up = std::cell::RefCell::new(catch_up);
         let AttachProxy {
             mut child,
+            _group,
             transport,
             streams,
         } = self.spawn_attach_proxy(session_id, command_id, working_dir)?;
@@ -599,6 +603,7 @@ impl AcpDriver {
             )
         })?;
 
+        let group = AgentGroup::remote(child.id());
         let transport = TransportMonitor::new();
         #[cfg(unix)]
         if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
@@ -630,6 +635,7 @@ impl AcpDriver {
         );
         Ok(AttachProxy {
             child,
+            _group: group,
             transport,
             streams,
         })

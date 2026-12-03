@@ -17,6 +17,7 @@
 //! 2. **Simple one-shot interface** (`run_acp_prompt`) - For simple prompting
 //!    without session management
 
+pub mod agent_reaper;
 mod driver;
 mod simple;
 mod types;

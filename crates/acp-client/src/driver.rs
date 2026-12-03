@@ -48,6 +48,7 @@ use nix::sys::signal::{self, Signal};
 #[cfg(unix)]
 use nix::unistd::Pid;
 
+use crate::agent_reaper::AgentGroup;
 use crate::types::blox_acp_command;
 
 mod attach;
@@ -2997,15 +2998,36 @@ impl AcpDriver {
             // opaque "server shut down unexpectedly".
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        // Put remote proxies in their own process group so we can send
-        // SIGINT to the entire group (sq + its child processes) for graceful
-        // shutdown. We must NOT do this for local interactive shells because
-        // process_group(0) detaches the child from the controlling terminal,
-        // which breaks zsh's job-control / precmd hooks — the shell either
-        // hangs or exits immediately without running `exec`.
+        // Remote proxies lead a process group of their own, so a graceful
+        // shutdown can send SIGINT to the whole group (`sq` and its children).
+        //
+        // Local agents lead a *session* of their own, with no controlling
+        // terminal. Left on Staged's terminal, an interactive login shell
+        // (the shell-spawn path's `$SHELL -i -l -s`, or one the agent starts
+        // itself) makes itself the terminal's foreground process group, and
+        // Staged's next log line or terminal read then gets it stopped with
+        // SIGTTOU/SIGTTIN — the terminal shows `suspended (tty output)`.
+        // `process_group(0)` alone is not enough: the shell is still on the
+        // terminal, sees itself in the background and stops itself until
+        // foregrounded. With no terminal at all it runs without job control,
+        // and its rc files and precmd hooks (Hermit) still run.
+        //
+        // That takes away what the terminal did for us — SIGHUP when it
+        // closes, SIGINT on Ctrl-C — so the agent's session is registered
+        // with the agent reaper once spawned (see `agent_reaper`), which
+        // stops it with everything it started however Staged exits.
+        #[cfg(unix)]
         if self.is_remote {
-            #[cfg(unix)]
             cmd.process_group(0);
+        } else {
+            // SAFETY: `setsid()` is async-signal-safe and touches nothing
+            // else between fork and exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
         }
         // extra_env is applied last so per-session overrides always win: over
         // the captured snapshot (local direct-spawn path) and over the
@@ -3102,6 +3124,17 @@ impl AcpDriver {
             )
         } else {
             let mut child = cmd.spawn().map_err(spawn_error)?;
+            // Registered before anything can fail, so an early return still
+            // takes the agent's whole session with it (see `AgentGroup`'s
+            // drop), not just its pid (`kill_on_drop`).
+            let group = AgentGroup::local(child.id());
+            log::info!(
+                "Spawned {} for session {session_id}: pid {}{via_shell}",
+                self.agent_label,
+                child
+                    .id()
+                    .map_or_else(|| "unknown".to_string(), |pid| pid.to_string())
+            );
             let child_exited = CancellationToken::new();
             if let (Some(observer), Some(pid)) = (&self.agent_process_observer, child.id()) {
                 observe_agent_process(observer, pid, &child_exited);
@@ -3146,7 +3179,7 @@ impl AcpDriver {
                 .ok_or_else(|| "Failed to get stdout".to_string())?;
             let incoming = normalized_stdout(stdout, false, Arc::clone(&transport));
             (
-                AgentProcess::Local(child),
+                AgentProcess::Local(child, group),
                 child_exited,
                 Box::new(stdin),
                 incoming,
@@ -3475,8 +3508,9 @@ impl AgentDriver for AcpDriver {
 
 /// The agent process behind one session's connection.
 enum AgentProcess {
-    /// A local agent this session spawned and owns.
-    Local(tokio::process::Child),
+    /// A local agent this session spawned and owns, and the session it
+    /// leads.
+    Local(tokio::process::Child, AgentGroup),
     /// This session's lease on a remote agent proxy other sessions may share.
     Remote(remote_process::RemoteProcessLease),
 }
@@ -3485,7 +3519,7 @@ impl AgentProcess {
     /// How the remote agent was lost under this session, if it was.
     fn loss(&self) -> Option<RemoteLoss> {
         match self {
-            Self::Local(_) => None,
+            Self::Local(..) => None,
             Self::Remote(lease) => lease.loss(),
         }
     }
@@ -3494,7 +3528,7 @@ impl AgentProcess {
     /// it was.
     fn cut_off(&self) -> Option<String> {
         match self {
-            Self::Local(_) => None,
+            Self::Local(..) => None,
             Self::Remote(lease) => lease.cut_off(),
         }
     }
@@ -3508,7 +3542,7 @@ impl AgentProcess {
     async fn release(self, transport: &TransportMonitor) {
         transport.begin_teardown();
         match self {
-            Self::Local(mut child) => graceful_stop(&mut child, false).await,
+            Self::Local(mut child, mut group) => group.stop(&mut child, LOCAL_STOP_GRACE).await,
             Self::Remote(lease) => {
                 if transport.spares_proxy() {
                     lease.never_interrupt();
@@ -3556,6 +3590,11 @@ where
 /// its whole process group is SIGKILLed.
 const GRACEFUL_STOP_GRACE: Duration = Duration::from_secs(5);
 
+/// How long a local agent and everything it started get to exit after
+/// SIGTERM before they are SIGKILLed (see [`AgentGroup::stop`]). Short: the
+/// session is over, and a quit waits on it inside its own small budget.
+const LOCAL_STOP_GRACE: Duration = Duration::from_secs(1);
+
 /// Gracefully stop the ACP child process.
 ///
 /// For remote proxies (spawned with `process_group(0)`), sends SIGINT to the
@@ -3569,7 +3608,8 @@ const GRACEFUL_STOP_GRACE: Duration = Duration::from_secs(5);
 /// last running member — and could go on relaying whatever was queued for
 /// the workstation after Staged has finished with the session.
 ///
-/// For local agents (no separate process group), kills immediately.
+/// A local agent is stopped by its [`AgentGroup`] instead; given one here,
+/// only its pid is killed.
 async fn graceful_stop(child: &mut tokio::process::Child, is_remote: bool) {
     graceful_stop_with_grace(child, is_remote, GRACEFUL_STOP_GRACE).await
 }

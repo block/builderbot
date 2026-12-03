@@ -1006,7 +1006,7 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
 
   it('shows a waiting session as running before its repo sessions are read, and with none in flight', async () => {
     listNotes(unwritten);
-    commandMocks.getSessionWakeup.mockImplementation(async () => armedWakeup('child-1'));
+    listWakeups({ 'session-waiting': armedWakeup('child-1') });
     const section = mountSection();
     await settle();
 
@@ -1169,7 +1169,7 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
 
   it('offers to mark a read note unread while its session waits', async () => {
     listNotes(noteWith({ readAt: 5 }));
-    commandMocks.getSessionWakeup.mockImplementation(async () => armedWakeup('child-1'));
+    listWakeups({ 'session-1': armedWakeup('child-1') });
     const section = mountSection();
     await settle();
 
@@ -1218,9 +1218,7 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
       { ...unwritten, createdAt: 1, updatedAt: 1, completedAt: 1 },
       { ...completedNote, createdAt: 2, updatedAt: 2, completedAt: 2 }
     );
-    commandMocks.getSessionWakeup.mockImplementation(async (sessionId) =>
-      sessionId === 'session-waiting' ? armedWakeup('child-1') : NO_WAKEUP
-    );
+    listWakeups({ 'session-waiting': armedWakeup('child-1') });
     listChildren({ 'session-waiting': [childSession('child-1')] });
     const section = mountSection();
     await settle();

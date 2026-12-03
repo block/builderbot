@@ -77,8 +77,7 @@
 //! app by deleting the project or removing the repo. Both do more than
 //! write rows: they clone the repo into a worktree and run its setup
 //! actions, or provision a remote workspace. A session already runs
-//! commands as the user, so that adds no reach to the machine, and a
-//! session may hold only a fixed number of created projects. A caller's
+//! commands as the user, so that adds no reach to the machine. A caller's
 //! request is checked in the app the way the desktop forms check theirs
 //! (`project_commands::control`).
 //!

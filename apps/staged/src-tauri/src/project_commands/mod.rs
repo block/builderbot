@@ -7,7 +7,6 @@ mod branch_name;
 mod bulk_lists;
 mod control;
 mod create;
-mod creation_limit;
 mod pr_note;
 mod rename;
 mod repo_spec;

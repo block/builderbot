@@ -39,12 +39,11 @@ use super::files::{self, ControlTransport};
 /// the sessions it starts (`sessions.started_by`) and the projects it
 /// creates (`projects.created_by`).
 ///
-/// The actor is consulted for two decisions, and neither widens or narrows
-/// which projects a grant reaches. `open_project` moves the user's window,
-/// so the scope table refuses it to a [`Session`](Self::Session) whatever
-/// its scope (`web_server/control_scope.rs`). And a session is held to a
-/// limit on the projects it creates (`project_commands::control`). Every
-/// other decision is the scope and access alone. That includes
+/// The actor is consulted for one decision, which neither widens nor
+/// narrows which projects a grant reaches. `open_project` moves the user's
+/// window, so the scope table refuses it to a [`Session`](Self::Session)
+/// whatever its scope (`web_server/control_scope.rs`). Every other decision
+/// is the scope and access alone. That includes
 /// `create_project`, which the scope table refuses to any confined grant,
 /// whoever holds it: there the actor only picks the wording of the refusal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,8 +64,7 @@ impl Actor {
     /// `session:<session-id>` or `app:<grant-id>`. Stable identifiers only —
     /// never the client's display name, which the grant row keeps. A
     /// session's `epoch` is left out on purpose, so every run of one session
-    /// is the same creator: the projects an earlier run created still count
-    /// toward a resumed session's limit.
+    /// is the same actor.
     pub fn started_by(&self) -> String {
         match self {
             Self::Session { session_id, .. } => format!("session:{session_id}"),

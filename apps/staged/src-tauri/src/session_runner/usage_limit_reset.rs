@@ -1,0 +1,328 @@
+//! The reset time a Claude usage-limit message prints, for a failure that
+//! reported no structured one.
+//!
+//! A turn refused by a freshly started agent process never reaches the API,
+//! so the SDK sends no `rate_limit_event` and the bridge has no
+//! `rateLimit` to put on the error: the error is a bare
+//! `{ errorKind: "rate_limit" }`. That is every message sent to an idle
+//! session while over the limit and every refused auto-resume, since each
+//! starts a new process. The CLI's message still names the reset, in the
+//! account's zone:
+//!
+//! - `You've hit your 5-hour limit · resets 4:10pm (Australia/Melbourne)`:
+//!   a time of day, the next occurrence of it in that zone;
+//! - `You've hit your weekly limit · resets Dec 3 at 2am (Australia/Melbourne)`:
+//!   a date and a time, with no year.
+//!
+//! The date may also be followed by a comma instead of `at`
+//! (`resets Jun 30, 7pm (UTC)`).
+
+use std::sync::OnceLock;
+
+use jiff::civil::{Date, DateTime};
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
+
+/// How far in the past a printed reset may sit and still be read as that
+/// reset rather than as its next occurrence.
+///
+/// The CLI refuses a prompt only while its saved reset is ahead, so a
+/// printed reset is in the past only by its truncation to the minute, clock
+/// skew, or the time the error took to be handled. A just-passed reset
+/// leaves the pause on the minute-scale backoff, since its window is due to
+/// have reopened, where the next day's occurrence would park it for a day.
+const JUST_PASSED_GRACE_MS: i64 = 60 * 60_000;
+
+/// The reset `message` prints, as UTC millis, when it has one in either
+/// format and names a zone the timezone database knows.
+///
+/// Of the instants the printed wall-clock time can mean (the day before,
+/// that day or the day after for a time of day; the year before, that year
+/// or the year after for a date), the earliest one no more than
+/// [`JUST_PASSED_GRACE_MS`] in the past is taken: the next occurrence, or
+/// one that has only just passed. A time that falls in a DST gap is moved
+/// forward by the gap, and one that is repeated takes its first occurrence
+/// (jiff's `compatible` disambiguation).
+///
+/// `None` for text with no reset in these formats, an impossible time or
+/// date, or an unknown zone. The caller still checks the result against the
+/// allowance for the limit's kind.
+pub(super) fn reset_millis_from_usage_limit_message(message: &str, now_millis: i64) -> Option<i64> {
+    let captures = reset_pattern().captures(message)?;
+    let hour12: i8 = captures.name("hour")?.as_str().parse().ok()?;
+    let minute: i8 = captures
+        .name("minute")
+        .map_or(Some(0), |minute| minute.as_str().parse().ok())?;
+    if !(1..=12).contains(&hour12) || !(0..=59).contains(&minute) {
+        return None;
+    }
+    let pm = captures
+        .name("meridiem")?
+        .as_str()
+        .eq_ignore_ascii_case("pm");
+    let hour = hour12 % 12 + if pm { 12 } else { 0 };
+    let zone = TimeZone::get(captures.name("zone")?.as_str()).ok()?;
+
+    let now = Timestamp::from_millisecond(now_millis).ok()?;
+    let today = now.to_zoned(zone.clone()).date();
+    let candidate_dates: Vec<Date> = match (captures.name("month"), captures.name("day")) {
+        (Some(month), Some(day)) => {
+            let month = month_number(month.as_str())?;
+            let day: i8 = day.as_str().parse().ok()?;
+            [-1, 0, 1]
+                .into_iter()
+                .filter_map(|offset| Date::new(today.year().checked_add(offset)?, month, day).ok())
+                .collect()
+        }
+        _ => [today.yesterday().ok(), Some(today), today.tomorrow().ok()]
+            .into_iter()
+            .flatten()
+            .collect(),
+    };
+
+    let earliest_accepted = now_millis.saturating_sub(JUST_PASSED_GRACE_MS);
+    candidate_dates
+        .into_iter()
+        .filter_map(|date| {
+            let wall_clock: DateTime = date.at(hour, minute, 0, 0);
+            wall_clock.to_zoned(zone.clone()).ok()
+        })
+        .map(|zoned| zoned.timestamp().as_millisecond())
+        .filter(|millis| *millis >= earliest_accepted)
+        .min()
+}
+
+/// `resets`, then an optional `<Mon> <d>` followed by a comma or `at`, a
+/// 12-hour time with optional minutes, and the IANA zone in parentheses.
+fn reset_pattern() -> &'static regex::Regex {
+    static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        regex::Regex::new(
+            r"(?ix)
+            \bresets\s+
+            (?:
+                (?P<month>jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+
+                (?P<day>\d{1,2})(?:st|nd|rd|th)?
+                (?:\s*,\s*|\s+)(?:at\s+)?
+            )?
+            (?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<meridiem>am|pm)
+            \s*\(\s*(?P<zone>[A-Za-z0-9_+\-/]+)\s*\)",
+        )
+        .expect("the reset pattern compiles")
+    })
+}
+
+fn month_number(name: &str) -> Option<i8> {
+    let prefix = name.get(..3)?.to_ascii_lowercase();
+    let index = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ]
+    .iter()
+    .position(|month| *month == prefix)?;
+    i8::try_from(index + 1).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A UTC instant in millis.
+    fn utc(text: &str) -> i64 {
+        text.parse::<Timestamp>().unwrap().as_millisecond()
+    }
+
+    /// The reset `message` gives at `now`, as an RFC3339 UTC instant.
+    fn reset_at(message: &str, now: &str) -> Option<String> {
+        reset_millis_from_usage_limit_message(message, utc(now))
+            .map(|millis| Timestamp::from_millisecond(millis).unwrap().to_string())
+    }
+
+    const MELBOURNE_LIMIT: &str =
+        "Internal error: You've hit your 5-hour limit · resets 4:10pm (Australia/Melbourne)";
+
+    #[test]
+    fn a_time_of_day_is_its_next_occurrence_in_the_zone() {
+        // 16:02:55 AEDT (UTC+11) on 2026-12-03, as in the support report.
+        assert_eq!(
+            reset_at(MELBOURNE_LIMIT, "2026-12-03T05:02:55Z").as_deref(),
+            Some("2026-12-03T05:10:00Z")
+        );
+    }
+
+    #[test]
+    fn a_time_of_day_without_minutes_is_on_the_hour() {
+        assert_eq!(
+            reset_at(
+                "You've hit your 5-hour limit · resets 4pm (Australia/Melbourne)",
+                "2026-12-03T02:00:00Z"
+            )
+            .as_deref(),
+            Some("2026-12-03T05:00:00Z")
+        );
+    }
+
+    #[test]
+    fn twelve_am_is_midnight_and_twelve_pm_is_noon() {
+        let now = "2026-06-24T08:00:00Z";
+        assert_eq!(
+            reset_at("resets 12pm (UTC)", now).as_deref(),
+            Some("2026-06-24T12:00:00Z")
+        );
+        assert_eq!(
+            reset_at("resets 12:30pm (UTC)", now).as_deref(),
+            Some("2026-06-24T12:30:00Z")
+        );
+        assert_eq!(
+            reset_at("resets 12am (UTC)", now).as_deref(),
+            Some("2026-06-25T00:00:00Z")
+        );
+        assert_eq!(
+            reset_at("resets 12:10am (UTC)", now).as_deref(),
+            Some("2026-06-25T00:10:00Z")
+        );
+        assert_eq!(
+            reset_at("resets 11:59am (UTC)", now).as_deref(),
+            Some("2026-06-24T11:59:00Z")
+        );
+        assert_eq!(
+            reset_at("resets 1am (UTC)", "2026-06-24T00:30:00Z").as_deref(),
+            Some("2026-06-24T01:00:00Z")
+        );
+    }
+
+    #[test]
+    fn a_time_of_day_already_past_is_the_next_day() {
+        // 23:30 in Melbourne: a 12:10am reset is the next calendar day there.
+        assert_eq!(
+            reset_at(
+                "You've hit your 5-hour limit · resets 12:10am (Australia/Melbourne)",
+                "2026-12-03T12:30:00Z"
+            )
+            .as_deref(),
+            Some("2026-12-03T13:10:00Z")
+        );
+        // Well past today's 4:10pm: tomorrow's.
+        assert_eq!(
+            reset_at(MELBOURNE_LIMIT, "2026-12-03T08:00:00Z").as_deref(),
+            Some("2026-12-04T05:10:00Z")
+        );
+    }
+
+    #[test]
+    fn a_time_of_day_that_just_passed_stays_today() {
+        // Three minutes after the reset: the window is due to have reopened,
+        // not to reset again tomorrow.
+        assert_eq!(
+            reset_at(MELBOURNE_LIMIT, "2026-12-03T05:13:00Z").as_deref(),
+            Some("2026-12-03T05:10:00Z")
+        );
+    }
+
+    #[test]
+    fn a_date_and_time_is_read_in_the_zone() {
+        assert_eq!(
+            reset_at(
+                "You've hit your weekly limit · resets Dec 3 at 2am (Australia/Melbourne)",
+                "2026-11-28T00:00:00Z"
+            )
+            .as_deref(),
+            Some("2026-12-02T15:00:00Z")
+        );
+        assert_eq!(
+            reset_at(
+                "You've hit your weekly limit · resets Dec 3 at 2:30pm (Australia/Melbourne)",
+                "2026-11-28T00:00:00Z"
+            )
+            .as_deref(),
+            Some("2026-12-03T03:30:00Z")
+        );
+        // The comma form, and a full month name.
+        assert_eq!(
+            reset_at(
+                "You've hit your weekly limit · resets Jun 30, 7pm (UTC)",
+                "2026-06-24T15:00:00Z"
+            )
+            .as_deref(),
+            Some("2026-06-30T19:00:00Z")
+        );
+        assert_eq!(
+            reset_at("resets June 30 at 7pm (UTC)", "2026-06-24T15:00:00Z").as_deref(),
+            Some("2026-06-30T19:00:00Z")
+        );
+    }
+
+    #[test]
+    fn a_date_takes_the_year_of_its_nearest_occurrence_across_new_year() {
+        // Late December: a January reset is next year's.
+        assert_eq!(
+            reset_at("resets Jan 2 at 2am (UTC)", "2026-12-30T10:00:00Z").as_deref(),
+            Some("2027-01-02T02:00:00Z")
+        );
+        // Early January: a reset on Dec 31 that just passed is last year's,
+        // not the one almost a year ahead.
+        assert_eq!(
+            reset_at("resets Dec 31 at 11:30pm (UTC)", "2027-01-01T00:10:00Z").as_deref(),
+            Some("2026-12-31T23:30:00Z")
+        );
+        // And one still ahead in the same December is this year's.
+        assert_eq!(
+            reset_at("resets Dec 31 at 11:30pm (UTC)", "2026-12-28T00:00:00Z").as_deref(),
+            Some("2026-12-31T23:30:00Z")
+        );
+    }
+
+    #[test]
+    fn a_time_in_a_dst_gap_moves_forward_by_the_gap() {
+        // Melbourne skipped 2am–3am on 2026-10-04 (AEST to AEDT).
+        assert_eq!(
+            reset_at(
+                "resets Oct 4 at 2:30am (Australia/Melbourne)",
+                "2026-10-01T00:00:00Z"
+            )
+            .as_deref(),
+            Some("2026-10-03T16:30:00Z")
+        );
+        // And repeated 2am–3am on 2026-04-05 (AEDT to AEST): the first one.
+        assert_eq!(
+            reset_at(
+                "resets Apr 5 at 2:30am (Australia/Melbourne)",
+                "2026-04-01T00:00:00Z"
+            )
+            .as_deref(),
+            Some("2026-04-04T15:30:00Z")
+        );
+    }
+
+    #[test]
+    fn an_unknown_zone_gives_no_reset() {
+        assert_eq!(
+            reset_at(
+                "You've hit your 5-hour limit · resets 4:10pm (Mars/Olympus_Mons)",
+                "2026-12-03T05:02:55Z"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn text_without_a_reset_in_these_formats_gives_none() {
+        let now = "2026-12-03T05:02:55Z";
+        for message in [
+            "",
+            "You've hit your 5-hour limit",
+            "You've hit your 5-hour limit · resets 4:10pm",
+            "You've hit your 5-hour limit · resets 16:10 (Australia/Melbourne)",
+            "You've hit your 5-hour limit · resets soon (Australia/Melbourne)",
+            "Claude usage limit reached. Your limit will reset at 3pm (UTC).",
+            "resets 13pm (UTC)",
+            "resets 0am (UTC)",
+            "resets 4:75pm (UTC)",
+            "resets Feb 30 at 2am (UTC)",
+            "resets Foo 3 at 2am (UTC)",
+            "presets 4pm (UTC)",
+            "\u{1F4A5} resets \u{00B7}\u{00B7} (\u{00B7})",
+        ] {
+            assert_eq!(reset_at(message, now), None, "{message}");
+        }
+    }
+}

@@ -375,14 +375,15 @@ describe('which targets a drag can reach', () => {
     expect(openList).not.toHaveBeenCalled();
   });
 
-  it('keeps a target that slides under a resting drag shut until the drag moves', async () => {
+  it('keeps a target that slides under a resting drag shut until the drag has been elsewhere', async () => {
     const list = place(box('list'), 0, 0, 200, 400);
-    let under = 'a';
+    let under: string | null = 'a';
     const opened: string[] = [];
     service.subscribeSpringLoad({
       element: list,
       targetAt: () => {
         const id = under;
+        if (id === null) return null;
         return { key: `row:${id}`, element: list, open: () => opened.push(id) };
       },
     });
@@ -397,7 +398,19 @@ describe('which targets a drag can reach', () => {
     hold(2 * SPRING_LOAD_DELAY_MS);
     expect(opened).toEqual(['a']);
 
+    // Neither the drift of a still hand nor a move along the row arms it.
     over(11, 10);
+    hold(SPRING_LOAD_DELAY_MS);
+    over(60, 12);
+    hold(SPRING_LOAD_DELAY_MS);
+    expect(opened).toEqual(['a']);
+    expect(painted(list)).toBeNull();
+
+    // Off the rows and back: now the drag chose it.
+    under = null;
+    over(60, 300);
+    under = 'b';
+    over(60, 12);
     hold(SPRING_LOAD_DELAY_MS);
     expect(opened).toEqual(['a', 'b']);
   });
@@ -470,6 +483,32 @@ describe('spring-load zones beside drop subscribers', () => {
     expect(dialog!.onDragOver).toHaveBeenCalledExactlyOnceWith(true);
   });
 
+  it('takes the hover off a card when a blocking subscriber mounts away from the drag', async () => {
+    const behind = card(0, 0, 400, 300);
+    await listening();
+
+    enter(10, 10);
+    expect(behind.onDragOver).toHaveBeenLastCalledWith(true);
+
+    // A modal opens over the page. Its dialog is nowhere near the drag, but
+    // its backdrop covers the card: the card can no longer take the drop.
+    const dialog = place(box('dialog'), 500, 300, 200, 200);
+    const onDragOver = vi.fn<(over: boolean) => void>();
+    const onDrop = vi.fn<(paths: string[]) => void>();
+    service.subscribeDragDrop({ element: dialog, onDragOver, onDrop, blocking: true });
+    expect(behind.onDragOver).toHaveBeenLastCalledWith(true);
+
+    // No further event from the drag: the service looks again by itself.
+    vi.advanceTimersByTime(20);
+    expect(behind.onDragOver).toHaveBeenLastCalledWith(false);
+    expect(behind.onDragOver).toHaveBeenCalledTimes(2);
+    expect(onDragOver).not.toHaveBeenCalled();
+
+    send({ type: 'drop', paths: FILES, position: point });
+    expect(behind.onDrop).not.toHaveBeenCalled();
+    expect(onDrop).not.toHaveBeenCalled();
+  });
+
   it('does not hover a subscriber that mounts where a long-silent drag was', async () => {
     card(500, 500, 10, 10);
     await listening();
@@ -521,5 +560,37 @@ describe('the native listener', () => {
     expect(webview.unlisten).not.toHaveBeenCalled();
     zone.unsubscribe();
     expect(webview.unlisten).toHaveBeenCalledTimes(1);
+  });
+
+  it('forgets the drag it was following when it is released', async () => {
+    const first = button(place(box('first'), 0, 0, 200, 40));
+    await listening();
+
+    // A file drag is over the window when the last registration goes.
+    enter(300, 300);
+    first.unsubscribe();
+    expect(webview.unlisten).toHaveBeenCalledTimes(1);
+
+    // A subscriber that mounts next does not light up where that drag was:
+    // the drag may have ended since, and nobody was listening.
+    const onDragOver = vi.fn<(over: boolean) => void>();
+    service.subscribeDragDrop({
+      element: place(box('card'), 250, 250, 100, 100),
+      onDragOver,
+      onDrop: () => {},
+    });
+    vi.advanceTimersByTime(20);
+    expect(onDragOver).not.toHaveBeenCalled();
+
+    // The new listener comes in on the middle of another drag, a text
+    // selection say, whose `enter` nobody heard. It is not known to carry files.
+    const row = place(box('row'), 0, 0, 200, 40);
+    const { open } = button(row);
+    await listening();
+    expect(webview.listens).toBe(2);
+    over(10, 10);
+    hold(SPRING_LOAD_DELAY_MS + SPRING_LOAD_STALE_MS);
+    expect(painted(row)).toBeNull();
+    expect(open).not.toHaveBeenCalled();
   });
 });

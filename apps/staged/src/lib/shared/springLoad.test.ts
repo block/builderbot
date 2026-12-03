@@ -5,6 +5,7 @@ import {
   SPRING_LOAD_BLINK_MS,
   SPRING_LOAD_DELAY_MS,
   SPRING_LOAD_GRACE_MS,
+  SPRING_LOAD_SLOP_PX,
   SPRING_LOAD_STALE_MS,
   type SpringLoadTarget,
   type SpringLoadTracker,
@@ -43,9 +44,14 @@ let point: { x: number; y: number };
 function over(target: SpringLoadTarget | null) {
   tracker.over(target, { ...point });
 }
-/** The drag moves a pixel and is reported there. */
+/** The drag moves a pixel, as a hand holding it still does, and is reported there. */
 function move(target: SpringLoadTarget | null) {
   point.x += 1;
+  over(target);
+}
+/** The drag moves on purpose, further than a still hand drifts, and is reported there. */
+function carry(target: SpringLoadTarget | null) {
+  point.x += SPRING_LOAD_SLOP_PX;
   over(target);
 }
 function rest(ms: number) {
@@ -310,7 +316,7 @@ describe('one drag opening several targets', () => {
     hold(a, SPRING_LOAD_DELAY_MS);
     expect(a.open).toHaveBeenCalledTimes(1);
 
-    move(b);
+    carry(b);
     hold(b, SPRING_LOAD_DELAY_MS - REPEAT_MS);
     expect(b.open).not.toHaveBeenCalled();
     hold(b, REPEAT_MS);
@@ -318,19 +324,14 @@ describe('one drag opening several targets', () => {
     expect(a.open).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps a target that slides under a resting drag shut until the drag moves', () => {
+  it('opens the next target the drag is carried to along the one that opened', () => {
     const a = row('a');
     const b = row('b');
     over(a);
     hold(a, SPRING_LOAD_DELAY_MS);
-    expect(a.open).toHaveBeenCalledTimes(1);
 
-    // Opening scrolled the list: another row is under a drag that has not moved.
-    hold(b, 2 * SPRING_LOAD_DELAY_MS);
-    expect(b.element.painted).toBeNull();
-    expect(b.open).not.toHaveBeenCalled();
-
-    // One pixel is enough; then it takes its own full delay.
+    // Nothing slid anywhere: the drag is carried along the open row, then on.
+    carry(a);
     move(b);
     hold(b, SPRING_LOAD_DELAY_MS);
     expect(b.open).toHaveBeenCalledTimes(1);
@@ -344,6 +345,148 @@ describe('one drag opening several targets', () => {
     tracker.end();
 
     // A new drag, reported at the same point, over the row now there.
+    over(b);
+    hold(b, SPRING_LOAD_DELAY_MS);
+    expect(b.open).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a target that slides under the drag when another opens', () => {
+  /** `a` opens, and the layout shifts under the drag. */
+  function open(a: Row) {
+    over(a);
+    hold(a, SPRING_LOAD_DELAY_MS);
+    expect(a.open).toHaveBeenCalledTimes(1);
+  }
+  function expectShut(target: Row) {
+    expect(target.element.painted).toBeNull();
+    expect(target.open).not.toHaveBeenCalled();
+    expect(tracker.hovered).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+  }
+
+  it('stays shut under a drag that has not moved', () => {
+    const a = row('a');
+    const b = row('b');
+    open(a);
+
+    hold(b, 2 * SPRING_LOAD_DELAY_MS);
+    expectShut(b);
+  });
+
+  it('stays shut when the hand holding the drag drifts', () => {
+    const a = row('a');
+    const b = row('b');
+    open(a);
+
+    // The first report after the shift is already a pixel off, and more follow.
+    for (let i = 0; i < SPRING_LOAD_SLOP_PX - 1; i++) {
+      move(b);
+      hold(b, SPRING_LOAD_DELAY_MS);
+    }
+    expectShut(b);
+  });
+
+  it('stays shut however far the drag then moves along it', () => {
+    const a = row('a');
+    const b = row('b');
+    open(a);
+    over(b);
+
+    for (let i = 0; i < 5; i++) {
+      carry(b);
+      hold(b, SPRING_LOAD_DELAY_MS);
+    }
+    expectShut(b);
+  });
+
+  it('arms once the drag has been reported over none and comes back', () => {
+    const a = row('a');
+    const b = row('b');
+    open(a);
+    over(b);
+
+    carry(null);
+    move(b);
+    hold(b, SPRING_LOAD_DELAY_MS - REPEAT_MS);
+    expect(b.open).not.toHaveBeenCalled();
+    hold(b, REPEAT_MS);
+    expect(b.open).toHaveBeenCalledTimes(1);
+  });
+
+  it('arms once the drag has been reported over another target and comes back', () => {
+    const a = row('a');
+    const b = row('b');
+    const c = row('c');
+    open(a);
+    over(b);
+
+    // The drag is carried on to a row of its choosing, which opens as usual.
+    carry(c);
+    hold(c, SPRING_LOAD_DELAY_MS);
+    expect(c.open).toHaveBeenCalledTimes(1);
+    expect(b.open).not.toHaveBeenCalled();
+
+    // That left a guard of its own where `c` opened, so carry the drag back.
+    carry(b);
+    hold(b, SPRING_LOAD_DELAY_MS);
+    expect(b.open).toHaveBeenCalledTimes(1);
+  });
+
+  it('stays shut when the drag only leaves it without having moved', () => {
+    const a = row('a');
+    const b = row('b');
+    open(a);
+    over(b);
+
+    // The layout is still settling: nothing is under the drag, then `b` again.
+    over(null);
+    hold(b, SPRING_LOAD_DELAY_MS);
+    expectShut(b);
+  });
+
+  it('keeps every target shut that turns up under a drag that has not moved', () => {
+    const a = row('a');
+    const b = row('b');
+    const c = row('c');
+    open(a);
+
+    // A drift across the edge between two rows, there and back.
+    hold(b, REPEAT_MS);
+    move(c);
+    hold(c, SPRING_LOAD_DELAY_MS);
+    move(b);
+    hold(b, SPRING_LOAD_DELAY_MS);
+    expectShut(b);
+    expectShut(c);
+
+    // The last one under the drag is the one that stays shut as it moves off.
+    carry(b);
+    hold(b, SPRING_LOAD_DELAY_MS);
+    expectShut(b);
+    move(c);
+    hold(c, SPRING_LOAD_DELAY_MS);
+    expect(c.open).toHaveBeenCalledTimes(1);
+  });
+
+  it('stays shut when the target that opened comes back under the resting drag', () => {
+    const a = row('a');
+    const b = row('b');
+    open(a);
+
+    hold(b, REPEAT_MS);
+    hold(a, 2 * SPRING_LOAD_DELAY_MS);
+    expect(a.open).toHaveBeenCalledTimes(1);
+    expectShut(b);
+  });
+
+  it('arms for the next drag once this one has ended', () => {
+    const a = row('a');
+    const b = row('b');
+    open(a);
+    over(b);
+    tracker.end();
+
     over(b);
     hold(b, SPRING_LOAD_DELAY_MS);
     expect(b.open).toHaveBeenCalledTimes(1);
@@ -371,9 +514,41 @@ describe('a hover left behind by a drag that ended without saying so', () => {
     rest(SPRING_LOAD_STALE_MS + 1);
 
     // The new drag arrives somewhere else on the row.
-    move(a);
+    carry(a);
     hold(a, SPRING_LOAD_DELAY_MS);
     expect(a.open).toHaveBeenCalledTimes(2);
+  });
+
+  it('arms for a new drag when it had slid under the last one', () => {
+    const a = row('a');
+    const b = row('b');
+    over(a);
+    hold(a, SPRING_LOAD_DELAY_MS);
+    hold(b, REPEAT_MS);
+    rest(SPRING_LOAD_STALE_MS + 1);
+
+    // The new drag arrives somewhere else on the row that slid there.
+    carry(b);
+    hold(b, SPRING_LOAD_DELAY_MS);
+    expect(b.open).toHaveBeenCalledTimes(1);
+  });
+
+  it('stays shut under a drag still resting on what slid under it, however slowly it repeats', () => {
+    const a = row('a');
+    const b = row('b');
+    over(a);
+    hold(a, SPRING_LOAD_DELAY_MS);
+
+    // A pixel of drift now and then, and the same point in between.
+    for (let i = 0; i < SPRING_LOAD_SLOP_PX - 1; i++) {
+      rest(SPRING_LOAD_STALE_MS + 500);
+      move(b);
+      rest(SPRING_LOAD_STALE_MS + 500);
+      over(b);
+    }
+    expect(b.open).not.toHaveBeenCalled();
+    expect(b.element.painted).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('stays shut under a drag still resting on an opened target, however slowly it repeats', () => {

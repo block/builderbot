@@ -5,6 +5,9 @@
 // source is stood in for, by feeding the service the `enter` / `over` /
 // `drop` / `leave` payloads Tauri's webview listener delivers. jsdom lays
 // nothing out, so the test says what is under the drag (`under`).
+//
+// Not on an empty timeline, though: there the buttons are enlarged to fill
+// the footer of a card that takes file drops itself, and stay shut.
 import { flushSync, mount, unmount, type ComponentProps } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -46,6 +49,8 @@ vi.mock('../../stores/sessionStream.svelte', async (importOriginal) => ({
 }));
 
 import BranchTimeline from './BranchTimeline.svelte';
+import type { CommitTimelineItem } from '../../types';
+import { reactiveProps } from '../sessions/testStubs/reactiveProps.svelte';
 
 type TimelineProps = ComponentProps<typeof BranchTimeline>;
 
@@ -65,11 +70,28 @@ const handlers = {
   onNewReview: vi.fn<(e?: MouseEvent) => void>(),
 };
 
+/** A landed commit: with a row on the timeline the buttons are their usual size. */
+const COMMIT = {
+  id: null,
+  sha: 'efcfa533cc5699a61d8c5755ed024b46dfeaa7c5',
+  shortSha: 'efcfa53',
+  subject: 'Fix the flake',
+  author: 'A. Committer',
+  authorEmail: 'committer@example.com',
+  timestamp: 1_000,
+  sortTimestamp: 1_000,
+  order: 0,
+  sessionId: null,
+  sessionStatus: null,
+  completionReason: null,
+} as CommitTimelineItem;
+const EMPTY_TIMELINE = { commits: [], notes: [], reviews: [], images: [] };
+
 async function render(props: Partial<TimelineProps> = {}) {
   component = mount(BranchTimeline, {
     target: host,
     props: {
-      timeline: { commits: [], notes: [], reviews: [], images: [] },
+      timeline: { ...EMPTY_TIMELINE, commits: [COMMIT] },
       ...handlers,
       ...props,
     },
@@ -216,6 +238,48 @@ describe('BranchTimeline new-session buttons under a file drag', () => {
     hold(2 * SPRING_LOAD_DELAY_MS);
     expect(highlightOf(button)).toBeNull();
     expect(handlers.onNewNote).not.toHaveBeenCalled();
+  });
+
+  it.each(['New note', 'New commit', 'New code review'])(
+    'leaves the enlarged "%s" of an empty timeline shut',
+    async (label) => {
+      // The enlarged buttons fill the footer row of a card that takes file
+      // drops, so a file meant for the card may well rest on one.
+      await render({ timeline: EMPTY_TIMELINE });
+      expect(host.querySelector('.footer-row-enlarged')).not.toBeNull();
+      const button = newSessionButton(label);
+      expect(button.disabled).toBe(false);
+
+      dragOnto(button.querySelector('span') ?? button);
+      hold(2 * SPRING_LOAD_DELAY_MS);
+      expect(highlightOf(button)).toBeNull();
+      for (const handler of Object.values(handlers)) expect(handler).not.toHaveBeenCalled();
+    }
+  );
+
+  it('springs once the timeline has a row and the buttons are their usual size', async () => {
+    const props = reactiveProps({
+      timeline: EMPTY_TIMELINE as TimelineProps['timeline'],
+      ...handlers,
+    });
+    component = mount(BranchTimeline, { target: host, props });
+    flushSync();
+    await vi.waitFor(() => expect(webview.handler).not.toBeNull());
+
+    dragOnto(newSessionButton('New note'));
+    hold(2 * SPRING_LOAD_DELAY_MS);
+    expect(handlers.onNewNote).not.toHaveBeenCalled();
+    send({ type: 'leave' });
+
+    props.timeline = { ...EMPTY_TIMELINE, commits: [COMMIT] };
+    flushSync();
+    expect(host.querySelector('.footer-row-enlarged')).toBeNull();
+    // The footer re-rendered its buttons. With nothing else registered here,
+    // the service let its listener go and is registering a new one.
+    await vi.waitFor(() => expect(webview.handler).not.toBeNull());
+    dragOnto(newSessionButton('New note'));
+    hold(SPRING_LOAD_DELAY_MS);
+    expect(handlers.onNewNote).toHaveBeenCalledTimes(1);
   });
 
   it('leaves no highlight or timer behind when the timeline unmounts under the drag', async () => {

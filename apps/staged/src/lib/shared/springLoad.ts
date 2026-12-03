@@ -18,6 +18,14 @@
  * - There is no "node under the drag" and no window listener. Those told a
  *   real `dragleave` from a child boundary; the caller hit-tests a point, so
  *   it reports plainly which target the drag is over, or that it is over none.
+ * - The layout-shift guard is stricter. Opening a target can put another one
+ *   under a drag that has not moved. Buzz keeps that one shut only until the
+ *   drag is reported at any other point, and a hand holding a drag still
+ *   drifts by a pixel within a few frames, so the target would arm after all
+ *   and one rest could open two things in a row. Here "has not moved" allows
+ *   for that drift (`SPRING_LOAD_SLOP_PX`), and the target that slid under
+ *   the drag stays shut for as long as the drag is reported over it, however
+ *   far it then moves: the drag has to go somewhere else and come back.
  */
 
 /** How long a file drag rests on a target before it opens, as in Finder. */
@@ -34,6 +42,10 @@ const BLINK_PHASES = ['off', 'on', 'off', 'on'] as const;
  * is over loses its highlight, and a quiet one treats the next event as a new
  * drag. */
 export const SPRING_LOAD_STALE_MS = 1000;
+/** A drag held still drifts. Until it is this far from where a target opened
+ * it has not moved, and what turns up under it slid there. The same distance
+ * as the in-app drags' threshold (`DRAG_THRESHOLD` in pointerDrag.ts). */
+export const SPRING_LOAD_SLOP_PX = 4;
 
 /** Set on the hovered target once the grace period is over: "on" while it is
  * highlighted and "off" in the gaps of the blink. Each target's own styles
@@ -67,11 +79,28 @@ type Hover = {
   /** Where the drag was last reported over the target. */
   x: number;
   y: number;
-  /** When the drag was last reported over the target. */
-  seen: number;
   /** Counting down, then waiting for the next event, then quiet once opened. */
   phase: 'armed' | 'due' | 'quiet';
   timer: ReturnType<typeof setTimeout> | undefined;
+};
+
+/**
+ * Left by a target that opened. Opening can shift the layout and put another
+ * target under a drag that has not moved: selecting a project scrolls the
+ * sidebar to its row, and opening one from a home card puts the sidebar where
+ * the card was. That target was not chosen, so it stays shut.
+ */
+type Guard = {
+  /** Where the drag was when the target opened. */
+  x: number;
+  y: number;
+  /** The drag has not moved from there, give or take the slop. Whatever is
+   * under it is taken to have slid there. Once false it stays false. */
+  resting: boolean;
+  /** The target that slid under the drag, shut until the drag is reported
+   * over something else. Undefined when nothing did, or while the target
+   * that opened is still the one under the drag. */
+  key: string | undefined;
 };
 
 export type SpringLoadTracker = {
@@ -96,10 +125,9 @@ function prefersReducedMotion(): boolean {
 /** One drag hovers one target, so one tracker serves every target. */
 export function createSpringLoadTracker(): SpringLoadTracker {
   let hover: Hover | undefined;
-  // Where the drag was when a target last opened. Opening can shift the layout
-  // and put another target under a drag that has not moved (selecting a
-  // project scrolls the sidebar to its row); that one stays shut.
-  let sprungAt: SpringLoadPoint | undefined;
+  let guard: Guard | undefined;
+  /** When the drag was last reported, over a target or over none. */
+  let seen = -Infinity;
 
   function paint(current: Hover, state?: 'on' | 'off') {
     current.painted = state;
@@ -120,7 +148,7 @@ export function createSpringLoadTracker(): SpringLoadTracker {
     // The hover stays until the drag leaves, so a resting drag opens once.
     current.phase = 'quiet';
     paint(current);
-    sprungAt = { x: current.x, y: current.y };
+    guard = { x: current.x, y: current.y, resting: true, key: undefined };
     if (current.target.element.isConnected) current.target.open();
   }
 
@@ -164,31 +192,38 @@ export function createSpringLoadTracker(): SpringLoadTracker {
 
   return {
     over(target, { x, y }) {
-      // The guard lasts until the drag is reported anywhere else.
-      if (sprungAt && (sprungAt.x !== x || sprungAt.y !== y)) sprungAt = undefined;
+      const now = Date.now();
+      // The source repeats its event under a live drag, so one that comes
+      // after a long silence is taken for a new drag.
+      const resumed = now - seen > SPRING_LOAD_STALE_MS;
+      seen = now;
       // A drag reported over another target, or over none, has left this one.
-      if (hover && hover.target.key !== target?.key) cancel();
-      if (!target) return;
-      const seen = Date.now();
-      let current = hover;
-      // A quiet hover has no timer to end it. One left behind by a drag that
-      // ended without saying so must not keep the next drag shut. The guard
-      // is kept, so a drag still resting where the target opened stays shut.
-      if (current?.phase === 'quiet' && seen - current.seen > SPRING_LOAD_STALE_MS) {
+      // And a quiet hover has no timer to end it: one left behind by a drag
+      // that ended without saying so must not keep the next drag shut.
+      if (hover && (hover.target.key !== target?.key || (resumed && hover.phase === 'quiet'))) {
         cancel();
-        current = undefined;
       }
+      if (guard) {
+        if (Math.hypot(x - guard.x, y - guard.y) >= SPRING_LOAD_SLOP_PX) guard.resting = false;
+        if (guard.resting) {
+          // Still where the target opened, so whatever is here now slid here.
+          // (A hover at this point is the target that opened, already quiet.)
+          if (!hover) guard.key = target?.key;
+        } else if (resumed || !target || target.key !== guard.key) {
+          // The drag has moved, and is over something other than what slid
+          // under it: it is free to open things again. So is a new drag, which
+          // is what a report from elsewhere after a silence is. A drag that
+          // repeats slowly where it rests is the case above, and stays shut.
+          guard = undefined;
+        }
+      }
+      if (!target) return;
+      let current = hover;
       if (!current) {
-        if (sprungAt) return;
-        current = hover = {
-          target,
-          painted: undefined,
-          x,
-          y,
-          seen,
-          phase: 'quiet',
-          timer: undefined,
-        };
+        // Either the drag is resting where a target opened, or it is still
+        // over the target that slid under it then.
+        if (guard) return;
+        current = hover = { target, painted: undefined, x, y, phase: 'quiet', timer: undefined };
         if (!target.active) arm(current);
       } else if (current.target.element !== target.element) {
         // The same target on another element: the highlight moves with it.
@@ -198,12 +233,13 @@ export function createSpringLoadTracker(): SpringLoadTracker {
         paint(current, painted);
       }
       // The latest callback opens, and the latest point is where it sprang.
-      Object.assign(current, { target, x, y, seen });
+      Object.assign(current, { target, x, y });
       if (current.phase === 'due') spring(current);
     },
     cancel,
     end() {
-      sprungAt = undefined;
+      guard = undefined;
+      seen = -Infinity;
       cancel();
     },
     get hovered() {

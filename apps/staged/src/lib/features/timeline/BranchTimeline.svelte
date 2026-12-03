@@ -1167,6 +1167,14 @@
     items.length === 0 && pendingAdds.length === 0 && pendingItems.length === 0
   );
 
+  // The new-session buttons open their dialogs under a resting file drag
+  // (shared/springLoad.ts), but not while they are enlarged. They sit inside
+  // the branch card, which takes file drops itself, and on an empty timeline
+  // they fill the footer row: that is where a file meant for the card comes to
+  // rest, and a pause there would open a dialog and send the drop into a
+  // new-session prompt instead of onto the timeline.
+  let newSessionSpringLoadOff = $derived(newSessionDisabled || actionButtonsEnlarged);
+
   // ── Footer overflow ───────────────────────────────────────────────────
   //
   // The label tiers are container queries, but the `…` menu's content is
@@ -1599,7 +1607,10 @@
                   'spring-load-note',
                   actionButtonsEnlarged ? 'inline-flex flex-1' : 'inline-flex',
                 ]}
-                use:springLoadTarget={{ open: () => onNewNote?.(), disabled: newSessionDisabled }}
+                use:springLoadTarget={{
+                  open: () => onNewNote?.(),
+                  disabled: newSessionSpringLoadOff,
+                }}
               >
                 <Button
                   variant="ghost"
@@ -1645,7 +1656,10 @@
                   'spring-load-commit',
                   actionButtonsEnlarged ? 'inline-flex flex-1' : 'inline-flex',
                 ]}
-                use:springLoadTarget={{ open: () => onNewCommit?.(), disabled: newSessionDisabled }}
+                use:springLoadTarget={{
+                  open: () => onNewCommit?.(),
+                  disabled: newSessionSpringLoadOff,
+                }}
               >
                 <Button
                   variant="ghost"
@@ -1691,7 +1705,10 @@
                   'spring-load-review',
                   actionButtonsEnlarged ? 'inline-flex flex-1' : 'inline-flex',
                 ]}
-                use:springLoadTarget={{ open: () => onNewReview?.(), disabled: newSessionDisabled }}
+                use:springLoadTarget={{
+                  open: () => onNewReview?.(),
+                  disabled: newSessionSpringLoadOff,
+                }}
               >
                 <Button
                   variant="ghost"
@@ -1872,7 +1889,8 @@
   }
 
   /* A file drag from the OS that rests on a new-session button opens its
-     dialog, which takes the drop (shared/springLoad.ts). The wrapper carries
+     dialog, which takes the drop (shared/springLoad.ts), except while the
+     buttons are enlarged (newSessionSpringLoadOff). The wrapper carries
      the attribute, set from script, and the button takes the look of its own
      hover plus a ring, blinked off and on before the dialog opens. */
   .spring-load-note {

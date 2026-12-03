@@ -310,12 +310,18 @@ function ensureGlobalListener(): Promise<void> {
   return initPromise;
 }
 
-/** Tear down the global listener when neither registry has anyone left. */
+/**
+ * Tear down the global listener when neither registry has anyone left. What
+ * is known of the drag in progress goes with it: the rest of that drag will
+ * not be heard, and a later listener may come in on the middle of another
+ * one, whose `over` events must not pass for a drag that carried files.
+ */
 function releaseGlobalListenerIfIdle() {
   if (subscribers.length > 0 || springZones.length > 0 || !globalUnlisten) return;
   globalUnlisten();
   globalUnlisten = null;
   initPromise = null;
+  endDrag();
 }
 
 /**

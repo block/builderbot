@@ -683,6 +683,10 @@ fn normalize_ws_client_id(client_id: Option<String>) -> Option<String> {
 // the guard expression.
 #[allow(clippy::collapsible_match)]
 async fn handle_ws(mut socket: WebSocket, state: WebAppState, client_id: Option<String>) {
+    // A client that is listening is waiting on this process, whether or not
+    // a session is running: keep macOS from throttling it until the socket
+    // closes.
+    let _activity = crate::process_activity::hold_for_web_client();
     let pr_scheduler = client_id.as_ref().map(|client_id| {
         use tauri::Manager;
         let scheduler = Arc::clone(&state.app_handle.state::<Arc<PrPollScheduler>>());

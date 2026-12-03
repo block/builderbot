@@ -359,7 +359,7 @@ struct RunningSession {
     /// This entry's hold on the process activity that keeps macOS from
     /// throttling Staged while any session runs (see [`crate::process_activity`]).
     /// Released when the entry is dropped, on whatever path removes it.
-    _activity: crate::process_activity::SessionActivity,
+    _activity: crate::process_activity::ActivityHold,
 }
 
 impl RunningSession {

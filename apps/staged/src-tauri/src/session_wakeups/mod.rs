@@ -166,12 +166,23 @@ async fn run_app_pass(
     app_handle: &tauri::AppHandle,
     check_ins_from: i64,
 ) -> PassReport {
+    // Taken before the pass reads the rows: a wake-up armed while it runs
+    // holds the process activity from that moment (`arm::arm`), and a count
+    // the pass made without it must not let that hold go.
+    let activity = crate::process_activity::observe_armed_wakeups();
     let env = PassEnv {
         now: crate::store::now_timestamp(),
         check_ins_from,
         gate: || crate::launch_resume::answer_gate(app_handle),
         note_guidance: |session: &Session| note_guidance_for(app_handle, session),
         quitting: || crate::app_lifecycle::is_quitting(app_handle),
+        // An armed wake-up is work due later, so the process stays out of
+        // App Nap while there is one, and goes back to it when the last is
+        // delivered or removed. This is also what takes the hold for the
+        // wake-ups an earlier run of the app left armed.
+        left_armed: |armed: usize| {
+            crate::process_activity::settle_armed_wakeups(activity, armed > 0)
+        },
     };
     let report = run_pass(store, registry, env, |claim, message| {
         crate::session_commands::resume_claimed_session_for_store(

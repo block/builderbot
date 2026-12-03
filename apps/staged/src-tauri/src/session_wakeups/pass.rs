@@ -15,7 +15,7 @@ use super::message::{build_wake_up_message, summarize_targets};
 /// What a pass needs from the app, apart from the store and the registry.
 /// Functions rather than values so each is read when it matters, and so
 /// tests can stand in for the app.
-pub(crate) struct PassEnv<G, N, Q> {
+pub(crate) struct PassEnv<G, N, Q, A> {
     /// The current time (ms).
     pub(crate) now: i64,
     /// The time (ms) before which no check-in is delivered: the end of the
@@ -28,6 +28,11 @@ pub(crate) struct PassEnv<G, N, Q> {
     pub(crate) note_guidance: N,
     /// Whether the app is shutting down.
     pub(crate) quitting: Q,
+    /// Told how many wake-ups the pass left armed, once it has looked at
+    /// every one it listed. A pass that could not (the app is quitting, the
+    /// list could not be read) does not call it: what was armed before
+    /// still is, for all it knows.
+    pub(crate) left_armed: A,
 }
 
 /// What a pass did.
@@ -51,16 +56,17 @@ pub(crate) struct PassReport {
 /// Nothing is delivered once the app is quitting. A session started then
 /// would be cut off by the quit and offered back at the next launch; left
 /// alone, its wake-up is simply still armed at that launch.
-pub(crate) async fn run_pass<G, N, Q, R, Fut>(
+pub(crate) async fn run_pass<G, N, Q, A, R, Fut>(
     store: &Arc<Store>,
     registry: &Arc<SessionRegistry>,
-    env: PassEnv<G, N, Q>,
+    env: PassEnv<G, N, Q, A>,
     resume: R,
 ) -> PassReport
 where
     G: FnOnce() -> AnswerGate,
     N: Fn(&Session) -> String,
     Q: Fn() -> bool,
+    A: FnOnce(usize),
     R: Fn(ClaimedResume, String) -> Fut,
     Fut: Future<Output = Result<(), String>>,
 {
@@ -76,6 +82,7 @@ where
         }
     };
     if wakeups.is_empty() {
+        (env.left_armed)(0);
         return report;
     }
     // Taken before any session row is read, never after. Launch resume
@@ -86,12 +93,18 @@ where
     // ended.
     let gate = (env.gate)();
 
+    let armed_at_start = wakeups.len();
+    // Listed, and gone by the time the pass reached them.
+    let mut gone = 0;
     for listed in wakeups {
         let session_id = listed.session_id;
         let snapshot = match store.session_wakeup_snapshot(&session_id) {
             Ok(Some(snapshot)) => snapshot,
             // Cleared or delivered since the list was read.
-            Ok(None) => continue,
+            Ok(None) => {
+                gone += 1;
+                continue;
+            }
             Err(e) => {
                 log::warn!("[session_wakeups] could not read the wake-up for {session_id}: {e}");
                 continue;
@@ -170,6 +183,10 @@ where
             }
         }
     }
+    // Every wake-up a session is no longer waiting on has had its row
+    // removed, and each session has one row at most.
+    let no_longer_armed = gone + report.delivered.len() + report.dropped.len();
+    (env.left_armed)(armed_at_start.saturating_sub(no_longer_armed));
     report
 }
 

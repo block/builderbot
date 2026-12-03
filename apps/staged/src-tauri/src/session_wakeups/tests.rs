@@ -12,6 +12,7 @@ mod arm;
 mod changed;
 mod evaluate;
 mod launch;
+mod left_armed;
 mod message;
 mod pass;
 
@@ -191,6 +192,7 @@ impl Fixture {
                 gate: move || gate,
                 note_guidance: |_: &Session| GUIDANCE.to_string(),
                 quitting: || false,
+                left_armed: |_| {},
             },
             resumes.recorder(),
         )

@@ -2499,6 +2499,10 @@ pub fn run() {
                         std::collections::HashSet::new(),
                     )),
                 });
+                // A browser uses this process whether or not a session is
+                // running, and App Nap would otherwise stall it between
+                // sessions: requests, timers and all.
+                process_activity::hold_for_web_server();
             }
 
             app.handle().plugin(app_log::plugin())?;

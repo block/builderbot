@@ -407,6 +407,7 @@ async fn nothing_is_delivered_while_the_app_is_quitting() {
                 gate: AnswerGate::all_answered,
                 note_guidance: |_: &Session| GUIDANCE.to_string(),
                 quitting: || quitting.load(Ordering::SeqCst),
+                left_armed: |_| {},
             },
             resumes.recorder(),
         )
@@ -442,6 +443,7 @@ async fn a_quit_that_begins_mid_pass_stops_the_delivery() {
             note_guidance: |_: &Session| GUIDANCE.to_string(),
             // Not quitting when the pass starts; quitting from then on.
             quitting: || asked.swap(true, Ordering::SeqCst),
+            left_armed: |_| {},
         },
         resumes.recorder(),
     )

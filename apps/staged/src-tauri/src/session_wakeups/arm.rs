@@ -121,6 +121,11 @@ pub(crate) fn arm(
 
     let sessions = summarize_targets(store, &wakeup.targets, &arming.targets, gate);
     Ok(if arming.armed {
+        // The caller is about to end its turn, and the sessions it waits on
+        // may not be running in this process, or at all. The wake-up is work
+        // due later, on a timer: keep macOS from throttling the process
+        // until a pass finds no wake-up armed.
+        crate::process_activity::wakeup_armed();
         ArmOutcome::Armed { wakeup, sessions }
     } else {
         ArmOutcome::AlreadySatisfied { sessions }

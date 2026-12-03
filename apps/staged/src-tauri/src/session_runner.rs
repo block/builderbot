@@ -6464,16 +6464,28 @@ fn rate_limit_recovery_details(
 
     let usage_limit_message = usage_limit_message(error, provider_metadata);
 
-    // With no structured reset, the reset a usage-limit message prints
-    // (`resets 4:10pm (Australia/Melbourne)`) stands in for it. A structured
-    // reset always wins, and the parsed one goes through the same allowance
-    // check below.
-    if details.resets_at.is_none() {
-        details.resets_at = usage_limit_message.as_deref().and_then(|message| {
-            let reset_millis =
-                usage_limit_reset::reset_millis_from_usage_limit_message(message, now_millis)?;
-            epoch_to_rfc3339_utc(reset_millis, now_millis)
-        });
+    // The reset a usage-limit message prints (`resets 4:10pm
+    // (Australia/Melbourne)`) stands in for a structured reset that is
+    // missing, or already past when the printed one is still ahead: a stale
+    // `rejected` info would otherwise send the pause to the minute-scale
+    // backoff. A structured reset still ahead always wins, and the parsed
+    // one goes through the same allowance check below.
+    let printed_reset_millis = usage_limit_message.as_deref().and_then(|message| {
+        usage_limit_reset::reset_millis_from_usage_limit_message(message, now_millis)
+    });
+    let use_printed_reset = match details.resets_at.as_deref() {
+        None => true,
+        Some(structured) => {
+            crate::rate_limit_scheduler::parse_reset_timestamp_millis(structured)
+                .is_some_and(|millis| millis <= now_millis)
+                && printed_reset_millis.is_some_and(|millis| millis > now_millis)
+        }
+    };
+    if let Some(resets_at) = printed_reset_millis
+        .filter(|_| use_printed_reset)
+        .and_then(|millis| epoch_to_rfc3339_utc(millis, now_millis))
+    {
+        details.resets_at = Some(resets_at);
     }
 
     // The kind is the limit type the bridge reported. Failing that, a
@@ -11917,9 +11929,10 @@ draft file (its path is in your instructions), counting from the first non-blank
 
         let details = rate_limit_recovery_details(error, Some(&metadata), RESET_TEST_NOW_MILLIS);
 
+        // The end of the printed minute.
         assert_eq!(
             details.resets_at.as_deref(),
-            Some("2026-06-24T15:45:00.000Z")
+            Some("2026-06-24T15:46:00.000Z")
         );
         assert_eq!(details.kind.as_deref(), Some("usage_limit"));
     }

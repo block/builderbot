@@ -31,9 +31,66 @@ use jiff::Timestamp;
 /// skew, or the time the error took to be handled. A just-passed reset
 /// leaves the pause on the minute-scale backoff, since its window is due to
 /// have reopened, where the next day's occurrence would park it for a day.
+///
+/// A reset further past than this (the CLI's clock more than an hour behind
+/// Staged's, say on a workstation, or its saved state stale) is rolled to
+/// its next occurrence, and the two formats then fail differently:
+///
+/// - a date (`Dec 3 at 2am`) rolls a year ahead, past any allowance, so the
+///   reset is dropped and the pause takes the slow schedule a usage limit
+///   with no reset gets (40–50 min);
+/// - a time of day (`4:10pm`) rolls a day ahead, which is within the
+///   allowance, and would park the pause for about 22 hours. For a 5-hour or
+///   session limit, which never resets more than five hours ahead, a time of
+///   day more than [`SESSION_LIMIT_MAX_LEAD_MS`] ahead is dropped the same
+///   way. A weekly limit printed with a time alone cannot be told from its
+///   next-day occurrence and keeps the day's wait.
+///
+/// A wider grace would keep more of those past resets, but would also read
+/// a time-of-day reset that is genuinely almost a day ahead as just passed.
 const JUST_PASSED_GRACE_MS: i64 = 60 * 60_000;
 
+/// The furthest ahead a time-of-day reset of a 5-hour or session limit is
+/// trusted: the five-hour window, with an hour to spare for clock skew and
+/// DST. Further than this it is a past reset rolled to the next day (see
+/// [`JUST_PASSED_GRACE_MS`]).
+const SESSION_LIMIT_MAX_LEAD_MS: i64 = 6 * 60 * 60_000;
+
+/// A printed reset is truncated to the minute, so the real one can fall up
+/// to a minute after it (`4:10pm` for 16:10:45). The reset is taken as the
+/// end of its printed minute, so a retry scheduled just after it cannot land
+/// before the window reopens; a CLI that rounds instead costs the wait at
+/// most a minute.
+const PRINTED_MINUTE_MS: i64 = 60_000;
+
 /// The reset `message` prints, as UTC millis, when it has one in either
+/// format and names a zone the timezone database knows.
+///
+/// That is the end of the printed minute (see [`PRINTED_MINUTE_MS`]) of the
+/// instant [`printed_reset`] reads. A time of day more than
+/// [`SESSION_LIMIT_MAX_LEAD_MS`] ahead gives `None` when the message names a
+/// 5-hour or session limit, as does anything [`printed_reset`] cannot read.
+/// The caller still checks the result against the allowance for the limit's
+/// kind.
+pub(super) fn reset_millis_from_usage_limit_message(message: &str, now_millis: i64) -> Option<i64> {
+    let printed = printed_reset(message, now_millis)?;
+    let reset_millis = printed.millis.checked_add(PRINTED_MINUTE_MS)?;
+    let implausibly_far = !printed.has_date
+        && names_a_session_limit(message)
+        && reset_millis.saturating_sub(now_millis) > SESSION_LIMIT_MAX_LEAD_MS;
+    (!implausibly_far).then_some(reset_millis)
+}
+
+/// A reset as printed, to the minute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrintedReset {
+    /// The instant the printed wall-clock time names, in UTC millis.
+    millis: i64,
+    /// Whether the message printed a date, not a time of day alone.
+    has_date: bool,
+}
+
+/// The instant the reset in `message` names, when it has one in either
 /// format and names a zone the timezone database knows.
 ///
 /// Of the instants the printed wall-clock time can mean (the day before,
@@ -45,9 +102,8 @@ const JUST_PASSED_GRACE_MS: i64 = 60 * 60_000;
 /// (jiff's `compatible` disambiguation).
 ///
 /// `None` for text with no reset in these formats, an impossible time or
-/// date, or an unknown zone. The caller still checks the result against the
-/// allowance for the limit's kind.
-pub(super) fn reset_millis_from_usage_limit_message(message: &str, now_millis: i64) -> Option<i64> {
+/// date, or an unknown zone.
+fn printed_reset(message: &str, now_millis: i64) -> Option<PrintedReset> {
     let captures = reset_pattern().captures(message)?;
     let hour12: i8 = captures.name("hour")?.as_str().parse().ok()?;
     let minute: i8 = captures
@@ -65,6 +121,7 @@ pub(super) fn reset_millis_from_usage_limit_message(message: &str, now_millis: i
 
     let now = Timestamp::from_millisecond(now_millis).ok()?;
     let today = now.to_zoned(zone.clone()).date();
+    let has_date = captures.name("month").is_some() && captures.name("day").is_some();
     let candidate_dates: Vec<Date> = match (captures.name("month"), captures.name("day")) {
         (Some(month), Some(day)) => {
             let month = month_number(month.as_str())?;
@@ -90,6 +147,21 @@ pub(super) fn reset_millis_from_usage_limit_message(message: &str, now_millis: i
         .map(|zoned| zoned.timestamp().as_millisecond())
         .filter(|millis| *millis >= earliest_accepted)
         .min()
+        .map(|millis| PrintedReset { millis, has_date })
+}
+
+/// Whether `message` names the five-hour (session) limit, as against the
+/// weekly one: `You've hit your 5-hour limit`, `... your session limit`.
+fn names_a_session_limit(message: &str) -> bool {
+    let message = message.to_lowercase();
+    [
+        "5-hour limit",
+        "5 hour limit",
+        "five-hour limit",
+        "session limit",
+    ]
+    .iter()
+    .any(|wording| message.contains(wording))
 }
 
 /// `resets`, then an optional `<Mon> <d>` followed by a comma or `at`, a
@@ -131,10 +203,20 @@ mod tests {
         text.parse::<Timestamp>().unwrap().as_millisecond()
     }
 
-    /// The reset `message` gives at `now`, as an RFC3339 UTC instant.
+    fn rfc3339(millis: i64) -> String {
+        Timestamp::from_millisecond(millis).unwrap().to_string()
+    }
+
+    /// The instant the reset `message` prints names at `now`, as an RFC3339
+    /// UTC instant.
     fn reset_at(message: &str, now: &str) -> Option<String> {
-        reset_millis_from_usage_limit_message(message, utc(now))
-            .map(|millis| Timestamp::from_millisecond(millis).unwrap().to_string())
+        printed_reset(message, utc(now)).map(|reset| rfc3339(reset.millis))
+    }
+
+    /// The reset `message` gives at `now` once rounded up and checked, as an
+    /// RFC3339 UTC instant.
+    fn rounded_reset_at(message: &str, now: &str) -> Option<String> {
+        reset_millis_from_usage_limit_message(message, utc(now)).map(rfc3339)
     }
 
     const MELBOURNE_LIMIT: &str =
@@ -215,6 +297,107 @@ mod tests {
         assert_eq!(
             reset_at(MELBOURNE_LIMIT, "2026-12-03T05:13:00Z").as_deref(),
             Some("2026-12-03T05:10:00Z")
+        );
+    }
+
+    #[test]
+    fn the_grace_for_a_just_passed_reset_is_an_hour_for_either_form() {
+        // 4:10pm AEDT is 05:10Z. 59 minutes past it is still that reset;
+        // 61 minutes past it is the next occurrence.
+        const DATED: &str =
+            "You've hit your weekly limit · resets Dec 3 at 4:10pm (Australia/Melbourne)";
+        let within = "2026-12-03T06:09:00Z";
+        let beyond = "2026-12-03T06:11:00Z";
+
+        assert_eq!(
+            reset_at(MELBOURNE_LIMIT, within).as_deref(),
+            Some("2026-12-03T05:10:00Z")
+        );
+        assert_eq!(
+            reset_at(MELBOURNE_LIMIT, beyond).as_deref(),
+            Some("2026-12-04T05:10:00Z")
+        );
+
+        assert_eq!(
+            reset_at(DATED, within).as_deref(),
+            Some("2026-12-03T05:10:00Z")
+        );
+        assert_eq!(
+            reset_at(DATED, beyond).as_deref(),
+            Some("2027-12-03T05:10:00Z")
+        );
+    }
+
+    #[test]
+    fn a_reset_is_taken_as_the_end_of_its_printed_minute() {
+        // `4:10pm` may stand for 16:10:45: the retry must not land before
+        // that, so the reset is 16:11:00.
+        assert_eq!(
+            rounded_reset_at(MELBOURNE_LIMIT, "2026-12-03T05:02:55Z").as_deref(),
+            Some("2026-12-03T05:11:00Z")
+        );
+        assert_eq!(
+            rounded_reset_at(
+                "You've hit your weekly limit · resets Dec 4 at 2am (Australia/Melbourne)",
+                "2026-12-03T05:02:55Z"
+            )
+            .as_deref(),
+            Some("2026-12-03T15:01:00Z")
+        );
+        // A just-passed reset is rounded too, and may land a moment ahead.
+        assert_eq!(
+            rounded_reset_at(MELBOURNE_LIMIT, "2026-12-03T05:10:30Z").as_deref(),
+            Some("2026-12-03T05:11:00Z")
+        );
+    }
+
+    #[test]
+    fn a_session_limit_time_of_day_more_than_six_hours_ahead_is_dropped() {
+        // More than an hour past, today's 4:10pm rolls to tomorrow's. The
+        // five-hour window never resets that far ahead, so it is dropped
+        // rather than parking the pause for a day.
+        assert_eq!(
+            rounded_reset_at(MELBOURNE_LIMIT, "2026-12-03T06:11:00Z"),
+            None
+        );
+        assert_eq!(
+            rounded_reset_at(
+                "You've hit your session limit · resets 4:10pm (Australia/Melbourne)",
+                "2026-12-03T06:11:00Z"
+            ),
+            None
+        );
+        // Six hours ahead once rounded is kept; a minute more is not.
+        assert_eq!(
+            rounded_reset_at(MELBOURNE_LIMIT, "2026-12-02T23:11:00Z").as_deref(),
+            Some("2026-12-03T05:11:00Z")
+        );
+        assert_eq!(
+            rounded_reset_at(MELBOURNE_LIMIT, "2026-12-02T23:10:00Z"),
+            None
+        );
+    }
+
+    #[test]
+    fn only_a_session_limit_time_of_day_is_held_to_six_hours() {
+        let now = "2026-12-03T06:11:00Z";
+        // A weekly limit printed with a time alone keeps the next day's.
+        assert_eq!(
+            rounded_reset_at(
+                "You've hit your weekly limit · resets 4:10pm (Australia/Melbourne)",
+                now
+            )
+            .as_deref(),
+            Some("2026-12-04T05:11:00Z")
+        );
+        // A session limit printed with a date is not a rolled time of day.
+        assert_eq!(
+            rounded_reset_at(
+                "You've hit your session limit · resets Dec 4 at 4:10pm (Australia/Melbourne)",
+                now
+            )
+            .as_deref(),
+            Some("2026-12-04T05:11:00Z")
         );
     }
 

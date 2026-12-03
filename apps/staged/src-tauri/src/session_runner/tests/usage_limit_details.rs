@@ -89,7 +89,7 @@ fn a_weekly_limit_with_no_reset_keeps_its_limit_type() {
 
     assert_eq!(
         details.resets_at.as_deref(),
-        Some("2026-06-24T15:45:00.000Z")
+        Some("2026-06-24T15:46:00.000Z")
     );
     assert_eq!(details.kind.as_deref(), Some("seven_day_opus"));
 
@@ -103,25 +103,26 @@ fn a_weekly_limit_with_no_reset_keeps_its_limit_type() {
 
 #[test]
 fn the_wording_of_a_reached_usage_limit_names_the_kind() {
-    // With the reset each prints, where it prints one this reads.
+    // With the reset each prints, where it prints one this reads, as the
+    // end of its printed minute.
     for (message, resets_at) in [
         (
             "Internal error: You've hit your session limit · resets 3:45pm (UTC)",
-            Some("2026-06-24T15:45:00.000Z"),
+            Some("2026-06-24T15:46:00.000Z"),
         ),
         (
             "Internal error: You've hit your weekly limit · resets Jun 30, 7pm (UTC)",
-            Some("2026-06-30T19:00:00.000Z"),
+            Some("2026-06-30T19:01:00.000Z"),
         ),
         (
             "Internal error: You've hit your Opus limit · resets Jun 30, 7pm (UTC)",
-            Some("2026-06-30T19:00:00.000Z"),
+            Some("2026-06-30T19:01:00.000Z"),
         ),
         ("Internal error: You\u{2019}ve hit your session limit", None),
         ("Internal error: You've reached your weekly limit", None),
         (
             "Internal error: You're out of extra usage · resets 3:45pm (UTC)",
-            Some("2026-06-24T15:45:00.000Z"),
+            Some("2026-06-24T15:46:00.000Z"),
         ),
         (
             "Internal error: Claude usage limit reached. Your limit will reset at 3pm (UTC).",
@@ -138,16 +139,17 @@ fn the_wording_of_a_reached_usage_limit_names_the_kind() {
 #[test]
 fn the_printed_reset_of_a_bare_error_is_read_in_its_zone() {
     // The two formats a freshly started Claude process refuses a prompt
-    // with, captured on 2026-12-03 (16:02:55 AEDT).
+    // with, captured on 2026-12-03 (16:02:55 AEDT). Each reset is the end
+    // of its printed minute.
     const NOW_MILLIS: i64 = 1_796_274_175_896;
     for (message, resets_at) in [
         (
             "Internal error: You've hit your 5-hour limit · resets 4:10pm (Australia/Melbourne)",
-            "2026-12-03T05:10:00.000Z",
+            "2026-12-03T05:11:00.000Z",
         ),
         (
             "Internal error: You've hit your weekly limit · resets Dec 4 at 2am (Australia/Melbourne)",
-            "2026-12-03T15:00:00.000Z",
+            "2026-12-03T15:01:00.000Z",
         ),
     ] {
         let metadata = prompt_error("rate_limit", message);
@@ -193,6 +195,76 @@ fn a_structured_reset_wins_over_the_printed_one() {
 }
 
 #[test]
+fn a_structured_reset_already_past_gives_way_to_a_printed_one_ahead() {
+    // A stale `rejected` info whose reset (14:30) is half an hour past,
+    // with a message printing a reset still ahead (5pm).
+    let stale = serde_json::json!({
+        "status": "rejected",
+        "resetsAt": 1_782_311_400,
+        "rateLimitType": "five_hour",
+    });
+    let with_message = |message: &str| {
+        let mut metadata = claude_limit_metadata(Some(stale.clone()), None);
+        metadata["acp"]["promptError"]["message"] = serde_json::json!(message);
+        metadata
+    };
+
+    let metadata = with_message("Internal error: You've hit your session limit · resets 5pm (UTC)");
+    let details = recovery("Prompt failed", Some(&metadata));
+    assert_eq!(
+        details.resets_at.as_deref(),
+        Some("2026-06-24T17:01:00.000Z")
+    );
+    // The kind is still the one the info reported.
+    assert_eq!(details.kind.as_deref(), Some("five_hour"));
+
+    // A printed reset that has passed too, or none that can be read, leaves
+    // the structured one.
+    for message in [
+        "Internal error: You've hit your session limit · resets 2:30pm (UTC)",
+        "Internal error: You've hit your session limit · resets 5pm (Nowhere/Special)",
+        "Internal error: You've hit your session limit",
+    ] {
+        let metadata = with_message(message);
+        let details = recovery("Prompt failed", Some(&metadata));
+        assert_eq!(
+            details.resets_at.as_deref(),
+            Some("2026-06-24T14:30:00.000Z"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn the_grace_boundary_of_a_printed_reset_falls_back_safely() {
+    // 59 minutes after the printed 2pm (UTC), either form is still that
+    // reset, as the end of its minute; the scheduler sends it to the
+    // minute-scale backoff.
+    const WITHIN: i64 = RESET_TEST_NOW_MILLIS - 60_000;
+    // 61 minutes after it, either form rolls to its next occurrence, and
+    // both are dropped: the date a year ahead is past any allowance, and the
+    // time of day a day ahead is further than a session limit resets.
+    const BEYOND: i64 = RESET_TEST_NOW_MILLIS + 60_000;
+    for message in [
+        "Internal error: You've hit your session limit · resets 2pm (UTC)",
+        "Internal error: You've hit your weekly limit · resets Jun 24 at 2pm (UTC)",
+    ] {
+        let metadata = prompt_error("rate_limit", message);
+
+        let details = rate_limit_recovery_details("Prompt failed", Some(&metadata), WITHIN);
+        assert_eq!(
+            details.resets_at.as_deref(),
+            Some("2026-06-24T14:01:00.000Z"),
+            "{message}"
+        );
+
+        let details = rate_limit_recovery_details("Prompt failed", Some(&metadata), BEYOND);
+        assert_eq!(details.resets_at, None, "{message}");
+        assert_eq!(details.kind.as_deref(), Some("usage_limit"), "{message}");
+    }
+}
+
+#[test]
 fn a_printed_reset_that_cannot_be_used_falls_back_to_none() {
     for message in [
         // A zone the database does not know.
@@ -229,7 +301,7 @@ fn a_bare_status_gives_way_to_the_wording() {
 
     assert_eq!(
         details.resets_at.as_deref(),
-        Some("2026-06-24T15:45:00.000Z")
+        Some("2026-06-24T15:46:00.000Z")
     );
     assert_eq!(details.kind.as_deref(), Some("usage_limit"));
 }

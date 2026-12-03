@@ -395,7 +395,7 @@ mod tests {
         assert_eq!(
             decision.recovery,
             Some(RateLimitRecovery {
-                resets_at: Some("2026-11-12T11:00:00.000Z".to_string()),
+                resets_at: Some("2026-11-12T11:01:00.000Z".to_string()),
                 kind: Some("usage_limit".to_string()),
             })
         );
@@ -414,15 +414,16 @@ mod tests {
         assert_eq!(parked.rate_limit_kind.as_deref(), Some("usage_limit"));
         assert_eq!(
             parked.rate_limit_resets_at.as_deref(),
-            Some("2026-11-12T11:00:00.000Z")
+            Some("2026-11-12T11:01:00.000Z")
         );
         assert_eq!(bookkeeping.attempt, 1);
         assert_eq!(bookkeeping.reason.as_deref(), Some("reset_at"));
         let retry_at = bookkeeping.next_retry_at.expect("a retry is scheduled");
-        let reset_at = LIMIT_RESETS_AT_SECS * 1_000;
+        // The printed 11am is taken as its minute's end, 11:01.
+        let reset_at = LIMIT_RESETS_AT_SECS * 1_000 + MINUTE_MS;
         assert!(
             (reset_at..=reset_at + 6 * MINUTE_MS).contains(&retry_at),
-            "the retry follows the reset: {}",
+            "the retry follows the end of the printed minute: {}",
             retry_at - reset_at
         );
     }
@@ -462,7 +463,7 @@ mod tests {
         assert_eq!(
             recovery,
             RateLimitRecovery {
-                resets_at: Some("2026-11-14T02:00:00.000Z".to_string()),
+                resets_at: Some("2026-11-14T02:01:00.000Z".to_string()),
                 kind: Some("usage_limit".to_string()),
             }
         );
@@ -484,8 +485,8 @@ mod tests {
         .expect("the pause writes retry bookkeeping");
         assert_eq!(bookkeeping.attempt, 2);
         assert_eq!(bookkeeping.reason.as_deref(), Some("reset_at"));
-        // 2026-11-14T02:00:00Z.
-        let reset_at = 1_794_621_600_000;
+        // 2026-11-14T02:01:00Z, the end of the printed minute.
+        let reset_at = 1_794_621_660_000;
         let retry_at = bookkeeping.next_retry_at.expect("a retry is scheduled");
         assert!(
             (reset_at..=reset_at + 6 * MINUTE_MS).contains(&retry_at),

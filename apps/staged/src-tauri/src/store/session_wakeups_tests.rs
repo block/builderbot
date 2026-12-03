@@ -667,6 +667,71 @@ fn the_wake_ups_of_many_sessions_are_read_under_one_reader() {
     assert_eq!(one_at_a_time.len(), asked.len(), "{one_at_a_time:?}");
 }
 
+/// One row this build cannot decode costs its own session its answer and no
+/// other: a list that asks about its sessions together still hears about the
+/// rest, as it did when it asked about each on its own. Asked about alone,
+/// the row is still an error.
+#[test]
+fn a_row_that_cannot_be_decoded_is_left_out_of_a_batch_and_logged() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::deferred_log::capture;
+
+    let store = Store::in_memory().unwrap();
+    let repo = running_session(&store, "repo work");
+    let first = running_session(&store, "first asked about");
+    let broken = running_session(&store, "its row cannot be decoded");
+    let last = running_session(&store, "last asked about");
+    arm(&store, &wakeup(&first, &[&repo], 1_000));
+    arm(&store, &wakeup(&broken, &[&repo], 2_000));
+    arm(&store, &wakeup(&last, &[&repo], 3_000));
+    // Text that is no number stays text in an INTEGER column.
+    store
+        .hold_connection()
+        .execute(
+            "UPDATE session_wakeups SET created_at = 'yesterday' WHERE session_id = ?1",
+            params![broken.id],
+        )
+        .unwrap();
+    assert!(store.get_session_wakeup(&broken.id).is_err());
+
+    let written: Rc<RefCell<Vec<(log::Level, String)>>> = Rc::default();
+    let capturing = capture::lines({
+        let written = Rc::clone(&written);
+        move |level, line| written.borrow_mut().push((level, line.to_string()))
+    });
+    let asked = vec![first.id.clone(), broken.id.clone(), last.id.clone()];
+    let armed = store
+        .get_session_wakeups(&asked)
+        .expect("the sessions whose rows can be read are answered for");
+    drop(capturing);
+
+    let mut sessions: Vec<_> = armed.keys().cloned().collect();
+    sessions.sort();
+    let mut expected = vec![first.id.clone(), last.id.clone()];
+    expected.sort();
+    assert_eq!(sessions, expected);
+    for session_id in &expected {
+        assert_eq!(
+            armed.get(session_id),
+            store.get_session_wakeup(session_id).unwrap().as_ref()
+        );
+    }
+    // The row is named, so the gap in the list can be traced to it.
+    let written = written.borrow();
+    let about_the_row: Vec<_> = written
+        .iter()
+        .filter(|(_, line)| line.contains(&broken.id))
+        .collect();
+    assert_eq!(about_the_row.len(), 1, "{written:?}");
+    assert_eq!(about_the_row[0].0, log::Level::Warn, "{written:?}");
+    assert!(
+        about_the_row[0].1.contains("cannot be decoded"),
+        "{written:?}"
+    );
+}
+
 #[test]
 fn asking_about_no_session_takes_no_connection() {
     let store = Store::in_memory().unwrap();

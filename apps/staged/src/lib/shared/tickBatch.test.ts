@@ -82,6 +82,31 @@ describe('createTickBatch', () => {
     expect(await early).toEqual({ a: 1 });
   });
 
+  it('closes a request at the first microtask after its first ask, not at the end of the task', async () => {
+    const send = vi.fn(async (keys: string[]) =>
+      Object.fromEntries(keys.map((key) => [key, key.toUpperCase()]))
+    );
+    const batch = createTickBatch(send);
+
+    // Queued before the first ask: it runs before the request is sent.
+    const queuedBefore = Promise.resolve().then(() => batch.ask(['b']));
+    const first = batch.ask(['a']);
+    // Queued after it, in the same task: the request has gone by then.
+    const queuedAfter = Promise.resolve().then(() => batch.ask(['c']));
+    const afterAnAwait = (async () => {
+      await Promise.resolve();
+      return batch.ask(['d']);
+    })();
+
+    expect(await Promise.all([first, queuedBefore, queuedAfter, afterAnAwait])).toEqual([
+      { a: 'A' },
+      { b: 'B' },
+      { c: 'C' },
+      { d: 'D' },
+    ]);
+    expect(send.mock.calls).toEqual([[['a', 'b']], [['c', 'd']]]);
+  });
+
   it('resolves an ask for no keys without a request', async () => {
     const send = vi.fn(async () => ({}));
     const batch = createTickBatch(send);

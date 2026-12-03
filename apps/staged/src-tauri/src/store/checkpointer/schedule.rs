@@ -31,6 +31,19 @@
 //!
 //! A count that goes down means the WAL started again from its first
 //! frame, and everything known about the old one is dropped.
+//!
+//! A count that does not go down is taken for the same WAL, also after a
+//! pass that copied all of it. The WAL can start again then, but it does so
+//! only if no read that began before the pass ended is still open at the
+//! next commit; otherwise the commit appends, and the counts read the same
+//! either way (1,100 copied, then 1,300: 200 more frames, or a new WAL of
+//! 1,300). Taking it for a new WAL would make every commit that appends
+//! behind such a read a pass at once, which is what rule 3's wait is there
+//! to prevent, and reads that overlap commits are the usual case on a busy
+//! store. Taken for the same WAL, the one case that is counted wrongly is a
+//! new WAL whose first commit alone is larger than all of the last: its
+//! pass comes with the follow-up, a wait at most, and that pass reports the
+//! real counts.
 
 use std::time::{Duration, Instant};
 
@@ -318,9 +331,31 @@ mod tests {
         assert_eq!(schedule.due(), Due::Now);
     }
 
+    /// A pass that copied the whole WAL does not mean the next commit
+    /// starts a new one: a read still open from before the pass ended makes
+    /// SQLite append. The commit's frames are then a few more to follow up,
+    /// not a WAL's worth to pass over at once, so what is known is kept.
+    #[test]
+    fn a_commit_appended_after_a_pass_that_left_nothing_is_followed_up() {
+        let mut schedule = schedule();
+        let ended = Instant::now();
+        schedule.committed(1100);
+        pass(&mut schedule, ended, 1100);
+        // A read holds the WAL: this commit's 5 frames go on its end.
+        schedule.committed(1105);
+        assert_eq!(schedule.checkpointed(), 1100);
+        assert_eq!(schedule.due(), Due::At(ended + FOLLOW_UP));
+        // And so does each commit after it, until there is a limit's worth.
+        schedule.committed(1110);
+        assert_eq!(schedule.due(), Due::At(ended + FOLLOW_UP));
+        schedule.committed(2100);
+        assert_eq!(schedule.due(), Due::Now);
+    }
+
     /// One commit can be larger than the whole of the last WAL, and then
-    /// the count never went down. What is known is stale until a pass
-    /// corrects it, and the follow-up makes that pass.
+    /// the count never went down: the same counts as the appended commits
+    /// above. What is known is stale until a pass corrects it, and the
+    /// follow-up makes that pass.
     #[test]
     fn a_new_wal_larger_than_the_last_is_put_right_by_the_follow_up() {
         let mut schedule = schedule();

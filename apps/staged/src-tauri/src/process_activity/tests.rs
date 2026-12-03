@@ -342,3 +342,30 @@ fn the_web_server_and_each_of_its_clients_hold_the_activity() {
         "handle_ws must hold the process activity for as long as the socket is open"
     );
 }
+
+/// The web server's hold is taken once and never let go, which is what
+/// makes a socket that has gone quiet harmless: its own hold adds nothing.
+/// A change that lowers the latch makes each socket's hold count, and
+/// `handle_ws` ends a socket only when a send to it fails. It has to get a
+/// ping of its own or an idle timeout in that same change (see
+/// [`hold_for_web_server`](super::hold_for_web_server)), and this test is
+/// then rewritten to pin that instead.
+#[test]
+fn the_web_server_hold_is_never_lowered() {
+    let source = include_str!("../process_activity.rs");
+    let uses: Vec<&str> = source
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.contains("WEB_SERVER") && !line.starts_with("//"))
+        .collect();
+    assert_eq!(
+        uses,
+        vec![
+            "static WEB_SERVER: ActivityLatch<'static, Platform> =",
+            "WEB_SERVER.raise();",
+        ],
+        "the web server's latch is only ever raised; before lowering it, give \
+         web_server::handle_ws a ping or an idle timeout, or a half-open socket holds the \
+         process activity until a send to it fails"
+    );
+}

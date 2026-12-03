@@ -2534,6 +2534,9 @@ pub fn start_session(
                     },
                 )
                 .await;
+                // What another session records from here on came after this
+                // turn's end (see `auth_resume`).
+                let turn_ended_at = crate::store::now_timestamp();
                 // Why setup failed, when a start over can fix it (see
                 // `startup_restart`). Read off the settle: the error text
                 // reaches here wrapped by the SDK.
@@ -2672,10 +2675,15 @@ pub fn start_session(
                 // wait is the startup retry's, with the same standing: the
                 // failed connection has settled, so the run holds no setup
                 // slot and no agent process, and a Stop or a quit ends it
-                // and the run. The resume is then a turn of this run, like
-                // the `write_note` follow-up below: its prompt row is
+                // and the run. A sign-out fails every session mid-turn the
+                // same way, so the resume is made only if, by the end of the
+                // wait, another session has shown the credential works since
+                // this turn failed. The resume is then a turn of this run,
+                // like the `write_note` follow-up below: its prompt row is
                 // stored, and the next connection loads the agent's session.
-                // A second `auth_required` falls through to the error.
+                // A resume that is not confirmed, and a second
+                // `auth_required`, fall through to the error, with no agent
+                // started.
                 if let Some(resume) = auth_resumes.after_turn(
                     &store,
                     &config.session_id,
@@ -2683,6 +2691,7 @@ pub fn start_session(
                         result: &turn_result,
                         prompt_failed: prompt_failed.get(),
                         began_at: turn_began_at,
+                        ended_at: turn_ended_at,
                         ruled_out: failure_ruled_out,
                     },
                     |session_id| registry.is_running(session_id),
@@ -2694,11 +2703,13 @@ pub fn start_session(
                     {
                         return Ok(AgentRunOutcome::Cancelled);
                     }
-                    prompt = auth_resumes
-                        .store_prompt(&store, &config.session_id)?
-                        .to_string();
-                    agent_session_id = Some(resume.agent_session_id);
-                    continue;
+                    if auth_resumes.confirm(&store, &config.session_id, &resume) {
+                        prompt = auth_resumes
+                            .store_prompt(&store, &config.session_id)?
+                            .to_string();
+                        agent_session_id = Some(resume.agent_session_id);
+                        continue;
+                    }
                 }
 
                 if !should_validate_pikchr_after_turn(&turn_result, cancel_token.is_cancelled()) {

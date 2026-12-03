@@ -7,11 +7,15 @@
  * phone coming back from the background sends them all together, and on a
  * loaded machine they queued behind each other for the readers.
  *
- * Here the keys asked about are collected until the current task and its
- * microtasks have run, then sent as one request to a command that answers
- * for a set of keys under one reader. Whatever asks synchronously one after
- * another (a loop over rows, the effects of one render) shares a request.
- * What is asked later is in the next one, so nothing waits on a timer.
+ * Here the keys asked about are collected until the first microtask after
+ * the first of them was asked for, then sent as one request to a command
+ * that answers for a set of keys under one reader. Whatever asks
+ * synchronously one after another (a loop over rows, the effects of one
+ * flush) shares a request, and so does a microtask that was already queued
+ * when the first key was asked for. What is asked later is in the next
+ * request, and that includes an ask made after an `await` in the same
+ * task: the request does not wait for the task and all its microtasks to
+ * finish. Nothing waits on a timer.
  *
  * The answer is a record with an entry only for the keys that have
  * something, as the backend sends it. Each asker gets the entries for the
@@ -20,8 +24,9 @@
  */
 export interface TickBatch<V> {
   /**
-   * The entries for `keys`, from the request this tick's keys are sent in.
-   * Asking for no keys resolves to an empty record and sends nothing.
+   * The entries for `keys`, from the request they are sent in: the one
+   * being filled, or a new one that is sent at the next microtask. Asking
+   * for no keys resolves to an empty record and sends nothing.
    */
   ask(keys: readonly string[]): Promise<Record<string, V>>;
 }

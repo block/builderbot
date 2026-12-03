@@ -28,6 +28,18 @@
 //!   working. That is a `running` row with the same provider, on this
 //!   machine, that this process has a run for. A session waiting out its own
 //!   resume counts, so the sessions of one credential event see each other.
+//! - The credential has been seen to work since ([`AuthResumes::confirm`],
+//!   asked once the wait is over): another session of the agent on this
+//!   machine was answered by its provider after this turn failed. The
+//!   clustering condition cannot tell a refresh that failed for a moment
+//!   from a sign-out, which also fails every session that is mid-turn, and
+//!   someone who always has several sessions running would have every
+//!   sign-out answered with a second agent. A `running` row shows only that
+//!   a session has not failed yet. A tool call or a finished turn recorded
+//!   after the failure shows the provider took the credential after it
+//!   (`Store::first_session_answered_by_provider_since`). When every
+//!   session fails together none records one, and each fails with the
+//!   agent's error after its wait, with no agent started.
 //! - The session has not been resumed this way before. The resume prompt is
 //!   stored as a user row, and a session whose transcript holds one is not
 //!   given a second, in this run or a later one. No state is kept beyond the
@@ -36,12 +48,15 @@
 //!
 //! The resume is a turn of the same run, as a `write_note` follow-up is. The
 //! run waits ([`AuthResumes::wait_before`], on `startup_backoff`'s 30 to
-//! 60 s), stores [`AUTH_RESUME_PROMPT`] as the turn's prompt row, and
-//! connects again with `session/load`. The failed connection has settled by
-//! then and its agent process is gone, so the run holds no setup slot and no
-//! agent while it waits. A Stop or a quit ends the wait at once and the run
-//! ends cancelled, with no prompt row written and no agent started. The row
-//! stays `running` throughout.
+//! 60 s), asks [`AuthResumes::confirm`], stores [`AUTH_RESUME_PROMPT`] as
+//! the turn's prompt row, and connects again with `session/load`. The failed
+//! connection has settled by then and its agent process is gone, so the run
+//! holds no setup slot and no agent while it waits. A Stop or a quit ends
+//! the wait at once and the run ends cancelled, with no prompt row written
+//! and no agent started. The row stays `running` throughout. A resume that
+//! is not confirmed is not spent: the session fails with the agent's error,
+//! as it would have with no wait, and a later run of it may still be
+//! resumed.
 //!
 //! A second `auth_required`, on the resumed turn or any later one, is the
 //! session's error, with the message it has always had.
@@ -75,16 +90,24 @@ pub(super) struct EndedTurn<'a> {
     pub(super) prompt_failed: bool,
     /// When the turn's connection began (`store::now_timestamp`).
     pub(super) began_at: i64,
+    /// When it settled, which for a failed turn is when it failed.
+    pub(super) ended_at: i64,
     /// A Stop, a quit or a reattached turn: not a failure to resume from.
     pub(super) ruled_out: bool,
 }
 
-/// A resume to make: load `agent_session_id` and send [`AUTH_RESUME_PROMPT`].
+/// A resume to make once the wait is over and [`AuthResumes::confirm`]
+/// agrees: load `agent_session_id` and send [`AUTH_RESUME_PROMPT`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct AuthResume {
     pub(super) agent_session_id: String,
-    /// The other sessions of the agent that were still working.
-    pub(super) others_working: usize,
+    /// The agent whose sessions share the credential.
+    pub(super) provider: String,
+    /// The other sessions of the agent that were still working when the
+    /// turn failed, oldest first.
+    pub(super) others_working: Vec<String>,
+    /// When the turn failed (`store::now_timestamp`).
+    pub(super) failed_at: i64,
 }
 
 /// Why a turn that ended on `auth_required` is not resumed.
@@ -98,6 +121,9 @@ pub(super) enum Declined {
     TurnNotUnderWay,
     /// No other session of the agent is working.
     NoOtherSessionWorking,
+    /// None of the agent's other sessions was answered by its provider
+    /// between the turn's failure and the end of the wait.
+    CredentialNotSeenWorking,
     /// The agent has no stored session to load.
     NoAgentSession,
     /// The store could not answer one of the questions above.
@@ -111,6 +137,10 @@ impl Declined {
             Self::AlreadyResumed => "the session was already resumed once after auth_required",
             Self::TurnNotUnderWay => "the agent had not reached its provider in this turn",
             Self::NoOtherSessionWorking => "no other session of the agent is still working",
+            Self::CredentialNotSeenWorking => {
+                "no other session of the agent has been answered by its provider since the \
+                 turn failed"
+            }
             Self::NoAgentSession => "the agent has no stored session to load",
             Self::StoreUnread => "the store could not be read to decide",
         }
@@ -136,8 +166,8 @@ pub(super) struct AuthResumes {
     remote: bool,
     /// The run's configured provider, for a row that records none.
     fallback_provider: Option<String>,
-    /// Whether this run has decided on its resume. The transcript says the
-    /// same once the prompt row is stored.
+    /// Whether this run has spent its resume ([`Self::confirm`]). The
+    /// transcript says the same once the prompt row is stored.
     resumed: bool,
     /// How long the resume waits first.
     backoff: RetryBackoff,
@@ -161,10 +191,12 @@ impl AuthResumes {
         self
     }
 
-    /// Whether `turn` ended on a transient `auth_required` (see the module
-    /// docs for what that takes). `is_running` says whether this process has
-    /// a run for a session (`SessionRegistry::is_running`). Reads the store
-    /// only for a turn that failed on the agent's answer to its prompt.
+    /// Whether `turn` ended on an `auth_required` that may be transient:
+    /// everything the module docs ask for that can be read as the turn ends.
+    /// What is left is [`Self::confirm`], after the wait. `is_running` says
+    /// whether this process has a run for a session
+    /// (`SessionRegistry::is_running`). Reads the store only for a turn that
+    /// failed on the agent's answer to its prompt.
     pub(super) fn judge(
         &self,
         store: &Store,
@@ -219,16 +251,15 @@ impl AuthResumes {
             .provider
             .as_deref()
             .or(self.fallback_provider.as_deref());
-        let others_working = match provider {
-            None => 0,
-            Some(provider) => {
-                match store.other_running_local_session_ids_of_provider(provider, session_id) {
-                    Ok(ids) => ids.iter().filter(|id| is_running(id)).count(),
-                    Err(e) => return unread("the agent's other running sessions", e),
-                }
-            }
+        let Some(provider) = provider else {
+            return Verdict::Declined(Declined::NoOtherSessionWorking);
         };
-        if others_working == 0 {
+        let others_working: Vec<String> =
+            match store.other_running_local_session_ids_of_provider(provider, session_id) {
+                Ok(ids) => ids.into_iter().filter(|id| is_running(id)).collect(),
+                Err(e) => return unread("the agent's other running sessions", e),
+            };
+        if others_working.is_empty() {
             return Verdict::Declined(Declined::NoOtherSessionWorking);
         }
         let Some(agent_session_id) =
@@ -238,15 +269,58 @@ impl AuthResumes {
         };
         Verdict::Resume(AuthResume {
             agent_session_id,
+            provider: provider.to_string(),
             others_working,
+            failed_at: turn.ended_at,
         })
     }
 
+    /// The other session that has shown the agent's credential works since
+    /// the turn of `resume` failed: one the provider answered at or after
+    /// the failure (`Store::first_session_answered_by_provider_since`).
+    ///
+    /// Asked about the sessions that were working when the turn failed,
+    /// whatever became of them since (one that finished its turn in the
+    /// wait was answered to its end), and about the agent's sessions
+    /// running on this machine now, which adds one started during the wait:
+    /// a first request that got through is the plainest sign there is. No
+    /// run of this process has to stand behind a row here. A row recorded
+    /// after the failure is evidence whoever wrote it.
+    fn credential_seen_working(
+        &self,
+        store: &Store,
+        session_id: &str,
+        resume: &AuthResume,
+    ) -> Result<String, Declined> {
+        let unread = |what: &str, e: crate::store::StoreError| {
+            log::warn!("Session {session_id}: could not read {what} ({e})");
+            Declined::StoreUnread
+        };
+        let mut others = resume.others_working.clone();
+        let running = store
+            .other_running_local_session_ids_of_provider(&resume.provider, session_id)
+            .map_err(|e| unread("the agent's other running sessions", e))?;
+        for id in running {
+            if !others.contains(&id) {
+                others.push(id);
+            }
+        }
+        store
+            .first_session_answered_by_provider_since(&others, resume.failed_at)
+            .map_err(|e| {
+                unread(
+                    "what the agent's other sessions did since the turn failed",
+                    e,
+                )
+            })?
+            .ok_or(Declined::CredentialNotSeenWorking)
+    }
+
     /// The runner's decision once a connection's turn has ended:
-    /// [`Self::judge`], logged, and remembered so the run resumes once. On
-    /// `Some` the caller waits out [`Self::wait_before`], takes the prompt
-    /// from [`Self::store_prompt`], and connects again to load the resume's
-    /// agent session.
+    /// [`Self::judge`], logged. On `Some` the caller waits out
+    /// [`Self::wait_before`] and asks [`Self::confirm`]; if that agrees it
+    /// takes the prompt from [`Self::store_prompt`] and connects again to
+    /// load the resume's agent session, and if not the turn's error stands.
     pub(super) fn after_turn(
         &mut self,
         store: &Store,
@@ -269,12 +343,40 @@ impl AuthResumes {
                 log::warn!(
                     "Session {session_id}: the agent answered the prompt with auth_required \
                      in a turn that was under way, with {} other session(s) of the agent still \
-                     working; taking it as transient and resuming the turn once, after a \
-                     wait: {error}",
-                    resume.others_working
+                     working; waiting, then resuming the turn once if one of the agent's \
+                     other sessions has shown its credential works meanwhile: {error}",
+                    resume.others_working.len()
+                );
+                Some(resume)
+            }
+        }
+    }
+
+    /// Whether to make `resume` now that its wait is over: whether another
+    /// session has shown the agent's credential works since the turn failed
+    /// (see the module docs). `true` spends the session's one resume, and
+    /// the caller stores the prompt row and connects. On `false` nothing is
+    /// spent and no agent is started: the caller lets the turn's error
+    /// stand, and the session fails with the message it would have had with
+    /// no wait.
+    pub(super) fn confirm(&mut self, store: &Store, session_id: &str, resume: &AuthResume) -> bool {
+        match self.credential_seen_working(store, session_id, resume) {
+            Ok(shown_by) => {
+                log::info!(
+                    "Session {session_id}: session {shown_by} was answered by the agent's \
+                     provider after this session's turn failed with auth_required; resuming \
+                     the turn"
                 );
                 self.resumed = true;
-                Some(resume)
+                true
+            }
+            Err(why) => {
+                log::warn!(
+                    "Session {session_id}: not resuming the turn its agent ended with \
+                     auth_required: {}; the session fails with the agent's error",
+                    why.describe()
+                );
+                false
             }
         }
     }
@@ -284,7 +386,8 @@ impl AuthResumes {
     ///
     /// Call it with the failed connection settled: the run then holds no
     /// setup slot and no agent process while it waits. On
-    /// [`BackoffEnd::Stopped`] the caller makes no further connection.
+    /// [`BackoffEnd::Stopped`] the caller makes no further connection; on
+    /// [`BackoffEnd::Elapsed`] it asks [`Self::confirm`].
     pub(super) async fn wait_before(
         &self,
         session_id: &str,
@@ -301,7 +404,8 @@ impl AuthResumes {
 
     /// Store the resume's prompt row and hand back the prompt to send. Once
     /// the row is in, the transcript says the session has had its resume.
-    /// Called after the wait, so a run stopped while it waited leaves the
+    /// Called after the wait and [`Self::confirm`], so a run stopped while
+    /// it waited, or one whose resume was not confirmed, leaves the
     /// transcript as the failed turn left it.
     pub(super) fn store_prompt(
         &self,
@@ -330,14 +434,51 @@ mod tests {
 
     /// A store holding a `running` Claude session whose agent, part-way
     /// through its turn, answered the prompt with `auth_required`, and one
-    /// other Claude session still running.
+    /// other Claude session still running, whose last tool call was before
+    /// that.
     struct Scene {
         store: Store,
         session_id: String,
         other_id: String,
         /// When the failed turn's connection began.
         began_at: i64,
+        /// When it failed: later than every row the scene holds, and no
+        /// later than any row a test adds.
+        ended_at: i64,
         result: Result<AgentRunOutcome, String>,
+    }
+
+    /// The store's clock, once it has moved on from what it read last: a
+    /// row stored before this is stamped earlier than the time returned.
+    fn later() -> i64 {
+        let before = crate::store::now_timestamp();
+        loop {
+            let now = crate::store::now_timestamp();
+            if now > before {
+                return now;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn tool_call(store: &Store, session_id: &str) {
+        store
+            .add_session_message(session_id, MessageRole::ToolCall, "Run the tests")
+            .expect("tool call");
+    }
+
+    /// A hidden ACP row of `kind`, as the writer stores one.
+    fn acp_event(store: &Store, session_id: &str, kind: &str, content: serde_json::Value) {
+        store
+            .add_acp_metadata_message(
+                session_id,
+                &crate::store::AcpMessageMetadata {
+                    acp_event_kind: Some(kind.to_string()),
+                    acp_content: Some(content),
+                    ..Default::default()
+                },
+            )
+            .expect("acp row");
     }
 
     fn running_session(store: &Store, provider: &str) -> Session {
@@ -366,15 +507,15 @@ mod tests {
             let session_id = running_session(&store, "claude").id;
             let other_id = running_session(&store, "claude").id;
             let began_at = crate::store::now_timestamp();
-            store
-                .add_session_message(&session_id, MessageRole::ToolCall, "Run the tests")
-                .expect("tool call");
+            tool_call(&store, &session_id);
+            tool_call(&store, &other_id);
             record_prompt_error(&store, &session_id, AUTH_REQUIRED_CODE);
             Self {
                 store,
                 session_id,
                 other_id,
                 began_at,
+                ended_at: later(),
                 result: Err(PROMPT_ERROR.to_string()),
             }
         }
@@ -384,12 +525,27 @@ mod tests {
                 result: &self.result,
                 prompt_failed: true,
                 began_at: self.began_at,
+                ended_at: self.ended_at,
                 ruled_out: false,
             }
         }
 
         fn judge(&self, resumes: &AuthResumes) -> Verdict {
             resumes.judge(&self.store, &self.session_id, self.turn(), |_| true)
+        }
+
+        /// The resume the scene's turn is judged to have coming, if it is
+        /// confirmed.
+        fn resume(&self) -> AuthResume {
+            match self.judge(&local()) {
+                Verdict::Resume(resume) => resume,
+                other => panic!("the scene's turn qualifies: {other:?}"),
+            }
+        }
+
+        /// What the check after the wait finds.
+        fn seen_working(&self) -> Result<String, Declined> {
+            local().credential_seen_working(&self.store, &self.session_id, &self.resume())
         }
     }
 
@@ -405,7 +561,9 @@ mod tests {
             scene.judge(&local()),
             Verdict::Resume(AuthResume {
                 agent_session_id: "agent-session-1".to_string(),
-                others_working: 1,
+                provider: "claude".to_string(),
+                others_working: vec![scene.other_id.clone()],
+                failed_at: scene.ended_at,
             })
         );
     }
@@ -489,6 +647,7 @@ mod tests {
             result: &result,
             prompt_failed: true,
             began_at,
+            ended_at: began_at,
             ruled_out: false,
         };
 
@@ -596,6 +755,7 @@ mod tests {
             result: &result,
             prompt_failed: true,
             began_at,
+            ended_at: began_at,
             ruled_out: false,
         };
 
@@ -631,6 +791,7 @@ mod tests {
             result: &result,
             prompt_failed: true,
             began_at,
+            ended_at: began_at,
             ruled_out: false,
         };
 
@@ -658,6 +819,7 @@ mod tests {
             result: &result,
             prompt_failed: true,
             began_at,
+            ended_at: began_at,
             ruled_out: false,
         };
 
@@ -679,9 +841,12 @@ mod tests {
         let scene = Scene::new();
         let mut resumes = local();
 
-        let first = resumes.after_turn(&scene.store, &scene.session_id, scene.turn(), |_| true);
-        assert!(first.is_some());
-        // Decided, and before the prompt row is stored, the run remembers.
+        let first = resumes
+            .after_turn(&scene.store, &scene.session_id, scene.turn(), |_| true)
+            .expect("the first auth_required qualifies");
+        tool_call(&scene.store, &scene.other_id);
+        assert!(resumes.confirm(&scene.store, &scene.session_id, &first));
+        // Confirmed, and before the prompt row is stored, the run remembers.
         assert_eq!(
             scene.judge(&resumes),
             Verdict::Declined(Declined::AlreadyResumed)
@@ -702,6 +867,164 @@ mod tests {
             scene.judge(&local()),
             Verdict::Declined(Declined::AlreadyResumed)
         );
+    }
+
+    /// The resume is made only on evidence: another session of the agent
+    /// made a tool call after this turn failed, which its provider has to
+    /// have answered for.
+    #[test]
+    fn a_resume_is_confirmed_by_another_session_answered_after_the_failure() {
+        let scene = Scene::new();
+        let resume = scene.resume();
+        let mut resumes = local();
+        tool_call(&scene.store, &scene.other_id);
+
+        assert_eq!(scene.seen_working(), Ok(scene.other_id.clone()));
+        assert!(resumes.confirm(&scene.store, &scene.session_id, &resume));
+    }
+
+    /// A sign-out fails every session that is mid-turn, and each sees the
+    /// others `running`. None of them is answered again, so none is resumed:
+    /// the other session here has not failed yet, or is waiting out a resume
+    /// of its own, and its last tool call was before this turn failed.
+    /// Nothing is spent. Once the user has signed in, a later run of the
+    /// session can still be resumed.
+    #[test]
+    fn a_failure_no_other_session_was_answered_after_is_not_resumed() {
+        let scene = Scene::new();
+        let resume = scene.resume();
+        let mut resumes = local();
+
+        assert_eq!(
+            scene.seen_working(),
+            Err(Declined::CredentialNotSeenWorking)
+        );
+        assert!(!resumes.confirm(&scene.store, &scene.session_id, &resume));
+
+        assert!(matches!(scene.judge(&resumes), Verdict::Resume(_)));
+        assert!(!scene
+            .store
+            .session_has_user_message(&scene.session_id, AUTH_RESUME_PROMPT)
+            .expect("read"));
+        tool_call(&scene.store, &scene.other_id);
+        assert!(resumes.confirm(&scene.store, &scene.session_id, &resume));
+    }
+
+    /// A tool's result is the tool finishing on this machine. A session that
+    /// was in the middle of a long command when the credential went records
+    /// one before its own request is refused, and its agent then prints the
+    /// refusal as text. Neither shows a request got through.
+    #[test]
+    fn a_tool_result_or_agent_text_after_the_failure_shows_nothing() {
+        let scene = Scene::new();
+        scene
+            .store
+            .add_session_message(&scene.other_id, MessageRole::ToolResult, "ok")
+            .expect("tool result");
+        scene
+            .store
+            .add_session_message(&scene.other_id, MessageRole::Assistant, "Please run /login")
+            .expect("text");
+        acp_event(
+            &scene.store,
+            &scene.other_id,
+            "response_result",
+            json!({ "type": "result", "subtype": "success", "is_error": true }),
+        );
+        acp_event(
+            &scene.store,
+            &scene.other_id,
+            "prompt_error",
+            json!({ "code": AUTH_REQUIRED_CODE, "message": "Authentication required" }),
+        );
+
+        assert_eq!(
+            scene.seen_working(),
+            Err(Declined::CredentialNotSeenWorking)
+        );
+        // The wider read, which asks whether a turn was under way, does
+        // count the tool result.
+        assert!(scene
+            .store
+            .session_reached_provider_since(&scene.other_id, scene.ended_at)
+            .expect("read"));
+    }
+
+    /// A turn that ended well after the failure was answered to its end.
+    #[test]
+    fn a_turn_another_session_finished_after_the_failure_confirms() {
+        for (kind, content) in [
+            ("prompt_response", json!({ "stopReason": "end_turn" })),
+            (
+                "response_result",
+                json!({ "type": "result", "subtype": "success", "is_error": false }),
+            ),
+        ] {
+            let scene = Scene::new();
+            acp_event(&scene.store, &scene.other_id, kind, content);
+
+            assert_eq!(scene.seen_working(), Ok(scene.other_id.clone()), "{kind}");
+        }
+    }
+
+    /// The session's own rows say nothing about whether it would be
+    /// answered now.
+    #[test]
+    fn the_sessions_own_tool_call_does_not_confirm_its_resume() {
+        let scene = Scene::new();
+        tool_call(&scene.store, &scene.session_id);
+
+        assert_eq!(
+            scene.seen_working(),
+            Err(Declined::CredentialNotSeenWorking)
+        );
+    }
+
+    /// A session that was working when the turn failed and finished during
+    /// the wait is no longer `running`, and what it recorded still counts.
+    #[test]
+    fn a_session_that_ended_during_the_wait_still_confirms() {
+        let scene = Scene::new();
+        let resume = scene.resume();
+        tool_call(&scene.store, &scene.other_id);
+        scene
+            .store
+            .update_session_status(&scene.other_id, SessionStatus::Completed, None, None)
+            .expect("the other session ends");
+
+        assert_eq!(
+            local().credential_seen_working(&scene.store, &scene.session_id, &resume),
+            Ok(scene.other_id.clone())
+        );
+    }
+
+    /// A session of the agent started on this machine during the wait was
+    /// not among those working when the turn failed. Its first tool call
+    /// shows the credential works all the same; one of another agent, or
+    /// one on a workstation, shows nothing about it.
+    #[test]
+    fn a_session_started_during_the_wait_confirms_if_it_shares_the_credential() {
+        let scene = Scene::new();
+        let resume = scene.resume();
+        let seen = || local().credential_seen_working(&scene.store, &scene.session_id, &resume);
+
+        let other_agent = running_session(&scene.store, "goose");
+        tool_call(&scene.store, &other_agent.id);
+        let project = Project::new("acme/widgets");
+        scene.store.create_project(&project).expect("project");
+        let remote = Branch::new_remote(&project.id, "feature", "main", "ws-1");
+        scene.store.create_branch(&remote).expect("remote branch");
+        let on_workstation = Session::new_running("work", Path::new("/tmp"))
+            .with_provider("claude")
+            .with_branch(&remote.id);
+        scene.store.create_session(&on_workstation).expect("remote");
+        tool_call(&scene.store, &on_workstation.id);
+        assert_eq!(seen(), Err(Declined::CredentialNotSeenWorking));
+
+        let started = running_session(&scene.store, "claude");
+        assert_eq!(seen(), Err(Declined::CredentialNotSeenWorking));
+        tool_call(&scene.store, &started.id);
+        assert_eq!(seen(), Ok(started.id));
     }
 
     /// The resume prompt of another session's transcript is not this one's.
@@ -726,6 +1049,10 @@ mod tests {
             resumes.after_turn(&scene.store, &scene.session_id, scene.turn(), |_| false),
             None
         );
+        assert!(resumes
+            .after_turn(&scene.store, &scene.session_id, scene.turn(), |_| true)
+            .is_some());
+        // Nor does a turn that qualified until its resume is confirmed.
         assert!(resumes
             .after_turn(&scene.store, &scene.session_id, scene.turn(), |_| true)
             .is_some());

@@ -1,14 +1,16 @@
 //! The resume after `auth_required` end to end: real connections to a fake
 //! local agent go through the runner's connection turn (`connection_turn`)
-//! and its resume decision, wait and prompt row (`auth_resume::AuthResumes`),
-//! the way `start_session`'s turn loop runs them, against a real store.
+//! and its resume decision, wait, confirmation and prompt row
+//! (`auth_resume::AuthResumes`), the way `start_session`'s turn loop runs
+//! them, against a real store.
 //!
 //! What a unit test of the decision cannot show: that the driver's flag and
 //! the prompt error the writer stores really are what a refused prompt
 //! leaves behind, that a tool call the agent made is what puts the turn
-//! under way, that the resume loads the agent's session on a fresh process
-//! and sends the resume prompt, and that a second refusal ends the run with
-//! the message the first would have.
+//! under way, and what shows another session's credential works, that the
+//! resume loads the agent's session on a fresh process and sends the resume
+//! prompt, and that a resume that is not confirmed, or a second refusal,
+//! ends the run with the message the first refusal would have.
 
 use super::*;
 use crate::session_runner::auth_resume::{AuthResume, AuthResumes, EndedTurn, AUTH_RESUME_PROMPT};
@@ -23,6 +25,8 @@ use crate::session_runner::startup_backoff::{BackoffEnd, RetryBackoff};
 /// - `refuse-first`: on its first spawn it makes a tool call and then
 ///   answers the prompt with ACP `auth_required`; later spawns answer.
 /// - `refuse-always`: every spawn makes a tool call and refuses.
+/// - `refuse-when-told`: as `refuse-always`, but between the tool call and
+///   the refusal it waits (a minute at most) for the file `$1.go` to exist.
 /// - `refuse-at-once`: every spawn refuses with nothing done first.
 ///
 /// A prompt that carries the resume prompt is logged `RESUMED`, any other
@@ -52,12 +56,19 @@ while IFS= read -r line; do
       esac
       refuse=no
       case "$mode" in
-        refuse-always|refuse-at-once) refuse=yes ;;
+        refuse-always|refuse-when-told|refuse-at-once) refuse=yes ;;
         refuse-first) [ "$spawn" = 1 ] && refuse=yes ;;
       esac
       if [ "$refuse" = yes ]; then
         if [ "$mode" != refuse-at-once ]; then
           update "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tool-$$\",\"title\":\"Run the tests\",\"status\":\"pending\"}"
+        fi
+        if [ "$mode" = refuse-when-told ]; then
+          polls=0
+          while [ ! -e "$log.go" ] && [ "$polls" -lt 1200 ]; do
+            sleep 0.05
+            polls=$((polls + 1))
+          done
         fi
         echo "REFUSED $$" >> "$log"
         fail "$id" '{"code":-32000,"message":"Authentication required"}'
@@ -117,6 +128,8 @@ struct Run {
     decisions: Vec<Option<AuthResume>>,
     /// How the wait before each resume ended, and how long it took.
     waits: Vec<(BackoffEnd, Duration)>,
+    /// Whether each resume whose wait ran out was confirmed, and so made.
+    confirmed: Vec<bool>,
     /// The fake's log: what each spawned process did.
     log: String,
 }
@@ -140,9 +153,11 @@ impl Run {
 /// `auth_required` touches: the prompt row is stored once, before the loop;
 /// each pass makes one connection on a fresh writer, waits for the store's
 /// queue, and asks the runner's own decision whether to resume, with the
-/// settle's `prompt_failed` and the time the connection began; a resume
-/// sits out the runner's own wait, stores the runner's prompt row, and
-/// connects again to load the agent session the decision named.
+/// settle's `prompt_failed` and the times the connection began and ended; a
+/// resume sits out the runner's own wait, asks the runner's own confirmation
+/// and, if that agrees, stores the runner's prompt row and connects again to
+/// load the agent session the decision named. A resume that is not confirmed
+/// ends the run with the turn's error.
 struct TurnLoop<'a> {
     /// The fake agent's mode; see [`FAKE_AGENT`].
     mode: &'a str,
@@ -158,6 +173,9 @@ struct TurnLoop<'a> {
     /// Whether this process has a run for another session (the registry's
     /// answer, which these runs have no registry to give).
     others_run: bool,
+    /// A session whose agent makes a tool call as each wait begins: one the
+    /// agent's provider goes on answering after this run's turn failed.
+    answered_meanwhile: Option<String>,
 }
 
 impl<'a> TurnLoop<'a> {
@@ -170,6 +188,16 @@ impl<'a> TurnLoop<'a> {
             stop: CancellationToken::new(),
             waiting: None,
             others_run: true,
+            answered_meanwhile: None,
+        }
+    }
+
+    /// The loop for a run whose agent's credential goes on working for
+    /// `other_session_id`, which shows it during the run's wait.
+    fn beside_a_working_session(mode: &'a str, other_session_id: &str) -> Self {
+        Self {
+            answered_meanwhile: Some(other_session_id.to_string()),
+            ..Self::new(mode)
         }
     }
 
@@ -184,17 +212,19 @@ impl<'a> TurnLoop<'a> {
         let stop = &self.stop;
         let waiting = &self.waiting;
         let others_run = self.others_run;
+        let answered_meanwhile = &self.answered_meanwhile;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime");
         let local = tokio::task::LocalSet::new();
-        let (result, decisions, waits) = local.block_on(&runtime, async {
+        let (result, decisions, waits, confirmed) = local.block_on(&runtime, async {
             let mut agent_session_id: Option<String> = None;
             let mut prompt = PROMPT.to_string();
             let mut auth_resumes = AuthResumes::for_run(false, None).with_backoff(self.backoff);
             let mut decisions = Vec::new();
             let mut waits = Vec::new();
+            let mut confirmed = Vec::new();
             loop {
                 assert!(decisions.len() < 4, "the run keeps resuming");
                 let writer = Arc::new(MessageWriter::new(
@@ -229,6 +259,7 @@ impl<'a> TurnLoop<'a> {
                 )
                 .await
                 .expect("the connection ends");
+                let ended_at = crate::store::now_timestamp();
                 store.flush_writes().await;
                 let prompt_failed = turn
                     .settled
@@ -236,7 +267,7 @@ impl<'a> TurnLoop<'a> {
                     .is_some_and(|settled| settled.prompt_failed);
                 let turn_result = turn.result;
                 if turn_result.is_ok() {
-                    return (turn_result, decisions, waits);
+                    return (turn_result, decisions, waits, confirmed);
                 }
                 let resume = auth_resumes.after_turn(
                     store,
@@ -245,22 +276,33 @@ impl<'a> TurnLoop<'a> {
                         result: &turn_result,
                         prompt_failed,
                         began_at,
+                        ended_at,
                         ruled_out: stop.is_cancelled(),
                     },
                     |_| others_run,
                 );
                 decisions.push(resume.clone());
                 let Some(resume) = resume else {
-                    return (turn_result, decisions, waits);
+                    return (turn_result, decisions, waits, confirmed);
                 };
                 if let Some(waiting) = waiting {
                     let _ = waiting.send(());
+                }
+                if let Some(other_session_id) = answered_meanwhile {
+                    store
+                        .add_session_message(other_session_id, MessageRole::ToolCall, "List files")
+                        .expect("the other session's tool call");
                 }
                 let waiting_since = std::time::Instant::now();
                 let end = auth_resumes.wait_before(session_id, stop).await;
                 waits.push((end, waiting_since.elapsed()));
                 if end == BackoffEnd::Stopped {
-                    return (Ok(AgentRunOutcome::Cancelled), decisions, waits);
+                    return (Ok(AgentRunOutcome::Cancelled), decisions, waits, confirmed);
+                }
+                let resume_confirmed = auth_resumes.confirm(store, session_id, &resume);
+                confirmed.push(resume_confirmed);
+                if !resume_confirmed {
+                    return (turn_result, decisions, waits, confirmed);
                 }
                 prompt = auth_resumes
                     .store_prompt(store, session_id)
@@ -275,6 +317,7 @@ impl<'a> TurnLoop<'a> {
             result,
             decisions,
             waits,
+            confirmed,
             log: log_text,
         }
     }
@@ -324,27 +367,26 @@ fn failed_run_status(
 }
 
 /// The agent refuses its prompt part-way through the turn while another
-/// session of the same agent is running: the run waits, then loads the
-/// agent's session on a fresh process, sends the resume prompt, and
-/// completes.
+/// session of the same agent is running, and that session's agent goes on
+/// making tool calls: the run waits, then loads the agent's session on a
+/// fresh process, sends the resume prompt, and completes.
 #[test]
 fn a_clustered_mid_turn_auth_required_is_resumed_once_and_completes() {
     let store = Arc::new(Store::in_memory().expect("store"));
     let session_id = new_session(&store);
-    new_session(&store);
+    let other_session_id = new_session(&store);
 
-    let run = TurnLoop::new("refuse-first").run(&store, &session_id);
+    let run = TurnLoop::beside_a_working_session("refuse-first", &other_session_id)
+        .run(&store, &session_id);
 
     assert_eq!(run.result, Ok(AgentRunOutcome::Completed), "{}", run.log);
-    assert_eq!(
-        run.decisions,
-        vec![Some(AuthResume {
-            agent_session_id: "sess-1".to_string(),
-            others_working: 1,
-        })],
-        "{}",
-        run.log
-    );
+    let [Some(resume)] = run.decisions.as_slice() else {
+        panic!("one resume decided: {:?}\n{}", run.decisions, run.log);
+    };
+    assert_eq!(resume.agent_session_id, "sess-1");
+    assert_eq!(resume.provider, "fake");
+    assert_eq!(resume.others_working, vec![other_session_id.clone()]);
+    assert_eq!(run.confirmed, vec![true], "{}", run.log);
     let spawned = run.spawned();
     assert_eq!(spawned.len(), 2, "{}", run.log);
     // The first process took the prompt and refused it; the second loaded
@@ -377,14 +419,16 @@ fn a_clustered_mid_turn_auth_required_is_resumed_once_and_completes() {
 fn a_second_auth_required_fails_the_session_with_the_same_message() {
     let store = Arc::new(Store::in_memory().expect("store"));
     let session_id = new_session(&store);
-    new_session(&store);
+    let other_session_id = new_session(&store);
 
-    let run = TurnLoop::new("refuse-always").run(&store, &session_id);
+    let run = TurnLoop::beside_a_working_session("refuse-always", &other_session_id)
+        .run(&store, &session_id);
 
     assert!(run.result.is_err(), "{}", run.log);
     assert_eq!(run.decisions.len(), 2, "{}", run.log);
     assert!(run.decisions[0].is_some(), "{}", run.log);
     assert_eq!(run.decisions[1], None, "{}", run.log);
+    assert_eq!(run.confirmed, vec![true], "{}", run.log);
     assert_eq!(run.spawned().len(), 2, "{}", run.log);
     assert_eq!(run.lines("REFUSED").len(), 2, "{}", run.log);
     assert_eq!(run.waits.len(), 1, "{:?}", run.waits);
@@ -412,8 +456,9 @@ fn a_second_auth_required_fails_the_session_with_the_same_message() {
 fn a_session_resumed_in_an_earlier_run_is_not_resumed_again() {
     let store = Arc::new(Store::in_memory().expect("store"));
     let session_id = new_session(&store);
-    new_session(&store);
-    let first = TurnLoop::new("refuse-first").run(&store, &session_id);
+    let other_session_id = new_session(&store);
+    let first = TurnLoop::beside_a_working_session("refuse-first", &other_session_id)
+        .run(&store, &session_id);
     assert_eq!(
         first.result,
         Ok(AgentRunOutcome::Completed),
@@ -421,7 +466,8 @@ fn a_session_resumed_in_an_earlier_run_is_not_resumed_again() {
         first.log
     );
 
-    let second = TurnLoop::new("refuse-always").run(&store, &session_id);
+    let second = TurnLoop::beside_a_working_session("refuse-always", &other_session_id)
+        .run(&store, &session_id);
 
     assert_eq!(second.decisions, vec![None], "{}", second.log);
     assert_eq!(second.spawned().len(), 1, "{}", second.log);
@@ -473,6 +519,80 @@ fn an_auth_required_on_a_turns_first_request_fails_at_once() {
     assert!(run.waits.is_empty(), "{:?}", run.waits);
     assert_eq!(row_message(&run.result), AUTH_ERROR);
     assert_eq!(rows(&store, &session_id, MessageRole::User), vec![PROMPT]);
+}
+
+/// A sign-out, as far as Staged can see one: two sessions of the agent are
+/// mid-turn, each with a tool call behind it, and the agent then refuses
+/// both. Each sees the other still `running` and waits. Neither is answered
+/// by its provider again, so neither resume is made: each run ends with the
+/// refusal's own message and status, having started one agent, and with its
+/// one resume unspent.
+#[test]
+fn a_refusal_of_every_session_together_starts_no_second_agent() {
+    let store = Arc::new(Store::in_memory().expect("store"));
+    let sessions = [new_session(&store), new_session(&store)];
+    let loops = [(); 2].map(|()| TurnLoop::new("refuse-when-told"));
+    let told: Vec<PathBuf> = loops
+        .iter()
+        .map(|turn_loop| PathBuf::from(format!("{}.go", turn_loop.log.display())))
+        .collect();
+    let runs: Vec<_> = loops
+        .into_iter()
+        .zip(&sessions)
+        .map(|(turn_loop, session_id)| {
+            let store = Arc::clone(&store);
+            let session_id = session_id.clone();
+            std::thread::spawn(move || turn_loop.run(&store, &session_id))
+        })
+        .collect();
+
+    // Both turns are under way before either is refused, so each session's
+    // tool call is older than the other's failure.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while sessions
+        .iter()
+        .any(|session_id| rows(&store, session_id, MessageRole::ToolCall).is_empty())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "both agents make their tool call"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for path in &told {
+        std::fs::write(path, "").expect("tell the agent to refuse");
+    }
+
+    let runs: Vec<Run> = runs
+        .into_iter()
+        .map(|run| run.join().expect("the run ends"))
+        .collect();
+    for path in &told {
+        let _ = std::fs::remove_file(path);
+    }
+
+    for (run, session_id) in runs.iter().zip(&sessions) {
+        // The refusal qualified, with the other session as its cluster...
+        let [Some(resume)] = run.decisions.as_slice() else {
+            panic!("one resume decided: {:?}\n{}", run.decisions, run.log);
+        };
+        assert_eq!(resume.others_working.len(), 1, "{}", run.log);
+        assert_ne!(&resume.others_working[0], session_id);
+        // ...and the wait was sat out, but the resume was not made.
+        assert_eq!(run.waits.len(), 1, "{:?}", run.waits);
+        assert_eq!(run.waits[0].0, BackoffEnd::Elapsed);
+        assert_eq!(run.confirmed, vec![false], "{}", run.log);
+        assert_eq!(run.spawned().len(), 1, "no second agent: {}", run.log);
+        assert!(run.lines("LOAD").is_empty(), "{}", run.log);
+        assert!(run.lines("RESUMED").is_empty(), "{}", run.log);
+        // The session fails as one that was never held back does.
+        assert_eq!(row_message(&run.result), AUTH_ERROR);
+        assert_eq!(failed_run_status(&store, session_id, &run.result), "error");
+        assert_eq!(rows(&store, session_id, MessageRole::User), vec![PROMPT]);
+        assert!(!store
+            .session_has_user_message(session_id, AUTH_RESUME_PROMPT)
+            .expect("read"));
+    }
 }
 
 /// How many agent processes have logged a spawn to `log` so far.
@@ -556,13 +676,14 @@ fn a_run_stopped_while_it_waits_to_resume_holds_no_slot_and_launches_nothing_mor
 
 /// The turn loop itself needs an `AppHandle`, so its use of the above is
 /// pinned by source text: one call site, fed the settle's `prompt_failed`,
-/// the time the connection began and the same "not a failure" reading the
-/// startup restart gets, with the registry as the answer to "is a run
-/// behind that row"; then the wait on the session's own token, ending the
-/// run cancelled on a Stop; then the prompt row and the agent session to
-/// load, in that order.
+/// the times the connection began and ended and the same "not a failure"
+/// reading the startup restart gets, with the registry as the answer to "is
+/// a run behind that row"; then the wait on the session's own token, ending
+/// the run cancelled on a Stop; then the confirmation, and only inside it
+/// the prompt row and the agent session to load, in that order. A resume
+/// that is not confirmed reaches the turn's error.
 #[test]
-fn the_turn_loop_resumes_through_the_decision_the_wait_and_the_prompt_row() {
+fn the_turn_loop_resumes_through_the_decision_the_wait_the_confirmation_and_the_prompt_row() {
     let source = include_str!("../../session_runner.rs");
     let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let (before, call) = source
@@ -583,6 +704,19 @@ fn the_turn_loop_resumes_through_the_decision_the_wait_and_the_prompt_row() {
         .find("connection_turn::run_connection_turn(")
         .expect("the connection turn");
     assert!(began < connected);
+    // The turn's end is read as its connection turn returns, before the
+    // settle is looked at or anything else is awaited.
+    let ended = before
+        .find("let turn_ended_at = crate::store::now_timestamp();")
+        .expect("the turn's end is recorded");
+    let settle_read = before
+        .find("let setup_failure = turn.setup_failure();")
+        .expect("the settle is read");
+    assert!(connected < ended && ended < settle_read);
+    assert!(
+        !before[connected..ended].contains("pick_up_detached_turn("),
+        "the end is the connection's, not a reattached turn's"
+    );
     assert!(
         before.contains(
             "let failure_ruled_out = cancel_token.is_cancelled() || reattached.get() || \
@@ -594,8 +728,8 @@ fn the_turn_loop_resumes_through_the_decision_the_wait_and_the_prompt_row() {
     assert!(
         call.contains(
             "auth_resume::EndedTurn { result: &turn_result, prompt_failed: \
-             prompt_failed.get(), began_at: turn_began_at, ruled_out: failure_ruled_out, }, \
-             |session_id| registry.is_running(session_id),"
+             prompt_failed.get(), began_at: turn_began_at, ended_at: turn_ended_at, \
+             ruled_out: failure_ruled_out, }, |session_id| registry.is_running(session_id),"
         ),
         "{call}"
     );
@@ -605,11 +739,17 @@ fn the_turn_loop_resumes_through_the_decision_the_wait_and_the_prompt_row() {
              startup_backoff::BackoffEnd::Stopped { return Ok(AgentRunOutcome::Cancelled); }",
         )
         .unwrap_or_else(|| panic!("the wait, ended by a Stop: {call}"));
-    let stored = call
-        .find("prompt = auth_resumes .store_prompt(&store, &config.session_id)? .to_string();")
-        .unwrap_or_else(|| panic!("the prompt row: {call}"));
-    let loaded = call
-        .find("agent_session_id = Some(resume.agent_session_id); continue;")
-        .unwrap_or_else(|| panic!("the agent session to load: {call}"));
-    assert!(waited < stored && stored < loaded, "{call}");
+    // The prompt row, the agent session and the next connection are all
+    // inside the confirmation: a resume that is not confirmed leaves the
+    // block with nothing stored and goes on to the turn's error.
+    let confirmed = call
+        .find(
+            "if auth_resumes.confirm(&store, &config.session_id, &resume) { prompt = \
+             auth_resumes .store_prompt(&store, &config.session_id)? .to_string(); \
+             agent_session_id = Some(resume.agent_session_id); continue; } }",
+        )
+        .unwrap_or_else(|| panic!("the confirmation around the resume: {call}"));
+    assert!(waited < confirmed, "{call}");
+    assert_eq!(call.matches("store_prompt(").count(), 1, "{call}");
+    assert_eq!(call.matches("continue;").count(), 1, "{call}");
 }

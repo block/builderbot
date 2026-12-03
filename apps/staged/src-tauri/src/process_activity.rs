@@ -257,12 +257,29 @@ pub(crate) fn hold_for_session() -> ActivityHold {
 
 /// Hold the process activity for one connected web client, for as long as
 /// its event socket is open.
+///
+/// While the web server's own hold stands ([`hold_for_web_server`]) this
+/// one changes nothing. It is kept for the day that one is given up.
 pub(crate) fn hold_for_web_client() -> ActivityHold {
     ACTIVITY.acquire(HoldReason::WebClient)
 }
 
 /// Hold the process activity for the rest of the process's life: the web
 /// server is enabled. Calling it again does nothing.
+///
+/// Nothing lowers this latch, so with the web server on the activity is
+/// held whether or not a client is connected, and each client's own hold
+/// ([`hold_for_web_client`]) is redundant.
+///
+/// A change that lets this hold go while no client is connected makes the
+/// clients' holds the only ones, and has to give `web_server::handle_ws` a
+/// ping of its own or an idle timeout in the same change. The socket's
+/// loop answers a client's pings and heartbeats, sends none itself, and
+/// ends on no length of silence: a client that went away without closing
+/// (a phone that left Wi-Fi) keeps its socket, and with it its hold, until
+/// a send to it fails, and a process with nothing to send would hold the
+/// activity for good. `the_web_server_hold_is_never_lowered` fails on such
+/// a change.
 pub(crate) fn hold_for_web_server() {
     WEB_SERVER.raise();
 }

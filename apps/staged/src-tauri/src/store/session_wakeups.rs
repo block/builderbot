@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
+use super::deferred_log::store_log;
 use super::id_lists::{distinct, placeholders, IDS_PER_STATEMENT};
 use super::models::{QueuedSessionMessageStatus, Session};
 use super::sessions::RESUME_CLAIM_UPDATE;
@@ -230,6 +231,13 @@ impl Store {
     /// checkout per row for an answer that is nearly always "none".
     ///
     /// An id given twice is read once.
+    ///
+    /// A row that cannot be decoded (a column holding a value of another
+    /// type) is logged and left out, and the rest are returned. Read one at
+    /// a time, such a row failed its own session's request and no other;
+    /// failing the statement here would take the answer away from every
+    /// session asked about with it, on every request the list makes.
+    /// [`Self::get_session_wakeup`] still reports the row's error.
     pub fn get_session_wakeups(
         &self,
         session_ids: &[String],
@@ -245,9 +253,23 @@ impl Store {
                 "SELECT {WAKEUP_COLUMNS} FROM session_wakeups WHERE session_id IN ({})",
                 placeholders(sessions.len())
             ))?;
-            for wakeup in stmt.query_map(params_from_iter(sessions.iter()), row_to_wakeup)? {
-                let wakeup = wakeup?;
-                armed.insert(wakeup.session_id.clone(), wakeup);
+            let mut rows = stmt.query(params_from_iter(sessions.iter()))?;
+            while let Some(row) = rows.next()? {
+                match row_to_wakeup(row) {
+                    Ok(wakeup) => {
+                        armed.insert(wakeup.session_id.clone(), wakeup);
+                    }
+                    Err(e) => store_log!(
+                        Warn,
+                        "Leaving the wake-up of session {} out of a read of {} session(s): its \
+                         row cannot be decoded: {e}",
+                        row.get_ref(0)
+                            .ok()
+                            .and_then(|id| id.as_str().ok())
+                            .unwrap_or("(unreadable id)"),
+                        sessions.len()
+                    ),
+                }
             }
         }
         Ok(armed)

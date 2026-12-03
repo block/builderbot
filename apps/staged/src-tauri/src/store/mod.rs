@@ -72,6 +72,8 @@ mod workdirs;
 mod write_queue;
 
 #[cfg(test)]
+mod artifact_session_index_tests;
+#[cfg(test)]
 mod child_sessions_tests;
 #[cfg(test)]
 mod images_tests;

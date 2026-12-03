@@ -84,11 +84,8 @@ impl Store {
     /// one-parent read gives.
     ///
     /// A project's notes list asks about every session it shows. One read
-    /// per session was one reader checkout per row, and the statement
-    /// builds an index over `commits` and over `reviews` each time it finds
-    /// a child (neither has one on `session_id`), so parents with children
-    /// in flight paid for that once each. Here the parents share a
-    /// statement, and so the indexes it builds.
+    /// per session was one reader checkout per row; here the parents share
+    /// a reader and a statement.
     ///
     /// An id given twice is read once.
     pub fn list_active_child_sessions_by_parent(
@@ -112,13 +109,18 @@ impl Store {
     }
 }
 
-/// The in-flight children of `parents`, each with its parent's id, oldest
-/// first. At most [`IDS_PER_STATEMENT`] parents.
-fn read_active_children(
-    conn: &Connection,
-    parents: &[&str],
-) -> Result<Vec<(String, ChildSessionInfo)>, StoreError> {
-    let mut stmt = conn.prepare(&format!(
+/// The statement behind both reads, for `parents` parent ids: the in-flight
+/// children of those parents, each with its parent's id, oldest first.
+///
+/// Each child's artifact is found through an index on its table's
+/// `session_id`: `idx_commits_session` and `idx_reviews_session` (migration
+/// 0059) and `idx_notes_session` (0056). Before `commits` and `reviews` had
+/// theirs, SQLite read both tables and built an index over each, in memory,
+/// every time the statement found a child. The plans, for one parent and
+/// for many, are pinned in `artifact_session_index_tests.rs`; the text is
+/// built here so that the tests ask SQLite about what the store runs.
+pub(super) fn active_children_sql(parents: usize) -> String {
+    format!(
         "SELECT s.id,
                 CASE WHEN c.session_id IS NOT NULL THEN 'commit'
                      WHEN n.session_id IS NOT NULL THEN 'note'
@@ -139,8 +141,17 @@ fn read_active_children(
            AND s.status IN ('queued', 'running', 'disconnected', 'paused')
          GROUP BY s.id
          ORDER BY s.created_at ASC, s.rowid ASC",
-        placeholders(parents.len())
-    ))?;
+        placeholders(parents)
+    )
+}
+
+/// The in-flight children of `parents`, each with its parent's id, oldest
+/// first. At most [`IDS_PER_STATEMENT`] parents.
+fn read_active_children(
+    conn: &Connection,
+    parents: &[&str],
+) -> Result<Vec<(String, ChildSessionInfo)>, StoreError> {
+    let mut stmt = conn.prepare(&active_children_sql(parents.len()))?;
     let children = stmt
         .query_map(params_from_iter(parents.iter()), |row| {
             let session_type: String = row.get(1)?;

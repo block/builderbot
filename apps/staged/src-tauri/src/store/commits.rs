@@ -5,6 +5,15 @@ use rusqlite::{params, OptionalExtension};
 use super::models::Commit;
 use super::{now_timestamp, Store, StoreChange, StoreError};
 
+/// The commit a session made or is making, by the session's id. Starting,
+/// resuming and finishing a session all ask. It finds the row through
+/// `idx_commits_session` (migration 0059); the text is here so
+/// `artifact_session_index_tests.rs` can ask SQLite for the plan of what the
+/// store runs.
+pub(super) const COMMIT_BY_SESSION_SQL: &str =
+    "SELECT id, branch_id, sha, session_id, created_at, updated_at
+     FROM commits WHERE session_id = ?1";
+
 impl Store {
     pub fn create_commit(&self, commit: &Commit) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap();
@@ -245,8 +254,7 @@ impl Store {
     pub fn get_commit_by_session(&self, session_id: &str) -> Result<Option<Commit>, StoreError> {
         let conn = self.read_conn();
         conn.query_row(
-            "SELECT id, branch_id, sha, session_id, created_at, updated_at
-             FROM commits WHERE session_id = ?1",
+            COMMIT_BY_SESSION_SQL,
             params![session_id],
             Self::row_to_commit,
         )

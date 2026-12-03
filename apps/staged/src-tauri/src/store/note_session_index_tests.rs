@@ -30,7 +30,7 @@ const PROJECT_NOTES_COVERING_SEARCH: &str =
 /// Whether any line of `plan` reads `table` (or its alias) from end to end.
 /// The table is matched as the line's last word, so `SCAN notes` is not
 /// found in `SCAN project_notes`.
-fn scans(plan: &str, table: &str) -> bool {
+pub(super) fn scans(plan: &str, table: &str) -> bool {
     plan.lines().any(|line| {
         line.trim_start_matches(['|', '-', '`', ' '])
             .strip_prefix("SCAN ")
@@ -44,7 +44,11 @@ fn scans(plan: &str, table: &str) -> bool {
 /// A trigger's lines follow a `-- TRIGGER <name>` line. The foreign key
 /// actions the statement sets off follow a line with no text, given here as
 /// `-- FOREIGN KEY ACTION`.
-fn query_plan_with_triggers(conn: &Connection, sql: &str, params: &[&dyn ToSql]) -> String {
+pub(super) fn query_plan_with_triggers(
+    conn: &Connection,
+    sql: &str,
+    params: &[&dyn ToSql],
+) -> String {
     let before = conn
         .db_config(DbConfig::SQLITE_DBCONFIG_TRIGGER_EQP)
         .unwrap();
@@ -68,7 +72,7 @@ fn query_plan_with_triggers(conn: &Connection, sql: &str, params: &[&dyn ToSql])
 
 /// The lines of `plan` that are `trigger`'s own: from its heading to the
 /// next one. Panics if the trigger is not in the plan.
-fn trigger_plan(plan: &str, trigger: &str) -> String {
+pub(super) fn trigger_plan(plan: &str, trigger: &str) -> String {
     let heading = format!("-- TRIGGER {trigger}");
     let mut lines = plan.lines().skip_while(|line| *line != heading);
     assert!(lines.next().is_some(), "no {trigger} in: {plan}");

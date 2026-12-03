@@ -52,6 +52,7 @@ use super::remote_liveness::{self, CommandStart, Liveness};
 use super::remote_routing::{
     RemoteClientId, RemoteLoss, RemoteTransport, RoutedClientStreams, CANCELLED_STOP_REASON,
 };
+use crate::agent_reaper::AgentGroup;
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -855,6 +856,9 @@ async fn run_proxy(
             return;
         }
     };
+    // Held to the end of this function, past the proxy's teardown below:
+    // should Staged die first, the agent reaper SIGKILLs the group.
+    let _group = AgentGroup::remote(child.id());
     let (Some(stdin), Some(stdout), Some(stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {

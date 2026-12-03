@@ -8,6 +8,7 @@ pub mod acp_tools;
 pub mod acp_tools_reconciler;
 pub mod actions;
 pub mod agent;
+pub mod agent_watchdog;
 pub mod app_lifecycle;
 mod app_log;
 pub mod background_sync;
@@ -1920,6 +1921,8 @@ pub fn run() {
     // to the page in an initialization script, and windows are built before
     // `setup` runs; it starts answering in `setup`. The script names the
     // address only to the app's own pages, whose origin the config decides.
+    // First, so no agent can start unwatched.
+    let agent_watchdog = agent_watchdog::start();
     let context = tauri::generate_context!();
     let media_index = Arc::new(note_media::serving::MediaIndex::default());
     let media_stream = note_media::stream::MediaStream::bind();
@@ -2502,6 +2505,9 @@ pub fn run() {
             }
 
             app.handle().plugin(app_log::plugin())?;
+            agent_watchdog::log_start(&agent_watchdog);
+            #[cfg(unix)]
+            app_lifecycle::exit_signals::install(app.handle());
             Ok(())
         })
         .on_menu_event(|app, event| {
@@ -2878,6 +2884,7 @@ pub fn run() {
             // the agent and action child processes.
             tauri::RunEvent::Exit => {
                 app_lifecycle::shutdown_cleanup(app_handle);
+                agent_watchdog::on_exit();
                 // Every exit through this loop passes here last.
                 app_log::flush_terminal();
             }

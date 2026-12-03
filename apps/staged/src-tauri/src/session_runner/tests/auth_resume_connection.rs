@@ -41,11 +41,16 @@ use crate::session_runner::startup_backoff::{BackoffEnd, RetryBackoff};
 ///   first spawn is `refuse-when-told`'s; later spawns answer
 ///   `session/load` with `auth_required`, logged `LOADREFUSED`, and are
 ///   never sent a prompt.
+/// - `error-once`: an agent whose provider fails once for a reason that is
+///   not the credential. Its first spawn is `refuse-when-told`'s. The
+///   first later spawn of any session to be sent a prompt (the first to
+///   make the directory `$3`) answers it with an internal error, logged
+///   `ERRORED`; every one after that makes a tool call and answers.
 ///
 /// A prompt that carries the resume prompt is logged `RESUMED`, any other
 /// `PROMPT`. Request ids are the SDK's UUID strings.
 const FAKE_AGENT: &str = r#"
-log=$1; mode=$2
+log=$1; mode=$2; once=$3
 echo "SPAWN $$" >> "$log"
 spawn=$(grep -c '^SPAWN' "$log")
 reply() { printf '{"jsonrpc":"2.0","id":"%s","result":%s}\n' "$1" "$2"; }
@@ -83,12 +88,12 @@ while IFS= read -r line; do
       refuse=no
       case "$mode" in
         refuse-always|refuse-when-told|late-answer|refuse-at-once|refuse-load) refuse=yes ;;
-        refuse-first|blip) [ "$spawn" = 1 ] && refuse=yes ;;
+        refuse-first|blip|error-once) [ "$spawn" = 1 ] && refuse=yes ;;
       esac
       if [ "$refuse" = yes ]; then
         case "$mode" in
           refuse-first|refuse-always) tool_call 1 ;;
-          refuse-when-told|blip|late-answer|refuse-load)
+          refuse-when-told|blip|late-answer|refuse-load|error-once)
             if [ "$spawn" = 1 ]; then
               tool_call 1
               told "$log.go"
@@ -100,8 +105,11 @@ while IFS= read -r line; do
         esac
         echo "REFUSED $$" >> "$log"
         fail "$id" '{"code":-32000,"message":"Authentication required"}'
+      elif [ "$mode" = error-once ] && mkdir "$once" 2>/dev/null; then
+        echo "ERRORED $$" >> "$log"
+        fail "$id" '{"code":-32603,"message":"Internal error","data":"the model fell over"}'
       else
-        [ "$mode" = blip ] && tool_call 1
+        case "$mode" in blip|error-once) tool_call 1 ;; esac
         update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}'
         reply "$id" '{"stopReason":"end_turn"}'
       fi ;;
@@ -130,6 +138,7 @@ const BACKOFF: RetryBackoff = RetryBackoff {
 const ASKING: Asking = Asking {
     every: Duration::from_millis(50),
     within: Duration::from_secs(60),
+    last_read: Duration::from_secs(5),
 };
 
 fn log_path(mode: &str) -> PathBuf {
@@ -139,6 +148,16 @@ fn log_path(mode: &str) -> PathBuf {
         .as_nanos();
     std::env::temp_dir().join(format!(
         "staged-auth-resume-{}-{mode}-{nanos}.log",
+        std::process::id()
+    ))
+}
+
+/// The directory the `error-once` agents of this process share: whichever
+/// makes it is the one whose prompt fails. One test at a time uses a mode,
+/// and removes the directory before and after.
+fn once_marker(mode: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "staged-auth-resume-{}-{mode}.once",
         std::process::id()
     ))
 }
@@ -154,6 +173,7 @@ fn fake_agent_driver(shell: &std::path::Path, log: &std::path::Path, mode: &str)
             "fake-agent".to_string(),
             log.display().to_string(),
             mode.to_string(),
+            once_marker(mode).display().to_string(),
         ],
         label: "Fake".to_string(),
     })
@@ -650,7 +670,7 @@ fn refused_together_as(
     mode: &'static str,
     agent_goes: bool,
 ) -> Vec<Run> {
-    let ends_its_row = agent_goes || mode == "refuse-load";
+    let ends_its_row = agent_goes || matches!(mode, "refuse-load" | "error-once");
     let loops: Vec<TurnLoop<'static>> = sessions
         .iter()
         .map(|_| {
@@ -786,15 +806,17 @@ fn a_sign_out_of_every_session_together_starts_one_agent_to_find_out() {
 }
 
 /// What three sessions refused together cost when the probe's fresh agent
-/// does not get as far as the prompt: one agent launch. `runs` are theirs,
-/// in the order of `sessions`. Returns the probe's run and its session.
+/// is refused before it is sent a prompt: one agent launch. `runs` are
+/// theirs, in the order of `sessions`. Returns the probe's run and its
+/// session.
 ///
 /// The probe's run fails with the agent's own second prompt refused in no
-/// transcript, so nothing reads as "refused again". The two that waited
-/// for it fail on its run's failure with the refusal's own message, having
-/// started nothing, and neither takes the probe's place: before, the
-/// failed probe read as one more session that was refused, the session
-/// refused next became the probe, and its agent was launched as well, and
+/// transcript, so it is the run's error, the driver's `auth_required`
+/// sentence, that says the fresh agent was refused again. The two that
+/// waited for it fail on that with the refusal's own message, having
+/// started nothing, and neither takes the probe's place: read as one more
+/// session that was refused, the failed probe would make the session
+/// refused next the probe, and its agent would be launched as well, and
 /// then the third's.
 fn assert_one_launch_finds_out_for_all<'a>(
     store: &Store,
@@ -878,14 +900,18 @@ fn a_probe_refused_during_setup_is_the_only_agent_started_to_find_out() {
     );
 }
 
-/// The same when the probe's fresh agent cannot be started at all: the
-/// agent has gone from the machine since the sessions began. The probe's
-/// run fails on the spawn, and the two that waited for it are not resumed
-/// to try the same launch.
+/// The probe's fresh agent cannot be started at all: the agent has gone
+/// from the machine since the sessions began. That says nothing of the
+/// credential, so the sessions that waited are not failed on it, and the
+/// one refused next is resumed in the probe's place. Its agent cannot be
+/// started either, and that is where it ends: the two sessions still
+/// waiting fail with the refusal's own message and are not resumed to try
+/// the same launch. Four sessions, two launches tried, not four.
 #[test]
-fn a_probe_whose_agent_cannot_be_started_is_not_followed_by_another() {
+fn a_probe_whose_agent_cannot_be_started_is_followed_by_one_more_and_no_further() {
     let store = Arc::new(Store::in_memory().expect("store"));
     let sessions = [
+        new_session(&store),
         new_session(&store),
         new_session(&store),
         new_session(&store),
@@ -893,14 +919,139 @@ fn a_probe_whose_agent_cannot_be_started_is_not_followed_by_another() {
 
     let runs = refused_together_as(&store, &sessions, "refuse-when-told", true);
 
-    let (probe, _) = assert_one_launch_finds_out_for_all(&store, &sessions, &runs);
-    assert_eq!(probe.spawned().len(), 1, "{}", probe.log);
-    assert!(probe.lines("LOAD").is_empty(), "{}", probe.log);
+    let confirmed: Vec<_> = runs.iter().map(|run| run.confirmed.clone()).collect();
+    let (probes, followers): (Vec<_>, Vec<_>) = runs
+        .iter()
+        .zip(&sessions)
+        .partition(|(run, _)| run.confirmed == vec![Confirmed::Resume { probe: true }]);
+    assert_eq!(probes.len(), 2, "two sessions find out: {confirmed:?}");
+
+    // The probes: each was resumed, and its second agent never started.
+    for (probe, probe_id) in &probes {
+        assert_eq!(
+            rows(&store, probe_id, MessageRole::User),
+            vec![PROMPT, AUTH_RESUME_PROMPT]
+        );
+        assert_eq!(probe.spawned().len(), 1, "{}", probe.log);
+        assert!(probe.lines("LOAD").is_empty(), "{}", probe.log);
+        assert!(probe.result.is_err(), "{:?}", probe.result);
+        assert_ne!(row_message(&probe.result), AUTH_ERROR);
+        assert_eq!(probe.decisions.len(), 2, "{}", probe.log);
+        assert_eq!(probe.decisions[1], None, "a spawn failure is not resumed");
+        let row = store.get_session(probe_id).expect("read").expect("row");
+        assert_eq!(row.status, crate::store::SessionStatus::Error);
+    }
+
+    // The others: neither was confirmed, neither started anything, and
+    // each row ends as a refused session's always has.
+    for (follower, follower_id) in &followers {
+        assert_eq!(
+            follower.confirmed,
+            vec![Confirmed::Declined],
+            "{confirmed:?}\n{}",
+            follower.log
+        );
+        assert_eq!(follower.spawned().len(), 1, "{}", follower.log);
+        assert_eq!(rows(&store, follower_id, MessageRole::User), vec![PROMPT]);
+        assert_eq!(row_message(&follower.result), AUTH_ERROR);
+        let row = store.get_session(follower_id).expect("read").expect("row");
+        assert_eq!(row.status, crate::store::SessionStatus::Error);
+        assert_eq!(row.error_message.as_deref(), Some(AUTH_ERROR));
+        assert!(!store
+            .session_has_user_message(follower_id, AUTH_RESUME_PROMPT)
+            .expect("read"));
+    }
+}
+
+/// The probe's fresh agent takes the resume prompt and the prompt fails on
+/// an error that is not `auth_required`: the provider fell over, once.
+/// Three sessions are mid-turn and refused together. The probe's run
+/// fails, with an internal error in its transcript and on its row, and the
+/// two that waited for it are not failed on that: it showed nothing of the
+/// credential. The one refused next is resumed in the probe's place, its
+/// fresh agent is answered, and the third is resumed on that answer. Two
+/// of the three turns complete. Before, the failed probe failed them both.
+#[test]
+fn a_probe_whose_prompt_failed_on_another_error_is_followed_by_one_that_resumes_the_rest() {
+    let store = Arc::new(Store::in_memory().expect("store"));
+    let sessions = [
+        new_session(&store),
+        new_session(&store),
+        new_session(&store),
+    ];
+    let once = once_marker("error-once");
+    let _ = std::fs::remove_dir(&once);
+
+    let runs = refused_together(&store, &sessions, "error-once");
+    let _ = std::fs::remove_dir(&once);
+
+    let confirmed: Vec<_> = runs.iter().map(|run| run.confirmed.clone()).collect();
+    let (failed, completed): (Vec<_>, Vec<_>) = runs
+        .iter()
+        .zip(&sessions)
+        .partition(|(run, _)| run.result.is_err());
+    let [(first_probe, first_probe_id)] = failed.as_slice() else {
+        panic!(
+            "one run fails: {:?}",
+            runs.iter().map(|run| &run.result).collect::<Vec<_>>()
+        );
+    };
+
+    // The first probe: its fresh agent loaded the session, took the resume
+    // prompt and failed it on the internal error. Not `auth_required`, so
+    // nothing to resume from, and not what its row says.
     assert_eq!(
-        runs.iter().map(|run| run.spawned().len()).sum::<usize>(),
-        3,
-        "no agent was started after the three that were refused"
+        first_probe.confirmed,
+        vec![Confirmed::Resume { probe: true }],
+        "{confirmed:?}"
     );
+    let spawned = first_probe.spawned();
+    assert_eq!(spawned.len(), 2, "{}", first_probe.log);
+    assert_eq!(first_probe.lines("RESUMED"), vec![spawned[1]]);
+    assert_eq!(first_probe.lines("ERRORED"), vec![spawned[1]]);
+    assert_eq!(first_probe.lines("REFUSED"), vec![spawned[0]]);
+    assert_eq!(first_probe.decisions.len(), 2, "{}", first_probe.log);
+    assert_eq!(first_probe.decisions[1], None);
+    let row = store
+        .get_session(first_probe_id)
+        .expect("read")
+        .expect("row");
+    assert_eq!(row.status, crate::store::SessionStatus::Error);
+    assert!(
+        !row.error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("authentication"),
+        "{:?}",
+        row.error_message
+    );
+
+    // The other two: one found out in its place, the other was resumed on
+    // what that one found, and both turns completed on a second agent.
+    let mut others: Vec<_> = completed
+        .iter()
+        .map(|(run, _)| run.confirmed.clone())
+        .collect();
+    others.sort_by_key(|confirmed| confirmed == &vec![Confirmed::Resume { probe: true }]);
+    assert_eq!(
+        others,
+        vec![
+            vec![Confirmed::Resume { probe: false }],
+            vec![Confirmed::Resume { probe: true }]
+        ],
+        "{confirmed:?}"
+    );
+    for (run, session_id) in &completed {
+        assert_eq!(run.result, Ok(AgentRunOutcome::Completed), "{}", run.log);
+        let spawned = run.spawned();
+        assert_eq!(spawned.len(), 2, "{}", run.log);
+        assert_eq!(run.lines("RESUMED"), vec![spawned[1]], "{}", run.log);
+        assert!(run.lines("ERRORED").is_empty(), "{}", run.log);
+        assert_eq!(
+            rows(&store, session_id, MessageRole::User),
+            vec![PROMPT, AUTH_RESUME_PROMPT]
+        );
+    }
 }
 
 /// A credential that fails for a moment, for every session at once: two
@@ -965,6 +1116,7 @@ fn a_tool_call_its_session_was_refused_after_resumes_nobody() {
     let asking = Asking {
         every: Duration::from_millis(50),
         within: Duration::from_secs(1),
+        last_read: Duration::from_secs(5),
     };
     let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
     let (ask_tx, ask_rx) = std::sync::mpsc::channel();

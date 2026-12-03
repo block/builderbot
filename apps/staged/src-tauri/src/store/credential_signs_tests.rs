@@ -238,10 +238,16 @@ fn the_messages_around_a_refusal_say_whose_it_is_and_what_followed() {
     let id = session(&store);
     message(&store, &id, MessageRole::ToolCall, "Run the tests");
     refusal(&store, &id);
-    message(&store, &id, MessageRole::User, PROMPT);
+    let sent_at = super::now_timestamp();
+    let sent = message(&store, &id, MessageRole::User, PROMPT);
     let resuming = signs(&store, &id).refused.expect("refused");
     assert!(!resuming.of_prompt);
-    assert_eq!(resuming.since, SinceRefusal::PromptSent);
+    // With the row that holds the prompt, and when it was stored.
+    let SinceRefusal::PromptSent(mark) = resuming.since else {
+        panic!("the prompt was sent: {:?}", resuming.since);
+    };
+    assert_eq!(mark.id, sent);
+    assert!(mark.created_at >= sent_at, "{mark:?}");
     // What the agent replays of the session as it loads it changes nothing.
     store
         .add_acp_metadata_message_with_role(
@@ -255,7 +261,7 @@ fn the_messages_around_a_refusal_say_whose_it_is_and_what_followed() {
         .expect("replayed message");
     assert_eq!(
         signs(&store, &id).refused.expect("refused").since,
-        SinceRefusal::PromptSent
+        SinceRefusal::PromptSent(mark)
     );
     let again = refusal(&store, &id);
     let refused_again = signs(&store, &id).refused.expect("refused");
@@ -279,6 +285,18 @@ fn the_messages_around_a_refusal_say_whose_it_is_and_what_followed() {
     let retried = signs(&store, &id).refused.expect("refused");
     assert!(!retried.of_prompt);
     assert_eq!(retried.since, SinceRefusal::OtherMessage);
+    // The prompt and then another message, as when a session resumed in
+    // an earlier run is messaged by its user: still the prompt, with the
+    // row it was sent in, which is how a reader tells how long ago that
+    // was.
+    let id = session(&store);
+    refusal(&store, &id);
+    let sent = message(&store, &id, MessageRole::User, PROMPT);
+    message(&store, &id, MessageRole::User, "try again");
+    let SinceRefusal::PromptSent(mark) = signs(&store, &id).refused.expect("refused").since else {
+        panic!("the prompt was sent");
+    };
+    assert_eq!(mark.id, sent);
     // The prompt in another session's transcript is not this one's.
     let other = session(&store);
     refusal(&store, &other);

@@ -2680,9 +2680,10 @@ pub fn start_session(
                 // session has shown the credential works since this turn
                 // failed, or every other was refused too and this one,
                 // refused first, is resumed to find out for all of them.
-                // The confirmation asks until it knows, for two minutes at
-                // the most, on the wait's terms: nothing is held, and a
-                // Stop or a quit ends it and the run. The resume is then a
+                // The confirmation asks until it knows, for two minutes
+                // and the few seconds its last ask may take to read at the
+                // most, on the wait's terms: nothing is held, and a Stop
+                // or a quit ends it and the run. The resume is then a
                 // turn of this run, like the `write_note` follow-up below:
                 // its prompt row is stored, and the next connection loads
                 // the agent's session. A resume that is not confirmed, and

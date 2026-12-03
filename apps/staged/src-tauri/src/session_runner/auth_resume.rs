@@ -47,14 +47,30 @@
 //!     makes a request while it waits, so none can show the others
 //!     anything. The session refused first is resumed alone, as the probe,
 //!     and the rest wait for what its fresh agent gets: an answer resumes
-//!     them, a second refusal fails them with no agent started. So does
-//!     the probe's run failing before its agent gets that far, refused
-//!     during setup or not started at all: the probe is not handed on to
-//!     the session refused next, which an agent that refuses a signed-out
-//!     user at `session/load` would turn into a launch per session. So a
+//!     them, and a second refusal fails them with no agent started,
+//!     whether the fresh agent is refused at its prompt or during setup
+//!     (`session/load`, say, where some agents check the credential). So a
 //!     sign-out costs the sessions it refuses together one agent launch
 //!     between them, and after a refresh that failed for all of them at
 //!     once every one of them is resumed.
+//!   - The probe's run failed some other way: its agent could not be
+//!     started, a setup step timed out, the agent died, its prompt failed
+//!     on another error, or it was paused for a rate limit or a network
+//!     failure. That says nothing of the credential, so the rest are not
+//!     failed on it. The session refused next is resumed to find out in
+//!     its place, once (`cluster::HANDOVERS`). If its run fails that way
+//!     too the rest fail with their own errors: a run of failing probes
+//!     costs two launches, not one per session.
+//!
+//!   A refusal during setup leaves no row in the transcript and no code on
+//!   the session row, so it is told from any other failure by the error
+//!   the failed run's row holds: the driver's sentence for a final
+//!   `auth_required` opens with [`AUTH_REQUIRED_SENTENCE`] whatever the
+//!   step and whatever the agent added. This is the one place the module
+//!   reads error text. An agent that refuses a signed-out user some other
+//!   way during setup (it exits, or answers with another error) reads as a
+//!   probe that failed for a reason of its own, and costs the second
+//!   launch.
 //! - The session has not been resumed this way before. The resume prompt is
 //!   stored as a user row, and a session whose transcript holds one is not
 //!   given a second, in this run or a later one. No state is kept beyond the
@@ -68,19 +84,22 @@
 //!
 //! The confirmation may have to ask more than once: the probe's answer, or
 //! the next thing a session that is still working records, comes when it
-//! comes. It asks every [`Asking::DEFAULT`]`.every` (5 s) for at most
-//! [`Asking::DEFAULT`]`.within` (2 minutes) after the wait, so a session is
-//! resumed or failed within 3 minutes of its turn failing. A probe has
-//! begun by 30 s into that at the latest (its own wait is over then), which
-//! leaves its fresh agent a minute and a half to start and be answered. A
-//! session whose time runs out fails with the agent's error.
+//! comes. It asks every [`Asking::DEFAULT`]`.every` (5 s) for
+//! [`Asking::DEFAULT`]`.within` (2 minutes) after the wait, and its last
+//! ask begins when those 2 minutes are up, so whatever was recorded inside
+//! them is read. That ask's read has [`Asking::DEFAULT`]`.last_read` (5 s)
+//! to come back. A session is therefore resumed or failed within 3 minutes
+//! and 5 s of its turn failing. A probe has begun by 30 s into the 2
+//! minutes at the latest (its own wait is over then), which leaves its
+//! fresh agent a minute and a half to start and be answered. A session
+//! whose time runs out fails with the agent's error.
 //!
 //! Each ask reads the store on the blocking pool (`store_blocking`), not
 //! on the session's thread. On the machine this is for, a read can wait
 //! ten seconds and more for a store reader, and a read made inline would
-//! keep the run from seeing a Stop, or the end of its two minutes, for as
-//! long. Handed off, the ask is given up the moment either comes; the read
-//! runs to its end on the pool and its answer is dropped.
+//! keep the run from seeing a Stop, or the end of its time, for as long.
+//! Handed off, the ask is given up the moment either comes; the read runs
+//! to its end on the pool and its answer is dropped.
 //!
 //! The failed connection has settled before any of this and its agent
 //! process is gone, so the run holds no setup slot and no agent while it
@@ -120,6 +139,20 @@ pub(crate) const AUTH_RESUME_PROMPT: &str = "Your previous turn was cut off by a
 
 /// The JSON-RPC code of ACP `auth_required`.
 const AUTH_REQUIRED_CODE: i64 = -32000;
+
+/// How the driver's sentence for an agent that answered `auth_required`
+/// opens, whichever request was refused and whatever the agent added
+/// (`acp_client`'s `describe`, which keeps the opening fixed because the
+/// app offers Log in by it). A failed run's row holds that sentence, or an
+/// error that quotes it. It is the only record of a refusal during setup:
+/// the code is stored for a refused prompt alone.
+const AUTH_REQUIRED_SENTENCE: &str = "ACP authentication is required";
+
+/// Whether a failed run's row error says the agent answered
+/// `auth_required`.
+fn failed_on_auth(error_message: Option<&str>) -> bool {
+    error_message.is_some_and(|message| message.contains(AUTH_REQUIRED_SENTENCE))
+}
 
 /// How one connection's turn ended, as far as a resume cares.
 #[derive(Debug, Clone, Copy)]
@@ -167,8 +200,8 @@ pub(super) enum Declined {
     /// Another of the agent's sessions was resumed after the turn's failure
     /// and its fresh agent was refused as well.
     CredentialRefusedAgain,
-    /// Another of the agent's sessions was resumed and its run failed
-    /// before its fresh agent was answered or refused at the prompt.
+    /// The session resumed to find out, and the one resumed in its place,
+    /// both failed for reasons that say nothing of the credential.
     ResumeFoundNothing,
     /// The agent has no stored session to load.
     NoAgentSession,
@@ -192,9 +225,9 @@ impl Declined {
                  refused again"
             }
             Self::ResumeFoundNothing => {
-                "another session of the agent was resumed and its run failed before its \
-                 agent was answered by its provider, so nothing was found out, and the \
-                 agent is not launched a second time to find out"
+                "other sessions of the agent were resumed to find out and each run failed \
+                 on an error that says nothing of the credential, and the agent is not \
+                 launched again to find out"
             }
             Self::NoAgentSession => "the agent has no stored session to load",
             Self::StoreUnread => "the store could not be read to decide",
@@ -214,26 +247,37 @@ pub(super) enum Verdict {
     Resume(AuthResume),
 }
 
-/// How [`AuthResumes::confirm`] asks: `every` so often, for `within` at the
-/// most, counted from the end of the wait before it.
+/// How [`AuthResumes::confirm`] asks: `every` so often for `within`,
+/// counted from the end of the wait before it, and once more when `within`
+/// is up. That last ask is given up if its read has not come back
+/// `last_read` later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Asking {
     pub(super) every: Duration,
     pub(super) within: Duration,
+    pub(super) last_read: Duration,
 }
 
 impl Asking {
     /// Two minutes is what the slowest session of a cluster needs to hear
     /// from the probe: the probe's wait ends half a minute after its own at
     /// the latest (both wait 30 to 60 s, and the probe was refused first),
-    /// and its fresh agent then has to get a setup slot, start, load the
-    /// session and be answered. It is also all the longer a sign-out is
-    /// reported late to a session with another still working beside it.
+    /// and its fresh agent then has a minute and a half to get a setup
+    /// slot, start, load the session and be answered. All of that minute
+    /// and a half counts: the last ask begins as the two minutes end, and
+    /// reads what was recorded up to then. Two minutes is also all the
+    /// longer a sign-out is reported late to a session with another still
+    /// working beside it.
+    ///
     /// Each ask is two short store reads, and one more for a session whose
-    /// resume has ended, made on the blocking pool.
+    /// resume has ended, made on the blocking pool. The last ask's reads
+    /// get 5 s, so the asking ends 2 minutes and 5 s after it began at the
+    /// latest, however long the store takes. On a store slower than that
+    /// the session fails as it would have with no last ask.
     pub(super) const DEFAULT: Self = Self {
         every: Duration::from_secs(5),
         within: Duration::from_secs(120),
+        last_read: Duration::from_secs(5),
     };
 }
 
@@ -259,9 +303,10 @@ struct Surveyed {
     ids: Vec<String>,
     /// What the transcript of each of `ids` last says of the credential.
     signs: Vec<CredentialSigns>,
-    /// Those of `ids` that were sent their resume prompt and whose row has
-    /// since ended in `error`.
-    failed: Vec<String>,
+    /// Those of `ids` that were sent their resume prompt and whose row was
+    /// not `running` when the rows were listed, each with what its row
+    /// says became of its run ([`AuthResumes::run_of_row`]).
+    resumed_runs: Vec<(String, PeerRun)>,
 }
 
 /// A run's resumes after `auth_required`: at most one.
@@ -402,7 +447,8 @@ impl AuthResumes {
     ///
     /// How a session's run ended is read only for one that was sent its
     /// resume prompt and no longer runs, which is the one case where it
-    /// matters (`cluster::PeerRun::Failed`): at most the probe, as a rule.
+    /// matters: at most the probe and the session resumed in its place, as
+    /// a rule ([`Self::run_of_row`]).
     fn read_signs(
         store: &Store,
         session_id: &str,
@@ -430,27 +476,58 @@ impl AuthResumes {
                     e,
                 )
             })?;
-        let mut failed = Vec::new();
+        let mut resumed_runs = Vec::new();
         for (id, signs) in ids.iter().zip(&signs).skip(1) {
-            let resumed = signs
-                .refused
-                .is_some_and(|refusal| refusal.since == SinceRefusal::PromptSent);
-            if !resumed || running_rows.contains(id) {
+            if !Self::was_resumed(signs) || running_rows.contains(id) {
                 continue;
             }
-            let ended = store
+            let row = store
                 .get_session(id)
                 .map_err(|e| unread("how a resumed session's run ended", e))?;
-            if ended.is_some_and(|session| session.status == SessionStatus::Error) {
-                failed.push(id.clone());
+            if let Some(row) = row {
+                resumed_runs.push((id.clone(), Self::run_of_row(&row)));
             }
         }
         Ok(Surveyed {
             running_rows,
             ids,
             signs,
-            failed,
+            resumed_runs,
         })
+    }
+
+    /// What the row of a session that was sent its resume prompt says
+    /// became of the resume's run.
+    ///
+    /// - Failed, with the driver's `auth_required` sentence as the row's
+    ///   error ([`failed_on_auth`]): the fresh agent was refused, which is
+    ///   the credential not working.
+    /// - Failed on any other error, or paused, which is how a failed run
+    ///   ends when it is to be resumed automatically (a rate limit, a
+    ///   network failure): the run ended by itself and showed nothing of
+    ///   the credential.
+    /// - Stopped by its user, or completed: ended, with nothing to count.
+    /// - Not ended after all: a paused session resumed between this ask's
+    ///   two reads, say. It runs, and the next ask reads it as running.
+    fn run_of_row(row: &crate::store::Session) -> PeerRun {
+        match row.status {
+            SessionStatus::Error if failed_on_auth(row.error_message.as_deref()) => {
+                PeerRun::FailedOnAuth
+            }
+            SessionStatus::Error | SessionStatus::Paused => PeerRun::Failed,
+            SessionStatus::Cancelled | SessionStatus::Completed => PeerRun::Ended,
+            SessionStatus::Running | SessionStatus::Queued | SessionStatus::Disconnected => {
+                PeerRun::Running
+            }
+        }
+    }
+
+    /// Whether a session's transcript says it was sent its resume prompt
+    /// after its last refusal, with no answer since.
+    fn was_resumed(signs: &CredentialSigns) -> bool {
+        signs
+            .refused
+            .is_some_and(|refusal| matches!(refusal.since, SinceRefusal::PromptSent(_)))
     }
 
     /// What the agent's other sessions show of its credential, for the
@@ -465,6 +542,18 @@ impl AuthResumes {
     /// A session whose run failed is a peer only if it was working when
     /// this turn failed (a row that is not `running` is read for no other
     /// reason), so its run failed after this turn did.
+    ///
+    /// The rows were read on the blocking pool and `is_running` is asked
+    /// here, later, so a run can have ended in between: its row was
+    /// `running` when read, so how it ended was not read, and the registry
+    /// no longer has it. For a session that was sent its resume prompt the
+    /// difference matters: read as ended, a probe whose run has just failed
+    /// would look like one that was stopped, and the session refused next
+    /// would be resumed in its place whatever the probe's run failed on.
+    /// Such a session counts as still resuming for this ask, and the next
+    /// ask reads its row. Only a session this process knew to be working
+    /// is held that way: a `running` row a dead process left is a peer
+    /// only for an answer, as above.
     fn reading(
         resume: &AuthResume,
         surveyed: Surveyed,
@@ -474,7 +563,7 @@ impl AuthResumes {
             running_rows,
             ids,
             signs,
-            failed,
+            resumed_runs,
         } = surveyed;
         let own_refusal = signs
             .first()
@@ -485,18 +574,21 @@ impl AuthResumes {
             .zip(signs)
             .skip(1)
             .filter_map(|(id, signs)| {
-                let running = running_rows.contains(&id) && is_running(&id);
+                let row_running = running_rows.contains(&id);
+                let running = row_running && is_running(&id);
                 let answered_since = signs.refused.is_none()
                     && signs
                         .answered
                         .is_some_and(|answer| answer.created_at >= resume.failed_at);
                 let known = running || resume.others_working.contains(&id);
-                let run = if running {
+                let end_unread = row_running && !running && Self::was_resumed(&signs);
+                let run = if running || end_unread {
                     PeerRun::Running
-                } else if failed.contains(&id) {
-                    PeerRun::Failed
                 } else {
-                    PeerRun::Ended
+                    resumed_runs
+                        .iter()
+                        .find(|(resumed, _)| *resumed == id)
+                        .map_or(PeerRun::Ended, |(_, run)| *run)
                 };
                 (known || answered_since).then_some(Peer {
                     session_id: id,
@@ -554,13 +646,17 @@ impl AuthResumes {
     /// answer, as for [`Self::judge`].
     ///
     /// While nothing shows either way it asks again, every
-    /// [`Asking::every`] for at most [`Asking::within`], and `cancel`, the
-    /// session's Stop, ends that at once. Both hold however long the store
-    /// takes: each ask reads on the blocking pool, and an ask still waiting
-    /// for the store when the Stop comes, or when the time runs out, is
-    /// given up. The last ask is the last to begin before the time runs
-    /// out. Call it where [`Self::wait_before`] is called: the run holds no
-    /// setup slot and no agent process while it asks.
+    /// [`Asking::every`] for [`Asking::within`], and `cancel`, the
+    /// session's Stop, ends that at once. The last ask begins when
+    /// [`Asking::within`] is up, so that what a peer recorded at any time
+    /// inside it is read, and the session fails if that ask settles
+    /// nothing. The asking ends [`Asking::last_read`] after that at the
+    /// latest, and a Stop ends it at once, however long the store takes:
+    /// each ask reads on the blocking pool, and an ask still waiting for
+    /// the store when the Stop comes, or when the time for the last read
+    /// runs out, is given up. Call it where [`Self::wait_before`] is
+    /// called: the run holds no setup slot and no agent process while it
+    /// asks.
     ///
     /// [`Confirmed::Resume`] spends the session's one resume, and the
     /// caller stores the prompt row and connects. On
@@ -578,7 +674,9 @@ impl AuthResumes {
         cancel: &CancellationToken,
     ) -> Confirmed {
         let asking_since = tokio::time::Instant::now();
-        let asking_until = asking_since + self.asking.within;
+        // When the last ask begins, and when its read is given up.
+        let last_ask_at = asking_since + self.asking.within;
+        let give_up_at = last_ask_at + self.asking.last_read;
         let stopped = || {
             log::info!(
                 "Session {session_id}: stopped {:.1}s into asking whether to resume the turn \
@@ -592,17 +690,9 @@ impl AuthResumes {
             if cancel.is_cancelled() {
                 return stopped();
             }
-            if tokio::time::Instant::now() >= asking_until {
-                log::warn!(
-                    "Session {session_id}: {:.0}s after its wait, {}",
-                    self.asking.within.as_secs_f64(),
-                    waiting_for.as_ref().map_or_else(
-                        || "nothing has been read of the agent's other sessions".to_string(),
-                        cluster::Unsettled::describe
-                    )
-                );
-                return Self::declined(session_id, Declined::CredentialNotSeenWorking);
-            }
+            // An ask that begins once the time to ask is up is the last:
+            // it reads everything recorded inside that time.
+            let last_ask = tokio::time::Instant::now() >= last_ask_at;
             // The store half of the ask, off this thread: a read that waits
             // for a store reader must not keep the run from its Stop or
             // from the end of its time to ask.
@@ -616,11 +706,11 @@ impl AuthResumes {
                 biased;
                 _ = cancel.cancelled() => return stopped(),
                 surveyed = read => surveyed,
-                _ = tokio::time::sleep_until(asking_until) => {
+                _ = tokio::time::sleep_until(give_up_at) => {
                     log::warn!(
                         "Session {session_id}: {:.0}s after its wait, its last ask was still \
                          waiting for the store",
-                        self.asking.within.as_secs_f64()
+                        asking_since.elapsed().as_secs_f64()
                     );
                     return Self::declined(session_id, Declined::CredentialNotSeenWorking);
                 }
@@ -646,14 +736,25 @@ impl AuthResumes {
                     self.resumed = true;
                     return Confirmed::Resume { probe: false };
                 }
-                Reading::Probe { refused } => {
-                    log::warn!(
-                        "Session {session_id}: the agent's {refused} other session(s) were \
-                         refused with auth_required as well and none has been answered since; \
-                         this session was refused first, so it resumes its turn to find out \
-                         whether the credential works, and the others wait for what its agent \
-                         gets"
-                    );
+                Reading::Probe { refused, after } => {
+                    match after {
+                        None => log::warn!(
+                            "Session {session_id}: the agent's {refused} other session(s) \
+                             were refused with auth_required as well and none has been \
+                             answered since; this session was refused first, so it resumes \
+                             its turn to find out whether the credential works, and the \
+                             others wait for what its agent gets"
+                        ),
+                        Some(failed) => log::warn!(
+                            "Session {session_id}: session {failed} was resumed to find out \
+                             whether the agent's credential works and its run failed on an \
+                             error that says nothing of it; of the agent's {refused} other \
+                             session(s) refused with auth_required, this one is next, so \
+                             it resumes its turn to find out in that session's place. The \
+                             probe is handed on {} time(s) and no more",
+                            cluster::HANDOVERS
+                        ),
+                    }
                     self.resumed = true;
                     return Confirmed::Resume { probe: true };
                 }
@@ -664,11 +765,12 @@ impl AuthResumes {
                     );
                     return Self::declined(session_id, Declined::CredentialRefusedAgain);
                 }
-                Reading::ResumeFailed { by } => {
+                Reading::ResumesFailed { by } => {
                     log::warn!(
-                        "Session {session_id}: session {by} was resumed and its run failed \
-                         with nothing recorded of its fresh agent's provider: refused during \
-                         setup, or not started"
+                        "Session {session_id}: sessions {} were resumed in turn and each \
+                         run failed with nothing recorded of its fresh agent's provider, \
+                         on an error that was not auth_required",
+                        by.join(", ")
                     );
                     return Self::declined(session_id, Declined::ResumeFoundNothing);
                 }
@@ -677,23 +779,32 @@ impl AuthResumes {
                 }
                 Reading::Unsettled(unsettled) => unsettled,
             };
-            let left = asking_until.saturating_duration_since(tokio::time::Instant::now());
+            if last_ask {
+                log::warn!(
+                    "Session {session_id}: {:.0}s after its wait, {}",
+                    asking_since.elapsed().as_secs_f64(),
+                    unsettled.describe()
+                );
+                return Self::declined(session_id, Declined::CredentialNotSeenWorking);
+            }
+            let now = tokio::time::Instant::now();
             if waiting_for.as_ref() != Some(&unsettled) {
                 log::info!(
                     "Session {session_id}: not resuming the turn its agent ended with \
                      auth_required yet: {}; asking again every {:.0}s for {:.0}s more at most",
                     unsettled.describe(),
                     self.asking.every.as_secs_f64(),
-                    left.as_secs_f64()
+                    last_ask_at.saturating_duration_since(now).as_secs_f64()
                 );
                 waiting_for = Some(unsettled);
             }
-            // A Stop ends the sleep, and the top of the loop ends the run,
-            // as it does once the time to ask has run out.
+            // The next ask is `every` from now, or when the time to ask is
+            // up if that is sooner: that one is the last. A Stop ends the
+            // sleep, and the top of the loop ends the run.
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {}
-                _ = tokio::time::sleep(self.asking.every.min(left)) => {}
+                _ = tokio::time::sleep_until((now + self.asking.every).min(last_ask_at)) => {}
             }
         }
     }

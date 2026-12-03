@@ -32,8 +32,10 @@ pub struct RowMark {
 pub enum SinceRefusal {
     /// No message: the session has started no turn since.
     Nothing,
-    /// The prompt asked about ([`Store::credential_signs`]'s `prompt`).
-    PromptSent,
+    /// The prompt asked about ([`Store::credential_signs`]'s `prompt`), in
+    /// the row marked: when it was sent is what says whether a run that
+    /// ended since was the one the prompt began.
+    PromptSent(RowMark),
     /// Some other message to the agent.
     OtherMessage,
 }
@@ -86,8 +88,9 @@ pub(super) const NEWEST_REFUSAL_SQL: &str = "SELECT id, created_at FROM session_
      ORDER BY id DESC LIMIT 1";
 
 /// The messages sent to the agent of session `?1` after row `?2`, oldest
-/// first, and whether each is the prompt `?3`.
-pub(super) const MESSAGES_SINCE_SQL: &str = "SELECT id, content = ?3 FROM session_messages
+/// first, with when each was stored and whether it is the prompt `?3`.
+pub(super) const MESSAGES_SINCE_SQL: &str =
+    "SELECT id, created_at, content = ?3 FROM session_messages
      WHERE session_id = ?1 AND id > ?2 AND role = 'user'
      ORDER BY id";
 
@@ -130,12 +133,12 @@ impl Statements<'_> {
         let mut since = SinceRefusal::Nothing;
         let mut rows = self.messages.query(params![session_id, after, prompt])?;
         while let Some(row) = rows.next()? {
-            let id: i64 = row.get(0)?;
-            let is_prompt: bool = row.get(1)?;
-            if id < at.id {
+            let sent = row_mark(row)?;
+            let is_prompt: bool = row.get(2)?;
+            if sent.id < at.id {
                 of_prompt |= is_prompt;
             } else if is_prompt {
-                since = SinceRefusal::PromptSent;
+                since = SinceRefusal::PromptSent(sent);
             } else if since == SinceRefusal::Nothing {
                 since = SinceRefusal::OtherMessage;
             }

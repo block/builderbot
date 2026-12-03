@@ -1601,6 +1601,10 @@ export function listChildSessions(parentSessionId: string): Promise<ChildSession
  * by parent session: what a notes list asks for all of its rows. The backend
  * answers under one store reader. A parent with nothing in flight has no
  * entry.
+ *
+ * The backend refuses a request that names more than `MAX_KEYS_PER_REQUEST`
+ * sessions (`shared/tickBatch`). Call it through a tick batch, which sends a
+ * larger set as several requests.
  */
 export function listChildSessionsByParent(
   parentSessionIds: string[]
@@ -1837,6 +1841,10 @@ export function stopSessionAsyncTask(sessionId: string, taskId: string): Promise
  *
  * One request for every session asked about, which the backend answers under
  * one store reader. A session with no wake-up armed has no entry.
+ *
+ * The backend refuses a request that names more than `MAX_KEYS_PER_REQUEST`
+ * sessions (`shared/tickBatch`). Call it through a tick batch, which sends a
+ * larger set as several requests.
  */
 export function getSessionWakeups(sessionIds: string[]): Promise<Record<string, SessionWakeup>> {
   return invokeCommand('get_session_wakeups', { sessionIds });

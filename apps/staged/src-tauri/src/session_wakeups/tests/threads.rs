@@ -105,3 +105,57 @@ async fn the_command_for_many_sessions_reads_once_off_its_thread() {
     assert_eq!(states.keys().collect::<Vec<_>>(), vec![&f.parent.id]);
     assert!(states[&f.parent.id].armed);
 }
+
+/// One request holds one reader for as long as its list is, so the list has
+/// a limit. A request over it is refused by name, with no reader taken; one
+/// at the limit is answered. The body is the web route's too, so the route
+/// refuses the same request.
+#[tokio::test]
+async fn a_request_naming_too_many_sessions_is_refused_before_the_store() {
+    use super::super::changed::wakeup_states;
+    use crate::store::MAX_IDS_PER_REQUEST;
+
+    let f = fixture();
+    let (_child, target) = f.note_child();
+    f.arm(WakeupMode::All, &[&target]);
+    let app = tauri::test::mock_builder()
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .expect("failed to build mock app");
+    app.manage(Mutex::new(Some(Arc::clone(&f.store))));
+    // The session that is waiting, last: an answer reached every id.
+    let ids = |count: usize| -> Vec<String> {
+        (1..count)
+            .map(|n| format!("no-such-session-{n}"))
+            .chain([f.parent.id.clone()])
+            .collect()
+    };
+
+    let watcher = f.store.watch_calls();
+    let refused = get_session_wakeups(
+        app.state::<Mutex<Option<Arc<Store>>>>(),
+        ids(MAX_IDS_PER_REQUEST + 1),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refused.contains("sessionIds")
+            && refused.contains(&format!("at most {MAX_IDS_PER_REQUEST}")),
+        "{refused}"
+    );
+    assert_eq!(watcher.calls(), vec![], "a refused request reads nothing");
+    // The web route's body, called as the route calls it.
+    assert_eq!(
+        wakeup_states(&f.store, &ids(MAX_IDS_PER_REQUEST + 1)).unwrap_err(),
+        refused
+    );
+    assert_eq!(watcher.calls(), vec![]);
+
+    let states = get_session_wakeups(
+        app.state::<Mutex<Option<Arc<Store>>>>(),
+        ids(MAX_IDS_PER_REQUEST),
+    )
+    .await
+    .expect("a request at the limit is answered");
+    assert_eq!(states.keys().collect::<Vec<_>>(), vec![&f.parent.id]);
+    assert_eq!(watcher.calls().len(), 1, "one reader for the whole list");
+}

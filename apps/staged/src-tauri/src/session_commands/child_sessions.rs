@@ -28,10 +28,15 @@ pub async fn list_child_sessions_by_parent(
 }
 
 /// [`list_child_sessions_by_parent`]'s body, for both transports.
+///
+/// A list longer than one request may name is refused before the store is
+/// asked anything (`store::MAX_IDS_PER_REQUEST`), by the command and the
+/// web route alike.
 pub(crate) fn child_sessions_by_parent(
     store: &Store,
     parent_session_ids: &[String],
 ) -> Result<HashMap<String, Vec<store::ChildSessionInfo>>, String> {
+    store::check_id_count("parentSessionIds", parent_session_ids.len())?;
     store
         .list_active_child_sessions_by_parent(parent_session_ids)
         .map_err(|e| e.to_string())
@@ -107,5 +112,65 @@ mod tests {
         assert_eq!(json[parents[0].as_str()][0]["sessionId"], children[0]);
         assert_eq!(json[parents[0].as_str()][0]["sessionType"], "commit");
         assert_eq!(json[parents[0].as_str()][0]["branchId"], branch.id);
+    }
+
+    /// One request holds one reader for as long as its list is, so the list
+    /// has a limit. A request over it is refused by name, with no reader
+    /// taken; one at the limit is answered. The body is the web route's
+    /// too, so the route refuses the same request.
+    #[tokio::test]
+    async fn a_request_naming_too_many_parents_is_refused_before_the_store() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let parent = store::Session::new_running("project", Path::new("/tmp"));
+        store.create_session(&parent).unwrap();
+        let child = store::Session::new_queued("repo work").with_parent_session(&parent.id);
+        store.create_session(&child).unwrap();
+        let project = store::Project::new("owner/widgets");
+        store.create_project(&project).unwrap();
+        let branch = store::Branch::new(&project.id, "feature", "main");
+        store.create_branch(&branch).unwrap();
+        store
+            .create_commit(&store::Commit::new_pending(&branch.id).with_session(&child.id))
+            .unwrap();
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("failed to build mock app");
+        app.manage(Mutex::new(Some(Arc::clone(&store))));
+        // The parent that has a child, last: an answer reached every id.
+        let ids = |count: usize| -> Vec<String> {
+            (1..count)
+                .map(|n| format!("no-such-session-{n}"))
+                .chain([parent.id.clone()])
+                .collect()
+        };
+
+        let watcher = store.watch_calls();
+        let refused = list_child_sessions_by_parent(
+            app.state::<Mutex<Option<Arc<Store>>>>(),
+            ids(store::MAX_IDS_PER_REQUEST + 1),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused.contains("parentSessionIds")
+                && refused.contains(&format!("at most {}", store::MAX_IDS_PER_REQUEST)),
+            "{refused}"
+        );
+        assert_eq!(watcher.calls(), vec![], "a refused request reads nothing");
+        // The web route's body, called as the route calls it.
+        assert_eq!(
+            child_sessions_by_parent(&store, &ids(store::MAX_IDS_PER_REQUEST + 1)).unwrap_err(),
+            refused
+        );
+        assert_eq!(watcher.calls(), vec![]);
+
+        let by_parent = list_child_sessions_by_parent(
+            app.state::<Mutex<Option<Arc<Store>>>>(),
+            ids(store::MAX_IDS_PER_REQUEST),
+        )
+        .await
+        .expect("a request at the limit is answered");
+        assert_eq!(by_parent.keys().collect::<Vec<_>>(), vec![&parent.id]);
+        assert_eq!(watcher.calls().len(), 1, "one reader for the whole list");
     }
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createTickBatch } from './tickBatch';
+import idListsSource from '../../../src-tauri/src/store/id_lists.rs?raw';
+import { MAX_KEYS_PER_REQUEST, createTickBatch } from './tickBatch';
 
 /** A request the test answers when it chooses to. */
 function deferred<T>() {
@@ -141,5 +142,126 @@ describe('createTickBatch', () => {
     });
 
     await expect(batch.ask(['a'])).rejects.toThrow('no transport');
+  });
+  // The backend refuses a list longer than its limit, and a tick can ask
+  // about any number of keys. A set over the limit goes out in pieces.
+  describe('a set larger than one request may name', () => {
+    const upper = (keys: string[]) =>
+      Object.fromEntries(keys.map((key) => [key, key.toUpperCase()]));
+
+    it('is sent as several requests, none over the limit, each key once', async () => {
+      const send = vi.fn(async (keys: string[]) => upper(keys));
+      const batch = createTickBatch(send, 3);
+
+      const answers = await Promise.all([
+        batch.ask(['a', 'b']),
+        // Either side of the first cut.
+        batch.ask(['c', 'd']),
+        batch.ask(['e', 'f', 'g']),
+        // In the first piece and the last.
+        batch.ask(['a', 'g']),
+      ]);
+
+      expect(send.mock.calls).toEqual([[['a', 'b', 'c']], [['d', 'e', 'f']], [['g']]]);
+      expect(answers).toEqual([
+        { a: 'A', b: 'B' },
+        { c: 'C', d: 'D' },
+        { e: 'E', f: 'F', g: 'G' },
+        { a: 'A', g: 'G' },
+      ]);
+    });
+
+    it('sends a set of exactly the limit as one request', async () => {
+      const send = vi.fn(async (keys: string[]) => upper(keys));
+      const batch = createTickBatch(send, 3);
+
+      await Promise.all([batch.ask(['a']), batch.ask(['b', 'c'])]);
+
+      expect(send.mock.calls).toEqual([[['a', 'b', 'c']]]);
+    });
+
+    it('sends the pieces together, not one after another', async () => {
+      const first = deferred<Record<string, string>>();
+      const send = vi
+        .fn<(keys: string[]) => Promise<Record<string, string>>>()
+        .mockReturnValueOnce(first.promise)
+        .mockImplementation(async (keys) => upper(keys));
+      const batch = createTickBatch(send, 2);
+
+      const early = batch.ask(['a', 'b']);
+      const late = batch.ask(['c']);
+      // The second piece is answered while the first is still in flight.
+      expect(await late).toEqual({ c: 'C' });
+      expect(send.mock.calls).toEqual([[['a', 'b']], [['c']]]);
+
+      first.resolve({ a: 'A' });
+      expect(await early).toEqual({ a: 'A' });
+    });
+
+    it('rejects only the askers whose keys were in a request that failed', async () => {
+      const offline = new Error('offline');
+      const send = vi
+        .fn<(keys: string[]) => Promise<Record<string, string>>>()
+        .mockImplementationOnce(async (keys) => upper(keys))
+        .mockRejectedValueOnce(offline)
+        .mockImplementation(async (keys) => upper(keys));
+      const batch = createTickBatch(send, 2);
+
+      const settled = await Promise.allSettled([
+        batch.ask(['a']),
+        batch.ask(['b', 'c']),
+        batch.ask(['d']),
+        batch.ask(['e']),
+      ]);
+
+      expect(send.mock.calls).toEqual([[['a', 'b']], [['c', 'd']], [['e']]]);
+      expect(settled).toEqual([
+        { status: 'fulfilled', value: { a: 'A' } },
+        { status: 'rejected', reason: offline },
+        { status: 'rejected', reason: offline },
+        { status: 'fulfilled', value: { e: 'E' } },
+      ]);
+    });
+
+    it('still sends the later pieces when one cannot be sent at all', async () => {
+      const send = vi
+        .fn<(keys: string[]) => Promise<Record<string, string>>>()
+        .mockImplementationOnce(() => {
+          throw new Error('no transport');
+        })
+        .mockImplementation(async (keys) => upper(keys));
+      const batch = createTickBatch(send, 1);
+
+      const [first, second] = await Promise.allSettled([batch.ask(['a']), batch.ask(['b'])]);
+
+      expect(first.status).toBe('rejected');
+      expect(second).toEqual({ status: 'fulfilled', value: { b: 'B' } });
+    });
+
+    it('splits at the backend limit unless told otherwise', async () => {
+      const send = vi.fn(async (keys: string[]) => upper(keys));
+      const batch = createTickBatch(send);
+      const keys = Array.from({ length: MAX_KEYS_PER_REQUEST + 1 }, (_, n) => `k${n}`);
+
+      const answered = await batch.ask(keys);
+
+      expect(send.mock.calls.map(([sentKeys]) => sentKeys.length)).toEqual([
+        MAX_KEYS_PER_REQUEST,
+        1,
+      ]);
+      expect(send.mock.calls.flatMap(([sentKeys]) => sentKeys)).toEqual(keys);
+      expect(Object.keys(answered)).toHaveLength(keys.length);
+    });
+
+    // Nothing at runtime connects the two numbers: one is a Rust constant
+    // and one is this module's. Read from the Rust source, so that lowering
+    // the backend's limit without this one fails here and not as requests
+    // the backend refuses.
+    it('uses the limit the backend refuses a request over', () => {
+      const declared = /pub const MAX_IDS_PER_REQUEST: usize = ([\d_]+);/.exec(idListsSource);
+
+      expect(declared, 'MAX_IDS_PER_REQUEST in store/id_lists.rs').not.toBeNull();
+      expect(MAX_KEYS_PER_REQUEST).toBe(Number(declared![1].replaceAll('_', '')));
+    });
   });
 });

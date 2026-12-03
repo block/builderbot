@@ -3302,16 +3302,25 @@ pub(crate) fn direct_restart_gate(
 
 /// [`continue_resume_gate`] for the resume that delivers a wake-up: the same
 /// checks under the same lock, with a claim that also requires what the
-/// delivery was decided on to still hold, the row `completed` and the
-/// wake-up armed at `armed_at` still armed
-/// (`Store::transition_to_running_for_wakeup`). A delivery decides from a
-/// snapshot, and a run that ended stopped or failed, or a "Stop waiting",
-/// can land before the claim; either refuses it, and nothing is resumed.
+/// delivery was decided on to still hold
+/// (`Store::transition_to_running_for_wakeup`): the row `completed`, the
+/// wake-up armed at `armed_at` still armed, and `still_due` saying of the
+/// wake-up's rows as they are at the claim that it is still to be
+/// delivered.
+///
+/// A delivery decides from a snapshot, and its claim comes after the
+/// checks here, each a store read that can wait. A run that ended stopped
+/// or failed, a "Stop waiting", a message the user sent the session or a
+/// check-in that was moved on can all land before the claim; each refuses
+/// it, and nothing is resumed. `still_due` is asked last of all, in the
+/// transaction that claims, with the write connection held: it must not
+/// call the store.
 pub(crate) fn wakeup_resume_gate(
     store: &Arc<Store>,
     registry: &Arc<session_runner::SessionRegistry>,
     session: store::Session,
     armed_at: i64,
+    still_due: impl Fn(&store::WakeupSnapshot) -> bool,
 ) -> Result<Result<ClaimedResume, ContinueOutcome>, String> {
     resume_gate(
         store,
@@ -3319,9 +3328,14 @@ pub(crate) fn wakeup_resume_gate(
         session,
         RestartRequest::InQueueOrder,
         |session_id, agent_id_to_clear| {
-            store.transition_to_running_for_wakeup(session_id, agent_id_to_clear, armed_at)
+            store.transition_to_running_for_wakeup(
+                session_id,
+                agent_id_to_clear,
+                armed_at,
+                &still_due,
+            )
         },
-        "the session is no longer idle with this wake-up armed",
+        "the session is no longer idle with this wake-up armed and due",
     )
 }
 

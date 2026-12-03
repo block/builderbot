@@ -86,10 +86,15 @@ pub(crate) fn wakeup_state(store: &Store, session_id: &str) -> Result<SessionWak
 /// session, read under one store reader. A session with none armed has no
 /// entry: the cleared default is what [`wakeup_state`] would answer for it,
 /// and most sessions asked about have none.
+///
+/// A list longer than one request may name is refused before the store is
+/// asked anything (`store::MAX_IDS_PER_REQUEST`). This is the body of the
+/// command and of the web route, so both refuse it.
 pub(crate) fn wakeup_states(
     store: &Store,
     session_ids: &[String],
 ) -> Result<HashMap<String, SessionWakeupState>, String> {
+    crate::store::check_id_count("sessionIds", session_ids.len())?;
     let armed = store
         .get_session_wakeups(session_ids)
         .map_err(|e| e.to_string())?;

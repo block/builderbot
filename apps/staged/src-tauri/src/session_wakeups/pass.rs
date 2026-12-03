@@ -1,7 +1,7 @@
 //! A pass: decide and act on every armed wake-up.
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::launch_resume::AnswerGate;
 use crate::session_commands::ClaimedResume;
@@ -64,6 +64,14 @@ pub(crate) struct PassReport {
 /// background lane (`store::store_blocking_background`). A step whose
 /// handoff does not finish (the runtime is shutting down) is treated as a
 /// read that failed: the row is left armed for a later pass.
+///
+/// Each handoff is a point at which the pass waits, and in the background
+/// lane a read waits for a place even with readers free: on a loaded
+/// machine, seconds go by between a row being found due and its session
+/// being claimed. What the user does in that time counts. The decision is
+/// made a second time in the transaction that claims the session
+/// ([`Due::still`]), on the rows as they are then, and a wake-up that is no
+/// longer due is left armed for the pass that follows.
 pub(crate) async fn run_pass<G, N, Q, A, R, Fut>(
     store: &Arc<Store>,
     registry: &Arc<SessionRegistry>,
@@ -122,8 +130,8 @@ where
             store_blocking_background(move || look(&store, &session_id, &gate, now, check_ins_from))
                 .await
         };
-        let (snapshot, reason) = match looked {
-            Ok(Looked::Due { snapshot, reason }) => (snapshot, reason),
+        let (snapshot, due) = match looked {
+            Ok(Looked::Due { snapshot, due }) => (snapshot, Arc::new(due)),
             Ok(Looked::Gone) => {
                 gone += 1;
                 continue;
@@ -179,6 +187,7 @@ where
                 continue;
             }
         };
+        let reason = due.reason;
         let message = build_wake_up_message(
             &wakeup,
             reason,
@@ -186,15 +195,29 @@ where
             now,
             &(env.note_guidance)(&session),
         );
-        let delivery = deliver::deliver(store, registry, &wakeup, session, message, &resume).await;
+        let still_due = {
+            let due = Arc::clone(&due);
+            move |snapshot: &WakeupSnapshot| due.still(snapshot)
+        };
+        let delivery = deliver::deliver(
+            store, registry, &wakeup, session, message, still_due, &resume,
+        )
+        .await;
         match delivery {
             Delivery::Delivered => {
                 log::info!("[session_wakeups] woke session {session_id} ({reason:?})");
                 report.delivered.push(session_id);
             }
-            Delivery::Deferred(why) => {
-                log::info!("[session_wakeups] wake-up for {session_id} was not delivered: {why}");
-            }
+            Delivery::Deferred(why) => match due.found_instead() {
+                Some(decision) => log::info!(
+                    "[session_wakeups] wake-up for {session_id} was not delivered: it was due \
+                     ({reason:?}) when the pass read it and is not as its session is claimed \
+                     ({decision:?})"
+                ),
+                None => log::info!(
+                    "[session_wakeups] wake-up for {session_id} was not delivered: {why}"
+                ),
+            },
             Delivery::NotResumable(why) => {
                 log::warn!(
                     "[session_wakeups] removed the wake-up for {session_id}, which \
@@ -232,11 +255,86 @@ enum Looked {
     /// It was to be removed without waking its session. `removed` is
     /// `false` when the session has armed another since, which is kept.
     Dropped { removed: bool },
-    /// It is due: the snapshot the decision was made on, and why it fires.
+    /// It is due: the snapshot the decision was made on, and the decision,
+    /// to be asked for again at the claim.
     Due {
         snapshot: Box<WakeupSnapshot>,
-        reason: WakeReason,
+        due: Due,
     },
+}
+
+/// What a pass decides for a wake-up from its snapshot: [`decide`], with a
+/// check-in that falls inside the launch grace left waiting.
+fn decide_in_pass(
+    snapshot: &WakeupSnapshot,
+    gate: &AnswerGate,
+    now: i64,
+    check_ins_from: i64,
+) -> Decision {
+    match decide(snapshot, gate, now) {
+        // Too soon after launch to report sessions as they stand (see
+        // `super::LAUNCH_CHECK_IN_GRACE`). The tick comes back to it.
+        Decision::Fire(WakeReason::CheckIn) if now < check_ins_from => Decision::Wait,
+        decision => decision,
+    }
+}
+
+/// A wake-up found due, with what it was decided on, so that the claim can
+/// ask whether it still is ([`Self::still`]).
+pub(crate) struct Due {
+    /// Why it fires. The message the session is woken with says so.
+    pub(crate) reason: WakeReason,
+    gate: Arc<AnswerGate>,
+    /// The pass's clock and launch grace, as the first decision had them.
+    now: i64,
+    check_ins_from: i64,
+    /// What the claim decided instead, when it was not the same.
+    found_instead: Mutex<Option<Decision>>,
+}
+
+impl Due {
+    /// Whether the wake-up is still due, for the same reason, on `snapshot`:
+    /// its rows as the claim finds them
+    /// (`Store::transition_to_running_for_wakeup`).
+    ///
+    /// The rule is the one that found it due ([`decide_in_pass`]) with the
+    /// same gate and the same clock, so the only thing that can change the
+    /// answer is the rows. That is what the claim is asking about: a
+    /// follow-up the user sent the session since, queued or being sent,
+    /// which goes first; a check-in moved on because the sessions it would
+    /// report are being restarted (`super::sessions_restarting`); a target
+    /// that is running again. The clock being the pass's also means a
+    /// message claimed for sending after the pass began counts as being
+    /// sent, whatever the time is by now.
+    ///
+    /// A wake-up due for another reason than before is not delivered
+    /// either: the message was written for this one, and would tell a
+    /// session checking in that sessions are still running when the rows
+    /// say they have ended. The next pass writes the right one.
+    ///
+    /// Runs inside the claim's transaction with the write connection held:
+    /// no store call, and no log line, which is why what it found is kept
+    /// for the pass to report ([`Self::found_instead`]).
+    pub(crate) fn still(&self, snapshot: &WakeupSnapshot) -> bool {
+        let decision = decide_in_pass(snapshot, &self.gate, self.now, self.check_ins_from);
+        let still = decision == Decision::Fire(self.reason);
+        if !still {
+            *self
+                .found_instead
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(decision);
+        }
+        still
+    }
+
+    /// The decision the claim reached in place of this one, if it asked and
+    /// the answer had changed.
+    fn found_instead(&self) -> Option<Decision> {
+        *self
+            .found_instead
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Read one listed wake-up as it is now and decide on it, removing it if
@@ -247,7 +345,7 @@ enum Looked {
 fn look(
     store: &Store,
     session_id: &str,
-    gate: &AnswerGate,
+    gate: &Arc<AnswerGate>,
     now: i64,
     check_ins_from: i64,
 ) -> Looked {
@@ -259,17 +357,20 @@ fn look(
             return Looked::Unread;
         }
     };
-    match decide(&snapshot, gate, now) {
-        // Too soon after launch to report sessions as they stand (see
-        // `super::LAUNCH_CHECK_IN_GRACE`). The tick comes back to it.
-        Decision::Fire(WakeReason::CheckIn) if now < check_ins_from => Looked::Waiting,
+    match decide_in_pass(&snapshot, gate, now, check_ins_from) {
         Decision::Wait => Looked::Waiting,
         Decision::Drop(why) => Looked::Dropped {
             removed: remove(store, &snapshot, why),
         },
         Decision::Fire(reason) => Looked::Due {
             snapshot: Box::new(snapshot),
-            reason,
+            due: Due {
+                reason,
+                gate: Arc::clone(gate),
+                now,
+                check_ins_from,
+                found_instead: Mutex::new(None),
+            },
         },
     }
 }

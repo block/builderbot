@@ -123,6 +123,7 @@ pub use branch_move::{BranchMove, RepoPlacement, WorkdirMove};
 pub use child_sessions::ChildSessionInfo;
 pub use control_grants::{renewed_expiry, ControlGrantRecord, CONTROL_GRANT_LIFETIME_MS};
 pub use credential_signs::{CredentialRefusal, CredentialSigns, RowMark, SinceRefusal};
+pub use id_lists::{check_id_count, MAX_IDS_PER_REQUEST};
 pub use messages::{TranscriptWindow, CONFIG_OPTION_FALLBACK_EVENT, KEPT_WORK_NOTE_EVENT};
 pub use models::*;
 pub use note_transfer::{no_media_retargeted, ChildNoteMove, MediaRetarget};

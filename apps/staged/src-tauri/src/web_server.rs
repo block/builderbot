@@ -4065,50 +4065,35 @@ pub(crate) async fn dispatch(
                 };
                 match pr_result {
                     Ok(pr_status) => {
-                        let mergeable = pr_status.mergeable == "MERGEABLE";
-                        let pr_fetched_at = store::now_timestamp();
-                        match crate::prs::write_pr_status(
+                        // The write and its `pr-status-changed` event are
+                        // one handoff. This arm is dropped if the browser
+                        // goes away while the write is pending; the write
+                        // runs to its end regardless, and so does the event.
+                        let recorded = crate::prs::record_pr_status(
                             &store,
+                            app_handle,
                             &branch_id,
                             pr_number,
-                            &pr_status,
+                            pr_status,
                             store::StoreLane::Foreground,
                         )
-                        .await?
-                        {
-                            Ok(true) => {}
+                        .await?;
+                        match recorded {
+                            Ok(true) => refreshed_count += 1,
                             // Relinked or unlinked during the fetch: this
-                            // status is another PR's, so don't emit or count
-                            // it — neutral, as `BranchRefresh::Skipped` is in
+                            // status is another PR's, so it is neither
+                            // announced nor counted — neutral, as
+                            // `BranchRefresh::Skipped` is in
                             // `prs::refresh_project_pr_statuses`.
-                            Ok(false) => continue,
+                            Ok(false) => {}
                             Err(e) => {
                                 log::warn!(
                                     "Failed to update PR status for branch {}: {}",
                                     branch_id,
                                     e
                                 );
-                                continue;
                             }
                         }
-
-                        refreshed_count += 1;
-
-                        emit_to_all(
-                            app_handle,
-                            "pr-status-changed",
-                            crate::prs::PrStatusEvent {
-                                branch_id: branch_id.clone(),
-                                pr_state: pr_status.state,
-                                pr_checks_status: pr_status.checks_summary.state,
-                                pr_review_decision: pr_status.review_decision,
-                                pr_mergeable: mergeable,
-                                pr_draft: pr_status.is_draft,
-                                pr_head_sha: pr_status.head_sha,
-                                pr_fetched_at,
-                                failed_checks: pr_status.failed_checks,
-                            },
-                        );
                     }
                     Err(e) => {
                         log::warn!(
@@ -5087,6 +5072,44 @@ mod tests {
             assert!(
                 command_source.contains(&format!("store_blocking(move || {body}")),
                 "the `{command}` command must hand `{body}` to store_blocking"
+            );
+        }
+    }
+
+    /// One of those requests holds a store reader for as long as its list
+    /// of ids is, and a web request body has room for over a million. The
+    /// limit is in the body each arm shares with its command
+    /// (`store::check_id_count`, tested where the bodies are), ahead of the
+    /// store, under the argument's own name.
+    #[test]
+    fn web_batched_row_arms_refuse_a_list_over_the_request_limit() {
+        for (name, key, body_source) in [
+            (
+                "fn wakeup_states(",
+                "sessionIds",
+                include_str!("session_wakeups/changed.rs"),
+            ),
+            (
+                "fn child_sessions_by_parent(",
+                "parentSessionIds",
+                include_str!("session_commands/child_sessions.rs"),
+            ),
+        ] {
+            let from = body_source
+                .find(name)
+                .unwrap_or_else(|| panic!("no `{name}`"));
+            let body = &body_source[from..];
+            let body = &body[..body.find("\n}\n").expect("the end of the body")];
+            let check = body
+                .find(&format!("check_id_count(\"{key}\", "))
+                .unwrap_or_else(|| panic!("`{name}` must check how many {key} it was sent"));
+            let read = body
+                .find("store\n")
+                .or_else(|| body.find("store."))
+                .unwrap_or_else(|| panic!("`{name}` reads the store"));
+            assert!(
+                check < read,
+                "`{name}` must refuse a long list before it reads the store: {body}"
             );
         }
     }

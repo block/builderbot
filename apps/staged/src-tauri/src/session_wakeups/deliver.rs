@@ -9,10 +9,15 @@
 //!
 //! One thing differs. A user's message claims any row that is not running;
 //! a wake-up was decided on a snapshot, and claims only if that decision
-//! still stands: the row still `completed`, and this arming still armed
-//! (`session_commands::wakeup_resume_gate`). A run that ended stopped or
-//! failed after the snapshot is then left for the next pass, which removes
-//! the wake-up, and a "Stop waiting" that landed after the snapshot wins.
+//! still stands (`session_commands::wakeup_resume_gate`): the row still
+//! `completed`, this arming still armed, and the decision itself, made
+//! again on the rows as the claim finds them, still to deliver for the
+//! same reason. A run that ended stopped or failed after the snapshot is
+//! then left for the next pass, which removes the wake-up; a "Stop
+//! waiting" that landed after the snapshot wins; and so does a message the
+//! user sent the session after it, which a wake-up waits behind, and a
+//! check-in that was moved on. The second decision and the claim are one
+//! store transaction, so nothing lands between them.
 //!
 //! The row is removed after the resume has been launched, not before. If the
 //! process dies in between, the row is still armed and the wake-up is
@@ -24,7 +29,7 @@ use std::sync::Arc;
 
 use crate::session_commands::{wakeup_resume_gate, ClaimedResume, ContinueOutcome};
 use crate::session_runner::SessionRegistry;
-use crate::store::{store_blocking_background, Session, SessionWakeup, Store};
+use crate::store::{store_blocking_background, Session, SessionWakeup, Store, WakeupSnapshot};
 
 /// What became of a wake-up that was due.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,8 +38,8 @@ pub(crate) enum Delivery {
     /// gone.
     Delivered,
     /// Something else has the session, its branch is busy, or it is no
-    /// longer idle with this wake-up armed. Whatever row is left is looked
-    /// at again when the session's row next moves.
+    /// longer idle with this wake-up armed and due. Whatever row is left is
+    /// looked at again by the next pass.
     Deferred(String),
     /// The session cannot be resumed at all (no agent conversation to load,
     /// or its working directory is gone). The row is removed: no later
@@ -52,6 +57,12 @@ pub(crate) enum Delivery {
 /// Deliver `wakeup` to `session`, the waiting session as the decision read
 /// it, with `message` as the prompt.
 ///
+/// `still_due` is the decision asked again: given the wake-up's snapshot as
+/// the claim reads it, whether it is still to be delivered
+/// (`pass::Due::still`). A claim it refuses is [`Delivery::Deferred`]. It
+/// runs with the store's write connection held, so it must not call the
+/// store.
+///
 /// `resume` finishes a claimed resume: in the app,
 /// `session_commands::resume_claimed_session_for_store`. It is a parameter
 /// because that function needs the real app handle, and so that tests can
@@ -66,6 +77,7 @@ pub(crate) async fn deliver<R, Fut>(
     wakeup: &SessionWakeup,
     session: Session,
     message: String,
+    still_due: impl Fn(&WakeupSnapshot) -> bool + Send + 'static,
     resume: R,
 ) -> Delivery
 where
@@ -76,8 +88,10 @@ where
         let store = Arc::clone(store);
         let registry = Arc::clone(registry);
         let armed_at = wakeup.created_at;
-        store_blocking_background(move || wakeup_resume_gate(&store, &registry, session, armed_at))
-            .await
+        store_blocking_background(move || {
+            wakeup_resume_gate(&store, &registry, session, armed_at, still_due)
+        })
+        .await
     };
     let claim = match claimed {
         Ok(Ok(Ok(claim))) => claim,

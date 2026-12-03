@@ -24,6 +24,10 @@ pub(crate) struct PrStatusEvent {
     pub(crate) failed_checks: Vec<git::FailedCheck>,
 }
 
+/// A branch's pull-request status as just fetched and cached. Sent only by
+/// [`record_pr_status`].
+pub(crate) const PR_STATUS_CHANGED_EVENT: &str = "pr-status-changed";
+
 /// Core implementation of the single-branch PR status refresh, shared by the
 /// `refresh_pr_status` command, the web-mode `dispatch()` arm, and the
 /// session-completion side effects that run after a PR session finishes.
@@ -78,14 +82,15 @@ pub(crate) async fn refresh_pr_status_impl(
             return Err(e.to_string());
         }
     };
-    let mergeable = pr_status.mergeable == "MERGEABLE";
-    let pr_fetched_at = store::now_timestamp();
-
-    let written = write_pr_status(
+    // The write and the event are one handoff: a web client that goes away
+    // while the write is pending drops this future, and the status it asked
+    // for is still announced (see `record_pr_status`).
+    let written = record_pr_status(
         &store,
+        &app_handle,
         &branch_id,
         pr_number,
-        &pr_status,
+        pr_status,
         store::StoreLane::Foreground,
     )
     .await?
@@ -93,24 +98,7 @@ pub(crate) async fn refresh_pr_status_impl(
     if !written {
         // Relinked or unlinked during the fetch: this status is another PR's.
         log::debug!("refresh_pr_status: branch_id={branch_id} no longer links PR #{pr_number}");
-        return Ok(());
     }
-
-    crate::web_server::emit_to_all(
-        &app_handle,
-        "pr-status-changed",
-        PrStatusEvent {
-            branch_id: branch_id.clone(),
-            pr_state: pr_status.state,
-            pr_checks_status: pr_status.checks_summary.state,
-            pr_review_decision: pr_status.review_decision,
-            pr_mergeable: mergeable,
-            pr_draft: pr_status.is_draft,
-            pr_head_sha: pr_status.head_sha,
-            pr_fetched_at,
-            failed_checks: pr_status.failed_checks,
-        },
-    );
 
     Ok(())
 }
@@ -133,8 +121,8 @@ pub(crate) const PR_REFRESH_CONCURRENCY: usize = 6;
 /// of branches refreshed is returned.
 ///
 /// No store call is made on the runtime's workers: the reads that say what to
-/// refresh ([`branches_to_refresh`]) and each branch's write
-/// ([`write_pr_status`]) run on the blocking pool, in `lane`. The command
+/// refresh ([`branches_to_refresh`]) and each branch's write and event
+/// ([`record_pr_status`]) run on the blocking pool, in `lane`. The command
 /// passes the foreground lane, since somebody asked; the scheduler passes the
 /// background lane, so a tick that finds many projects due leaves readers
 /// free for the UI.
@@ -185,42 +173,31 @@ pub(crate) async fn refresh_project_pr_statuses(
 
             match pr_result {
                 Ok(pr_status) => {
-                    let mergeable = pr_status.mergeable == "MERGEABLE";
-                    let pr_fetched_at = store::now_timestamp();
-
-                    match write_pr_status(&store, &branch_id, pr_number, &pr_status, lane).await? {
-                        Ok(true) => {}
+                    let recorded = record_pr_status(
+                        &store,
+                        &app_handle,
+                        &branch_id,
+                        pr_number,
+                        pr_status,
+                        lane,
+                    )
+                    .await?;
+                    match recorded {
+                        Ok(true) => Ok::<BranchRefresh, String>(BranchRefresh::Refreshed),
                         // Relinked or unlinked during the fetch: this status
-                        // is another PR's, so don't emit it either. Nothing
-                        // failed — the relink already wrote newer state.
-                        Ok(false) => return Ok(BranchRefresh::Skipped),
+                        // is another PR's, so it was not announced either.
+                        // Nothing failed — the relink already wrote newer
+                        // state.
+                        Ok(false) => Ok(BranchRefresh::Skipped),
                         Err(e) => {
                             log::warn!(
                                 "Failed to update PR status for branch {}: {}",
                                 branch_id,
                                 e
                             );
-                            return Ok(BranchRefresh::Failed);
+                            Ok(BranchRefresh::Failed)
                         }
                     }
-
-                    crate::web_server::emit_to_all(
-                        &app_handle,
-                        "pr-status-changed",
-                        PrStatusEvent {
-                            branch_id: branch_id.clone(),
-                            pr_state: pr_status.state,
-                            pr_checks_status: pr_status.checks_summary.state,
-                            pr_review_decision: pr_status.review_decision,
-                            pr_mergeable: mergeable,
-                            pr_draft: pr_status.is_draft,
-                            pr_head_sha: pr_status.head_sha,
-                            pr_fetched_at,
-                            failed_checks: pr_status.failed_checks,
-                        },
-                    );
-
-                    Ok::<BranchRefresh, String>(BranchRefresh::Refreshed)
                 }
                 Err(e) => {
                     log::warn!(
@@ -287,40 +264,65 @@ pub(crate) fn branches_to_refresh(
     Ok(with_prs)
 }
 
-/// Cache a fetched status on the branch row, on the blocking pool in
-/// `lane`. The outer error is the write not running to its end; the inner
+/// Cache a fetched status on the branch row and tell every client about it
+/// (`pr-status-changed`), as one piece of work on the blocking pool in
+/// `lane`. The outer error is that work not running to its end; the inner
 /// result is the store's: `false` when the branch no longer links
-/// `pr_number`, so the status is another pull request's.
-pub(crate) async fn write_pr_status(
+/// `pr_number`, so the status is another pull request's and nothing is
+/// announced.
+///
+/// The event is sent by the work that wrote the row, not by the caller
+/// once this returns. A caller can stop being polled while the write is
+/// pending: a web arm is dropped when its browser disconnects. The write
+/// still runs to its end on the blocking pool, and an event sent after the
+/// `.await` would then never be sent. Clients would refetch the branch,
+/// which the write publishes, but not learn which checks failed, which only
+/// the event carries, until the next poll.
+pub(crate) async fn record_pr_status<R: tauri::Runtime>(
     store: &Arc<Store>,
+    app_handle: &tauri::AppHandle<R>,
     branch_id: &str,
     pr_number: u64,
-    pr_status: &git::PrStatus,
+    pr_status: git::PrStatus,
     lane: store::StoreLane,
 ) -> Result<Result<bool, store::StoreError>, String> {
     let store = Arc::clone(store);
+    let app_handle = app_handle.clone();
     let branch_id = branch_id.to_string();
-    let state = pr_status.state.clone();
-    let checks = pr_status.checks_summary.state.clone();
-    let review_decision = pr_status.review_decision.clone();
-    let mergeable = pr_status.mergeable == "MERGEABLE";
-    let is_draft = pr_status.is_draft;
-    let head_sha = pr_status.head_sha.clone();
-    let title = pr_status.title.clone();
+    let pr_fetched_at = store::now_timestamp();
     lane.run(move || {
-        store.update_branch_pr_status(
+        let mergeable = pr_status.mergeable == "MERGEABLE";
+        let written = store.update_branch_pr_status(
             &branch_id,
             Some(pr_number),
-            Some(state),
-            Some(checks),
-            review_decision,
+            Some(pr_status.state.clone()),
+            Some(pr_status.checks_summary.state.clone()),
+            pr_status.review_decision.clone(),
             Some(mergeable),
-            Some(is_draft),
+            Some(pr_status.is_draft),
             None,
             None,
-            head_sha,
-            title,
-        )
+            pr_status.head_sha.clone(),
+            pr_status.title,
+        )?;
+        if written {
+            crate::web_server::emit_to_all(
+                &app_handle,
+                PR_STATUS_CHANGED_EVENT,
+                PrStatusEvent {
+                    branch_id,
+                    pr_state: pr_status.state,
+                    pr_checks_status: pr_status.checks_summary.state,
+                    pr_review_decision: pr_status.review_decision,
+                    pr_mergeable: mergeable,
+                    pr_draft: pr_status.is_draft,
+                    pr_head_sha: pr_status.head_sha,
+                    pr_fetched_at,
+                    failed_checks: pr_status.failed_checks,
+                },
+            );
+        }
+        Ok(written)
     })
     .await
     .map_err(|e| format!("PR status write for branch did not finish: {e}"))

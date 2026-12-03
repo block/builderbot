@@ -176,6 +176,40 @@ impl Fixture {
         self.pass_launched(resumes, now, 0, gate).await
     }
 
+    /// A pass at `now` during which `in_the_gap` happens to each wake-up
+    /// the pass finds due, after it was found due and before its session is
+    /// claimed.
+    ///
+    /// It runs where the pass asks for the note guidance: the row has been
+    /// read and decided on and its targets summarized, each a handoff of its
+    /// own, and the claim's handoff is next. In the app that stretch is the
+    /// pass waiting on the blocking pool and, in the background lane, for a
+    /// place among the store's readers.
+    async fn pass_with_gap(
+        &self,
+        resumes: &Resumes,
+        now: i64,
+        in_the_gap: impl Fn(),
+    ) -> PassReport {
+        run_pass(
+            &self.store,
+            &self.registry,
+            PassEnv {
+                now,
+                check_ins_from: 0,
+                gate: AnswerGate::all_answered,
+                note_guidance: |_: &Session| {
+                    in_the_gap();
+                    GUIDANCE.to_string()
+                },
+                quitting: || false,
+                left_armed: |_| {},
+            },
+            resumes.recorder(),
+        )
+        .await
+    }
+
     /// A pass at `now` in a process whose check-ins are held until
     /// `check_ins_from` (the grace after launch).
     async fn pass_launched(

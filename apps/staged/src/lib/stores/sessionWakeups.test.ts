@@ -351,6 +351,38 @@ describe('sessionWakeupsStore', () => {
     expect(store.get('s3')).toBeNull();
   });
 
+  // The store asks about every session it has seen since the page loaded,
+  // and the backend refuses a request that names more than its limit. Over
+  // the limit, the set goes out as several requests and none is refused.
+  it('asks about more sessions than one request may name in several requests', async () => {
+    const { MAX_KEYS_PER_REQUEST } = await import('../shared/tickBatch');
+    const store = await freshStore();
+    const sessions = Array.from({ length: MAX_KEYS_PER_REQUEST + 2 }, (_, n) => `s${n}`);
+    for (const sessionId of sessions) store.markCleared(sessionId);
+    const last = sessions[sessions.length - 1];
+    // The backend, limit included: armed for the first and the last.
+    const waiting: Answer = { s0: armed(), [last]: armed({ targetSessionIds: ['child-9'] }) };
+    getSessionWakeups.mockImplementation(async (sessionIds) => {
+      if (sessionIds.length > MAX_KEYS_PER_REQUEST) {
+        throw new Error(`sessionIds names ${sessionIds.length} ids`);
+      }
+      return Object.fromEntries(
+        sessionIds.filter((id) => waiting[id]).map((id) => [id, waiting[id]])
+      );
+    });
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    store.refreshKnown();
+    await Promise.all(sessions.map((sessionId) => store.refresh(sessionId)));
+
+    expect(requests().map((sessionIds) => sessionIds.length)).toEqual([MAX_KEYS_PER_REQUEST, 2]);
+    expect(requests().flat()).toEqual(sessions);
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(store.get('s0')?.armed).toBe(true);
+    expect(store.get(last)?.targetSessionIds).toEqual(['child-9']);
+    expect(store.get('s1')).toBeNull();
+  });
+
   // A request sent before the stream dropped can be answered after it comes
   // back. Joined, its answer would be taken for the state after the gap.
   it('replaces a request already in flight when the listener is re-established', async () => {

@@ -416,6 +416,158 @@ describe('which targets a drag can reach', () => {
   });
 });
 
+describe('what an opening puts under the drag, and the drag after it', () => {
+  /** A list whose row under the drag is whichever the test says. */
+  function rows() {
+    const list = place(box('list'), 0, 0, 200, 400);
+    const state = { under: 'a' as string | null, opened: [] as string[], list };
+    service.subscribeSpringLoad({
+      element: list,
+      targetAt: () => {
+        const id = state.under;
+        if (id === null) return null;
+        return { key: `row:${id}`, element: list, open: () => state.opened.push(id) };
+      },
+    });
+    return state;
+  }
+  /** Longer than the stale window: a stalled main thread, or a slow source. */
+  function silence() {
+    vi.advanceTimersByTime(SPRING_LOAD_STALE_MS + 500);
+  }
+
+  it('keeps the row shut that a drag still moving as another opened is next reported over', async () => {
+    const list = rows();
+    await listening();
+
+    enter(100, 100);
+    hold(SPRING_LOAD_DELAY_MS);
+    expect(list.opened).toEqual(['a']);
+
+    // Opening stalled the page, and the drag was not resting: its next report
+    // is past the slop, over the row the new layout has there.
+    list.under = 'b';
+    over(106, 100);
+    hold(2 * SPRING_LOAD_DELAY_MS);
+    expect(list.opened).toEqual(['a']);
+    expect(painted(list.list)).toBeNull();
+
+    // On along that row: still not one the drag came to.
+    over(150, 104);
+    hold(SPRING_LOAD_DELAY_MS);
+    expect(list.opened).toEqual(['a']);
+  });
+
+  it('keeps that row shut through a silence, once the drag has moved along it', async () => {
+    const list = rows();
+    await listening();
+
+    enter(100, 100);
+    hold(SPRING_LOAD_DELAY_MS);
+    list.under = 'b';
+    over(100, 100);
+    over(150, 104);
+
+    silence();
+    over();
+    hold(SPRING_LOAD_DELAY_MS);
+    silence();
+    over(170, 104);
+    hold(SPRING_LOAD_DELAY_MS);
+    expect(list.opened).toEqual(['a']);
+    expect(painted(list.list)).toBeNull();
+  });
+
+  it.each(['off the rows', 'another row'] as const)(
+    'opens that row once the drag has been to %s and come back',
+    async (way) => {
+      const list = rows();
+      await listening();
+
+      enter(100, 100);
+      hold(SPRING_LOAD_DELAY_MS);
+      list.under = 'b';
+      over(106, 100);
+      hold(SPRING_LOAD_DELAY_MS);
+      expect(list.opened).toEqual(['a']);
+
+      list.under = way === 'off the rows' ? null : 'c';
+      over(106, 300);
+      list.under = 'b';
+      over(106, 100);
+      hold(SPRING_LOAD_DELAY_MS - REPEAT_MS);
+      expect(list.opened).toEqual(['a']);
+      hold(REPEAT_MS);
+      expect(list.opened).toEqual(['a', 'b']);
+    }
+  );
+
+  it.each(['at once', 'after a silence'] as const)(
+    'starts afresh %s for a drag that enters after one whose leave never came',
+    async (when) => {
+      const list = rows();
+      await listening();
+
+      enter(100, 100);
+      hold(SPRING_LOAD_DELAY_MS);
+      list.under = 'b';
+      hold(SPRING_LOAD_DELAY_MS);
+      expect(list.opened).toEqual(['a']);
+
+      // Escape. No `leave` arrives, and the next thing heard is a new drag
+      // entering at the same point, over the row that slid there.
+      if (when === 'after a silence') silence();
+      enter(100, 100);
+      hold(SPRING_LOAD_DELAY_MS - REPEAT_MS);
+      expect(list.opened).toEqual(['a']);
+      hold(REPEAT_MS);
+      expect(list.opened).toEqual(['a', 'b']);
+
+      // And once more, on the row that drag opened itself.
+      enter(100, 100);
+      hold(SPRING_LOAD_DELAY_MS);
+      expect(list.opened).toEqual(['a', 'b', 'b']);
+    }
+  );
+
+  it('does not open, as the next drag enters, a row the last one left about to open', async () => {
+    const list = rows();
+    await listening();
+
+    enter(100, 100);
+    hold(SPRING_LOAD_DELAY_MS - 100);
+    // Escape, with the delay nearly over. It runs out unreported.
+    vi.advanceTimersByTime(100);
+    expect(painted(list.list)).toBe('on');
+
+    // Inside the stale window, so the highlight is still up when a new drag
+    // enters on the same row: it gets a full delay of its own.
+    enter(100, 100);
+    expect(painted(list.list)).toBeNull();
+    expect(list.opened).toEqual([]);
+    hold(SPRING_LOAD_DELAY_MS - REPEAT_MS);
+    expect(list.opened).toEqual([]);
+    hold(REPEAT_MS);
+    expect(list.opened).toEqual(['a']);
+  });
+
+  it('drops what a file drag left when the next drag carries none', async () => {
+    const list = rows();
+    await listening();
+
+    enter(100, 100);
+    hold(SPRING_LOAD_DELAY_MS - 100);
+    vi.advanceTimersByTime(100);
+    expect(painted(list.list)).toBe('on');
+
+    // A text selection dragged across the same row.
+    enter(100, 100, []);
+    expect(painted(list.list)).toBeNull();
+    hold(2 * SPRING_LOAD_DELAY_MS);
+    expect(list.opened).toEqual([]);
+  });
+});
+
 describe('spring-load zones beside drop subscribers', () => {
   function card(left: number, top: number, width: number, height: number) {
     const element = place(box('card'), left, top, width, height);

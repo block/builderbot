@@ -69,7 +69,8 @@ let coveredElement: HTMLElement | null = null;
 // The drag in progress. `over` carries only a position, so what the drag
 // carries is remembered from its `enter`. The native handler reports every
 // drag over the webview, a text selection or an in-page drag included, and
-// those arrive with no paths: only a drag with files may spring.
+// those arrive with no paths: only a drag with files may spring. An `enter`
+// is also the one sure sign of a new drag, see `handleEvent`.
 let dragCarriesFiles = false;
 /** Where and when the drag was last reported, null when none is over the window. */
 let lastPoint: { x: number; y: number; seen: number } | null = null;
@@ -252,7 +253,17 @@ function endDrag() {
 
 function handleEvent(type: string, x: number, y: number, paths?: string[]) {
   if (type === 'enter' || type === 'over') {
-    if (type === 'enter') dragCarriesFiles = (paths?.length ?? 0) > 0;
+    if (type === 'enter') {
+      // A new drag, whatever became of the last one. A drag that was dropped
+      // or left the window has ended its spring-load state already. One that
+      // was cancelled may not have said so (whether Escape arrives as a
+      // `leave` is not verified), and the tracker tells drags apart by
+      // nothing else: an opened target and the guard it left would stay shut
+      // for this drag. Any `enter` does it, with files or without.
+      springHoverZone = null;
+      springLoad.end();
+      dragCarriesFiles = (paths?.length ?? 0) > 0;
+    }
     lastPoint = { x, y, seen: Date.now() };
     updateDropHover(x, y);
     updateSpringHover(x, y);

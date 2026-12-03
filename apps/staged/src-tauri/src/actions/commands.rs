@@ -1530,7 +1530,9 @@ pub async fn update_run_detection_mode(
     mode: RunDetectionMode,
 ) -> Result<(), String> {
     let store = get_store(&store)?;
-    update_run_detection_mode_impl(store, action_id, mode)
+    crate::store::store_blocking(move || update_run_detection_mode_impl(store, action_id, mode))
+        .await
+        .map_err(|e| format!("update_run_detection_mode task failed: {e}"))?
 }
 
 #[cfg(test)]

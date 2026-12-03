@@ -147,7 +147,15 @@ pub async fn refresh_all_pr_statuses(
 ) -> Result<u32, String> {
     let store = get_store(&store)?;
     let semaphore = Arc::new(tokio::sync::Semaphore::new(PR_REFRESH_CONCURRENCY));
-    refresh_project_pr_statuses(&store, &app_handle, &project_id, semaphore).await
+    // Somebody asked: the refresh's store work is in the foreground lane.
+    refresh_project_pr_statuses(
+        &store,
+        &app_handle,
+        &project_id,
+        semaphore,
+        crate::store::StoreLane::Foreground,
+    )
+    .await
 }
 
 /// Clear stale PR status fields for a branch (e.g. after a push invalidates them).

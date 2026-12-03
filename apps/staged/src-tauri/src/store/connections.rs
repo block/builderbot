@@ -259,6 +259,10 @@ pub(super) struct ReadPool {
     /// The still-waiting reports made so far.
     #[cfg(test)]
     still_waiting_reports: Mutex<Vec<String>>,
+    /// Told of each checkout, for a test watching where a store's reads
+    /// are made (see [`super::call_watch`]).
+    #[cfg(test)]
+    watch: std::sync::Arc<super::call_watch::CallWatch>,
 }
 
 /// A reader checked out of a [`ReadPool`]. Dropping it releases the
@@ -322,6 +326,8 @@ impl ReadPool {
             still_waiting_every: STILL_WAITING_EVERY,
             #[cfg(test)]
             still_waiting_reports: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            watch: std::sync::Arc::default(),
         }
     }
 
@@ -357,6 +363,23 @@ impl ReadPool {
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.readers.len()
+    }
+
+    /// Tell `watch` of each read, in place of the pool's own watch: the one
+    /// the store's write connection tells of each write.
+    #[cfg(test)]
+    pub(super) fn watched_by(
+        mut self,
+        watch: std::sync::Arc<super::call_watch::CallWatch>,
+    ) -> Self {
+        self.watch = watch;
+        self
+    }
+
+    /// The watch this pool tells of each read.
+    #[cfg(test)]
+    pub(super) fn watch(&self) -> &std::sync::Arc<super::call_watch::CallWatch> {
+        &self.watch
     }
 
     /// Report a wait that is still going on after `every`, and again each
@@ -398,6 +421,8 @@ impl ReadPool {
             return None;
         }
         let caller = Location::caller();
+        #[cfg(test)]
+        self.watch.note_read(caller, lane);
         let start = WaitStart::now();
         let (lane, lane_wait) = match lane {
             ReadLane::Foreground => (None, None),

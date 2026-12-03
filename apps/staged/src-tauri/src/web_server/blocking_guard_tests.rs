@@ -31,11 +31,16 @@
 //! `check_existing_local_branch`). So the guards keep the store off the main
 //! thread; they do not yet keep it off the runtime workers. What is left
 //! there is the commands that hand the store to an `async fn` which reads
-//! and writes between its awaits (starting or resuming a session, branch
-//! setup, the pull request and action commands, `rename_branch`), and
-//! `ensure_repo_badges`, whose two halves are offloaded around an awaited AI
-//! call and so are not a single handoff. A new `async fn` command that calls
-//! the store inline passes every test here unless it is added to
+//! and writes between its awaits (starting or continuing a session, branch
+//! setup and teardown, the pull request pipelines and the action runs, the
+//! `rename_branch` command), and `ensure_repo_badges`, whose two halves are
+//! offloaded around an awaited AI call and so are not a single handoff.
+//! Some shared bodies hand their own store calls off instead, between the
+//! awaits they already had, and are tested where they live with
+//! `Store::watch_calls`, which records the thread and read lane of each
+//! store call: the pull request status and detection commands, a resume's
+//! preparation, the wake-up pass. A new `async fn` command that calls the
+//! store inline passes every test here unless it is added to
 //! `OFFLOADED_COMMANDS`; `crate::store::store_blocking` is the handoff to
 //! use.
 
@@ -347,6 +352,10 @@ const OFFLOADED_COMMANDS: &[(&str, &str)] = &[
     ("branches.rs", "get_workspace_info"),
     ("github_commands.rs", "check_existing_local_branch"),
     ("prs/commands.rs", "get_pr_url"),
+    // As those: `async`, with the store called inline on a runtime worker.
+    // Asking for a workspace's setup reads and writes the branch row; the
+    // detection mode is a read and a write of the action.
+    ("actions/commands.rs", "update_run_detection_mode"),
     // Connected apps: grant rows in the store.
     ("control_server/commands.rs", "list_control_grants"),
     ("control_server/commands.rs", "revoke_control_grant"),

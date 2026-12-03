@@ -18,6 +18,8 @@ mod actions;
 mod blocking;
 mod branch_move;
 mod branches;
+#[cfg(test)]
+pub(crate) mod call_watch;
 pub(crate) mod caller;
 mod checkpointer;
 mod commits;
@@ -107,7 +109,7 @@ mod tool_image_backfill_tests;
 mod tool_image_settle_tests;
 
 // Re-export all model types for backwards compatibility.
-pub use blocking::{store_blocking, store_blocking_background};
+pub use blocking::{store_blocking, store_blocking_background, StoreLane};
 pub use branch_move::{BranchMove, RepoPlacement, WorkdirMove};
 pub use control_grants::{renewed_expiry, ControlGrantRecord, CONTROL_GRANT_LIFETIME_MS};
 pub use messages::{TranscriptWindow, CONFIG_OPTION_FALLBACK_EVENT, KEPT_WORK_NOTE_EVENT};
@@ -448,6 +450,11 @@ impl Store {
         let conn = TimedMutex::new(conn, "the write connection")
             .counting_pages_read(connections::pages_read)
             .recovering_from_poison(connections::recover_writer);
+        // One watch for the store's reads and writes (see `call_watch`).
+        #[cfg(test)]
+        let watch = Arc::new(call_watch::CallWatch::default());
+        #[cfg(test)]
+        let conn = conn.watched_by(Arc::clone(&watch));
         #[cfg(feature = "perf-harness")]
         let conn = conn.recording_perf_metrics();
         let mut store = Self {
@@ -467,7 +474,10 @@ impl Store {
         };
         store.init_schema()?;
         if wal {
-            store.readers = Arc::new(ReadPool::open(path, connections::READERS));
+            let readers = ReadPool::open(path, connections::READERS);
+            #[cfg(test)]
+            let readers = readers.watched_by(watch);
+            store.readers = Arc::new(readers);
         } else {
             log::warn!("The store database is not in WAL mode; reads share the write connection");
         }
@@ -535,6 +545,16 @@ impl Store {
         (0..self.readers.len())
             .map(|_| self.readers.checkout().expect("the pool has readers"))
             .collect()
+    }
+
+    /// Record every call made on this store's connections, by any view of
+    /// it and on any thread, until the watcher is dropped: which store
+    /// method, on what kind of thread, in which lane. For tests of code
+    /// that must keep its store work off the runtime's workers or in the
+    /// background lane.
+    #[cfg(test)]
+    pub(crate) fn watch_calls(&self) -> call_watch::CallWatcher {
+        call_watch::CallWatcher::start(Arc::clone(self.readers.watch()))
     }
 
     /// A connection for a plain read: a read-only one when the store has

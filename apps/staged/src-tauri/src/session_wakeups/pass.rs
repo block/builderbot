@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::launch_resume::AnswerGate;
 use crate::session_commands::ClaimedResume;
 use crate::session_runner::SessionRegistry;
-use crate::store::{Session, Store, WakeupSnapshot};
+use crate::store::{store_blocking_background, Session, Store, WakeupSnapshot};
 
 use super::deliver::{self, Delivery};
 use super::evaluate::{decide, drop_reason, Decision, WakeReason};
@@ -56,6 +56,14 @@ pub(crate) struct PassReport {
 /// Nothing is delivered once the app is quitting. A session started then
 /// would be cut off by the quit and offered back at the next launch; left
 /// alone, its wake-up is simply still armed at that launch.
+///
+/// The pass runs on a timer and nobody is waiting on it, and it is an async
+/// task on the runtime's workers. So it makes no store call itself: each
+/// step's store work (the list, each row's [`look`], a due row's summaries,
+/// its claim and its removal) is handed to the blocking pool in the
+/// background lane (`store::store_blocking_background`). A step whose
+/// handoff does not finish (the runtime is shutting down) is treated as a
+/// read that failed: the row is left armed for a later pass.
 pub(crate) async fn run_pass<G, N, Q, A, R, Fut>(
     store: &Arc<Store>,
     registry: &Arc<SessionRegistry>,
@@ -74,10 +82,18 @@ where
     if (env.quitting)() {
         return report;
     }
-    let wakeups = match store.list_session_wakeups() {
-        Ok(wakeups) => wakeups,
-        Err(e) => {
+    let listed = {
+        let store = Arc::clone(store);
+        store_blocking_background(move || store.list_session_wakeups()).await
+    };
+    let wakeups = match listed {
+        Ok(Ok(wakeups)) => wakeups,
+        Ok(Err(e)) => {
             log::warn!("[session_wakeups] could not list wake-ups: {e}");
+            return report;
+        }
+        Err(e) => {
+            log::warn!("[session_wakeups] the list of wake-ups was not read: {e}");
             return report;
         }
     };
@@ -91,95 +107,110 @@ where
     // waits, while a gate newer than the rows could show a restarted session
     // as the quit left it with its offer answered, which would count as
     // ended.
-    let gate = (env.gate)();
+    let gate = Arc::new((env.gate)());
+    let (now, check_ins_from) = (env.now, env.check_ins_from);
 
     let armed_at_start = wakeups.len();
     // Listed, and gone by the time the pass reached them.
     let mut gone = 0;
     for listed in wakeups {
         let session_id = listed.session_id;
-        let snapshot = match store.session_wakeup_snapshot(&session_id) {
-            Ok(Some(snapshot)) => snapshot,
-            // Cleared or delivered since the list was read.
-            Ok(None) => {
+        let looked = {
+            let store = Arc::clone(store);
+            let gate = Arc::clone(&gate);
+            let session_id = session_id.clone();
+            store_blocking_background(move || look(&store, &session_id, &gate, now, check_ins_from))
+                .await
+        };
+        let (snapshot, reason) = match looked {
+            Ok(Looked::Due { snapshot, reason }) => (snapshot, reason),
+            Ok(Looked::Gone) => {
                 gone += 1;
                 continue;
             }
+            Ok(Looked::Waiting | Looked::Unread) => continue,
+            Ok(Looked::Dropped { removed }) => {
+                if removed {
+                    report.dropped.push(session_id);
+                }
+                continue;
+            }
             Err(e) => {
-                log::warn!("[session_wakeups] could not read the wake-up for {session_id}: {e}");
+                log::warn!("[session_wakeups] the wake-up for {session_id} was not read: {e}");
                 continue;
             }
         };
-        let decision = match decide(&snapshot, &gate, env.now) {
-            // Too soon after launch to report sessions as they stand (see
-            // `super::LAUNCH_CHECK_IN_GRACE`). The tick comes back to it.
-            Decision::Fire(WakeReason::CheckIn) if env.now < env.check_ins_from => Decision::Wait,
-            decision => decision,
+        if (env.quitting)() {
+            return report;
+        }
+        // The row reads `completed` from the moment the turn's last
+        // write lands, a little before the runner has let go of the
+        // session. A resume claimed in that window would start a run
+        // beside one that is still finishing.
+        if registry.is_live(&session_id) {
+            report.retry_soon = true;
+            continue;
+        }
+        let WakeupSnapshot {
+            wakeup,
+            session,
+            targets,
+            ..
+        } = *snapshot;
+        let Some(session) = session else {
+            continue;
         };
-        match decision {
-            Decision::Wait => {}
-            Decision::Drop(why) => {
-                if remove(store, &snapshot, why) {
-                    report.dropped.push(session_id);
-                }
-            }
-            Decision::Fire(reason) => {
-                if (env.quitting)() {
-                    return report;
-                }
-                // The row reads `completed` from the moment the turn's last
-                // write lands, a little before the runner has let go of the
-                // session. A resume claimed in that window would start a run
-                // beside one that is still finishing.
-                if registry.is_live(&session_id) {
-                    report.retry_soon = true;
-                    continue;
-                }
-                let Some(session) = snapshot.session else {
-                    continue;
-                };
-                let summaries =
-                    summarize_targets(store, &snapshot.wakeup.targets, &snapshot.targets, &gate);
-                let message = build_wake_up_message(
-                    &snapshot.wakeup,
-                    reason,
-                    &summaries,
-                    env.now,
-                    &(env.note_guidance)(&session),
+        let wakeup = Arc::new(wakeup);
+        let summaries = {
+            let store = Arc::clone(store);
+            let gate = Arc::clone(&gate);
+            let wakeup = Arc::clone(&wakeup);
+            store_blocking_background(move || {
+                summarize_targets(&store, &wakeup.targets, &targets, &gate)
+            })
+            .await
+        };
+        let summaries = match summaries {
+            Ok(summaries) => summaries,
+            Err(e) => {
+                log::warn!(
+                    "[session_wakeups] the sessions {session_id} waits on were not read: {e}"
                 );
-                let delivery =
-                    deliver::deliver(store, registry, &snapshot.wakeup, session, message, &resume)
-                        .await;
-                match delivery {
-                    Delivery::Delivered => {
-                        log::info!("[session_wakeups] woke session {session_id} ({reason:?})");
-                        report.delivered.push(session_id);
-                    }
-                    Delivery::Deferred(why) => {
-                        log::info!(
-                            "[session_wakeups] wake-up for {session_id} was not delivered: {why}"
-                        );
-                    }
-                    Delivery::NotResumable(why) => {
-                        log::warn!(
-                            "[session_wakeups] removed the wake-up for {session_id}, which \
-                             cannot be resumed: {why}"
-                        );
-                        report.dropped.push(session_id);
-                    }
-                    Delivery::Failed(why) => {
-                        log::warn!(
-                            "[session_wakeups] waking session {session_id} failed; its wake-up \
-                             was removed: {why}"
-                        );
-                        report.dropped.push(session_id);
-                    }
-                    Delivery::Errored(why) => {
-                        log::warn!(
-                            "[session_wakeups] could not try to wake session {session_id}: {why}"
-                        );
-                    }
-                }
+                continue;
+            }
+        };
+        let message = build_wake_up_message(
+            &wakeup,
+            reason,
+            &summaries,
+            now,
+            &(env.note_guidance)(&session),
+        );
+        let delivery = deliver::deliver(store, registry, &wakeup, session, message, &resume).await;
+        match delivery {
+            Delivery::Delivered => {
+                log::info!("[session_wakeups] woke session {session_id} ({reason:?})");
+                report.delivered.push(session_id);
+            }
+            Delivery::Deferred(why) => {
+                log::info!("[session_wakeups] wake-up for {session_id} was not delivered: {why}");
+            }
+            Delivery::NotResumable(why) => {
+                log::warn!(
+                    "[session_wakeups] removed the wake-up for {session_id}, which \
+                     cannot be resumed: {why}"
+                );
+                report.dropped.push(session_id);
+            }
+            Delivery::Failed(why) => {
+                log::warn!(
+                    "[session_wakeups] waking session {session_id} failed; its wake-up \
+                     was removed: {why}"
+                );
+                report.dropped.push(session_id);
+            }
+            Delivery::Errored(why) => {
+                log::warn!("[session_wakeups] could not try to wake session {session_id}: {why}");
             }
         }
     }
@@ -188,6 +219,59 @@ where
     let no_longer_armed = gone + report.delivered.len() + report.dropped.len();
     (env.left_armed)(armed_at_start.saturating_sub(no_longer_armed));
     report
+}
+
+/// What a pass found when it looked at one listed wake-up.
+enum Looked {
+    /// Cleared or delivered since the list was read.
+    Gone,
+    /// It could not be read (logged). Still armed, for all the pass knows.
+    Unread,
+    /// Nothing to do yet.
+    Waiting,
+    /// It was to be removed without waking its session. `removed` is
+    /// `false` when the session has armed another since, which is kept.
+    Dropped { removed: bool },
+    /// It is due: the snapshot the decision was made on, and why it fires.
+    Due {
+        snapshot: Box<WakeupSnapshot>,
+        reason: WakeReason,
+    },
+}
+
+/// Read one listed wake-up as it is now and decide on it, removing it if
+/// that is the decision. A due one is handed back to be delivered.
+///
+/// All of a pass's store work for a row that is not due. It reads and
+/// writes the store, so a pass runs it on the blocking pool.
+fn look(
+    store: &Store,
+    session_id: &str,
+    gate: &AnswerGate,
+    now: i64,
+    check_ins_from: i64,
+) -> Looked {
+    let snapshot = match store.session_wakeup_snapshot(session_id) {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => return Looked::Gone,
+        Err(e) => {
+            log::warn!("[session_wakeups] could not read the wake-up for {session_id}: {e}");
+            return Looked::Unread;
+        }
+    };
+    match decide(&snapshot, gate, now) {
+        // Too soon after launch to report sessions as they stand (see
+        // `super::LAUNCH_CHECK_IN_GRACE`). The tick comes back to it.
+        Decision::Fire(WakeReason::CheckIn) if now < check_ins_from => Looked::Waiting,
+        Decision::Wait => Looked::Waiting,
+        Decision::Drop(why) => Looked::Dropped {
+            removed: remove(store, &snapshot, why),
+        },
+        Decision::Fire(reason) => Looked::Due {
+            snapshot: Box::new(snapshot),
+            reason,
+        },
+    }
 }
 
 /// Remove the wake-up `snapshot` was read from without waking its session,

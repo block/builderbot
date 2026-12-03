@@ -388,9 +388,17 @@ async fn serve_media(
     Path(file): Path<String>,
     request: Request,
 ) -> Response {
-    let (path, mime) = match crate::note_media::serving::lookup(&store, &file) {
-        Ok(value) => value,
-        Err(status) => return status.into_response(),
+    // The lookup reads the store, and this handler runs on a runtime worker:
+    // on the blocking pool, in the foreground lane (a page is waiting on it).
+    let found =
+        store::store_blocking(move || crate::note_media::serving::lookup(&store, &file)).await;
+    let (path, mime) = match found {
+        Ok(Ok(value)) => value,
+        Ok(Err(status)) => return status.into_response(),
+        Err(e) => {
+            log::warn!("[web_server] a media lookup did not finish: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
     };
     // A multi-range request gets the whole file as a 200 instead of a 416:
     // Chrome's PDF viewer sends them, and browsers accept the full body.
@@ -1148,8 +1156,17 @@ pub(crate) async fn dispatch(
     // of them, as a session's does) and whether it may write. What falls
     // outside that is refused here, before any arm, so no arm has to
     // remember to.
+    // The check reads the store (a row or two for most commands), and this
+    // is a runtime worker: on the blocking pool, in the foreground lane,
+    // since `stagedctl` is waiting on the answer.
     if let DispatchCaller::Control(grant) = &caller {
-        control_scope::check(command, &args, grant, store_mutex)?;
+        let store = get_store(store_mutex)?;
+        let (command, args, grant) = (command.to_string(), args.clone(), grant.clone());
+        store::store_blocking(move || {
+            control_scope::check_with_store(&command, &args, &grant, &store)
+        })
+        .await
+        .map_err(|e| format!("the control scope check did not finish: {e}"))??;
     }
 
     match command {
@@ -2126,15 +2143,18 @@ pub(crate) async fn dispatch(
             let store = get_store(store_mutex)?;
             let branch_id: String = arg(&args, "branchId")?;
             let branch_name: String = arg(&args, "branchName")?;
-            let branch = store
-                .get_branch(&branch_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
-            // The web server never touches git, so the checkout's upstream —
-            // where the branch pushes — is untouched by construction; only the
-            // stored name (and the project-repo row) moves.
-            crate::branches::record_branch_rename(&store, &branch, &branch_name)?;
-            Ok(Value::Null)
+            blocking_json(move || -> Result<(), String> {
+                let branch = store
+                    .get_branch(&branch_id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
+                // The web server never touches git, so the checkout's
+                // upstream — where the branch pushes — is untouched by
+                // construction; only the stored name (and the project-repo
+                // row) moves.
+                crate::branches::record_branch_rename(&store, &branch, &branch_name)
+            })
+            .await
         }
         "move_branch" => {
             let store = get_store(store_mutex)?;
@@ -2631,8 +2651,10 @@ pub(crate) async fn dispatch(
             let store = get_store(store_mutex)?;
             let action_id: String = arg(&args, "actionId")?;
             let mode: builderbot_actions::RunDetectionMode = arg(&args, "mode")?;
-            crate::actions::commands::update_run_detection_mode_impl(store, action_id, mode)?;
-            Ok(Value::Null)
+            blocking_json(move || {
+                crate::actions::commands::update_run_detection_mode_impl(store, action_id, mode)
+            })
+            .await
         }
 
         // =====================================================================
@@ -3991,36 +4013,25 @@ pub(crate) async fn dispatch(
             let store = get_store(store_mutex)?;
             let project_id: String = arg(&args, "projectId")?;
 
-            let project = store
-                .get_project(&project_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("Project not found: {project_id}"))?;
-            let branches = store
-                .list_branches_for_project(&project_id)
-                .map_err(|e| e.to_string())?;
-            let branches_with_prs: Vec<_> = branches
-                .into_iter()
-                .filter(|b| b.pr_number.is_some())
-                .collect();
+            // The reads that say what to refresh, and each branch's write
+            // below, run on the blocking pool: this arm is on a runtime
+            // worker. A client asked, so in the foreground lane.
+            let branches_with_prs = {
+                let store = Arc::clone(&store);
+                let project_id = project_id.clone();
+                store::store_blocking(move || crate::prs::branches_to_refresh(&store, &project_id))
+                    .await
+                    .map_err(|e| format!("refresh_all_pr_statuses read failed: {e}"))??
+            };
 
             let mut refreshed_count = 0u32;
 
-            for branch in branches_with_prs {
-                let pr_number = branch.pr_number.unwrap();
-                let github_repo =
-                    match crate::prs::resolve_branch_repo_and_subpath(&store, &project, &branch) {
-                        Ok((repo, _)) => repo,
-                        Err(e) => {
-                            log::warn!(
-                                "Failed to resolve repo for branch {} (PR #{}): {}",
-                                branch.id,
-                                pr_number,
-                                e
-                            );
-                            continue;
-                        }
-                    };
-
+            for crate::prs::PrBranch {
+                branch_id,
+                pr_number,
+                github_repo,
+            } in branches_with_prs
+            {
                 let pr_result = {
                     let github_repo = github_repo.clone();
                     tokio::task::spawn_blocking(store::caller::carrying(move || {
@@ -4033,19 +4044,15 @@ pub(crate) async fn dispatch(
                     Ok(pr_status) => {
                         let mergeable = pr_status.mergeable == "MERGEABLE";
                         let pr_fetched_at = store::now_timestamp();
-                        match store.update_branch_pr_status(
-                            &branch.id,
-                            Some(pr_number),
-                            Some(pr_status.state.clone()),
-                            Some(pr_status.checks_summary.state.clone()),
-                            pr_status.review_decision.clone(),
-                            Some(mergeable),
-                            Some(pr_status.is_draft),
-                            None,
-                            None,
-                            pr_status.head_sha.clone(),
-                            pr_status.title.clone(),
-                        ) {
+                        match crate::prs::write_pr_status(
+                            &store,
+                            &branch_id,
+                            pr_number,
+                            &pr_status,
+                            store::StoreLane::Foreground,
+                        )
+                        .await?
+                        {
                             Ok(true) => {}
                             // Relinked or unlinked during the fetch: this
                             // status is another PR's, so don't emit or count
@@ -4055,7 +4062,7 @@ pub(crate) async fn dispatch(
                             Err(e) => {
                                 log::warn!(
                                     "Failed to update PR status for branch {}: {}",
-                                    branch.id,
+                                    branch_id,
                                     e
                                 );
                                 continue;
@@ -4068,7 +4075,7 @@ pub(crate) async fn dispatch(
                             app_handle,
                             "pr-status-changed",
                             crate::prs::PrStatusEvent {
-                                branch_id: branch.id.clone(),
+                                branch_id: branch_id.clone(),
                                 pr_state: pr_status.state,
                                 pr_checks_status: pr_status.checks_summary.state,
                                 pr_review_decision: pr_status.review_decision,
@@ -4083,7 +4090,7 @@ pub(crate) async fn dispatch(
                     Err(e) => {
                         log::warn!(
                             "Failed to fetch PR status for branch {} (PR #{}): {}",
-                            branch.id,
+                            branch_id,
                             pr_number,
                             e
                         );
@@ -5017,7 +5024,7 @@ mod tests {
 
     /// The all-projects lists carry every project's rows, so they must stay
     /// off the control surface, where a caller may be confined to one
-    /// project: no scope rule means `check` refuses them, and the control
+    /// project: no scope rule means the scope check refuses them, and the control
     /// server's allowlist never lets them that far.
     #[test]
     fn all_projects_lists_are_not_control_commands() {
@@ -5392,15 +5399,19 @@ mod tests {
             "squash_commits",
             "create_pr",
         ];
-        /// Arms that write only after their last await, with the kick in the
-        /// same synchronous stretch: a drop before the write has written
-        /// nothing (the polls redo it next tick), and nothing is left
+        /// Arms that write only in their last handoff to the blocking pool,
+        /// with the kick in the same closure. The closure runs to its end
+        /// whether or not the arm is still being polled, so a drop before
+        /// the handoff has written nothing (the polls redo it next tick), a
+        /// drop after it loses only the answer, and nothing is left
         /// half-written. Each is one call into the shared poller of the same
         /// name in `workspace_setup/poll.rs`, where that ordering is checked.
         const WRITES_AFTER_LAST_AWAIT: &[&str] =
             &["poll_workspace_status", "poll_all_workspace_statuses"];
         /// What the shared pollers write through, after their Blox call.
         const POLL_WRITES: &[&str] = &["settle_one(", "settle_all("];
+        /// The handoff the pollers write in.
+        const POLL_HANDOFF: &str = "store_blocking(move || {";
 
         let source = include_str!("web_server.rs");
         for (commands, arm) in dispatch_arms(source) {
@@ -5437,16 +5448,23 @@ mod tests {
                 );
                 let poller = shared_poller_body(name);
                 let last_await = poller.rfind(".await").expect("the poller should await");
+                let handoff = poller
+                    .rfind(POLL_HANDOFF)
+                    .expect("the poller should hand its writes to the blocking pool");
                 let first_write = POLL_WRITES
                     .iter()
                     .filter_map(|marker| poller.find(marker))
                     .min()
                     .expect("the poller should write");
+                // The last await is the handoff's own: nothing is awaited
+                // between the closure opening and it, and nothing after it.
                 assert!(
-                    first_write > last_await,
-                    "the shared `{name}` poller writes before its last await; the web \
-                     `{command}` arm no longer qualifies for WRITES_AFTER_LAST_AWAIT and \
-                     must run through `detached(...)`"
+                    handoff < first_write
+                        && first_write < last_await
+                        && !poller[handoff..last_await].contains(".await"),
+                    "the shared `{name}` poller writes outside its last handoff to the \
+                     blocking pool; the web `{command}` arm no longer qualifies for \
+                     WRITES_AFTER_LAST_AWAIT and must run through `detached(...)`"
                 );
             } else {
                 assert!(

@@ -16,6 +16,8 @@
 //!   poll on a timer. Its reads run inside [`background_reads`], so they
 //!   leave readers free for the first kind.
 //!
+//! A function that serves both kinds takes a [`StoreLane`] from its caller.
+//!
 //! The work runs to its end on one thread, which is what lets the
 //! background helper cover all of it: the lane is marked on the thread, and
 //! an async task can resume on another.
@@ -71,6 +73,31 @@ where
     on_blocking_pool(move || caller::named(caller, || background_reads(work))).await
 }
 
+/// Which lane a piece of handed-off store work reads in, for a function
+/// that is run both for somebody who is waiting and on a timer: its caller
+/// knows which, and says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreLane {
+    /// Somebody is waiting on the work: [`store_blocking`].
+    Foreground,
+    /// Nobody is: [`store_blocking_background`].
+    Background,
+}
+
+impl StoreLane {
+    /// Run `work` on the blocking pool with its store reads in this lane.
+    pub async fn run<T, F>(self, work: F) -> Result<T, JoinError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        match self {
+            Self::Foreground => store_blocking(work).await,
+            Self::Background => store_blocking_background(work).await,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::diagnostics::thread::{self, ThreadKind};
@@ -103,6 +130,18 @@ mod tests {
         for _ in 0..8 {
             assert_eq!(store_blocking(here).await.unwrap().1, ReadLane::Foreground);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_named_lane_runs_the_work_through_its_helper() {
+        assert_eq!(
+            StoreLane::Foreground.run(here).await.unwrap(),
+            (ThreadKind::BlockingPool, ReadLane::Foreground)
+        );
+        assert_eq!(
+            StoreLane::Background.run(here).await.unwrap(),
+            (ThreadKind::BlockingPool, ReadLane::Background)
+        );
     }
 
     /// Who the work is for goes with it to the pool: the caller named on

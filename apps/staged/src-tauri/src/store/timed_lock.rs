@@ -157,6 +157,10 @@ pub(crate) struct TimedMutex<T> {
     /// waiting on it.
     #[cfg(test)]
     waiting: AtomicUsize,
+    /// Told of each [`Self::lock`], for a test watching where a store's
+    /// writes are made (see [`super::call_watch`]).
+    #[cfg(test)]
+    watch: Option<std::sync::Arc<super::call_watch::CallWatch>>,
     /// Record waits and holds in the load-test harness's metrics.
     #[cfg(feature = "perf-harness")]
     perf_metrics: bool,
@@ -173,9 +177,22 @@ impl<T> TimedMutex<T> {
             recover: None,
             #[cfg(test)]
             waiting: AtomicUsize::new(0),
+            #[cfg(test)]
+            watch: None,
             #[cfg(feature = "perf-harness")]
             perf_metrics: false,
         }
+    }
+
+    /// Tell `watch` of each [`Self::lock`], as a write: for the write
+    /// connection.
+    #[cfg(test)]
+    pub(crate) fn watched_by(
+        mut self,
+        watch: std::sync::Arc<super::call_watch::CallWatch>,
+    ) -> Self {
+        self.watch = Some(watch);
+        self
     }
 
     /// Report how many pages a slow hold read. `pages_read` gives the
@@ -266,6 +283,10 @@ impl<T> TimedMutex<T> {
                  call made while a store connection is held",
                 self.name
             );
+        }
+        #[cfg(test)]
+        if let Some(watch) = &self.watch {
+            watch.note_write(caller);
         }
         let start = WaitStart::now();
         #[cfg(test)]

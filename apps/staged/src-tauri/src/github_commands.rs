@@ -247,26 +247,38 @@ pub(crate) async fn post_comment_to_github_impl(
     pr_number: u64,
     comment: store::Comment,
 ) -> Result<git::GitHubCommentResult, String> {
-    let branch = store
-        .get_branch(&branch_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
-    let project = store
-        .get_project(&branch.project_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Project not found: {}", branch.project_id))?;
+    // The branch, its project and its repo: the store, so off the runtime's
+    // workers.
+    let (branch, repo_slug) = {
+        let store = Arc::clone(&store);
+        crate::store::store_blocking(move || -> Result<(store::Branch, String), String> {
+            let branch = store
+                .get_branch(&branch_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
+            let project = store
+                .get_project(&branch.project_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Project not found: {}", branch.project_id))?;
 
-    let repo_slug = if let Some(repo_id) = &branch.project_repo_id {
-        store
-            .get_project_repo(repo_id)
-            .map_err(|e| e.to_string())?
-            .map(|r| r.github_repo)
-            .unwrap_or_else(|| project.primary_repo().unwrap_or_default().to_string())
-    } else {
-        project
-            .primary_repo()
-            .ok_or_else(|| format!("Project '{}' has no repository attached", project.name))?
-            .to_string()
+            let repo_slug = if let Some(repo_id) = &branch.project_repo_id {
+                store
+                    .get_project_repo(repo_id)
+                    .map_err(|e| e.to_string())?
+                    .map(|r| r.github_repo)
+                    .unwrap_or_else(|| project.primary_repo().unwrap_or_default().to_string())
+            } else {
+                project
+                    .primary_repo()
+                    .ok_or_else(|| {
+                        format!("Project '{}' has no repository attached", project.name)
+                    })?
+                    .to_string()
+            };
+            Ok((branch, repo_slug))
+        })
+        .await
+        .map_err(|e| format!("post_comment_to_github read failed: {e}"))??
     };
 
     let repo_path = paths::clone_path_for(&repo_slug)
@@ -289,16 +301,21 @@ pub(crate) async fn post_comment_to_github_impl(
             .await
             .map_err(|e| e.to_string())?
     } else {
-        let current_head_sha = current_branch_head_sha(&store, &branch).await?;
+        let current_head_sha = current_branch_head_sha(&store, branch).await?;
         git::post_single_comment_to_github(&repo_path, pr_number, &comment, &current_head_sha)
             .await
             .map_err(|e| e.to_string())?
     };
 
     // Persist the GitHub comment ID so future edits can update in-place
-    store
-        .set_github_comment(&comment_id, result.comment_id, &result.comment_type)
-        .map_err(|e| e.to_string())?;
+    let (comment_id_on_github, comment_type) = (result.comment_id, result.comment_type.clone());
+    crate::store::store_blocking(move || {
+        store
+            .set_github_comment(&comment_id, comment_id_on_github, &comment_type)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("post_comment_to_github write failed: {e}"))??;
 
     Ok(result)
 }
@@ -314,40 +331,36 @@ pub async fn post_comment_to_github(
     post_comment_to_github_impl(store, branch_id, pr_number, comment).await
 }
 
+/// The branch's HEAD, in its workspace or its worktree. The store reads
+/// that find it and the git call share one trip to the blocking pool.
 async fn current_branch_head_sha(
     store: &Arc<Store>,
-    branch: &store::Branch,
+    branch: store::Branch,
 ) -> Result<String, String> {
-    if branch.branch_type == store::BranchType::Remote {
-        let workspace_name = branch
-            .workspace_name
-            .as_deref()
-            .ok_or_else(|| format!("Branch has no workspace name: {}", branch.id))?
-            .to_string();
-        let repo_subpath = crate::branches::resolve_branch_workspace_subpath(store, branch)?;
-
-        let head_sha = tauri::async_runtime::spawn_blocking(move || {
-            crate::branches::run_workspace_git(
-                &workspace_name,
+    let store = Arc::clone(store);
+    crate::store::store_blocking(move || -> Result<String, String> {
+        if branch.branch_type == store::BranchType::Remote {
+            let workspace_name = branch
+                .workspace_name
+                .as_deref()
+                .ok_or_else(|| format!("Branch has no workspace name: {}", branch.id))?;
+            let repo_subpath = crate::branches::resolve_branch_workspace_subpath(&store, &branch)?;
+            let head_sha = crate::branches::run_workspace_git(
+                workspace_name,
                 repo_subpath.as_deref(),
                 &["rev-parse", "HEAD"],
             )
-        })
-        .await
-        .map_err(|e| format!("get remote HEAD task failed: {e}"))?
-        .map_err(|e| format!("Failed to get remote HEAD SHA: {e}"))?;
+            .map_err(|e| format!("Failed to get remote HEAD SHA: {e}"))?;
+            return Ok(head_sha.trim().to_string());
+        }
 
-        return Ok(head_sha.trim().to_string());
-    }
-
-    let workdir = store
-        .get_workdir_for_branch(&branch.id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("No worktree for branch: {}", branch.id))?;
-    let worktree_path = PathBuf::from(workdir.path);
-
-    tauri::async_runtime::spawn_blocking(move || git::get_head_sha(&worktree_path))
-        .await
-        .map_err(|e| format!("get local HEAD task failed: {e}"))?
-        .map_err(|e| format!("Failed to get local HEAD SHA: {e}"))
+        let workdir = store
+            .get_workdir_for_branch(&branch.id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("No worktree for branch: {}", branch.id))?;
+        git::get_head_sha(&PathBuf::from(workdir.path))
+            .map_err(|e| format!("Failed to get local HEAD SHA: {e}"))
+    })
+    .await
+    .map_err(|e| format!("get HEAD task failed: {e}"))?
 }

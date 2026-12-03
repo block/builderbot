@@ -1,0 +1,69 @@
+//! Where a pass makes its store calls. The pass is polled by a runtime
+//! worker, and a store call made there holds the worker for as long as the
+//! call waits for a connection. So each one is made on the blocking pool,
+//! and in the background lane, where its reads leave readers free for a
+//! window.
+
+use super::pass::run_parent_turn;
+use super::{fixture, Resumes};
+use crate::store::call_watch::assert_offloaded;
+use crate::store::{CompletionReason, SessionStatus, WakeupMode};
+
+use super::super::pass::PassReport;
+
+#[tokio::test]
+async fn a_pass_that_leaves_a_wake_up_waiting_keeps_the_store_off_its_thread() {
+    let f = fixture();
+    let (_child, target) = f.note_child();
+    f.arm(WakeupMode::All, &[&target]);
+    let resumes = Resumes::default();
+
+    let watcher = f.store.watch_calls();
+    assert_eq!(f.pass(&resumes).await, PassReport::default());
+
+    let calls = watcher.calls();
+    assert_offloaded(&calls, true, "a pass that leaves its row waiting");
+    assert!(calls.iter().all(|call| !call.write), "{calls:?}");
+}
+
+#[tokio::test]
+async fn a_pass_that_delivers_keeps_the_store_off_its_thread() {
+    let f = fixture();
+    let (child, target) = f.note_child();
+    f.arm(WakeupMode::All, &[&target]);
+    f.complete(&child.id);
+    let resumes = Resumes::default();
+
+    let watcher = f.store.watch_calls();
+    let report = f.pass(&resumes).await;
+    assert_eq!(report.delivered, vec![f.parent.id.clone()]);
+
+    // The rows read, the summaries of what ended, the claim and the row's
+    // removal: all of it, writes included.
+    let calls = watcher.calls();
+    assert_offloaded(&calls, true, "a pass that delivers");
+    assert!(calls.iter().any(|call| call.write), "{calls:?}");
+    drop(watcher);
+    assert_eq!(resumes.sessions(), vec![f.parent.id.clone()]);
+    assert_eq!(f.armed(), None);
+}
+
+#[tokio::test]
+async fn a_pass_that_drops_a_wake_up_keeps_the_store_off_its_thread() {
+    let f = fixture();
+    let (_child, target) = f.note_child();
+    f.arm(WakeupMode::All, &[&target]);
+    // The user sends a message, then stops that turn.
+    run_parent_turn(&f, SessionStatus::Cancelled, CompletionReason::Interrupted);
+    let resumes = Resumes::default();
+
+    let watcher = f.store.watch_calls();
+    let report = f.pass(&resumes).await;
+    assert_eq!(report.dropped, vec![f.parent.id.clone()]);
+
+    let calls = watcher.calls();
+    assert_offloaded(&calls, true, "a pass that drops its row");
+    assert!(calls.iter().any(|call| call.write), "{calls:?}");
+    drop(watcher);
+    assert_eq!(f.armed(), None);
+}

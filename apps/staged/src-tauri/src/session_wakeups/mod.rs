@@ -197,9 +197,27 @@ async fn run_app_pass(
         )
     })
     .await;
-    // Either way the session is no longer waiting as it was.
-    for session_id in report.delivered.iter().chain(&report.dropped) {
-        changed::emit_changed(app_handle, store, session_id);
+    // Either way the session is no longer waiting as it was. Telling
+    // clients reads the store, so it is handed over like the pass's own
+    // store work.
+    let no_longer_waiting: Vec<String> = report
+        .delivered
+        .iter()
+        .chain(&report.dropped)
+        .cloned()
+        .collect();
+    if !no_longer_waiting.is_empty() {
+        let store = Arc::clone(store);
+        let app_handle = app_handle.clone();
+        if let Err(e) = crate::store::store_blocking_background(move || {
+            for session_id in &no_longer_waiting {
+                changed::emit_changed(&app_handle, &store, session_id);
+            }
+        })
+        .await
+        {
+            log::warn!("[session_wakeups] clients were not told what the pass changed: {e}");
+        }
     }
     report
 }

@@ -32,18 +32,29 @@ pub(crate) async fn refresh_pr_status_impl(
     app_handle: tauri::AppHandle,
     branch_id: String,
 ) -> Result<(), String> {
-    let branch = store
-        .get_branch(&branch_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
-    let pr_number = branch
-        .pr_number
-        .ok_or_else(|| "Branch does not have an associated PR".to_string())?;
-    let project = store
-        .get_project(&branch.project_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Project not found: {}", branch.project_id))?;
-    let (github_repo, _) = resolve_branch_repo_and_subpath(&store, &project, &branch)?;
+    // The branch, its project and its repo: the store, so off the runtime's
+    // workers. Somebody asked for this refresh, so in the foreground lane.
+    let (pr_number, github_repo) = {
+        let store = Arc::clone(&store);
+        let branch_id = branch_id.clone();
+        store::store_blocking(move || -> Result<(u64, String), String> {
+            let branch = store
+                .get_branch(&branch_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
+            let pr_number = branch
+                .pr_number
+                .ok_or_else(|| "Branch does not have an associated PR".to_string())?;
+            let project = store
+                .get_project(&branch.project_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Project not found: {}", branch.project_id))?;
+            let (github_repo, _) = resolve_branch_repo_and_subpath(&store, &project, &branch)?;
+            Ok((pr_number, github_repo))
+        })
+        .await
+        .map_err(|e| format!("refresh_pr_status read failed: {e}"))??
+    };
 
     // Run the blocking gh CLI call on a background thread so we don't
     // block the Tauri IPC thread and starve other commands.
@@ -70,21 +81,15 @@ pub(crate) async fn refresh_pr_status_impl(
     let mergeable = pr_status.mergeable == "MERGEABLE";
     let pr_fetched_at = store::now_timestamp();
 
-    let written = store
-        .update_branch_pr_status(
-            &branch_id,
-            Some(pr_number),
-            Some(pr_status.state.clone()),
-            Some(pr_status.checks_summary.state.clone()),
-            pr_status.review_decision.clone(),
-            Some(mergeable),
-            Some(pr_status.is_draft),
-            None,
-            None,
-            pr_status.head_sha.clone(),
-            pr_status.title.clone(),
-        )
-        .map_err(|e| e.to_string())?;
+    let written = write_pr_status(
+        &store,
+        &branch_id,
+        pr_number,
+        &pr_status,
+        store::StoreLane::Foreground,
+    )
+    .await?
+    .map_err(|e| e.to_string())?;
     if !written {
         // Relinked or unlinked during the fetch: this status is another PR's.
         log::debug!("refresh_pr_status: branch_id={branch_id} no longer links PR #{pr_number}");
@@ -122,11 +127,17 @@ pub(crate) const PR_REFRESH_CONCURRENCY: usize = 6;
 /// backend PR-poll scheduler.
 ///
 /// Fans the per-branch fetches out across the bounded `semaphore` pool instead
-/// of awaiting them one at a time. Repo resolution is a cheap local DB read so
-/// it stays on this task; only the network fetch + DB write + per-branch
-/// `pr-status-changed` emit move into the spawned tasks, gated by the semaphore.
-/// A final `pr-statuses-refreshed` event is emitted and the number of branches
-/// refreshed is returned.
+/// of awaiting them one at a time. The network fetch, the DB write and the
+/// per-branch `pr-status-changed` emit run in the spawned tasks, gated by the
+/// semaphore. A final `pr-statuses-refreshed` event is emitted and the number
+/// of branches refreshed is returned.
+///
+/// No store call is made on the runtime's workers: the reads that say what to
+/// refresh ([`branches_to_refresh`]) and each branch's write
+/// ([`write_pr_status`]) run on the blocking pool, in `lane`. The command
+/// passes the foreground lane, since somebody asked; the scheduler passes the
+/// background lane, so a tick that finds many projects due leaves readers
+/// free for the UI.
 ///
 /// The semaphore is passed in (rather than created per call) so the scheduler
 /// can share a single pool across every project it refreshes — a tick that
@@ -136,40 +147,27 @@ pub(crate) async fn refresh_project_pr_statuses(
     app_handle: &tauri::AppHandle,
     project_id: &str,
     semaphore: Arc<tokio::sync::Semaphore>,
+    lane: store::StoreLane,
 ) -> Result<u32, String> {
-    let project = store
-        .get_project(project_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Project not found: {project_id}"))?;
-    let branches = store
-        .list_branches_for_project(project_id)
-        .map_err(|e| e.to_string())?;
-    let branches_with_prs: Vec<_> = branches
-        .into_iter()
-        .filter(|b| b.pr_number.is_some())
-        .collect();
+    let branches_with_prs = {
+        let store = Arc::clone(store);
+        let project_id = project_id.to_string();
+        lane.run(move || branches_to_refresh(&store, &project_id))
+            .await
+            .map_err(|e| format!("refresh_project_pr_statuses read failed: {e}"))??
+    };
 
     let mut tasks = Vec::new();
 
-    for branch in branches_with_prs {
-        let pr_number = branch.pr_number.unwrap();
-        let github_repo = match resolve_branch_repo_and_subpath(store, &project, &branch) {
-            Ok((repo, _)) => repo,
-            Err(e) => {
-                log::warn!(
-                    "Failed to resolve repo for branch {} (PR #{}): {}",
-                    branch.id,
-                    pr_number,
-                    e
-                );
-                continue;
-            }
-        };
-
+    for PrBranch {
+        branch_id,
+        pr_number,
+        github_repo,
+    } in branches_with_prs
+    {
         let store = Arc::clone(store);
         let app_handle = app_handle.clone();
         let semaphore = Arc::clone(&semaphore);
-        let branch_id = branch.id.clone();
 
         tasks.push(tauri::async_runtime::spawn(async move {
             // Hold a permit for the whole fetch so no more than
@@ -190,19 +188,7 @@ pub(crate) async fn refresh_project_pr_statuses(
                     let mergeable = pr_status.mergeable == "MERGEABLE";
                     let pr_fetched_at = store::now_timestamp();
 
-                    match store.update_branch_pr_status(
-                        &branch_id,
-                        Some(pr_number),
-                        Some(pr_status.state.clone()),
-                        Some(pr_status.checks_summary.state.clone()),
-                        pr_status.review_decision.clone(),
-                        Some(mergeable),
-                        Some(pr_status.is_draft),
-                        None,
-                        None,
-                        pr_status.head_sha.clone(),
-                        pr_status.title.clone(),
-                    ) {
+                    match write_pr_status(&store, &branch_id, pr_number, &pr_status, lane).await? {
                         Ok(true) => {}
                         // Relinked or unlinked during the fetch: this status
                         // is another PR's, so don't emit it either. Nothing
@@ -254,6 +240,90 @@ pub(crate) async fn refresh_project_pr_statuses(
     crate::web_server::emit_to_all(app_handle, "pr-statuses-refreshed", project_id);
 
     Ok(refreshed_count)
+}
+
+/// A branch with a pull request to refresh, and the repo to ask about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrBranch {
+    pub(crate) branch_id: String,
+    pub(crate) pr_number: u64,
+    pub(crate) github_repo: String,
+}
+
+/// The project's branches that link a pull request, each with its repo.
+/// All of a project refresh's reads, so [`refresh_project_pr_statuses`]
+/// makes them in one handoff to the blocking pool. A branch whose repo
+/// cannot be resolved is logged and left out.
+pub(crate) fn branches_to_refresh(
+    store: &Arc<Store>,
+    project_id: &str,
+) -> Result<Vec<PrBranch>, String> {
+    let project = store
+        .get_project(project_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Project not found: {project_id}"))?;
+    let branches = store
+        .list_branches_for_project(project_id)
+        .map_err(|e| e.to_string())?;
+    let mut with_prs = Vec::new();
+    for branch in branches {
+        let Some(pr_number) = branch.pr_number else {
+            continue;
+        };
+        match resolve_branch_repo_and_subpath(store, &project, &branch) {
+            Ok((github_repo, _)) => with_prs.push(PrBranch {
+                branch_id: branch.id,
+                pr_number,
+                github_repo,
+            }),
+            Err(e) => log::warn!(
+                "Failed to resolve repo for branch {} (PR #{}): {}",
+                branch.id,
+                pr_number,
+                e
+            ),
+        }
+    }
+    Ok(with_prs)
+}
+
+/// Cache a fetched status on the branch row, on the blocking pool in
+/// `lane`. The outer error is the write not running to its end; the inner
+/// result is the store's: `false` when the branch no longer links
+/// `pr_number`, so the status is another pull request's.
+pub(crate) async fn write_pr_status(
+    store: &Arc<Store>,
+    branch_id: &str,
+    pr_number: u64,
+    pr_status: &git::PrStatus,
+    lane: store::StoreLane,
+) -> Result<Result<bool, store::StoreError>, String> {
+    let store = Arc::clone(store);
+    let branch_id = branch_id.to_string();
+    let state = pr_status.state.clone();
+    let checks = pr_status.checks_summary.state.clone();
+    let review_decision = pr_status.review_decision.clone();
+    let mergeable = pr_status.mergeable == "MERGEABLE";
+    let is_draft = pr_status.is_draft;
+    let head_sha = pr_status.head_sha.clone();
+    let title = pr_status.title.clone();
+    lane.run(move || {
+        store.update_branch_pr_status(
+            &branch_id,
+            Some(pr_number),
+            Some(state),
+            Some(checks),
+            review_decision,
+            Some(mergeable),
+            Some(is_draft),
+            None,
+            None,
+            head_sha,
+            title,
+        )
+    })
+    .await
+    .map_err(|e| format!("PR status write for branch did not finish: {e}"))
 }
 
 /// How one branch's PR status refresh in [`refresh_project_pr_statuses`]

@@ -299,6 +299,44 @@ fn load_unlinked_branch(store: &Store, branch_id: &str, action: &str) -> Result<
     Ok(branch)
 }
 
+/// The branch `load` finds for `branch_id`, with the repo its pull requests
+/// live in and what one must look like to be its own: every store read a
+/// detection makes before it asks GitHub, in one trip to the blocking pool.
+async fn read_branch_and_expectations(
+    store: &Arc<Store>,
+    branch_id: &str,
+    load: impl FnOnce(&Store, &str) -> Result<Branch, String> + Send + 'static,
+) -> Result<(Branch, String, PrExpectations), String> {
+    let store = Arc::clone(store);
+    let branch_id = branch_id.to_string();
+    crate::store::store_blocking(move || {
+        let branch = load(&store, &branch_id)?;
+        let (repo_slug, expected) = branch_pr_expectations(&store, &branch)?;
+        Ok((branch, repo_slug, expected))
+    })
+    .await
+    .map_err(|e| format!("reading the branch's pull request expectations failed: {e}"))?
+}
+
+/// Link `pr_number` to the branch, on the blocking pool.
+async fn write_branch_pr(
+    store: &Arc<Store>,
+    branch_id: &str,
+    pr_number: u64,
+    title: Option<&str>,
+) -> Result<(), String> {
+    let store = Arc::clone(store);
+    let branch_id = branch_id.to_string();
+    let title = title.map(str::to_string);
+    crate::store::store_blocking(move || {
+        store
+            .update_branch_pr_number(&branch_id, Some(pr_number), title.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("linking the pull request did not finish: {e}"))?
+}
+
 async fn list_head_branch_prs(
     repo_slug: String,
     branch_name: String,
@@ -374,8 +412,10 @@ pub(crate) async fn detect_branch_pr_impl(
     store: Arc<Store>,
     branch_id: String,
 ) -> Result<PrDetectionResult, String> {
-    let branch = load_unlinked_branch(&store, &branch_id, "detect")?;
-    let (repo_slug, expected) = branch_pr_expectations(&store, &branch)?;
+    let (branch, repo_slug, expected) = read_branch_and_expectations(&store, &branch_id, {
+        |store, branch_id| load_unlinked_branch(store, branch_id, "detect")
+    })
+    .await?;
     // PRs are keyed by the branch on origin the checkout pushes to, which is
     // the PR head rather than the local name for a de-duplicated import.
     let remote_branch = crate::branches::resolve_remote_branch(&store, &branch).await;
@@ -394,13 +434,13 @@ pub(crate) async fn detect_branch_pr_impl(
     let result = classify_candidates(&candidates, &expected);
 
     if let PrDetectionResult::Found { pr_number, .. } = &result {
-        store
-            .update_branch_pr_number(
-                &branch_id,
-                Some(*pr_number),
-                candidate_title(&candidates, *pr_number),
-            )
-            .map_err(|e| e.to_string())?;
+        write_branch_pr(
+            &store,
+            &branch_id,
+            *pr_number,
+            candidate_title(&candidates, *pr_number),
+        )
+        .await?;
         log::info!(
             "detect_branch_pr: linked PR #{} in {} to branch_id={}",
             pr_number,
@@ -440,8 +480,10 @@ pub(crate) async fn link_branch_pr_impl(
     branch_id: String,
     pr_number: u64,
 ) -> Result<LinkedBranchPr, String> {
-    let branch = load_unlinked_branch(&store, &branch_id, "link")?;
-    let (repo_slug, expected) = branch_pr_expectations(&store, &branch)?;
+    let (branch, repo_slug, expected) = read_branch_and_expectations(&store, &branch_id, {
+        |store, branch_id| load_unlinked_branch(store, branch_id, "link")
+    })
+    .await?;
     // PRs are keyed by the branch on origin the checkout pushes to, which is
     // the PR head rather than the local name for a de-duplicated import.
     let remote_branch = crate::branches::resolve_remote_branch(&store, &branch).await;
@@ -457,9 +499,7 @@ pub(crate) async fn link_branch_pr_impl(
 
     let pr = pick_candidate_to_link(&candidates, pr_number, &expected, &remote_branch)?;
 
-    store
-        .update_branch_pr_number(&branch_id, Some(pr.number), Some(&pr.title))
-        .map_err(|e| e.to_string())?;
+    write_branch_pr(&store, &branch_id, pr.number, Some(&pr.title)).await?;
     log::info!(
         "link_branch_pr: linked PR #{} in {} to branch_id={} (PR base {}, branch base {})",
         pr.number,
@@ -515,18 +555,32 @@ pub(crate) async fn recover_branch_pr_impl(
     store: Arc<Store>,
     branch_id: String,
 ) -> Result<Option<u64>, String> {
-    let branch = store
-        .get_branch(&branch_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
-
-    // Recovery is fire-and-forget on mount, so losing a race with another
-    // linker is a no-op rather than an error.
-    if branch.pr_number.is_some() {
-        return Ok(branch.pr_number);
-    }
-
-    let (repo_slug, expected) = branch_pr_expectations(&store, &branch)?;
+    // The branch and what its pull request must look like: one trip to the
+    // blocking pool. Every mounted branch card asks, so these reads are not
+    // for a runtime worker.
+    let read = {
+        let store = Arc::clone(&store);
+        let branch_id = branch_id.clone();
+        crate::store::store_blocking(move || -> Result<_, String> {
+            let branch = store
+                .get_branch(&branch_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
+            // Recovery is fire-and-forget on mount, so losing a race with
+            // another linker is a no-op rather than an error.
+            if branch.pr_number.is_some() {
+                return Ok(Err(branch.pr_number));
+            }
+            let (repo_slug, expected) = branch_pr_expectations(&store, &branch)?;
+            Ok(Ok((branch, repo_slug, expected)))
+        })
+        .await
+        .map_err(|e| format!("recover_branch_pr read failed: {e}"))??
+    };
+    let (branch, repo_slug, expected) = match read {
+        Ok(read) => read,
+        Err(already_linked) => return Ok(already_linked),
+    };
     // PRs are keyed by the branch on origin the checkout pushes to, which is
     // the PR head rather than the local name for a de-duplicated import.
     let remote_branch = crate::branches::resolve_remote_branch(&store, &branch).await;
@@ -549,13 +603,13 @@ pub(crate) async fn recover_branch_pr_impl(
         return Ok(None);
     };
 
-    store
-        .update_branch_pr_number(
-            &branch_id,
-            Some(pr_number),
-            candidate_title(&open, pr_number),
-        )
-        .map_err(|e| e.to_string())?;
+    write_branch_pr(
+        &store,
+        &branch_id,
+        pr_number,
+        candidate_title(&open, pr_number),
+    )
+    .await?;
     log::info!(
         "recover_branch_pr: recovered PR #{} in {} for branch_id={}",
         pr_number,
@@ -583,6 +637,56 @@ pub async fn recover_branch_pr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A detection's store calls are made for a branch card on screen, so
+    /// they are off the runtime's workers and in the foreground lane.
+    #[tokio::test]
+    async fn a_detections_store_calls_run_on_the_blocking_pool_in_the_foreground_lane() {
+        use crate::store::{self, call_watch::assert_offloaded};
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let project = store::Project::new("acme/widgets");
+        store.create_project(&project).unwrap();
+        let repo =
+            store::ProjectRepo::new(&project.id, "acme/widgets", "fix-login", None).primary();
+        store.create_project_repo(&repo).unwrap();
+        let branch =
+            store::Branch::new(&project.id, "fix-login", "main").with_project_repo(&repo.id);
+        store.create_branch(&branch).unwrap();
+
+        let watcher = store.watch_calls();
+        let (read, repo_slug, expected) =
+            read_branch_and_expectations(&store, &branch.id, |store, branch_id| {
+                load_unlinked_branch(store, branch_id, "detect")
+            })
+            .await
+            .unwrap();
+        assert_eq!(read.id, branch.id);
+        assert_eq!(repo_slug, "acme/widgets");
+        assert_eq!(expected.base_ref, "main");
+        assert_eq!(expected.head_repos, vec!["acme/widgets".to_string()]);
+        let reads = watcher.calls();
+        assert_offloaded(&reads, false, "a detection's reads");
+        assert!(reads.iter().all(|call| !call.write), "{reads:?}");
+
+        write_branch_pr(&store, &branch.id, 7, Some("Fix login"))
+            .await
+            .unwrap();
+        let write = watcher.calls();
+        assert_offloaded(&write, false, "linking the pull request");
+        assert!(write.iter().any(|call| call.write), "{write:?}");
+        drop(watcher);
+        let linked = store.get_branch(&branch.id).unwrap().unwrap();
+        assert_eq!(linked.pr_number, Some(7));
+
+        // Linked now, so a second detection is refused by the same read.
+        let refused = read_branch_and_expectations(&store, &branch.id, |store, branch_id| {
+            load_unlinked_branch(store, branch_id, "detect")
+        })
+        .await
+        .unwrap_err();
+        assert!(refused.contains("already linked to PR #7"), "{refused}");
+    }
 
     fn pr(number: u64, state: &str, base_ref: &str, head_repo: Option<&str>) -> git::HeadBranchPr {
         git::HeadBranchPr {

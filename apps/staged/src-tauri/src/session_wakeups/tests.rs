@@ -1,7 +1,8 @@
 //! Tests for the wake-up service: the rules ([`evaluate`]), the message
 //! ([`message`]), a pass with its deliveries ([`pass`]), the arming API
 //! ([`arm`]), a launch after a quit ([`launch`]), and what clients are told
-//! with what a run's ending does ([`changed`]).
+//! with what a run's ending does ([`changed`]), and which thread and read lane a
+//! pass's store calls are made on ([`threads`]).
 //!
 //! No agent runs here. A delivery is everything up to the resume being
 //! claimed, with the resume itself a recorder: the claim is the real one
@@ -15,6 +16,7 @@ mod launch;
 mod left_armed;
 mod message;
 mod pass;
+mod threads;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};

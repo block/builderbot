@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use crate::session_commands::{wakeup_resume_gate, ClaimedResume, ContinueOutcome};
 use crate::session_runner::SessionRegistry;
-use crate::store::{Session, SessionWakeup, Store};
+use crate::store::{store_blocking_background, Session, SessionWakeup, Store};
 
 /// What became of a wake-up that was due.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +56,10 @@ pub(crate) enum Delivery {
 /// `session_commands::resume_claimed_session_for_store`. It is a parameter
 /// because that function needs the real app handle, and so that tests can
 /// see what was sent without an agent.
+///
+/// The claim and the removal are store work for a pass, which nobody is
+/// waiting on: each runs on the blocking pool in the background lane. What
+/// `resume` does is its own.
 pub(crate) async fn deliver<R, Fut>(
     store: &Arc<Store>,
     registry: &Arc<SessionRegistry>,
@@ -68,19 +72,30 @@ where
     R: FnOnce(ClaimedResume, String) -> Fut,
     Fut: Future<Output = Result<(), String>>,
 {
-    let claim = match wakeup_resume_gate(store, registry, session, wakeup.created_at) {
-        Ok(Ok(claim)) => claim,
-        Ok(Err(ContinueOutcome::NotResumable { reason })) => {
-            remove(store, wakeup);
+    let claimed = {
+        let store = Arc::clone(store);
+        let registry = Arc::clone(registry);
+        let armed_at = wakeup.created_at;
+        store_blocking_background(move || wakeup_resume_gate(&store, &registry, session, armed_at))
+            .await
+    };
+    let claim = match claimed {
+        Ok(Ok(Ok(claim))) => claim,
+        Ok(Ok(Err(ContinueOutcome::NotResumable { reason }))) => {
+            remove(store, wakeup).await;
             return Delivery::NotResumable(reason);
         }
-        Ok(Err(ContinueOutcome::Blocked { reason })) => return Delivery::Deferred(reason),
+        Ok(Ok(Err(ContinueOutcome::Blocked { reason }))) => return Delivery::Deferred(reason),
         // The gate returns nothing else; whatever it is, nothing was claimed.
-        Ok(Err(other)) => return Delivery::Deferred(format!("{other:?}")),
-        Err(e) => return Delivery::Errored(e),
+        Ok(Ok(Err(other))) => return Delivery::Deferred(format!("{other:?}")),
+        Ok(Err(e)) => return Delivery::Errored(e),
+        // The claim did not run to its end, so what it changed is not
+        // known. A row it did claim is `running` with nothing to run it,
+        // which the stranded-session sweep ends.
+        Err(e) => return Delivery::Errored(format!("the claim did not finish: {e}")),
     };
     let outcome = resume(claim, message).await;
-    remove(store, wakeup);
+    remove(store, wakeup).await;
     match outcome {
         Ok(()) => Delivery::Delivered,
         Err(e) => Delivery::Failed(e),
@@ -90,13 +105,26 @@ where
 /// Remove the arming that was acted on. A wake-up the session has armed
 /// since (the woken turn can do so at once) has a later `created_at` and is
 /// kept.
-fn remove(store: &Store, wakeup: &SessionWakeup) {
-    if let Err(e) = store.delete_session_wakeup_armed_at(&wakeup.session_id, wakeup.created_at) {
-        // Left armed, the row is decided again on the next pass: delivered a
-        // second time after the turn, or dropped with a session that failed.
-        log::warn!(
-            "[session_wakeups] could not remove the wake-up for session {}: {e}",
-            wakeup.session_id
-        );
+async fn remove(store: &Arc<Store>, wakeup: &SessionWakeup) {
+    let session_id = wakeup.session_id.clone();
+    let armed_at = wakeup.created_at;
+    let removed = {
+        let store = Arc::clone(store);
+        let session_id = session_id.clone();
+        store_blocking_background(move || {
+            store.delete_session_wakeup_armed_at(&session_id, armed_at)
+        })
+        .await
+    };
+    // Left armed, the row is decided again on the next pass: delivered a
+    // second time after the turn, or dropped with a session that failed.
+    match removed {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => log::warn!(
+            "[session_wakeups] could not remove the wake-up for session {session_id}: {e}"
+        ),
+        Err(e) => log::warn!(
+            "[session_wakeups] the wake-up for session {session_id} was not removed: {e}"
+        ),
     }
 }

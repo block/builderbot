@@ -214,6 +214,7 @@ impl FakeSq {
             steering_disabled: false,
             unattended_session_mode: None,
             setup_step_timeout: crate::driver::ACP_SETUP_STEP_TIMEOUT,
+            setup_gate: crate::driver::SetupGate::for_new_driver(),
             additional_directories: Vec::new(),
             blox_process: None,
         }
@@ -494,6 +495,32 @@ async fn a_shared_remote_agent_stops_only_when_its_last_session_finishes() {
                 "{outcome:?}"
             );
             assert_eq!(sq.launches().len(), 2);
+        })
+        .await;
+}
+
+/// A remote session's agent starts on its workstation, so the limit on this
+/// machine's local launches (`setup_gate`) does not hold it back.
+#[tokio::test(flavor = "current_thread")]
+async fn a_remote_session_connects_while_every_local_setup_slot_is_taken() {
+    LocalSet::new()
+        .run_until(async {
+            let sq = FakeSq::new("ungated");
+            let gate = crate::driver::SetupGate::new(1);
+            let _held = gate
+                .admit("a-local-session", &CancellationToken::new())
+                .await
+                .expect("the only slot");
+            let driver = sq.driver().with_setup_gate(Arc::clone(&gate));
+
+            let mut session = Session::connect(&driver, &sq, "remote").await;
+            let outcome = session.prompt("one").await;
+
+            assert!(
+                matches!(outcome, Ok(AgentRunOutcome::Completed)),
+                "{outcome:?}"
+            );
+            assert_eq!((gate.in_setup(), gate.waiting()), (1, 0));
         })
         .await;
 }

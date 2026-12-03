@@ -2430,16 +2430,20 @@ pub fn start_session(
                 // therefore still stands both localhost MCP servers up on its way
                 // here; they are tasks on this thread's runtime, so they go down
                 // with it once the terminal handling below finishes. `connect`
-                // spawns the child unconditionally: its own check sits *after*
-                // the spawn, ahead of `initialize`, and leaves `graceful_stop`
-                // to take the child back down, which only beats a quit's
-                // `app.exit(0)` if the startup fit in the budget too. Bailing
-                // here leaves nothing to take down. The `generate_pikchr` worker
-                // gates its `driver.run` the same way.
+                // looks at the token in two places. A local session may wait
+                // there for a setup slot (see `acp_client::SetupGate`), and a
+                // cancel ends that wait with nothing spawned. Otherwise it
+                // spawns the child unconditionally: its next check sits
+                // *after* the spawn, ahead of `initialize`, and leaves
+                // `graceful_stop` to take the child back down, which only
+                // beats a quit's `app.exit(0)` if the startup fit in the
+                // budget too. Bailing here leaves nothing to take down. The
+                // `generate_pikchr` worker gates its `driver.run` the same way.
                 //
-                // Past this check the path is synchronous into `cmd.spawn()`,
-                // so what remains is a cancel landing inside those statements
-                // — and that one the post-spawn check still answers.
+                // Past this check, and past that wait, the path is
+                // synchronous into `cmd.spawn()`, so what remains is a cancel
+                // landing inside those statements — and that one the
+                // post-spawn check still answers.
                 if cancel_token.is_cancelled() {
                     return Ok(AgentRunOutcome::Cancelled);
                 }

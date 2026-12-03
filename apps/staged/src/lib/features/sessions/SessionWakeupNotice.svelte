@@ -3,11 +3,15 @@
   waiting on repo sessions: a project session that ended its turn after
   asking Staged to start a new one when the repo sessions it named have ended.
 
-  Says what it is waiting on and when Staged checks in regardless, and offers
-  Stop waiting, which removes the wake-up and nothing else: the repo sessions
-  keep running and the session stays as its last turn left it. The composer
-  is not touched; a message sent while waiting resumes the session as usual
-  and leaves the wake-up in place.
+  The session is still at work through those repo sessions, so the notice
+  spins as a live turn's activity row does, and as the session's row in the
+  project's notes list does. It is the one place that says what the session
+  is waiting on, and when Staged checks in regardless.
+
+  It offers Stop waiting, which removes the wake-up and nothing else: the
+  repo sessions keep running and the session stays as its last turn left it.
+  The composer is not touched; a message sent while waiting resumes the
+  session as usual and leaves the wake-up in place.
 
   The wake-up names every session it was armed for, including ones that have
   since ended, so the notice counts the ones still in flight itself: from the
@@ -15,7 +19,7 @@
   the named sessions changes status.
 -->
 <script lang="ts">
-  import Hourglass from '@lucide/svelte/icons/hourglass';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
   import * as Alert from '$lib/components/ui/alert';
   import { Button } from '$lib/components/ui/button';
   import { listChildSessions } from '../../commands';
@@ -71,7 +75,12 @@
 </script>
 
 <Alert.Root class="mt-3" data-testid="session-wakeup-notice">
-  <Hourglass class="text-[var(--text-muted)]" />
+  <!-- A bare icon, not the shared Spinner: the alert lays itself out around
+       an svg that is its direct child. -->
+  <LoaderCircle
+    class="animate-spin text-[var(--text-muted)]"
+    data-testid="session-wakeup-spinner"
+  />
   <Alert.Description>
     <div class="wakeup-body">
       <span data-testid="session-wakeup-message">{notice.message}</span>

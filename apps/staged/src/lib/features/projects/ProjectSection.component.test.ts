@@ -926,7 +926,10 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
     content: '',
   });
 
-  it('shows a session that waits before writing its note as waiting, with the badges of what it waits on', async () => {
+  /** Everything a row says in words: its title and its subtitle. */
+  const rowText = (row: HTMLElement) => `${row.dataset.title} ${row.dataset.secondaryMeta}`;
+
+  it('shows a session that waits before writing its note as running, with the badges of what it waits on', async () => {
     listNotes(unwritten);
     commandMocks.getSessionWakeup.mockImplementation(async () =>
       armedWakeup('child-1', 'child-2', 'child-3')
@@ -941,25 +944,48 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
     // Asked for once: the wake-up was armed before this section was listening.
     expect(commandMocks.getSessionWakeup.mock.calls).toEqual([['session-waiting']]);
     const row = rowFor('session-waiting');
-    expect(row.dataset.type).toBe('waiting-note');
-    expect(row.dataset.title).toBe('Waiting on 2 repo sessions');
+    // The row a running session has: the spinner's type, and the badges
+    // alone as the subtitle. Nothing on it says the session is waiting.
+    expect(row.dataset.type).toBe('generating-note');
+    expect(row.dataset.title).toBe('Generating note…');
     expect(row.dataset.secondaryMeta).toBe('');
+    expect(rowText(row)).not.toMatch(/waiting/i);
     expect(row.dataset.childBadges).toBe('child-1:running child-2:paused');
     // Staged resumes it; there is nothing for the user to resume.
     expect(resumeButton('session-waiting')).toBeNull();
-    // No note to open yet, so the row opens the chat, which says what it waits on.
-    expect(row.querySelector('[data-testid="row-open"]')).not.toBeNull();
+    // Like a running row, it opens the chat, which says what it waits on.
+    clickRow('session-waiting');
+    expect(noteModal.props).toMatchObject({
+      noteId: 'note-waiting',
+      sessionId: 'session-waiting',
+      chatOpen: true,
+    });
 
     unmount(section);
   });
 
-  it('drops a badge when a session being waited on ends, and recounts', async () => {
+  it('shows a waiting session as running before its repo sessions are read, and with none in flight', async () => {
+    listNotes(unwritten);
+    commandMocks.getSessionWakeup.mockImplementation(async () => armedWakeup('child-1'));
+    const section = mountSection();
+    await settle();
+
+    const row = rowFor('session-waiting');
+    expect(row.dataset.type).toBe('generating-note');
+    expect(row.dataset.secondaryMeta).toBe('Generating note');
+    expect(row.dataset.childBadges).toBe('');
+    expect(rowText(row)).not.toMatch(/waiting/i);
+
+    unmount(section);
+  });
+
+  it('drops a badge when a session being waited on ends, and stays running', async () => {
     listNotes(unwritten);
     commandMocks.getSessionWakeup.mockImplementation(async () => armedWakeup('child-1', 'child-2'));
     listChildren({ 'session-waiting': [childSession('child-1'), childSession('child-2')] });
     const section = mountSection();
     await settle();
-    expect(rowFor('session-waiting').dataset.title).toBe('Waiting on 2 repo sessions');
+    expect(rowFor('session-waiting').dataset.childBadges).toBe('child-1:running child-2:running');
 
     listChildren({ 'session-waiting': [childSession('child-2')] });
     await emitSessionStatus({
@@ -970,20 +996,20 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
     });
 
     const row = rowFor('session-waiting');
-    expect(row.dataset.type).toBe('waiting-note');
-    expect(row.dataset.title).toBe('Waiting on 1 repo session');
+    expect(row.dataset.type).toBe('generating-note');
+    expect(rowText(row)).not.toMatch(/waiting/i);
     expect(row.dataset.childBadges).toBe('child-2:running');
 
     unmount(section);
   });
 
-  it('stops showing a session as waiting once its wake-up is gone', async () => {
+  it('stops showing a session as running once its wake-up is gone', async () => {
     listNotes(unwritten);
     commandMocks.getSessionWakeup.mockImplementation(async () => armedWakeup('child-1'));
     listChildren({ 'session-waiting': [childSession('child-1')] });
     const section = mountSection();
     await settle();
-    expect(rowFor('session-waiting').dataset.type).toBe('waiting-note');
+    expect(rowFor('session-waiting').dataset.type).toBe('generating-note');
 
     // Stop waiting, here or in another window: the repo session keeps running.
     await emitWakeup('session-waiting', NO_WAKEUP);
@@ -996,7 +1022,7 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
     unmount(section);
   });
 
-  it('says what a written note’s session waits on under its title', async () => {
+  it('shows a written note’s session as running while it waits, with its badges and no waiting line', async () => {
     listNotes(completedNote);
     listChildren({ 'session-1': [childSession('child-1'), childSession('child-2')] });
     const section = mountSection();
@@ -1009,10 +1035,46 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
     await emitWakeup('session-1', armedWakeup('child-2'));
 
     const row = rowFor('session-1');
-    expect(row.dataset.type).toBe('note');
+    expect(row.dataset.type).toBe('generating-note');
     expect(row.dataset.title).toBe('A finished note');
-    expect(row.dataset.secondaryMeta).toBe('Waiting on 1 repo session');
+    expect(row.dataset.secondaryMeta).toBe('');
+    expect(rowText(row)).not.toMatch(/waiting/i);
+    // Every repo session it has going is badged, named in the wake-up or not.
     expect(row.dataset.childBadges).toBe('child-1:running child-2:running');
+    expect(resumeButton('session-1')).toBeNull();
+    // A running row opens on its chat, not on the note.
+    clickRow('session-1');
+    expect(noteModal.props).toMatchObject({ sessionId: 'session-1', chatOpen: true });
+
+    // The wake-up is stopped: it is the finished note again.
+    await emitWakeup('session-1', NO_WAKEUP);
+    expect(rowFor('session-1').dataset.type).toBe('note');
+
+    unmount(section);
+  });
+
+  it('lists a waiting session among the running ones, after the finished notes', async () => {
+    // Written before the finished note, so by date alone it would come first.
+    listNotes(
+      { ...unwritten, createdAt: 1, updatedAt: 1, completedAt: 1 },
+      { ...completedNote, createdAt: 2, updatedAt: 2, completedAt: 2 }
+    );
+    commandMocks.getSessionWakeup.mockImplementation(async (sessionId) =>
+      sessionId === 'session-waiting' ? armedWakeup('child-1') : NO_WAKEUP
+    );
+    listChildren({ 'session-waiting': [childSession('child-1')] });
+    const section = mountSection();
+    await settle();
+
+    const order = () =>
+      [...document.querySelectorAll<HTMLElement>('[data-testid="timeline-row"]')].map(
+        (row) => `${row.dataset.sessionId}:${row.dataset.type}`
+      );
+    expect(order()).toEqual(['session-1:note', 'session-waiting:generating-note']);
+
+    // No longer waiting: it is a finished row again, in date order.
+    await emitWakeup('session-waiting', NO_WAKEUP);
+    expect(order()).toEqual(['session-waiting:failed-note', 'session-1:note']);
 
     unmount(section);
   });
@@ -1034,7 +1096,7 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
     layerHolder.layer = reactiveProps({ active: true, visible: true, activations: 0 });
     const section = mountSection();
     await settle();
-    expect(rowFor('session-waiting').dataset.type).toBe('waiting-note');
+    expect(rowFor('session-waiting').dataset.type).toBe('generating-note');
     expect(rowFor('session-1').dataset.type).toBe('note');
     commandMocks.getSessionWakeup.mockClear();
 
@@ -1053,7 +1115,8 @@ describe('ProjectSection sessions waiting on repo sessions', () => {
       'session-waiting',
     ]);
     expect(rowFor('session-waiting').dataset.type).toBe('failed-note');
-    expect(rowFor('session-1').dataset.secondaryMeta).toBe('Waiting on 1 repo session');
+    expect(rowFor('session-1').dataset.type).toBe('generating-note');
+    expect(rowFor('session-1').dataset.childBadges).toBe('child-2:running');
 
     unmount(section);
   });

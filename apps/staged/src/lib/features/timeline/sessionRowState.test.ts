@@ -3,6 +3,7 @@ import { RESUMABLE_REASONS, type CompletionReason, type SessionWakeup } from '..
 import {
   branchRowResumeOffer,
   canResumeRow,
+  isActiveRowPhase,
   noteRowPhase,
   type SessionRowPhase,
 } from './sessionRowState';
@@ -55,20 +56,41 @@ describe('noteRowPhase', () => {
     expect(noteRowPhase({ sessionStatus: null, content: 'Body' })).toBe('done');
   });
 
-  it('reads an empty note whose session is waiting on a wake-up as waiting, not failed', () => {
+  it('reads an empty note whose session is waiting on a wake-up as running, not failed', () => {
     const empty = { sessionId: 's', sessionStatus: 'completed', content: '' };
-    expect(noteRowPhase(empty, ARMED)).toBe('waiting');
-    expect(noteRowPhase({ ...empty, content: ' \n' }, ARMED)).toBe('waiting');
+    expect(noteRowPhase(empty, ARMED)).toBe('running');
+    expect(noteRowPhase({ ...empty, content: ' \n' }, ARMED)).toBe('running');
     // No wake-up, or one that was cleared: the session ended without a note.
     expect(noteRowPhase(empty)).toBe('failed');
     expect(noteRowPhase(empty, null)).toBe('failed');
     expect(noteRowPhase(empty, { ...ARMED, armed: false })).toBe('failed');
   });
 
-  it('keeps a written note done while its session waits: what it waits on is the subtitle', () => {
-    expect(
-      noteRowPhase({ sessionId: 's', sessionStatus: 'completed', content: 'Body' }, ARMED)
-    ).toBe('done');
+  it('reads a written note whose session is waiting on a wake-up as running, not done', () => {
+    const written = { sessionId: 's', sessionStatus: 'completed', content: 'Body' };
+    expect(noteRowPhase(written, ARMED)).toBe('running');
+    // Once the wake-up is delivered or stopped, the note is a finished one.
+    expect(noteRowPhase(written)).toBe('done');
+    expect(noteRowPhase(written, { ...ARMED, armed: false })).toBe('done');
+  });
+
+  it('has no phase of its own for waiting: a session reads as queued, running, failed or done', () => {
+    const phases = new Set<SessionRowPhase>();
+    for (const sessionStatus of ['queued', 'running', 'disconnected', 'completed', 'paused']) {
+      for (const content of ['', 'Body']) {
+        for (const wakeup of [ARMED, null]) {
+          phases.add(noteRowPhase({ sessionId: 's', sessionStatus, content }, wakeup));
+        }
+      }
+    }
+    expect([...phases].sort()).toEqual(['done', 'failed', 'queued', 'running']);
+  });
+
+  it('counts queued and running rows as at work, and no others', () => {
+    expect(isActiveRowPhase('queued')).toBe(true);
+    expect(isActiveRowPhase('running')).toBe(true);
+    expect(isActiveRowPhase('failed')).toBe(false);
+    expect(isActiveRowPhase('done')).toBe(false);
   });
 
   it('lets the session status speak for a wake-up armed in any other status', () => {
@@ -113,8 +135,12 @@ describe('canResumeRow', () => {
 
   it('withholds Resume while the session is waiting to be woken', () => {
     // A turn held to its cap is resumable, and still waiting: Staged resumes
-    // it itself when the repo sessions end.
-    expect(canResumeRow(row({ completionReason: 'held_until_cap', phase: 'waiting' }))).toBe(false);
+    // it itself when the repo sessions end. A waiting session reads as
+    // running, written note or not.
+    for (const content of ['', 'Body']) {
+      const phase = noteRowPhase({ sessionId: 's', sessionStatus: 'completed', content }, ARMED);
+      expect(canResumeRow(row({ completionReason: 'held_until_cap', phase }))).toBe(false);
+    }
   });
 
   it('withholds Resume while the row is being deleted', () => {

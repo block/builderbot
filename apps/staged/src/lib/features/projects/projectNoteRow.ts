@@ -5,10 +5,10 @@
  * project row shows the failure copy as its title with no subtitle.
  *
  * A project session can also end its turn with repo sessions still going. If
- * it armed a wake-up for them it is waiting: the row says what on, and a note
- * it has not written yet reads as waiting, not failed. If it did not, the row
- * says how many are still running. Either line takes the subtitle's place,
- * ahead of the children's badges.
+ * it armed a wake-up for them, Staged starts its next turn when they end, and
+ * the row reads as running until then: the spinner and the children's badges,
+ * with nothing saying it is waiting. If it did not, the row is a finished one
+ * that says how many are still running, ahead of the children's badges.
  */
 
 import type { ProjectNote, SessionWakeup } from '../../types';
@@ -20,6 +20,7 @@ import {
   type ChildSessionBadgeProps,
 } from '../timeline/childSessionBadges';
 import { failedArtifactSubtitle } from '../timeline/sessionFailureCopy';
+import { isWaitingOnWakeup } from '../sessions/sessionWakeup';
 import { noteRowPhase } from '../timeline/sessionRowState';
 
 export type ProjectNoteRow = {
@@ -55,9 +56,25 @@ export type ProjectNoteRowLive = {
    * subtitle over, and follow a finished row's line about them.
    */
   childBadges?: ChildSessionBadgeProps[];
-  /** The session's armed wake-up, when it has one. */
+  /**
+   * The session's armed wake-up, when it has one. A session waiting on it
+   * reads as running (`noteRowPhase`).
+   */
   wakeup?: SessionWakeup | null;
 };
+
+/**
+ * The title a session waiting to be woken has already given its note, if it
+ * has written one. A session in a turn does not show it: its row follows the
+ * turn's live title.
+ */
+function waitingNoteTitle(
+  note: ProjectNoteRowSource,
+  wakeup: SessionWakeup | null | undefined
+): string | undefined {
+  if (!isWaitingOnWakeup(note.sessionStatus, wakeup)) return undefined;
+  return note.title.trim() || undefined;
+}
 
 export function projectNoteRow(
   note: ProjectNoteRowSource,
@@ -65,27 +82,22 @@ export function projectNoteRow(
 ): ProjectNoteRow {
   const childBadges = live.childBadges ?? [];
   // What a finished session's row says about its repo sessions, if anything.
-  const finishedMeta = finishedSecondaryMeta(note.sessionStatus, live.wakeup, childBadges);
+  const finishedMeta = finishedSecondaryMeta(childBadges);
   let row: ProjectNoteRow;
   switch (noteRowPhase(note, live.wakeup)) {
     // Project sessions start running, so a queued status never reaches a
     // project note today; if one did it would read as running, as before.
+    //
+    // A session waiting to be woken is here too. The stream brings a title
+    // and a hint for a session in a turn only, so its row has neither: it
+    // keeps the title of a note it has already written, and its subtitle is
+    // the badges of the repo sessions it started.
     case 'queued':
     case 'running':
       row = {
         type: 'generating-note',
-        title: live.liveTitle ?? 'Generating note…',
+        title: live.liveTitle ?? waitingNoteTitle(note, live.wakeup) ?? 'Generating note…',
         secondaryMeta: runningSecondaryMeta(childBadges, live.liveHint),
-      };
-      break;
-    // Nothing written yet, and none expected until the session is woken. The
-    // stub is untitled, so what it waits on is the title; with badges the
-    // subtitle would only repeat it.
-    case 'waiting':
-      row = {
-        type: 'waiting-note',
-        title: finishedMeta ?? 'Waiting on repo sessions',
-        secondaryMeta: undefined,
       };
       break;
     case 'failed':

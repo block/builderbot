@@ -51,7 +51,7 @@
   import { noteChatState } from '../sessions/noteFreshness';
   import { buildReferringPrompt } from '../../shared/buildReferringPrompt';
   import { createLiveSessionRows } from '../timeline/liveSessionHints';
-  import { canResumeRow, noteRowPhase } from '../timeline/sessionRowState';
+  import { canResumeRow, isActiveRowPhase, noteRowPhase } from '../timeline/sessionRowState';
   import { resumeSessionFromRow } from '../timeline/resumeSessionFromRow';
   import { buildChildSessionBadges, runningChildSessionIds } from '../timeline/childSessionBadges';
   import { nextActiveSessionIds } from './activeSessionIds';
@@ -743,13 +743,28 @@
   }
 
   /**
+   * The phase a note's row shows. A session waiting to be woken when its
+   * repo sessions end reads as running, so everything that asks whether a
+   * row is running or done asks here, with the session's wake-up.
+   */
+  function projectNoteRowPhase(note: ProjectNote) {
+    return noteRowPhase(note, sessionWakeupsStore.get(note.sessionId));
+  }
+
+  /** Whether a note's row shows its session as at work. */
+  function showsNoteRunning(note: ProjectNote): boolean {
+    return isActiveRowPhase(projectNoteRowPhase(note));
+  }
+
+  /**
    * All notes: completed (oldest last-written first) followed by generating – matches
-   * branch timeline order.
+   * branch timeline order. A note whose session is waiting to be woken is
+   * among the generating ones, as its row shows it.
    */
   let timelineNotes = $derived(
     [...projectNotes].sort((a, b) => {
-      const aIsActive = isSessionActive(a.sessionStatus);
-      const bIsActive = isSessionActive(b.sessionStatus);
+      const aIsActive = showsNoteRunning(a);
+      const bIsActive = showsNoteRunning(b);
       if (aIsActive !== bIsActive) return aIsActive ? 1 : -1;
       return noteLastWrittenAt(a) - noteLastWrittenAt(b);
     })
@@ -874,7 +889,7 @@
   }
 
   function isCompletedProjectNote(note: ProjectNote): boolean {
-    return noteRowPhase(note) === 'done';
+    return projectNoteRowPhase(note) === 'done';
   }
 
   function projectNoteReadState(note: ProjectNote) {
@@ -1228,9 +1243,9 @@
             })}
             <!-- Badges are not gated on the session running: a finished one
                  keeps those of children still going, and the map holds only
-                 the sessions that were asked. A row still waiting to write
-                 its note has no note to open, so a click opens its chat,
-                 which says what it waits on. -->
+                 the sessions that were asked. A session waiting to be woken
+                 when they end reads as running, so a click on its row opens
+                 its chat, which says what it waits on. -->
             <TimelineRow
               type={row.type}
               title={row.title}

@@ -6,8 +6,14 @@
  * Waiting is deliberately not a `SessionStatus`. The session is `completed`,
  * and the backend reports the wake-up separately (`session-wakeup-changed`,
  * `get_session_wakeup`), as it reports the background hold beside `running`.
- * These helpers turn that report into what the project's note row and the
- * chat pane say.
+ * These helpers turn that report into what the surfaces showing the session
+ * say.
+ *
+ * To the user the session is still at work: the repo sessions it started are
+ * running, and it carries on when they end. So the project's note row shows
+ * it as running (`noteRowPhase`) with the repo sessions' badges, and does
+ * not say it is waiting. What it waits on is said in one place, the chat
+ * pane's notice, which is also where the wait can be stopped.
  */
 
 import type { SessionWakeup } from '../../types';
@@ -61,7 +67,10 @@ function waitCount(wakeup: SessionWakeup, liveTargets: number | undefined): numb
   return liveTargets && liveTargets > 0 ? liveTargets : wakeup.targetSessionIds.length;
 }
 
-/** What a waiting session is waiting on, in a few words. */
+/**
+ * What a waiting session is waiting on, in a few words. The chat pane's
+ * notice opens with it; the session's row does not show it.
+ */
 export function wakeupWaitLabel(wakeup: SessionWakeup, liveTargets?: number): string {
   const count = waitCount(wakeup, liveTargets);
   if (count === 0) return 'Waiting on repo sessions';

@@ -96,6 +96,16 @@ afterEach(() => {
 });
 
 describe('SessionWakeupNotice', () => {
+  it('spins: a waiting session is still at work through its repo sessions', () => {
+    render({ wakeup: wakeup() });
+
+    const spinner = document.querySelector('[data-testid="session-wakeup-spinner"]');
+    expect(spinner?.tagName.toLowerCase()).toBe('svg');
+    expect(spinner?.classList.contains('animate-spin')).toBe(true);
+    // The alert lays itself out around an svg that is its direct child.
+    expect(spinner?.parentElement?.dataset.testid).toBe('session-wakeup-notice');
+  });
+
   it('says what the session waits on, counting the named sessions still in flight', async () => {
     // One of the three has ended; a child it did not name is going too.
     listChildSessions.mockImplementation(async () => [

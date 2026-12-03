@@ -629,6 +629,7 @@ pub(crate) async fn fetch_version_info(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::write_executable;
 
     #[test]
     fn extract_version_finds_git_style_string() {
@@ -785,20 +786,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    fn write_executable(path: &Path, contents: &str) {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        std::fs::write(path, contents).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).unwrap();
-        }
     }
 
     #[test]

@@ -90,7 +90,7 @@ jobs:
 
       # Install hermit (manages node, pnpm, just). Hermit fetches the Rust
       # toolchain lazily, and nothing here invokes it.
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1.1.5
+      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -109,7 +109,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       # Install hermit (manages rust, just)
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1.1.5
+      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
 
       # Cache Cargo dependencies. Clippy and the test build produce different
       # artifacts, so each job has its own key. Only main saves; PRs restore
@@ -177,7 +177,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       # Install hermit (manages rust, just)
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1.1.5
+      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
 
       # Cache Cargo dependencies (see rust-lint)
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2

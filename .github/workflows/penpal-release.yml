@@ -15,7 +15,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@v6.1.0
 
       # Validate that the git tag version matches Cargo.toml to prevent
       # mismatched artifact names vs Homebrew URLs (see package.sh line 9).
@@ -30,7 +30,7 @@ jobs:
           fi
 
       # Install hermit (manages node, pnpm, rust, just, go)
-      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
+      - uses: cashapp/activate-hermit@v1.1.6
 
       # Cache Cargo dependencies
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
@@ -72,7 +72,7 @@ jobs:
         run: ./scripts/package.sh arm64 aarch64-apple-darwin
 
       # Upload artifact for the release job
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@v4.6.2
         with:
           name: penpal-arm64
           path: apps/penpal/dist/*.zip
@@ -86,13 +86,13 @@ jobs:
       contents: write
       actions: write
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@v6.1.0
         with:
           fetch-depth: 0
           fetch-tags: true
 
       # Download build artifact
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@v4.3.0
         with:
           path: artifacts
           merge-multiple: true
@@ -137,7 +137,7 @@ jobs:
       # a cross-repo workflow_dispatch (GITHUB_TOKEN is repo-scoped).
       - name: Generate token for tap release
         id: generate_token
-        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        uses: actions/create-github-app-token@v1.12.0
         with:
           app-id: ${{ secrets.BLOCK_HOMEBREW_TAP_APP_ID }}
           private-key: ${{ secrets.BLOCK_HOMEBREW_TAP_PRIVATE_KEY }}

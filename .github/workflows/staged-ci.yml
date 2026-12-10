@@ -52,7 +52,7 @@ jobs:
     steps:
       # For pull requests paths-filter lists the changed files through the API,
       # so no checkout is needed.
-      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+      - uses: dorny/paths-filter@v4.0.3
         id: filter
         if: github.event_name == 'pull_request'
         with:
@@ -86,11 +86,11 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@v6.1.0
 
       # Install hermit (manages node, pnpm, just). Hermit fetches the Rust
       # toolchain lazily, and nothing here invokes it.
-      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
+      - uses: cashapp/activate-hermit@v1.1.6
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -106,10 +106,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@v6.1.0
 
       # Install hermit (manages rust, just)
-      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
+      - uses: cashapp/activate-hermit@v1.1.6
 
       # Cache Cargo dependencies. Clippy and the test build produce different
       # artifacts, so each job has its own key. Only main saves; PRs restore
@@ -140,7 +140,7 @@ jobs:
       # the files without downloading the packages. Bump `version` to force a
       # fresh install.
       - name: Install Tauri dependencies (Linux)
-        uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
+        uses: awalsh128/cache-apt-pkgs-action@v1.6.3
         with:
           packages: ${{ env.TAURI_APT_PACKAGES }}
           version: "2"
@@ -174,10 +174,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@v6.1.0
 
       # Install hermit (manages rust, just)
-      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
+      - uses: cashapp/activate-hermit@v1.1.6
 
       # Cache Cargo dependencies (see rust-lint)
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
@@ -200,7 +200,7 @@ jobs:
 
       # Install system dependencies for Tauri (Linux); see rust-lint.
       - name: Install Tauri dependencies (Linux)
-        uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
+        uses: awalsh128/cache-apt-pkgs-action@v1.6.3
         with:
           packages: ${{ env.TAURI_APT_PACKAGES }}
           version: "2"

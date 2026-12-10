@@ -33,10 +33,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@v6.1.0
 
       # Install hermit (manages node, pnpm, rust, just, go)
-      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
+      - uses: cashapp/activate-hermit@v1.1.6
 
       # Cache Cargo dependencies
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2

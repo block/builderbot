@@ -107,6 +107,56 @@ impl Store {
         }
         Ok(by_parent)
     }
+
+    /// The ids of the repo sessions `parent_session_id` started that have
+    /// not ended — queued, running, disconnected or paused — for a Stop of
+    /// the parent to cancel. The queued ones come first, then oldest first.
+    ///
+    /// Not the badge read above: that one is for showing a child and drops
+    /// a session with no artifact left to title it by. A session whose
+    /// artifact was deleted without it is still running, so a repo session
+    /// is told here by its row as well, by the branch
+    /// `start_repo_session` stamps on it. A row from before that stamp is
+    /// found through its artifact, as the badge finds it. A Pikchr diagram
+    /// sub-session has the same parent link and neither a branch nor an
+    /// artifact: it belongs to the tool call that is drawing it, and ends
+    /// with that.
+    ///
+    /// An independent commit session waiting to land its commits is
+    /// `queued` (in the `awaiting_integration` phase), and one landing them
+    /// is `running`, so the four statuses cover every phase of one.
+    ///
+    /// Queued first because cancelling a running session frees its branch
+    /// for the next queued one: a child cancelled before the queue moves is
+    /// never started only to be stopped.
+    pub fn list_unended_repo_child_session_ids(
+        &self,
+        parent_session_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(unended_repo_children_sql())?;
+        let ids = stmt
+            .query_map([parent_session_id], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(ids)
+    }
+}
+
+/// [`Store::list_unended_repo_child_session_ids`]. `?1` is the parent.
+///
+/// The parent's rows come from `idx_sessions_parent` (migration 0036), and
+/// each one's artifact, where its row carries no branch, from the
+/// `session_id` index of its table.
+pub(super) fn unended_repo_children_sql() -> &'static str {
+    "SELECT s.id
+     FROM sessions s
+     WHERE s.parent_session_id = ?1
+       AND s.status IN ('queued', 'running', 'disconnected', 'paused')
+       AND (s.branch_id IS NOT NULL
+            OR EXISTS (SELECT 1 FROM commits c WHERE c.session_id = s.id)
+            OR EXISTS (SELECT 1 FROM notes n WHERE n.session_id = s.id)
+            OR EXISTS (SELECT 1 FROM reviews r WHERE r.session_id = s.id))
+     ORDER BY (s.status = 'queued') DESC, s.created_at ASC, s.rowid ASC"
 }
 
 /// The statement behind both reads, for `parents` parent ids: the in-flight

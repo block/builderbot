@@ -61,6 +61,7 @@ mod integration;
 pub(crate) mod project_stagedctl;
 mod restart;
 mod schedule;
+mod stop_children;
 
 pub use convert::start_queued_session_in_parallel_for_branch;
 #[cfg(test)]
@@ -3943,7 +3944,7 @@ pub(crate) fn build_note_followup_message_impl(
 ///
 /// The registry is the fast path: a session whose cancellation token is
 /// registered gets it fired, and the session runner records the terminal state
-/// itself. The `!was_running` fallback covers the rest — a session that is
+/// itself. The fallback covers the rest — a session that is
 /// `running`, `queued`, or `paused` in the store but has no live token to
 /// fire, either because it never started one or because it was deregistered
 /// before its terminal write. Without it the row would sit at `running`
@@ -3962,54 +3963,110 @@ pub(crate) fn build_note_followup_message_impl(
 /// hooks (see the comment on that gate). A transport that cancelled through the
 /// registry alone would flip no token and write no status, so that Stop would
 /// be silently dropped and the follow-up would start anyway.
+///
+/// A Stop of a project session is a Stop of the repo sessions it started as
+/// well (`start_repo_session`): once the session itself is stopped, the ones
+/// that have not ended are cancelled off this thread, each as the project
+/// session's own `cancel_repo_session` tool would cancel it (see
+/// [`stop_children`]). That belongs to a Stop and to nothing else that ends
+/// a session, so it is here and not in the runner or in
+/// [`cancel_session_without_runner`], which other endings share.
 pub(crate) fn cancel_session_impl<R: tauri::Runtime>(
-    registry: &session_runner::SessionRegistry,
+    registry: &Arc<session_runner::SessionRegistry>,
     store: &Mutex<Option<Arc<Store>>>,
     app_handle: &tauri::AppHandle<R>,
     session_id: &str,
 ) -> Result<(), String> {
-    let was_running = registry.cancel(session_id);
-    if !was_running {
-        let store = get_store(store)?;
-        if let Ok(Some(session)) = store.get_session(session_id) {
-            // A `disconnected` row has no runner anywhere. The reconcile
-            // service cancels its remote turn over a fresh connection and
-            // then ends the row (reporting a Stop it couldn't confirm), or
-            // hands the Stop to its attempt in flight.
-            if session.status == store::SessionStatus::Disconnected {
-                if let Some(reconciler) = session_runner::reconcile::active() {
-                    reconciler.request_stop(session_id, store::CompletionReason::Interrupted);
-                    return Ok(());
-                }
-            }
-            // The row turned `running` since the registry was asked — a
-            // reconcile attempt claimed it, say. Its owner registered before
-            // writing it, so ask again.
-            if session.status == store::SessionStatus::Running && registry.cancel(session_id) {
-                return Ok(());
-            }
-            // Without one (tests, or before the store's services start) this
-            // write is the only way the row ends. It only ends the row: the
-            // remote turn, if still going, is left running on its
-            // workstation.
-            if matches!(
-                session.status,
-                store::SessionStatus::Running
-                    | store::SessionStatus::Queued
-                    | store::SessionStatus::Disconnected
-                    | store::SessionStatus::Paused
-            ) {
-                cancel_session_without_runner(
-                    &store,
-                    app_handle,
-                    session_id,
-                    store::CompletionReason::Interrupted,
-                    crate::session_queue::KickSource::CancelFallback,
-                );
-            }
+    stop_session_and_children(registry, store, app_handle, session_id).map(|_| ())
+}
+
+/// [`cancel_session_impl`], handing back the task that cancels the stopped
+/// session's repo sessions so a test can wait for it. `None` when the Stop
+/// found no live session to stop, which starts no such task: a session
+/// that had already ended keeps the repo sessions it left running.
+fn stop_session_and_children<R: tauri::Runtime>(
+    registry: &Arc<session_runner::SessionRegistry>,
+    store: &Mutex<Option<Arc<Store>>>,
+    app_handle: &tauri::AppHandle<R>,
+    session_id: &str,
+) -> Result<Option<tauri::async_runtime::JoinHandle<()>>, String> {
+    if !stop_live_session(registry, store, app_handle, session_id)? {
+        return Ok(None);
+    }
+    // The session's own Stop is done and stands whatever happens from here.
+    // The store was not needed to stop a registered turn, and is to find
+    // what that turn started.
+    match get_store(store) {
+        Ok(store) => Ok(Some(stop_children::spawn(
+            store,
+            Arc::clone(registry),
+            app_handle.clone(),
+            session_id.to_string(),
+        ))),
+        Err(e) => {
+            log::warn!(
+                "Session {session_id} was stopped, but the repo sessions it started could \
+                 not be looked up and are left running: {e}"
+            );
+            Ok(None)
         }
     }
-    Ok(())
+}
+
+/// Stop `session_id` itself: the whole of [`cancel_session_impl`] but for
+/// the repo sessions the session started. Returns whether there was a live
+/// session to stop — one with a registered turn, or a row that had not
+/// ended.
+fn stop_live_session<R: tauri::Runtime>(
+    registry: &session_runner::SessionRegistry,
+    store: &Mutex<Option<Arc<Store>>>,
+    app_handle: &tauri::AppHandle<R>,
+    session_id: &str,
+) -> Result<bool, String> {
+    if registry.cancel(session_id) {
+        return Ok(true);
+    }
+    let store = get_store(store)?;
+    let Ok(Some(session)) = store.get_session(session_id) else {
+        return Ok(false);
+    };
+    // A `disconnected` row has no runner anywhere. The reconcile
+    // service cancels its remote turn over a fresh connection and
+    // then ends the row (reporting a Stop it couldn't confirm), or
+    // hands the Stop to its attempt in flight.
+    if session.status == store::SessionStatus::Disconnected {
+        if let Some(reconciler) = session_runner::reconcile::active() {
+            reconciler.request_stop(session_id, store::CompletionReason::Interrupted);
+            return Ok(true);
+        }
+    }
+    // The row turned `running` since the registry was asked — a
+    // reconcile attempt claimed it, say. Its owner registered before
+    // writing it, so ask again.
+    if session.status == store::SessionStatus::Running && registry.cancel(session_id) {
+        return Ok(true);
+    }
+    // Without one (tests, or before the store's services start) this
+    // write is the only way the row ends. It only ends the row: the
+    // remote turn, if still going, is left running on its
+    // workstation.
+    if matches!(
+        session.status,
+        store::SessionStatus::Running
+            | store::SessionStatus::Queued
+            | store::SessionStatus::Disconnected
+            | store::SessionStatus::Paused
+    ) {
+        cancel_session_without_runner(
+            &store,
+            app_handle,
+            session_id,
+            store::CompletionReason::Interrupted,
+            crate::session_queue::KickSource::CancelFallback,
+        );
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// End a session row no runner owns as `cancelled`, and do what that
@@ -6316,7 +6373,7 @@ enum SecondPhaseOutcome {
     ///
     /// The terminal state is someone else's, but the drain is not. A Stop in
     /// the gap found no registered token and took `cancel_session_impl`'s
-    /// `!was_running` fallback, which writes `cancelled` and emits but never
+    /// store-write fallback, which writes `cancelled` and emits but never
     /// drains — with no runner there was nothing whose drain it could be
     /// pre-empting — and a delete drains nothing at all. Every start on the
     /// branch that arrived in the meantime queued behind this row
@@ -10618,7 +10675,7 @@ mod tests {
     }
 
     fn cancel_through_shared_body(
-        registry: &session_runner::SessionRegistry,
+        registry: &Arc<session_runner::SessionRegistry>,
         store: &Arc<Store>,
         session_id: &str,
     ) {
@@ -10642,7 +10699,7 @@ mod tests {
     fn cancelling_an_unregistered_session_records_the_stop_in_the_store() {
         let store = Arc::new(Store::in_memory().unwrap());
         let session = create_session_with_status(&store, "prompt", store::SessionStatus::Running);
-        let registry = session_runner::SessionRegistry::new();
+        let registry = test_registry();
         assert!(!registry.is_running(&session.id));
 
         cancel_through_shared_body(&registry, &store, &session.id);
@@ -10662,7 +10719,7 @@ mod tests {
         let store = Arc::new(Store::in_memory().unwrap());
         let session = create_session_with_status(&store, "prompt", store::SessionStatus::Queued);
 
-        cancel_through_shared_body(&session_runner::SessionRegistry::new(), &store, &session.id);
+        cancel_through_shared_body(&test_registry(), &store, &session.id);
 
         assert_eq!(
             store.get_session(&session.id).unwrap().unwrap().status,
@@ -10698,7 +10755,7 @@ mod tests {
         );
         store.create_session(&push).unwrap();
 
-        cancel_through_shared_body(&session_runner::SessionRegistry::new(), &store, &paused.id);
+        cancel_through_shared_body(&test_registry(), &store, &paused.id);
 
         let row = store.get_session(&paused.id).unwrap().unwrap();
         assert_eq!(row.status, store::SessionStatus::Cancelled);
@@ -10913,7 +10970,7 @@ mod tests {
             )
             .unwrap();
 
-        cancel_through_shared_body(&session_runner::SessionRegistry::new(), &store, &session.id);
+        cancel_through_shared_body(&test_registry(), &store, &session.id);
 
         let row = store.get_session(&session.id).unwrap().unwrap();
         assert_eq!(row.status, store::SessionStatus::Completed);

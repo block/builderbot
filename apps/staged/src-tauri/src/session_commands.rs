@@ -61,7 +61,7 @@ mod integration;
 pub(crate) mod project_stagedctl;
 mod restart;
 mod schedule;
-mod stop_children;
+pub(crate) mod stop_children;
 
 pub use convert::start_queued_session_in_parallel_for_branch;
 #[cfg(test)]
@@ -3970,7 +3970,10 @@ pub(crate) fn build_note_followup_message_impl(
 /// session's own `cancel_repo_session` tool would cancel it (see
 /// [`stop_children`]). That belongs to a Stop and to nothing else that ends
 /// a session, so it is here and not in the runner or in
-/// [`cancel_session_without_runner`], which other endings share.
+/// [`cancel_session_without_runner`], which other endings share. A delete
+/// of a session the user stopped runs the same cascade itself, because it
+/// can take the session's row before the task started here has read what
+/// the session started (see [`delete_session_impl`]).
 pub(crate) fn cancel_session_impl<R: tauri::Runtime>(
     registry: &Arc<session_runner::SessionRegistry>,
     store: &Mutex<Option<Arc<Store>>>,
@@ -4263,6 +4266,11 @@ pub async fn delete_session(
 /// link — and kicked after it. The row of a live integration is kept until
 /// its run has settled, and the delete fails, with the row in place, if
 /// that takes too long.
+///
+/// A delete of a project session the user stopped, or one that is itself
+/// stopping it, cancels the repo sessions it started first, as a Stop does
+/// ([`stop_children::cancel_children_of_deleted_session`]). One that ended
+/// by itself keeps them.
 pub(crate) fn delete_session_impl<R: tauri::Runtime>(
     registry: &session_runner::SessionRegistry,
     store: &Arc<Store>,
@@ -4270,7 +4278,8 @@ pub(crate) fn delete_session_impl<R: tauri::Runtime>(
     session_id: &str,
 ) -> Result<(), String> {
     let session = store.get_session(session_id).ok().flatten();
-    if !registry.cancel(session_id) {
+    let stopped_live_turn = registry.cancel(session_id);
+    if !stopped_live_turn {
         // A `disconnected` row's turn may still be running on its
         // workstation, which the delete leaves standing; with the row gone
         // nothing could stop it. A reconcile attempt following it holds an
@@ -4279,6 +4288,18 @@ pub(crate) fn delete_session_impl<R: tauri::Runtime>(
             session_runner::reconcile::cancel_abandoned_turn(store, session);
         }
     }
+    // The repo sessions a stopped project session started are found
+    // through this row, so they are cancelled before it goes. The Stop the
+    // window sends ahead of a delete cancels them from a task of its own,
+    // which this delete can outrun.
+    stop_children::cancel_children_of_deleted_session(
+        store,
+        registry,
+        app_handle,
+        session_id,
+        session.as_ref(),
+        stopped_live_turn,
+    );
     let branch_id = store.get_branch_id_for_session(session_id).ok().flatten();
 
     // A session that is landing its commits holds the branch's worktree

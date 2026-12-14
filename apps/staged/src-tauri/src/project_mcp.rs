@@ -16,12 +16,11 @@ use crate::actions::{ActionExecutor, ActionRegistry};
 use crate::mcp_http_server::{run_blocking, serve_mcp, McpHttpServer};
 use crate::mcp_progress::send_progress_keepalives;
 use crate::session_commands::{CommitMode, ContinueOutcome};
-use crate::session_runner::SessionRegistry;
+use crate::session_runner::{SessionRegistry, TurnCancellation};
 use crate::store::{
     AcpConfigSelection, Branch, MessageRole, ProjectRepo, Session, SessionMessage, SessionStatus,
     Store,
 };
-use tokio_util::sync::CancellationToken;
 
 pub(crate) mod cancel;
 mod commit_mode;
@@ -392,31 +391,43 @@ impl ProjectToolsHandler {
     }
 
     /// Cancel `session_id`, a repo session this call has just started or
-    /// restarted, if the user has stopped this project session meanwhile.
-    /// Returns whether it did. Synchronous; run it through
-    /// [`Self::blocking`].
+    /// restarted, if the user has stopped this project session's turn
+    /// meanwhile. Synchronous; run it through [`Self::blocking`].
     ///
     /// The Stop cancelled the repo sessions it found, and this call's was
     /// not yet there to be found: see [`cancel::parent_stop_requested`].
-    fn cancel_if_parent_stopped(&self, session_id: &str) -> bool {
-        if !cancel::parent_stop_requested(&self.registry, &self.parent_session_id) {
-            return false;
+    ///
+    /// `Ok(false)`: the turn was not stopped, and nothing was done.
+    /// `Ok(true)`: it was, and the repo session is cancelled. `Err`: it
+    /// was, and the cancel failed twice, so the repo session is as this
+    /// call left it and the caller must not say otherwise.
+    ///
+    /// The cancel is tried a second time because a failure here is a store
+    /// write that failed, and nothing else will come back for this session:
+    /// the Stop has read its list. Trying again cannot race a start. A row
+    /// `start_repo_session` has just written has not been kicked, and for a
+    /// session `continue_repo_session` restarted the cancel is the same
+    /// whatever the session is doing by now.
+    fn cancel_if_parent_stopped(&self, session_id: &str) -> Result<bool, String> {
+        if !cancel::parent_stop_requested(&self.turn) {
+            return Ok(false);
         }
         log::info!(
-            "[project_mcp] project session {} was stopped; cancelling repo session {session_id}, \
-             which it started as the Stop arrived",
+            "[project_mcp] project session {} was stopped; cancelling repo session {session_id},              which it started as the Stop arrived",
             self.parent_session_id
         );
-        if let Err(e) =
+        let cancel = || {
             cancel::cancel_repo_session(&self.store, &self.registry, &self.app_handle, session_id)
-        {
-            log::warn!(
-                "[project_mcp] failed to cancel repo session {session_id} of stopped project \
-                 session {}: {e}",
-                self.parent_session_id
-            );
-        }
-        true
+        };
+        cancel()
+            .or_else(|e| {
+                log::warn!(
+                    "[project_mcp] failed to cancel repo session {session_id} of stopped                      project session {}; trying once more: {e}",
+                    self.parent_session_id
+                );
+                cancel()
+            })
+            .map(|()| true)
     }
 
     fn resolve_repo_target(
@@ -817,9 +828,12 @@ struct ProjectToolsHandler {
     /// session this handler starts so the project detail view can show which
     /// repo work the parent is waiting on.
     parent_session_id: String,
-    /// Cancellation token for the parent project session.
-    /// Signalled when the user cancels the project session.
-    cancel_token: CancellationToken,
+    /// The cancellation of the parent project session's turn this handler
+    /// serves: its token, fired when that turn is cancelled, and whether
+    /// the cancel was a user's Stop. The turn's own record rather than the
+    /// registry's entry for `parent_session_id`, because a tool call can
+    /// outlive that entry (see [`cancel::parent_stop_requested`]).
+    turn: TurnCancellation,
 }
 
 impl ProjectToolsHandler {
@@ -835,7 +849,7 @@ impl ProjectToolsHandler {
         acp_config_selection: Option<AcpConfigSelection>,
         parent_project_note_id: Option<String>,
         parent_session_id: String,
-        cancel_token: CancellationToken,
+        turn: TurnCancellation,
     ) -> Self {
         Self {
             project_id,
@@ -848,7 +862,7 @@ impl ProjectToolsHandler {
             acp_config_selection,
             parent_project_note_id,
             parent_session_id,
-            cancel_token,
+            turn,
         }
     }
 }
@@ -939,7 +953,7 @@ impl ProjectToolsHandler {
         let expected_outcome = p.expected_outcome;
         let branch_id = target.branch.id.clone();
         let (row_provider, row_commit_mode) = (commit_mode.provider.clone(), commit_mode.mode);
-        let (session, artifact_id, artifact_kind) = match self
+        let ((session, artifact_id, artifact_kind), stopped) = match self
             .blocking(move |handler| {
                 let rows = handler.create_repo_session_rows(
                     &instructions,
@@ -953,10 +967,8 @@ impl ProjectToolsHandler {
                 // it has started. One that arrived while this call was
                 // being served did not find this row, so it is cancelled
                 // here, before the queue is asked to start it.
-                if handler.cancel_if_parent_stopped(&rows.0.id) {
-                    return Err(STOPPED_BEFORE_START.to_string());
-                }
-                Ok(rows)
+                let stopped = handler.cancel_if_parent_stopped(&rows.0.id);
+                Ok((rows, stopped))
             })
             .await
             .and_then(|rows| rows)
@@ -970,6 +982,25 @@ impl ProjectToolsHandler {
                 Ok(id) => id,
                 Err(e) => return e,
             };
+
+        // Stopped while this call was being served: the queue is not asked
+        // to start the session either way, and the reply says what became
+        // of the row. Cancelled is the usual answer. Where the cancel
+        // failed the row is still `queued`, and will start when anything
+        // else moves its branch's queue, so the reply names it and says so
+        // instead of reporting a cancel that did not happen.
+        match stopped {
+            Ok(false) => {}
+            Ok(true) => return STOPPED_BEFORE_START.to_string(),
+            Err(e) => {
+                log::error!(
+                    "[project_mcp] repo session {} of stopped project session {} could not be                      cancelled and is left queued: {e}",
+                    session.id,
+                    self.parent_session_id
+                );
+                return stopped_but_still_queued(&repo_session_id);
+            }
+        }
 
         // The session created above carries its own resolved provider on its
         // row, so the kick's drain needs no branch-wide default. The drain runs
@@ -1030,7 +1061,7 @@ impl ProjectToolsHandler {
         let wait = wait::wait_for_completion(
             wait::duration(p.wait_for_completion_seconds, progress_token.is_some()),
             &ctx.ct,
-            &self.cancel_token,
+            self.turn.token(),
             || {
                 let repo_session_id = p.repo_session_id.clone();
                 let handle = handle.clone();
@@ -1156,8 +1187,17 @@ impl ProjectToolsHandler {
                 // As in `start_repo_session`: a Stop of this project session
                 // that arrived while the message was being delivered may
                 // have found the repo session ended, and it is running
-                // again now. The payload below reports what this leaves.
-                handler.cancel_if_parent_stopped(&handle.session_id);
+                // again now. The payload below reports what this leaves,
+                // which is the session's state as it is, whether or not
+                // the cancel went through.
+                if let Err(e) = handler.cancel_if_parent_stopped(&handle.session_id) {
+                    log::error!(
+                        "[project_mcp] repo session {} of stopped project session {} could \
+                         not be cancelled after it was continued: {e}",
+                        handle.session_id,
+                        handler.parent_session_id
+                    );
+                }
                 Self::continue_repo_session_payload(
                     &handler.store,
                     &repo_session_id,
@@ -1410,6 +1450,20 @@ impl ProjectToolsHandler {
 const STOPPED_BEFORE_START: &str = "Error: this project session was stopped, so the repo \
     session was cancelled before it started.";
 
+/// `start_repo_session`'s answer when the user stopped the project session
+/// while the call was being served and the repo session it had queued could
+/// not be cancelled. The row is still `queued`: this call does not start it,
+/// and the next thing to move its branch's queue will. The reply gives the
+/// handle, which is the only way the agent has to cancel it.
+fn stopped_but_still_queued(repo_session_id: &str) -> String {
+    format!(
+        "Error: this project session was stopped, but the repo session it had just queued \
+         could not be cancelled and is still queued. It will start when its branch's queue \
+         next moves. Its repo_session_id is {repo_session_id}: cancel it with \
+         cancel_repo_session({{\"repo_session_id\":\"{repo_session_id}\"}})."
+    )
+}
+
 /// What `start_repo_session`'s reply tells the agent to do next with the
 /// handle it was given: wait briefly for a session that will end soon, ask
 /// to be woken for one that will not.
@@ -1450,7 +1504,7 @@ impl ServerHandler for ProjectToolsHandler {
 /// The server runs on the shared runtime (see [`crate::mcp_http_server`])
 /// until the returned guard is dropped.
 #[allow(clippy::too_many_arguments)]
-pub fn start_project_mcp_server(
+pub(crate) fn start_project_mcp_server(
     project_id: String,
     store: Arc<Store>,
     registry: Arc<SessionRegistry>,
@@ -1461,7 +1515,7 @@ pub fn start_project_mcp_server(
     acp_config_selection: Option<AcpConfigSelection>,
     parent_project_note_id: Option<String>,
     parent_session_id: String,
-    cancel_token: CancellationToken,
+    turn: TurnCancellation,
 ) -> Result<McpHttpServer, String> {
     let handler = ProjectToolsHandler::new(
         project_id,
@@ -1474,7 +1528,7 @@ pub fn start_project_mcp_server(
         acp_config_selection,
         parent_project_note_id,
         parent_session_id,
-        cancel_token,
+        turn,
     );
     let project_id = handler.project_id.clone();
     let server = serve_mcp("project_mcp", move || handler.clone())?;
@@ -1998,12 +2052,14 @@ mod tests {
     /// A Stop of the project session cancels the repo sessions it finds. A
     /// call the stopped turn had already made can start one after that, so
     /// the two tools that start a repo session's turn ask, once they have,
-    /// whether their project session was stopped, and cancel what they
-    /// started (`cancel::parent_stop_requested` says why that closes the
-    /// gap). Pinned by source text for the same reason as above:
-    /// `start_repo_session` asks after its rows are written and before the
-    /// queue is kicked, and `continue_repo_session` after the message is
-    /// delivered and before it reports the session's state.
+    /// whether their project session's turn was stopped, and cancel what
+    /// they started. They ask the turn they are served for, which answers
+    /// after its registry entry is gone (`cancel::parent_stop_requested`
+    /// says why that closes the gap). Pinned by source text for the same
+    /// reason as above: `start_repo_session` asks after its rows are
+    /// written and before the queue is kicked, and `continue_repo_session`
+    /// after the message is delivered and before it reports the session's
+    /// state.
     #[test]
     fn the_tools_cancel_what_they_start_for_a_stopped_project_session() {
         let source = include_str!("project_mcp.rs");
@@ -2034,11 +2090,91 @@ mod tests {
 
         let asks = between("fn cancel_if_parent_stopped(", "fn resolve_repo_target(");
         for needle in [
-            "cancel::parent_stop_requested(&self.registry, &self.parent_session_id)",
+            "cancel::parent_stop_requested(&self.turn)",
             "cancel::cancel_repo_session(",
         ] {
             assert!(asks.contains(needle), "no `{needle}` in {asks}");
         }
+        // The registry's entry for the project session's id does not last
+        // as long as a tool call can: the question is not put to it.
+        assert!(
+            !asks.contains("cancellation_completion_reason"),
+            "the stop must be read from the turn, not the registry entry: {asks}"
+        );
+    }
+
+    /// What `start_repo_session` says about a repo session it queued for a
+    /// stopped project session has to match the row. The check reports
+    /// whether its cancel went through (`Result<bool, String>`: not
+    /// stopped, stopped and cancelled, stopped and still there), trying a
+    /// failed cancel once more before it gives up. A stopped session's row
+    /// is never kicked, cancelled or not: both arms return before the
+    /// queue is asked to start it. Only the cancelled arm says the session
+    /// was cancelled; the other names the handle and says it is still
+    /// queued. Pinned by source text, like the checks above.
+    #[test]
+    fn start_repo_session_reports_a_stopped_sessions_cancel_as_it_went() {
+        let source = include_str!("project_mcp.rs");
+        let between = |from: &str, to: &str| {
+            let rest = &source[source.find(from).expect(from)..];
+            &rest[..rest.find(to).expect(to)]
+        };
+        let position = |body: &str, needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("no `{needle}` in {body}"))
+        };
+
+        let check = between("fn cancel_if_parent_stopped(", "fn resolve_repo_target(");
+        assert!(
+            check.starts_with(
+                "fn cancel_if_parent_stopped(&self, session_id: &str) -> Result<bool, String> {"
+            ),
+            "the check must report whether its cancel went through: {check}"
+        );
+        assert_eq!(
+            check.matches("cancel()").count(),
+            2,
+            "a failed cancel is tried once more, and only once: {check}"
+        );
+        assert!(position(check, "cancel()") < position(check, ".or_else("));
+        assert!(
+            check.contains(".map(|()| true)"),
+            "`true` must be the answer of a cancel that went through: {check}"
+        );
+
+        let start = between(
+            "async fn start_repo_session(",
+            "async fn wait_for_repo_session(",
+        );
+        let outcome = position(start, "match stopped {");
+        let kick = position(start, "crate::session_queue::kick(");
+        assert!(position(start, "handler.cancel_if_parent_stopped(") < outcome);
+        assert!(outcome < kick);
+        let arms = &start[outcome..kick];
+        let cancelled = position(arms, "Ok(true) => return STOPPED_BEFORE_START.to_string(),");
+        let failed = position(arms, "Err(e) => {");
+        assert!(position(arms, "Ok(false) => {}") < cancelled);
+        assert!(cancelled < failed);
+        let failed = &arms[failed..];
+        assert!(position(failed, "log::error!(") < position(failed, "return "));
+        assert!(
+            failed.contains("return stopped_but_still_queued(&repo_session_id);"),
+            "a failed cancel must be reported as one, before the kick: {failed}"
+        );
+        assert!(
+            !failed.contains("STOPPED_BEFORE_START"),
+            "a failed cancel must not be reported as a cancel: {failed}"
+        );
+
+        let reply = super::stopped_but_still_queued("handle-1");
+        assert!(reply.starts_with("Error: "), "{reply}");
+        assert!(reply.contains("could not be cancelled"), "{reply}");
+        assert!(reply.contains("still queued"), "{reply}");
+        assert!(
+            reply.contains(r#"cancel_repo_session({"repo_session_id":"handle-1"})"#),
+            "{reply}"
+        );
+        assert!(!super::STOPPED_BEFORE_START.contains("still queued"));
     }
 
     #[test]

@@ -51,9 +51,11 @@ mod run_end;
 mod second_directory;
 mod startup_backoff;
 mod startup_restart;
+mod turn_cancellation;
 mod usage_limit_reset;
 
 pub(crate) use disconnect::may_still_run_on_workstation;
+pub(crate) use turn_cancellation::TurnCancellation;
 pub(crate) mod remote_note_watchdog;
 pub(crate) mod taken_over_note;
 mod woken_note;
@@ -321,7 +323,10 @@ impl RegistrationEpoch {
 struct RunningSession {
     epoch: RegistrationEpoch,
     token: CancellationToken,
-    cancellation_completion_reason: std::sync::Mutex<Option<CompletionReason>>,
+    /// The reason a cancel recorded for this entry. Shared, so that a
+    /// [`TurnCancellation`] taken from the entry goes on reading it after
+    /// the entry has left the map.
+    cancellation_completion_reason: turn_cancellation::CancellationReason,
     /// Set by [`SessionRegistry::mark_finished`] just before the owner's
     /// terminal write. The entry stays in the map until after that write (the
     /// stranded-session sweep needs it there), so for a moment a *finished*
@@ -379,8 +384,9 @@ impl RunningSession {
     /// a lock-holder is reading, replacing or removing.
     ///
     /// Safe to hold the lock across, because nothing here reaches back into the
-    /// registry: the reason mutex is only ever taken *under* the registry lock
-    /// (never the reverse), and `CancellationToken::cancel` notifies its
+    /// registry: the reason mutex is taken under the registry lock or, by a
+    /// [`TurnCancellation`], with no lock held, and nothing takes the registry
+    /// lock while holding it; and `CancellationToken::cancel` notifies its
     /// waiters, which schedules the waiting tasks rather than running them
     /// inline.
     fn apply_cancellation(&self, completion_reason: CompletionReason) {
@@ -536,7 +542,7 @@ impl SessionRegistry {
         let running_session = Arc::new(RunningSession {
             epoch,
             token: token.clone(),
-            cancellation_completion_reason: std::sync::Mutex::new(None),
+            cancellation_completion_reason: turn_cancellation::CancellationReason::default(),
             finished: std::sync::atomic::AtomicBool::new(false),
             async_task_stop: std::sync::Mutex::new(None),
             turn_control: std::sync::Mutex::new(None),
@@ -900,6 +906,33 @@ impl SessionRegistry {
             })
     }
 
+    /// A handle on the cancellation of the turn `epoch` registered, for
+    /// something that turn started and that can outlive its entry (see
+    /// [`TurnCancellation`]). `None` if that entry is no longer the one in
+    /// the map.
+    ///
+    /// By epoch, like `deregister`: the caller is asking about its own
+    /// registration, and an entry a successor has put under the same id
+    /// carries the successor's cancellation, not the caller's.
+    pub(crate) fn turn_cancellation(
+        &self,
+        session_id: &str,
+        epoch: RegistrationEpoch,
+    ) -> Option<TurnCancellation> {
+        self.inner
+            .lock()
+            .unwrap()
+            .running
+            .get(session_id)
+            .filter(|running| running.epoch == epoch)
+            .map(|running| {
+                TurnCancellation::new(
+                    running.token.clone(),
+                    Arc::clone(&running.cancellation_completion_reason),
+                )
+            })
+    }
+
     /// Returns true if the given session is currently tracked as running.
     pub fn is_running(&self, session_id: &str) -> bool {
         self.inner.lock().unwrap().running.contains_key(session_id)
@@ -1210,6 +1243,15 @@ impl ExternalSessionRegistration {
     /// The token [`SessionRegistry::cancel`] fires for this session.
     pub fn token(&self) -> &CancellationToken {
         &self.token
+    }
+
+    /// A handle on this registration's cancellation that outlives the
+    /// guard (see [`TurnCancellation`]).
+    #[cfg(test)]
+    pub(crate) fn turn_cancellation(&self) -> TurnCancellation {
+        self.registry
+            .turn_cancellation(&self.session_id, self.epoch)
+            .expect("the guard holds its entry in the registry")
     }
 }
 
@@ -2102,7 +2144,13 @@ pub fn start_session(
                     config.acp_config_selection.clone(),
                     config.parent_project_note_id.clone(),
                     config.session_id.clone(),
-                    cancel_token.clone(),
+                    // The turn's own cancellation record, not a lookup by
+                    // session id: a tool call this turn made can outlive
+                    // the turn's registry entry, and must still read the
+                    // Stop that ended it.
+                    registry
+                        .turn_cancellation(&config.session_id, registration)
+                        .unwrap_or_else(|| TurnCancellation::unregistered(cancel_token.clone())),
                 ) {
                     Ok(server) => {
                         log::info!(

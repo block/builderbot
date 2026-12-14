@@ -11,7 +11,8 @@
 //! for every transport that can carry one (the window's Stop, the web
 //! dispatcher's `cancel_session` arm, and through that arm `stagedctl
 //! session cancel`), starts this once it has stopped a session that was
-//! live. Nothing else does. A project session whose turn ends by itself —
+//! live. Nothing else does but a delete of a session the user stopped
+//! (below). A project session whose turn ends by itself —
 //! completed, failed, or paused on a provider limit or a lost network —
 //! has usually left its repo sessions running on purpose, to be woken when
 //! they end (`wake_when_repo_sessions_end`), and a quit ends a session
@@ -25,14 +26,41 @@
 //!
 //! The list of children is read once, just after the Stop. A repo session
 //! the stopped turn starts after that, from a tool call it had already
-//! made, is cancelled by the tool: see
+//! made, is cancelled by the tool, which asks the turn it was served for
+//! whether the user stopped it. That record outlasts the turn's registry
+//! entry, so the answer is the same for a call that lands after the
+//! stopped turn has ended, or after the session has been resumed: see
 //! [`parent_stop_requested`](crate::project_mcp::cancel::parent_stop_requested).
+//! What is left is a Stop of a session with no turn running (a paused or
+//! queued row) while a call from its previous turn is still being served:
+//! that turn ended by itself, and its record holds no Stop.
+//!
+//! # A delete of the stopped session
+//!
+//! The children are found by `sessions.parent_session_id`, and that column
+//! is `ON DELETE SET NULL`: once the parent's row is gone, so is the list.
+//! The window stops a session before it deletes the session's item
+//! (`deleteSessionLinkedItem`), and the Stop returns before the task
+//! [`spawn`] starts has read the list, so the delete can get there first.
+//! The children would then run on with no parent and no log line.
+//!
+//! So the two bodies that delete a session which can be a parent
+//! ([`delete_session_impl`](super::delete_session_impl) and
+//! `note_commands::delete_project_note_impl`) do not rely on that task.
+//! They are on the blocking pool already, and run the same cascade
+//! themselves before the row goes
+//! ([`cancel_children_of_deleted_session`]), for a session the user
+//! stopped: one the delete itself is stopping, or one a Stop has already
+//! ended. A session that ended by itself keeps its children through its
+//! delete, as it keeps them otherwise. Running the cascade from both the
+//! task and the delete is safe: each cancels what it finds that has not
+//! ended, and a child that has ended is left as it ended.
 
 use std::sync::Arc;
 
 use crate::project_mcp::cancel::cancel_repo_session;
 use crate::session_runner::SessionRegistry;
-use crate::store::Store;
+use crate::store::{CompletionReason, Session, SessionStatus, Store};
 
 /// Cancel the repo sessions `parent_session_id` started, on the blocking
 /// pool.
@@ -89,6 +117,67 @@ pub(crate) fn cancel_children_of_stopped_session<R: tauri::Runtime>(
     cancel_each(parent_session_id, &children, |child| {
         cancel_repo_session(store, registry, app_handle, child)
     })
+}
+
+/// Cancel the repo sessions `session_id` started, for a delete of that
+/// session, if the session was stopped by the user. Returns how many it
+/// cancelled. Call it before the row is deleted, which is what clears the
+/// children's link to it.
+///
+/// `row` is the session as the delete read it, before it cancelled
+/// anything, and `stopped_live_turn` is what the delete's own
+/// `registry.cancel` answered: both are needed to tell a Stop, and the
+/// delete has them already (see [`deleted_session_was_stopped`]).
+///
+/// Synchronous store work and several writes for each child, so only for
+/// a caller on the blocking pool. Both deletes are.
+pub(crate) fn cancel_children_of_deleted_session<R: tauri::Runtime>(
+    store: &Store,
+    registry: &SessionRegistry,
+    app_handle: &tauri::AppHandle<R>,
+    session_id: &str,
+    row: Option<&Session>,
+    stopped_live_turn: bool,
+) -> usize {
+    if !deleted_session_was_stopped(row, stopped_live_turn) {
+        return 0;
+    }
+    cancel_children_of_stopped_session(store, registry, app_handle, session_id)
+}
+
+/// Whether a session that is being deleted was stopped by the user, so
+/// that the repo sessions it started are to be stopped with it:
+///
+/// - the delete's own cancel found a turn to stop, or the row had not
+///   ended (queued, running, disconnected or paused). The delete is the
+///   Stop, and is one for the same sessions a Stop is
+///   ([`stop_live_session`](super::stop_live_session));
+/// - or the row is `cancelled` with `interrupted`, which is how a user's
+///   Stop ends one. That Stop's own task may not have read its list yet,
+///   and after the delete it would find nothing.
+///
+/// A session that completed or failed by itself is neither, and keeps its
+/// children, as it does when it is not deleted. So does one a quit ended
+/// (`cancelled` with `app_quit`).
+///
+/// The second arm reads what a Stop left on the row, not the Stop itself,
+/// and is inexact both ways. It takes a session the user stopped some time
+/// ago, whose children a completed cascade has already dealt with, for one
+/// just stopped: a child the user resumed by hand since then is cancelled
+/// when the parent is deleted. And it misses a Stop that reached a turn at
+/// the instant it finished, whose row reads `completed` or `error`.
+pub(super) fn deleted_session_was_stopped(row: Option<&Session>, stopped_live_turn: bool) -> bool {
+    stopped_live_turn
+        || row.is_some_and(|row| match row.status {
+            SessionStatus::Queued
+            | SessionStatus::Running
+            | SessionStatus::Disconnected
+            | SessionStatus::Paused => true,
+            SessionStatus::Cancelled => {
+                row.completion_reason == Some(CompletionReason::Interrupted)
+            }
+            SessionStatus::Completed | SessionStatus::Error => false,
+        })
 }
 
 /// Run `cancel` for each of `children`, and return how many it cancelled.

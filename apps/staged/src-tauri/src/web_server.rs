@@ -2906,8 +2906,14 @@ pub(crate) async fn dispatch(
             let store = get_store(store_mutex)?;
             let note_id: String = arg(&args, "noteId")?;
             let registry = Arc::clone(session_registry);
+            let app_handle = app_handle.clone();
             blocking_json(move || {
-                crate::note_commands::delete_project_note_impl(&store, &registry, &note_id)
+                crate::note_commands::delete_project_note_impl(
+                    &store,
+                    &registry,
+                    &app_handle,
+                    &note_id,
+                )
             })
             .await
         }

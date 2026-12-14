@@ -368,33 +368,69 @@ fn a_session_that_has_ended_is_left_as_it_ended() {
     assert!(f.kicker.kicked().is_empty());
 }
 
-/// The tools ask whether their project session was stopped by the user,
-/// and only a user's Stop says yes: the registry records it as
-/// `interrupted`. A session with no turn registered was not stopped
-/// mid-turn, a quit has a reason of its own, and so has a cancel made on a
-/// project session's account, which is never made of a project session.
+/// The tools ask whether their project session's turn was stopped by the
+/// user, and only a user's Stop says yes: the registry records it as
+/// `interrupted`. They ask the turn they were served for, so the answer
+/// outlasts its registry entry: it is the same once the stopped turn has
+/// deregistered, and once the session has been resumed and a new turn is
+/// registered under its id, which has an answer of its own.
 #[test]
-fn only_a_users_stop_of_the_running_turn_counts_as_the_parent_being_stopped() {
+fn a_users_stop_of_the_turn_is_read_after_its_entry_is_gone_and_replaced() {
     let registry = Arc::new(SessionRegistry::new());
-    assert!(!parent_stop_requested(&registry, "parent"));
 
     let turn = registry.register_external("parent");
-    assert!(!parent_stop_requested(&registry, "parent"));
+    let stopped = turn.turn_cancellation();
+    assert!(!parent_stop_requested(&stopped));
     assert!(registry.cancel("parent"));
-    assert!(parent_stop_requested(&registry, "parent"));
-    drop(turn);
-    assert!(!parent_stop_requested(&registry, "parent"));
+    assert!(parent_stop_requested(&stopped));
+    assert!(stopped.token().is_cancelled());
 
-    // The turn after a Stop starts with none recorded.
-    let _resumed = registry.register_external("parent");
-    assert!(!parent_stop_requested(&registry, "parent"));
+    // The stopped turn's runner deregisters after its terminal write. The
+    // registry has nothing under the id; the turn's record still has the
+    // Stop.
+    drop(turn);
+    assert_eq!(registry.cancellation_completion_reason("parent"), None);
+    assert!(parent_stop_requested(&stopped));
+
+    // The user resumes the session: a new turn under the same id, which
+    // no one has stopped. A call the old turn made still reads the old
+    // turn's Stop, and the new turn's calls read none.
+    let resumed = registry.register_external("parent");
+    let successor = resumed.turn_cancellation();
+    assert!(parent_stop_requested(&stopped));
+    assert!(!parent_stop_requested(&successor));
+    assert!(!successor.token().is_cancelled());
+
+    // A Stop of the new turn is the new turn's.
+    assert!(registry.cancel("parent"));
+    assert!(parent_stop_requested(&successor));
+}
+
+/// A turn that was never cancelled was not stopped, and a cancel that is
+/// not the user's Stop does not count as one: a quit has a reason of its
+/// own, and so has a cancel made on a project session's account, which is
+/// never made of a project session. Each stays a no after the entry is
+/// gone, too.
+#[test]
+fn a_turn_that_was_not_stopped_by_the_user_does_not_count_as_stopped() {
+    let registry = Arc::new(SessionRegistry::new());
+
+    let turn = registry.register_external("never-cancelled");
+    let never_cancelled = turn.turn_cancellation();
+    drop(turn);
+    assert!(!parent_stop_requested(&never_cancelled));
+    assert!(!never_cancelled.token().is_cancelled());
 
     for other in [
         CompletionReason::AppQuit,
         CompletionReason::ProjectSessionInterrupted,
     ] {
-        let _turn = registry.register_external("other");
+        let turn = registry.register_external("other");
+        let cancelled = turn.turn_cancellation();
         assert!(registry.cancel_with_completion_reason("other", other));
-        assert!(!parent_stop_requested(&registry, "other"));
+        assert!(cancelled.token().is_cancelled());
+        assert!(!parent_stop_requested(&cancelled));
+        drop(turn);
+        assert!(!parent_stop_requested(&cancelled));
     }
 }

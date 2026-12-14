@@ -15,7 +15,7 @@
 //! Generic over the runtime, so it is driven here under the mock one. The
 //! MCP handler holds the app's own handle and cannot be.
 
-use crate::session_runner::SessionRegistry;
+use crate::session_runner::{SessionRegistry, TurnCancellation};
 use crate::store::{CompletionReason, SessionStatus, Store};
 
 /// Cancel the repo session `session_id`, whatever it is doing: waiting on
@@ -133,8 +133,8 @@ pub(crate) fn cancel_repo_session<R: tauri::Runtime>(
     Ok(())
 }
 
-/// Whether the user has stopped the turn `parent_session_id` is running:
-/// its registry entry has taken a Stop.
+/// Whether the user has stopped the project session's turn that `turn` is
+/// the cancellation of: the turn the calling tool was served for.
 ///
 /// A Stop of a project session cancels the repo sessions it has started
 /// (`session_commands::stop_children`), from a list read once, just after
@@ -143,16 +143,31 @@ pub(crate) fn cancel_repo_session<R: tauri::Runtime>(
 /// served: a `start_repo_session` that writes its row after that list was
 /// read, or a `continue_repo_session` that restarts a session the list had
 /// as ended. The tools ask this once they have done either, and cancel
-/// what they just started. The Stop is recorded on the entry before the
+/// what they just started. The Stop is recorded for the turn before the
 /// list is read, so a session too late for the list is asked about after
 /// the record is there.
+///
+/// The question is put to the turn, not to the registry's entry for the
+/// project session's id, because the call can outlive that entry. The
+/// stopped turn's runner removes it right after its terminal write, and
+/// stopping the turn's MCP server lets a request already being served
+/// finish: a `start_repo_session` still resolving its target or waiting on
+/// the store at that point writes its row with no entry left to read, and
+/// if the user has resumed the project session by then, the entry under
+/// its id is the new turn's, which no one has stopped. A
+/// [`TurnCancellation`] is the stopped turn's own record and says the same
+/// through both.
 ///
 /// Only a user's Stop, which the registry records as `interrupted`. A quit
 /// cancels the turn with a reason of its own, and does not stop the repo
 /// sessions on the project session's account.
-pub(crate) fn parent_stop_requested(registry: &SessionRegistry, parent_session_id: &str) -> bool {
-    registry.cancellation_completion_reason(parent_session_id)
-        == Some(CompletionReason::Interrupted)
+///
+/// Not answered here: a Stop of a project session that has no turn running,
+/// whose row was paused or queued and is ended by the store, while a tool
+/// call from its previous turn is still being served. That turn ended by
+/// itself, so its record holds no Stop.
+pub(crate) fn parent_stop_requested(turn: &TurnCancellation) -> bool {
+    turn.user_stop_requested()
 }
 
 #[cfg(test)]

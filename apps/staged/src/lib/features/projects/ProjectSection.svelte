@@ -28,6 +28,14 @@
   import { projectStateStore } from '../../stores/projectState.svelte';
   import { sessionWakeupsStore } from '../../stores/sessionWakeups.svelte';
   import BranchCard from '../branches/BranchCard.svelte';
+  import StackConnector from './StackConnector.svelte';
+  import {
+    STACK_INDENT_CAP,
+    STACK_INDENT_CAP_NARROW,
+    branchesInStackOrder,
+    stackRows,
+  } from './stackOrder';
+  import { viewport } from '../../shared/viewport.svelte';
   import { isSessionActive } from '../../shared/sessionStatus';
   import { deleteSessionLinkedItem } from '../../shared/deleteSessionLinkedItem';
   import { branchRepoLabel } from '../../shared/headRepo';
@@ -129,7 +137,15 @@
     tagPickerRequest = 0,
   }: Props = $props();
 
-  let sortedBranches = $derived([...branches].sort((a, b) => b.createdAt - a.createdAt));
+  // The list's one order: a stack is one block with a parent above its
+  // children, and blocks run newest first (see stackOrder.ts). Each row
+  // knows its parent and the connector that indents it under it.
+  let branchRows = $derived(
+    stackRows(
+      branchesInStackOrder(branches),
+      viewport.isMobile ? STACK_INDENT_CAP_NARROW : STACK_INDENT_CAP
+    )
+  );
   // Cards of a repository with several branches here lead with the branch
   // name: their repo labels are the same.
   let severalBranchRepos = $derived(reposWithSeveralBranches(branches));
@@ -139,6 +155,33 @@
   let projectDisplayRootCandidates = $derived(
     branches.map((branch) => branch.worktreePath).filter((path): path is string => !!path)
   );
+  // The card a "Stacked on" capsule was clicked for: its parent's. It is
+  // brought into view and marked for a moment, since a parent that is
+  // already on screen does not move.
+  const SHOWN_BRANCH_MS = 1400;
+  let branchesListEl = $state<HTMLDivElement | null>(null);
+  let shownBranchId = $state<string | null>(null);
+  let shownBranchTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function showBranchCard(branchId: string) {
+    const row = Array.from(branchesListEl?.children ?? []).find(
+      (el): el is HTMLElement => el instanceof HTMLElement && el.dataset.branchRow === branchId
+    );
+    if (!row) return;
+    const reducedMotion = !!globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    row.scrollIntoView?.({ block: 'nearest', behavior: reducedMotion ? 'auto' : 'smooth' });
+    if (shownBranchTimer) clearTimeout(shownBranchTimer);
+    shownBranchId = branchId;
+    shownBranchTimer = setTimeout(() => {
+      shownBranchTimer = null;
+      shownBranchId = null;
+    }, SHOWN_BRANCH_MS);
+  }
+
+  onDestroy(() => {
+    if (shownBranchTimer) clearTimeout(shownBranchTimer);
+  });
+
   function repoForBranch(branch: Branch): ProjectRepo | null {
     if (!branch.projectRepoId) return null;
     return reposById.get(branch.projectRepoId) ?? null;
@@ -1345,29 +1388,38 @@
 
   <div
     class="branches-list"
+    bind:this={branchesListEl}
     class:deleting
     class:transferring
     inert={deleting}
     aria-busy={transferring || undefined}
   >
-    {#each sortedBranches as branch (branch.id)}
-      <BranchCard
-        {branch}
-        repoLabel={repoForBranch(branch)}
-        projectName={project.name}
-        deleting={deletingBranches.has(branch.id)}
-        worktreeError={worktreeErrors.get(branch.id)}
-        workspaceError={workspaceErrors.get(branch.id)}
-        onDelete={() => onDeleteBranch?.(branch.id)}
-        onRename={(branchName) => onRenameBranch?.(branch.id, branchName)}
-        onMove={(targetProjectId) => onMoveBranch?.(branch.id, targetProjectId)}
-        hasSiblingBranches={!!branch.projectRepoId && severalBranchRepos.has(branch.projectRepoId)}
-        onAddBranch={canAddBranch && onAddBranch && branch.projectRepoId
-          ? () => onAddBranch(branch.id)
-          : undefined}
-        onRetryWorktree={() => onRetryWorktree?.(branch.id)}
-        onRetryWorkspace={onRetryWorkspace ? () => onRetryWorkspace(branch.id) : undefined}
-      />
+    {#each branchRows as { branch, parent, rails } (branch.id)}
+      <div class="branch-row" class:shown={shownBranchId === branch.id} data-branch-row={branch.id}>
+        {#if rails.length > 0}
+          <StackConnector {rails} />
+        {/if}
+        <BranchCard
+          {branch}
+          repoLabel={repoForBranch(branch)}
+          projectName={project.name}
+          deleting={deletingBranches.has(branch.id)}
+          worktreeError={worktreeErrors.get(branch.id)}
+          workspaceError={workspaceErrors.get(branch.id)}
+          onDelete={() => onDeleteBranch?.(branch.id)}
+          onRename={(branchName) => onRenameBranch?.(branch.id, branchName)}
+          onMove={(targetProjectId) => onMoveBranch?.(branch.id, targetProjectId)}
+          hasSiblingBranches={!!branch.projectRepoId &&
+            severalBranchRepos.has(branch.projectRepoId)}
+          onAddBranch={canAddBranch && onAddBranch && branch.projectRepoId
+            ? () => onAddBranch(branch.id)
+            : undefined}
+          stackParent={parent}
+          onShowStackParent={parent ? () => showBranchCard(parent.id) : undefined}
+          onRetryWorktree={() => onRetryWorktree?.(branch.id)}
+          onRetryWorkspace={onRetryWorkspace ? () => onRetryWorkspace(branch.id) : undefined}
+        />
+      </div>
     {/each}
   </div>
 
@@ -1616,9 +1668,55 @@
   /* ── Branches list ───────────────────────────────────────────────────── */
 
   .branches-list {
+    /* The connector of a stacked branch's row bridges this gap. */
+    --stack-row-gap: 12px;
+
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: var(--stack-row-gap);
+  }
+
+  /* One branch: its card, and before it the connector when the branch is
+     stacked on another one. The card takes what the connector leaves. */
+  .branch-row {
+    display: flex;
+    min-width: 0;
+  }
+
+  .branch-row > :global(.branch-card) {
+    flex: 1 1 0%;
+  }
+
+  /* The parent a "Stacked on" capsule pointed at. */
+  .branch-row.shown > :global(.branch-card) {
+    animation: stack-parent-shown 1.4s ease-out;
+  }
+
+  @keyframes stack-parent-shown {
+    from {
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--ui-accent) 70%, transparent);
+    }
+    to {
+      box-shadow: 0 0 0 2px transparent;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .branch-row.shown > :global(.branch-card) {
+      animation: none;
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--ui-accent) 70%, transparent);
+    }
+  }
+
+  /* The mobile layout (MOBILE_LAYOUT_QUERY, viewport.svelte.ts): rows are
+     indented one step at most (STACK_INDENT_CAP_NARROW), and a narrower one. */
+  @media (max-width: 768px),
+    (pointer: coarse) and (max-device-width: 500px),
+    (pointer: coarse) and (max-device-height: 500px) {
+    .branches-list {
+      --stack-step: 14px;
+      --stack-rail-inset: 5px;
+    }
   }
 
   .branches-list.deleting {

@@ -3,13 +3,14 @@
   import AlertTriangle from '@lucide/svelte/icons/alert-triangle';
   import ChevronDown from '@lucide/svelte/icons/chevron-down';
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
+  import Layers from '@lucide/svelte/icons/layers';
   import Spinner from '../../shared/Spinner.svelte';
   import RepoLabel from '../../shared/RepoLabel.svelte';
   import ParentBranchCommitsHover from './ParentBranchCommitsHover.svelte';
   import { Button, buttonVariants } from '$lib/components/ui/button';
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu';
   import { cn } from '$lib/components/utils';
-  import { headerBranchLabel, headerBranchTitle } from './branchCardHelpers';
+  import { headerBranchLabel, headerBranchTitle, type StackBaseCapsule } from './branchCardHelpers';
   import type { BranchRepoLabel } from '../../types';
 
   interface Props {
@@ -26,6 +27,13 @@
      *  repo label moves to the line under it. */
     leadWithBranch?: boolean;
     baseBranch?: string | null;
+    /** The branch is stacked on another branch: what the base capsule says
+     *  in place of the plain base name (see `stackBaseCapsule`). */
+    stackBase?: StackBaseCapsule | null;
+    /** Bring the card of the branch this one is stacked on into view. Given
+     *  only when that branch is in the project's list; the base capsule is
+     *  then a button. */
+    onShowStackParent?: () => void;
     parentAheadCount?: number;
     onRebase?: () => void;
     /** Rebase, then force push once the rebase succeeds. Offered from the menu
@@ -47,6 +55,8 @@
     repoLabel = null,
     leadWithBranch = false,
     baseBranch = null,
+    stackBase = null,
+    onShowStackParent,
     parentAheadCount = 0,
     onRebase,
     onRebaseAndForcePush,
@@ -59,25 +69,59 @@
   const branchLabel = $derived(headerBranchLabel(branchName, remoteRef));
   const branchTitle = $derived(headerBranchTitle(branchName, remoteRef));
 
+  const capsuleLabel = $derived(stackBase?.label ?? baseBranch);
   const capsuleTitle = $derived.by(() => {
-    if (!baseBranch || parentAheadCount <= 0) return baseBranch ?? undefined;
+    const base = stackBase?.title ?? baseBranch;
+    if (!base || parentAheadCount <= 0) return base ?? undefined;
     const behind = `${parentAheadCount} commit${parentAheadCount === 1 ? '' : 's'} behind`;
     return refreshingGitState
-      ? `${baseBranch} · ${behind} (checking for updates…)`
-      : `${baseBranch} · ${behind}`;
+      ? `${base} · ${behind} (checking for updates…)`
+      : `${base} · ${behind}`;
   });
+
+  // A touch on a capsule that is behind its base opens the list of the
+  // base's new commits (ParentBranchCommitsHover takes the tap), so that tap
+  // does not also move the page to the parent's card. A click does not say
+  // what made it, hence the pointer noted on the way down.
+  let capsulePointerType: string | null = null;
+  const commitsHoverShown = $derived(parentAheadCount > 0 && !!branchId);
+
+  function showStackParent() {
+    if (capsulePointerType === 'touch' && commitsHoverShown) return;
+    onShowStackParent?.();
+  }
 </script>
 
+{#snippet capsuleText()}
+  {#if stackBase}<Layers
+      size={11}
+      class="stack-icon"
+    />{/if}{capsuleLabel}{#if parentAheadCount > 0}<span
+      class="ahead-count"
+      class:provisional={refreshingGitState}
+      transition:fade={{ duration: 150 }}
+    >
+      +{parentAheadCount}</span
+    >{/if}
+{/snippet}
+
 {#snippet capsule()}
-  <span class="branch-capsule" title={capsuleTitle}>
-    {baseBranch}{#if parentAheadCount > 0}<span
-        class="ahead-count"
-        class:provisional={refreshingGitState}
-        transition:fade={{ duration: 150 }}
-      >
-        +{parentAheadCount}</span
-      >{/if}
-  </span>
+  {#if stackBase && onShowStackParent}
+    <button
+      type="button"
+      class="branch-capsule stack-parent-link"
+      title={capsuleTitle}
+      aria-label={capsuleTitle}
+      onpointerdown={(event) => (capsulePointerType = event.pointerType)}
+      onclick={showStackParent}
+    >
+      {@render capsuleText()}
+    </button>
+  {:else}
+    <span class="branch-capsule" title={capsuleTitle}>
+      {@render capsuleText()}
+    </span>
+  {/if}
 {/snippet}
 
 {#snippet parentPill()}
@@ -267,6 +311,38 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  /* The stack icon sits in the capsule's text line, so the capsule keeps
+     its height and its ellipsis. */
+  .branch-capsule :global(.stack-icon) {
+    display: inline-block;
+    margin-right: 4px;
+    vertical-align: -1px;
+  }
+
+  /* The base capsule of a branch stacked on a project branch: a button that
+     brings the parent's card into view. */
+  .stack-parent-link {
+    font-family: inherit;
+    line-height: inherit;
+    cursor: pointer;
+    transition:
+      border-color 0.12s ease,
+      color 0.12s ease;
+  }
+
+  @media (hover: hover) {
+    .stack-parent-link:hover {
+      border-color: var(--border-emphasis);
+      color: var(--text-secondary);
+    }
+  }
+
+  /* Drawn inside the capsule: the meta line clips what overflows it. */
+  .stack-parent-link:focus-visible {
+    outline: 2px solid var(--ui-accent);
+    outline-offset: -2px;
   }
 
   .ahead-count {

@@ -1,5 +1,5 @@
 import { flushSync, mount, unmount } from 'svelte';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   Branch,
   BranchGitState,
@@ -175,7 +175,13 @@ const mounted: ReturnType<typeof mount>[] = [];
 /** Mounts a card. Set `props.deleting` afterwards to flip its delete state. */
 function mountCard(
   branch: Branch,
-  extra: { worktreeError?: string; repoLabel?: ProjectRepo; hasSiblingBranches?: boolean } = {}
+  extra: {
+    worktreeError?: string;
+    repoLabel?: ProjectRepo;
+    hasSiblingBranches?: boolean;
+    stackParent?: Pick<Branch, 'prNumber'> | null;
+    onShowStackParent?: () => void;
+  } = {}
 ) {
   const target = document.createElement('div');
   document.body.appendChild(target);
@@ -601,6 +607,229 @@ describe('BranchCard header repo label', () => {
 
       expect(newSessionModal.props?.branch?.branchName).toBe('feature-b');
       expect(newSessionModal.props?.hasSiblingBranches).toBe(true);
+    });
+  });
+
+  // A branch whose base is another branch of the project is stacked on it.
+  // Its base capsule says so, and leads to the parent's card.
+  describe('for a branch stacked on another branch', () => {
+    const stackedOnApi: Partial<Branch> = {
+      projectRepoId: repo.id,
+      branchName: 'feat-auth-ui',
+      baseBranch: 'origin/feat-auth-api',
+      stack: { parentBranchId: 'api', externalBase: null, depth: 1, position: 1, cycle: false },
+    };
+
+    /** Mounts a card on `repo` with the real header and reads its base capsule. */
+    function stackedHeader(
+      branch: Partial<Branch>,
+      extra: Parameters<typeof mountCard>[1] & { worktreeFailed?: boolean } = {}
+    ) {
+      headerInfo.real = true;
+      const { worktreeFailed, ...cardProps } = extra;
+      const { card, props } = mountCard(
+        { ...localBranch(worktreeFailed ? null : '/tmp/worktree'), ...branch },
+        {
+          repoLabel: repo,
+          ...(worktreeFailed ? { worktreeError: 'already checked out' } : {}),
+          ...cardProps,
+        }
+      );
+      const meta = () => card.querySelector<HTMLElement>('.card-header .header-meta')!;
+      const capsules = () => [...meta().querySelectorAll<HTMLElement>('.branch-capsule')];
+      /** The base capsule: the last one on the line. */
+      const base = () => capsules().at(-1)!;
+      return { card, props, meta, capsules, base };
+    }
+
+    it('says "Stacked on" with the parent\'s pull request, and marks the capsule', () => {
+      const { base, capsules } = stackedHeader(stackedOnApi, {
+        stackParent: { prNumber: 101 },
+        onShowStackParent: () => {},
+      });
+
+      // Repo-led, as for a repo with one branch here: branch › base.
+      expect(capsules().map((capsule) => capsule.textContent?.trim())).toEqual([
+        'feat-auth-ui',
+        'feat-auth-api',
+      ]);
+      expect(base().title).toBe('Stacked on feat-auth-api (PR #101)');
+      expect(base().querySelector('svg.stack-icon')).not.toBeNull();
+      // The branch's own capsule is not marked.
+      expect(capsules()[0].querySelector('svg')).toBeNull();
+    });
+
+    it('fits the branch-led header of a repo with several branches', () => {
+      const { card, base, capsules } = stackedHeader(stackedOnApi, {
+        hasSiblingBranches: true,
+        stackParent: { prNumber: 101 },
+        onShowStackParent: () => {},
+      });
+
+      expect(card.querySelector('.card-header .repo-name')?.textContent?.trim()).toBe(
+        'feat-auth-ui'
+      );
+      // Under the title: the repo, then the one capsule.
+      expect(card.querySelector('.header-meta .repo-context')).not.toBeNull();
+      expect(capsules().map((capsule) => capsule.textContent?.trim())).toEqual(['feat-auth-api']);
+      expect(base().title).toBe('Stacked on feat-auth-api (PR #101)');
+      expect(base().querySelector('svg.stack-icon')).not.toBeNull();
+    });
+
+    it("brings the parent's card into view when the capsule is clicked", () => {
+      const onShowStackParent = vi.fn();
+      const { base } = stackedHeader(stackedOnApi, {
+        stackParent: { prNumber: 101 },
+        onShowStackParent,
+      });
+
+      expect(base().tagName).toBe('BUTTON');
+      expect(base().getAttribute('aria-label')).toBe('Stacked on feat-auth-api (PR #101)');
+      base().click();
+
+      expect(onShowStackParent).toHaveBeenCalledOnce();
+    });
+
+    it('is not a button while the list does not have the parent', () => {
+      const { base } = stackedHeader(stackedOnApi);
+
+      expect(base().tagName).toBe('SPAN');
+      expect(base().title).toBe('Stacked on feat-auth-api');
+      expect(base().querySelector('svg.stack-icon')).not.toBeNull();
+    });
+
+    it('says a base the project does not have is not in the project', () => {
+      const { base } = stackedHeader({
+        projectRepoId: repo.id,
+        branchName: 'perf-cache-metrics',
+        baseBranch: 'origin/release/2.0',
+        stack: {
+          parentBranchId: null,
+          externalBase: 'release/2.0',
+          depth: 0,
+          position: 0,
+          cycle: false,
+        },
+      });
+
+      expect(base().tagName).toBe('SPAN');
+      expect(base().textContent?.trim()).toBe('release/2.0 \u00b7 not in project');
+      expect(base().title).toBe('Stacked on release/2.0, a branch this project does not have');
+      expect(base().querySelector('svg.stack-icon')).not.toBeNull();
+    });
+
+    it('leaves the capsule of a root as it was', () => {
+      const { base } = stackedHeader({
+        projectRepoId: repo.id,
+        baseBranch: 'origin/main',
+        stack: { parentBranchId: null, externalBase: null, depth: 0, position: 0, cycle: false },
+      });
+
+      expect(base().tagName).toBe('SPAN');
+      expect(base().textContent?.trim()).toBe('main');
+      expect(base().title).toBe('main');
+      expect(base().querySelector('svg')).toBeNull();
+    });
+
+    it('says it on a card whose worktree failed, too', () => {
+      const onShowStackParent = vi.fn();
+      const { base } = stackedHeader(stackedOnApi, {
+        worktreeFailed: true,
+        stackParent: { prNumber: 101 },
+        onShowStackParent,
+      });
+
+      expect(base().title).toBe('Stacked on feat-auth-api (PR #101)');
+      base().click();
+      expect(onShowStackParent).toHaveBeenCalledOnce();
+    });
+
+    it('follows the parent: its pull request, and its leaving the list', () => {
+      const { base, props } = stackedHeader(stackedOnApi, {
+        stackParent: { prNumber: null },
+        onShowStackParent: () => {},
+      });
+      expect(base().title).toBe('Stacked on feat-auth-api');
+
+      props.stackParent = { prNumber: 101 };
+      flushSync();
+      expect(base().title).toBe('Stacked on feat-auth-api (PR #101)');
+
+      props.stackParent = null;
+      props.onShowStackParent = undefined;
+      flushSync();
+      expect(base().tagName).toBe('SPAN');
+      expect(base().title).toBe('Stacked on feat-auth-api');
+    });
+
+    describe('when the branch is behind its parent', () => {
+      beforeAll(() => {
+        // jsdom has no Web Animations, which the behind count's fade-in starts.
+        Element.prototype.animate = () => ({ cancel: () => {} }) as unknown as Animation;
+      });
+
+      afterAll(() => {
+        delete (Element.prototype as Partial<Element>).animate;
+      });
+
+      beforeEach(() => {
+        cmd.getBranchTimeline.mockResolvedValue(timelineBehindBase(2));
+      });
+
+      /** The stacked card once its behind count has arrived. */
+      async function behindHeader(onShowStackParent: () => void) {
+        const header = stackedHeader(stackedOnApi, {
+          stackParent: { prNumber: 101 },
+          onShowStackParent,
+        });
+        await vi.waitFor(() => {
+          flushSync();
+          expect(header.base().title).toBe(
+            'Stacked on feat-auth-api (PR #101) \u00b7 2 commits behind'
+          );
+        });
+        return header;
+      }
+
+      function press(el: HTMLElement, pointerType: string) {
+        const down = new MouseEvent('pointerdown', { bubbles: true });
+        Object.defineProperty(down, 'pointerType', { value: pointerType });
+        el.dispatchEvent(down);
+        el.click();
+        flushSync();
+      }
+
+      it('keeps the count beside the parent, and the count in the tooltip', async () => {
+        const { base } = await behindHeader(() => {});
+
+        expect(base().textContent?.replace(/\s+/g, '')).toBe('feat-auth-api+2');
+        expect(base().tagName).toBe('BUTTON');
+      });
+
+      it("goes to the parent's card on a mouse click", async () => {
+        const onShowStackParent = vi.fn();
+        const { base } = await behindHeader(onShowStackParent);
+
+        press(base(), 'mouse');
+
+        expect(onShowStackParent).toHaveBeenCalledOnce();
+      });
+
+      it("leaves a touch to the list of the parent's new commits", async () => {
+        const onShowStackParent = vi.fn();
+        const { base, card } = await behindHeader(onShowStackParent);
+
+        press(base(), 'touch');
+
+        // The tap opened the commits popover and did not move the page.
+        expect(onShowStackParent).not.toHaveBeenCalled();
+        await vi.waitFor(() => {
+          flushSync();
+          expect(
+            card.querySelector('.commits-popover[aria-label="Upstream commits on feat-auth-api"]')
+          ).not.toBeNull();
+        });
+      });
     });
   });
 });

@@ -80,6 +80,7 @@
     divergedPushTargetRef,
     fileNameFromPath,
     formatBaseBranch,
+    stackBaseCapsule,
     countGitActionsInFlight,
     isImageAttachmentFile,
     isMaybeTextFile,
@@ -153,6 +154,11 @@
     /** The project has another branch of this card's repository, so the
      *  header leads with the branch name instead of the repo label. */
     hasSiblingBranches?: boolean;
+    /** The project branch this one is stacked on, when the project's list
+     *  has it. The base capsule then names it with its pull request. */
+    stackParent?: Pick<Branch, 'prNumber'> | null;
+    /** Bring the card of that branch into view. */
+    onShowStackParent?: () => void;
     /** Add another branch of this card's repository to the project. Left
      *  out where the project can't take one. */
     onAddBranch?: () => void;
@@ -171,6 +177,8 @@
     onRename,
     onMove,
     hasSiblingBranches = false,
+    stackParent = null,
+    onShowStackParent,
     onAddBranch,
     onRetryWorktree,
     onRetryWorkspace,
@@ -181,6 +189,8 @@
   // refresh of the branch, since panes hold the label by reference.
   const headRepo = $derived(branch.headRepo);
   const repoLabel = $derived(branchRepoLabel(projectRepo, { headRepo }));
+  // What the base capsule says when the branch is stacked on another one.
+  const stackBase = $derived(stackBaseCapsule(branch, stackParent));
 
   // Determine if this is a local or remote branch
   const isLocal = $derived(branch.branchType === 'local');
@@ -2186,6 +2196,8 @@
         {repoLabel}
         leadWithBranch={hasSiblingBranches}
         baseBranch={formatBaseBranch(branch.baseBranch)}
+        {stackBase}
+        {onShowStackParent}
       />
       <div class="header-actions">
         <Button
@@ -2235,6 +2247,8 @@
         {repoLabel}
         leadWithBranch={hasSiblingBranches}
         baseBranch={formatBaseBranch(branch.baseBranch)}
+        {stackBase}
+        {onShowStackParent}
         parentAheadCount={timeline?.gitState?.base.commitsSinceFork ?? 0}
         onRebase={rebaseAlreadyInFlight ? undefined : () => startBranchCommandPipeline('rebase')}
         onRebaseAndForcePush={() =>

@@ -221,6 +221,49 @@ export function formatBaseBranch(baseBranch: string): string {
   return baseBranch.replace(/^origin\//, '');
 }
 
+/** What the base capsule of a stacked branch's card says. */
+export interface StackBaseCapsule {
+  /**
+   * `parent`: the base is another branch of the project. `external`: it is a
+   * branch the project does not have, and not the repository's default.
+   */
+  kind: 'parent' | 'external';
+  /** The capsule's text. */
+  label: string;
+  /** The capsule's tooltip, before any "N commits behind". */
+  title: string;
+}
+
+/**
+ * The base capsule of a branch that is stacked on another branch, or null
+ * for one that is not, whose capsule stays the plain base name.
+ *
+ * `parent` is the project branch `branch.stack.parentBranchId` names, when
+ * the list has it. The parent goes by the name of the base, which is its
+ * name on origin and what its own card's header shows, not by a local name
+ * Staged de-duplicated.
+ */
+export function stackBaseCapsule(
+  branch: Pick<Branch, 'baseBranch' | 'stack'>,
+  parent: Pick<Branch, 'prNumber'> | null
+): StackBaseCapsule | null {
+  const stack = branch.stack;
+  if (!stack) return null;
+  if (stack.parentBranchId !== null) {
+    const name = formatBaseBranch(branch.baseBranch);
+    const pr = parent?.prNumber != null ? ` (PR #${parent.prNumber})` : '';
+    return { kind: 'parent', label: name, title: `Stacked on ${name}${pr}` };
+  }
+  if (stack.externalBase !== null) {
+    return {
+      kind: 'external',
+      label: `${stack.externalBase} · not in project`,
+      title: `Stacked on ${stack.externalBase}, a branch this project does not have`,
+    };
+  }
+  return null;
+}
+
 /**
  * The name the branch card header shows for a branch. The local name is an
  * implementation detail Staged manages (a de-duplicated `feature-x-2`

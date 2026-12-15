@@ -14,6 +14,7 @@ mod git_state_follow_up;
 use crate::blox::ExecMode;
 use crate::git;
 use crate::session_runner;
+use crate::stack::git_flag_inputs::{branch_stack_flags_inputs, ProjectStackFlags};
 use crate::store::{CommentAuthor, CommentType, Review, Store};
 use crate::{
     blox, branches, BranchTimeline, CommitTimelineItem, ImageTimelineItem, NoteTimelineItem,
@@ -393,6 +394,10 @@ pub(crate) fn build_project_timeline(
         .list_branches_for_project(project_id)
         .map_err(|e| e.to_string())?;
 
+    // Read once for the project: every branch's state build is told its
+    // place in the project's stacks from it.
+    let stack_flags = ProjectStackFlags::read(store, project_id);
+
     let mut branch_timelines = Vec::with_capacity(branches.len());
     for branch in branches {
         let (github_repo, subpath) = branch
@@ -402,10 +407,11 @@ pub(crate) fn build_project_timeline(
             .map(|repo| (Some(repo.github_repo), repo.subpath))
             .unwrap_or((None, None));
 
-        let (timeline, error) = match build_branch_timeline(store, &branch.id) {
-            Ok(timeline) => (Some(timeline), None),
-            Err(e) => (None, Some(e)),
-        };
+        let (timeline, error) =
+            match build_branch_timeline_in(store, &branch.id, Some(&stack_flags)) {
+                Ok(timeline) => (Some(timeline), None),
+                Err(e) => (None, Some(e)),
+            };
 
         branch_timelines.push(ProjectBranchTimeline {
             branch,
@@ -437,11 +443,29 @@ pub async fn get_project_timeline(
 }
 
 fn build_branch_timeline(store: &Arc<Store>, branch_id: &str) -> Result<BranchTimeline, String> {
+    build_branch_timeline_in(store, branch_id, None)
+}
+
+/// [`build_branch_timeline`] with the project's stacks already read, for a
+/// caller that builds every branch of one project. `None` reads them for
+/// this branch.
+fn build_branch_timeline_in(
+    store: &Arc<Store>,
+    branch_id: &str,
+    project_stack_flags: Option<&ProjectStackFlags>,
+) -> Result<BranchTimeline, String> {
     // Get the branch and its workdir for git operations
     let branch = store
         .get_branch(branch_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
+
+    // The branch's place in its project's stacks, for the state's stack
+    // flags. Read only by an arm that builds a state.
+    let stack_inputs = || match project_stack_flags {
+        Some(project) => project.inputs_for(branch_id),
+        None => branch_stack_flags_inputs(store, &branch),
+    };
 
     let workdir = store
         .get_workdir_for_branch(branch_id)
@@ -473,16 +497,20 @@ fn build_branch_timeline(store: &Arc<Store>, branch_id: &str) -> Result<BranchTi
         // by a recursive working-tree walk on huge monorepos. The background
         // refresh re-runs with `Full` and emits the corrected counts via
         // `git-state-updated`.
+        let stack = stack_inputs();
         let snapshot = git::compute_branch_git_snapshot_batched(
             &cache_key,
             |script, args| {
                 branches::run_workspace_shell(ws_name, script, args).map_err(|e| e.to_string())
             },
-            &resolved_path,
-            &branch.branch_name,
-            &branch.base_branch,
-            git::FetchMode::Never,
-            git::WorktreeStatusScope::Indexed,
+            git::BatchedGitStateQuery {
+                repo_path: &resolved_path,
+                branch_name: &branch.branch_name,
+                base_branch: &branch.base_branch,
+                fetch_mode: git::FetchMode::Never,
+                worktree_scope: git::WorktreeStatusScope::Indexed,
+                stack: stack.query(),
+            },
         );
         git_state = Some(snapshot.state);
         identity = remember_git_user_identity(
@@ -523,6 +551,7 @@ fn build_branch_timeline(store: &Arc<Store>, branch_id: &str) -> Result<BranchTi
             // The commit log runs inside the state build: it starts at the
             // fork point the build already found for `commitsSinceFork`, and
             // overlaps the build's own counts instead of following them.
+            let stack = stack_inputs();
             let (state, git_commits) = git::compute_local_branch_git_state_with(
                 worktree_path,
                 git::BranchGitStateQuery {
@@ -531,6 +560,7 @@ fn build_branch_timeline(store: &Arc<Store>, branch_id: &str) -> Result<BranchTi
                     base_branch: &branch.base_branch,
                     fetch_mode: git::FetchMode::Never,
                     worktree_scope: git::WorktreeStatusScope::Indexed,
+                    stack: stack.query(),
                 },
                 git::EnvSource::Lite,
                 |merge_base| git::get_commits_since_base(worktree_path, &base_ref, merge_base),
@@ -878,16 +908,20 @@ pub(crate) fn refresh_branch_git_state_impl(
         );
         let resolved_path = resolve_repo_path(ws_name, repo_subpath.as_deref())?;
 
-        Some(git::compute_branch_git_state_batched(
+        let stack = branch_stack_flags_inputs(store, &branch);
+        Some(git::compute_branch_git_state_batched_with(
             &cache_key,
             |script, args| {
                 branches::run_workspace_shell(ws_name, script, args).map_err(|e| e.to_string())
             },
-            &resolved_path,
-            &branch.branch_name,
-            &branch.base_branch,
-            fetch_mode,
-            git::WorktreeStatusScope::Full,
+            git::BatchedGitStateQuery {
+                repo_path: &resolved_path,
+                branch_name: &branch.branch_name,
+                base_branch: &branch.base_branch,
+                fetch_mode,
+                worktree_scope: git::WorktreeStatusScope::Full,
+                stack: stack.query(),
+            },
         ))
     } else if let Some(ref wd) = workdir {
         let worktree_path = Path::new(&wd.path);
@@ -900,6 +934,7 @@ pub(crate) fn refresh_branch_git_state_impl(
             // real state there once it lands (see `git_state_follow_up`). The
             // pull, reset and discard builds keep the unbounded wait, because
             // they guard a mutation that waits for the capture anyway.
+            let stack = branch_stack_flags_inputs(store, &branch);
             let build = git::compute_local_branch_git_state_bounded(
                 worktree_path,
                 &branch.branch_name,
@@ -907,6 +942,7 @@ pub(crate) fn refresh_branch_git_state_impl(
                 &branch.base_branch,
                 fetch_mode,
                 git::WorktreeStatusScope::Full,
+                stack.query(),
             );
             git_state_follow_up::settle_bounded_build(branch_id, build, || {
                 git_state_follow_up::refresh_after_capture(app, store, worktree_path, branch_id)

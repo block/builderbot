@@ -1,5 +1,8 @@
 use super::cli::{self, BoundedRead, EnvSource, GitError};
 use super::refs::{branch_name_without_origin, origin_ref_for_branch};
+use super::stack_flags::{
+    read_carried_tips, stack_git_state, CarriedTips, StackFlagsQuery, StackGitState,
+};
 use super::status_parse::is_conflicted_status;
 use super::upstream::upstream_branch_name_from_config;
 use super::worktree::BRANCH_COMMIT_LOG_FORMAT;
@@ -65,6 +68,10 @@ pub struct BranchGitState {
     pub base: BaseGitState,
     pub worktree: WorktreeGitState,
     pub fetch: FetchGitState,
+    /// The branch's stack flags. All clear unless the build was told the
+    /// branch's place in its project ([`StackFlagsQuery`]), which only the
+    /// builds that feed the branch card are.
+    pub stack: StackGitState,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -460,7 +467,7 @@ fn parse_u32(raw: Option<&str>) -> u32 {
     raw.and_then(|s| s.parse::<u32>().ok()).unwrap_or(0)
 }
 
-fn rev_count<F>(run_git: &F, range: &str) -> u32
+pub(super) fn rev_count<F>(run_git: &F, range: &str) -> u32
 where
     F: Fn(&[&str]) -> Result<String, String>,
 {
@@ -675,6 +682,9 @@ where
 /// checkout pushes to and is compared against (drives the fetch refspec and
 /// `upstream`). They differ for a PR import whose local name was
 /// de-duplicated (`feature-x-2` tracking `origin/feature-x`).
+///
+/// `stack` is the branch's place in its project, for the stack flags. Its
+/// default asks for none and adds no git call.
 #[derive(Debug, Clone, Copy)]
 pub struct BranchGitStateQuery<'a> {
     pub branch_name: &'a str,
@@ -682,6 +692,7 @@ pub struct BranchGitStateQuery<'a> {
     pub base_branch: &'a str,
     pub fetch_mode: FetchMode,
     pub worktree_scope: WorktreeStatusScope,
+    pub stack: StackFlagsQuery<'a>,
 }
 
 /// Compute the git state of a checkout. See [`BranchGitStateQuery`] for the
@@ -704,6 +715,7 @@ where
         base_branch,
         fetch_mode,
         worktree_scope,
+        stack: StackFlagsQuery::default(),
     };
     compute_branch_git_state_with(cache_key, run_git, query, |_| ()).0
 }
@@ -724,6 +736,10 @@ where
 /// when the two have diverged), and the companion — two sequential spawns on
 /// the critical path. With a fetch, the remote-ref reads wait for it and add
 /// a phase.
+///
+/// A query that asks for the stack flags adds their reads to the final
+/// phase, on a thread of their own (see `stack_flags::read_carried_tips`).
+/// The default query adds none.
 pub fn compute_branch_git_state_with<F, T>(
     cache_key: &str,
     run_git: F,
@@ -794,34 +810,51 @@ where
         (Some(upstream_sha), Some(head_sha)) => Some((upstream_sha, head_sha)),
         _ => None,
     };
-    let (commits_since_fork, upstream_counts, behind_base, companion) = std::thread::scope(|s| {
-        let base_handle = s.spawn(move || {
-            base_merge_base
-                .map(|mb| rev_count(run_git, &format!("{mb}..{base_ref}")))
-                .unwrap_or(0)
-        });
-        let counts_handle = upstream_pair.map(|(upstream_sha, head_sha)| {
-            s.spawn(move || {
-                upstream_counts_and_merge_base(run_git, upstream_ref, upstream_sha, head_sha)
-            })
-        });
-        // How many commits `origin/{base}` is ahead of `origin/{branch}`.
-        // When the upstream ref *is* the base ref this is always 0, which
-        // is the correct signal for "branch tracking its own base"
-        // workflows.
-        let behind_base_handle = (upstream_pair.is_some() && upstream_ref != base_ref)
-            .then(|| s.spawn(move || rev_count(run_git, &format!("{upstream_ref}..{base_ref}"))));
-        let companion_handle = s.spawn(move || with_base_merge_base(base_merge_base));
+    let stack_query = query.stack;
+    let carried_inputs = match (remote_refs.base_sha.as_deref(), head.sha.as_deref()) {
+        (Some(base_sha), Some(_)) if stack_query.asks_git() => Some(base_sha),
+        _ => None,
+    };
+    let (commits_since_fork, upstream_counts, behind_base, carried, companion) =
+        std::thread::scope(|s| {
+            let base_handle = s.spawn(move || {
+                base_merge_base
+                    .map(|mb| rev_count(run_git, &format!("{mb}..{base_ref}")))
+                    .unwrap_or(0)
+            });
+            let counts_handle = upstream_pair.map(|(upstream_sha, head_sha)| {
+                s.spawn(move || {
+                    upstream_counts_and_merge_base(run_git, upstream_ref, upstream_sha, head_sha)
+                })
+            });
+            // How many commits `origin/{base}` is ahead of `origin/{branch}`.
+            // When the upstream ref *is* the base ref this is always 0, which
+            // is the correct signal for "branch tracking its own base"
+            // workflows.
+            let behind_base_handle =
+                (upstream_pair.is_some() && upstream_ref != base_ref).then(|| {
+                    s.spawn(move || rev_count(run_git, &format!("{upstream_ref}..{base_ref}")))
+                });
+            // What the stack flags need from git, only for a query that asks.
+            let carried_handle = carried_inputs.map(|base_sha| {
+                s.spawn(move || {
+                    read_carried_tips(run_git, stack_query, base_ref, base_sha, base_merge_base)
+                })
+            });
+            let companion_handle = s.spawn(move || with_base_merge_base(base_merge_base));
 
-        (
-            base_handle.join().expect("base count thread panicked"),
-            counts_handle.map(|handle| handle.join().expect("upstream counts thread panicked")),
-            behind_base_handle
-                .map(|handle| handle.join().expect("behind-base thread panicked"))
-                .unwrap_or(0),
-            companion_handle.join().expect("companion thread panicked"),
-        )
-    });
+            (
+                base_handle.join().expect("base count thread panicked"),
+                counts_handle.map(|handle| handle.join().expect("upstream counts thread panicked")),
+                behind_base_handle
+                    .map(|handle| handle.join().expect("behind-base thread panicked"))
+                    .unwrap_or(0),
+                carried_handle
+                    .map(|handle| handle.join().expect("stack flags thread panicked"))
+                    .unwrap_or_default(),
+                companion_handle.join().expect("companion thread panicked"),
+            )
+        });
 
     let upstream = match upstream_counts {
         Some((ahead, behind, merge_base_sha)) => UpstreamGitState {
@@ -855,6 +888,7 @@ where
         },
         worktree,
         fetch: refresh.fetch,
+        stack: stack_git_state(stack_query, commits_since_fork > 0, carried),
         head_sha: head.sha,
         current_branch: head.branch,
         detached_head,
@@ -883,6 +917,7 @@ pub fn compute_local_branch_git_state(
         base_branch,
         fetch_mode,
         worktree_scope,
+        stack: StackFlagsQuery::default(),
     };
     compute_local_branch_git_state_with(repo, query, env_source, |_| ()).0
 }
@@ -939,6 +974,7 @@ pub fn compute_local_branch_git_state_bounded(
     base_branch: &str,
     fetch_mode: FetchMode,
     worktree_scope: WorktreeStatusScope,
+    stack: StackFlagsQuery<'_>,
 ) -> Result<BoundedGitState, GitError> {
     let query = BranchGitStateQuery {
         branch_name,
@@ -946,6 +982,7 @@ pub fn compute_local_branch_git_state_bounded(
         base_branch,
         fetch_mode,
         worktree_scope,
+        stack,
     };
     compute_branch_git_state_settled(
         &local_cache_key(repo, &query),
@@ -1071,6 +1108,10 @@ where
 ///        is not on origin, so upstream state is skipped
 ///   $9 = the `git log --format=…` argument to print the commits since the
 ///        fork point with, after the user identity; empty to print neither
+///   $10 = "stacked" when the base is a stack parent, to look for a fork
+///         point on an earlier tip of it; empty otherwise
+///   $11 = the merged pull request heads to look for on the branch, as
+///         commit ids separated by spaces; empty for none
 const BATCH_GIT_STATE_SCRIPT: &str = concat!(
     "cd \"$1\" || exit 1\n",
     // --- Which branch on origin $3 pushes to ---
@@ -1160,6 +1201,25 @@ const BATCH_GIT_STATE_SCRIPT: &str = concat!(
     "    printf 'BASE_BEHIND=%s\\n' \"$(git rev-list --count \"$mb\"..\"$5\" 2>/dev/null || echo 0)\"\n",
     "  fi\n",
     "fi\n",
+    // --- Stack flags (only when ${10} or ${11} asks) ---
+    // STACK_FORK is an earlier tip of the base that HEAD forked from, when
+    // the base has since been rewritten away from it. STACK_MERGED is a
+    // merged head that is on the branch. Each is followed by the number of
+    // its commits the base does not have; the Rust side drops a zero. The
+    // heads in ${11} are commit ids, so the unquoted expansion only splits.
+    "if [ \"${10}\" = 'stacked' ] && [ -n \"$mb\" ]; then\n",
+    "  fp=$(git merge-base --fork-point \"$5\" \"$head_sha\" 2>/dev/null || true)\n",
+    "  if [ -n \"$fp\" ] && [ \"$fp\" != \"$mb\" ]; then\n",
+    "    printf 'STACK_FORK=%s %s\\n' \"$fp\" \"$(git rev-list --count \"$5\"..\"$fp\" 2>/dev/null || echo 0)\"\n",
+    "  fi\n",
+    "fi\n",
+    "if [ -n \"$base_sha\" ] && [ -n \"$head_sha\" ]; then\n",
+    "  for merged_head in ${11}; do\n",
+    "    if git merge-base --is-ancestor \"$merged_head\" \"$head_sha\" 2>/dev/null; then\n",
+    "      printf 'STACK_MERGED=%s %s\\n' \"$merged_head\" \"$(git rev-list --count \"$5\"..\"$merged_head\" 2>/dev/null || echo 0)\"\n",
+    "    fi\n",
+    "  done\n",
+    "fi\n",
     // --- Identity and commit log (only when $9 names a log format) ---
     // The log reuses the merge base above and goes last: everything after
     // LOG_START is one commit per line, so a subject that reads like one of
@@ -1194,6 +1254,9 @@ struct BatchGitStateOutput {
     up_behind_base: u32,
     base_sha: Option<String>,
     base_behind: u32,
+    /// What the script found of a parent's commits on the branch, when it
+    /// was asked for the stack flags.
+    carried: CarriedTips,
     /// `user.name` / `user.email`, when the script was asked for them.
     user_name: Option<String>,
     user_email: Option<String>,
@@ -1225,6 +1288,7 @@ fn parse_batch_git_state_output(raw: &str) -> BatchGitStateOutput {
         up_behind_base: 0,
         base_sha: None,
         base_behind: 0,
+        carried: CarriedTips::default(),
         user_name: None,
         user_email: None,
         log_ok: None,
@@ -1284,6 +1348,8 @@ fn parse_batch_git_state_output(raw: &str) -> BatchGitStateOutput {
             // start the log.
         } else if let Some(val) = line.strip_prefix("BASE_BEHIND=") {
             out.base_behind = parse_u32(Some(val.trim()));
+        } else if out.carried.parse_script_line(line) {
+            // A stack line; taken.
         } else if let Some(val) = line.strip_prefix("USER_NAME=") {
             out.user_name = non_empty_value(val);
         } else if let Some(val) = line.strip_prefix("USER_EMAIL=") {
@@ -1367,15 +1433,17 @@ pub struct BatchedBranchGitSnapshot {
     pub commit_lines: Result<Vec<String>, String>,
 }
 
-struct BatchedQuery<'a> {
-    repo_path: &'a str,
-    branch_name: &'a str,
-    base_branch: &'a str,
-    fetch_mode: FetchMode,
-    worktree_scope: WorktreeStatusScope,
-    /// The `git log --format=…` argument to run after the state, or `None`
-    /// to leave identity and log out of the script.
-    log_format: Option<&'a str>,
+/// What a batched build computes the state of: the checkout at `repo_path`
+/// in the workspace, expected to be on `branch_name`. `stack` is as for
+/// [`BranchGitStateQuery`].
+#[derive(Debug, Clone, Copy)]
+pub struct BatchedGitStateQuery<'a> {
+    pub repo_path: &'a str,
+    pub branch_name: &'a str,
+    pub base_branch: &'a str,
+    pub fetch_mode: FetchMode,
+    pub worktree_scope: WorktreeStatusScope,
+    pub stack: StackFlagsQuery<'a>,
 }
 
 /// Compute branch git state using a single batched shell script.
@@ -1391,6 +1459,10 @@ struct BatchedQuery<'a> {
 /// Unlike [`compute_branch_git_state`] there is no `remote_branch` argument:
 /// the script reads the upstream itself, and the Rust side re-derives the same
 /// answer from the `UP_REMOTE`/`UP_MERGE` lines for the returned `upstream.ref`.
+///
+/// No stack flags are asked for: this is the build the pull, reset and
+/// discard guards read. A display refresh uses
+/// [`compute_branch_git_state_batched_with`].
 pub fn compute_branch_git_state_batched<F>(
     cache_key: &str,
     run_script: F,
@@ -1403,19 +1475,28 @@ pub fn compute_branch_git_state_batched<F>(
 where
     F: Fn(&str, &[&str]) -> Result<String, String>,
 {
-    compute_batched(
-        cache_key,
-        run_script,
-        BatchedQuery {
-            repo_path,
-            branch_name,
-            base_branch,
-            fetch_mode,
-            worktree_scope,
-            log_format: None,
-        },
-    )
-    .state
+    let query = BatchedGitStateQuery {
+        repo_path,
+        branch_name,
+        base_branch,
+        fetch_mode,
+        worktree_scope,
+        stack: StackFlagsQuery::default(),
+    };
+    compute_branch_git_state_batched_with(cache_key, run_script, query)
+}
+
+/// [`compute_branch_git_state_batched`] for a full query, stack flags
+/// included, still in one round trip.
+pub fn compute_branch_git_state_batched_with<F>(
+    cache_key: &str,
+    run_script: F,
+    query: BatchedGitStateQuery<'_>,
+) -> BranchGitState
+where
+    F: Fn(&str, &[&str]) -> Result<String, String>,
+{
+    compute_batched(cache_key, run_script, query, None).state
 }
 
 /// [`compute_branch_git_state_batched`] plus the user identity and the commit
@@ -1430,37 +1511,27 @@ where
 pub fn compute_branch_git_snapshot_batched<F>(
     cache_key: &str,
     run_script: F,
-    repo_path: &str,
-    branch_name: &str,
-    base_branch: &str,
-    fetch_mode: FetchMode,
-    worktree_scope: WorktreeStatusScope,
+    query: BatchedGitStateQuery<'_>,
 ) -> BatchedBranchGitSnapshot
 where
     F: Fn(&str, &[&str]) -> Result<String, String>,
 {
-    compute_batched(
-        cache_key,
-        run_script,
-        BatchedQuery {
-            repo_path,
-            branch_name,
-            base_branch,
-            fetch_mode,
-            worktree_scope,
-            log_format: Some(BRANCH_COMMIT_LOG_FORMAT),
-        },
-    )
+    compute_batched(cache_key, run_script, query, Some(BRANCH_COMMIT_LOG_FORMAT))
 }
 
+/// `log_format` is the `git log --format=…` argument to run after the
+/// state, or `None` to leave identity and log out of the script.
 fn compute_batched<F>(
     cache_key: &str,
     run_script: F,
-    query: BatchedQuery<'_>,
+    query: BatchedGitStateQuery<'_>,
+    log_format: Option<&str>,
 ) -> BatchedBranchGitSnapshot
 where
     F: Fn(&str, &[&str]) -> Result<String, String>,
 {
+    let stacked_arg = if query.stack.stacked { "stacked" } else { "" };
+    let merged_heads_arg = query.stack.merged_heads_arg();
     let base_refspec = refspec_for(query.base_branch);
     let base_ref = origin_ref_for_branch(query.base_branch);
     let base_short = branch_name_without_origin(query.base_branch);
@@ -1504,7 +1575,9 @@ where
                 skip_fetch_arg,
                 query.worktree_scope.script_arg(),
                 upstream_missing_arg,
-                query.log_format.unwrap_or(""),
+                log_format.unwrap_or(""),
+                stacked_arg,
+                &merged_heads_arg,
             ],
         )
     };
@@ -1612,6 +1685,7 @@ where
                 behind_base: parsed.up_behind_base,
             };
 
+            let stack = stack_git_state(query.stack, parsed.base_behind > 0, parsed.carried);
             let base = BaseGitState {
                 r#ref: base_ref,
                 sha: parsed.base_sha,
@@ -1630,6 +1704,7 @@ where
                     base,
                     worktree,
                     fetch: fetch_state,
+                    stack,
                     head_sha: parsed.head_sha,
                     current_branch: parsed.branch,
                     detached_head,
@@ -1685,6 +1760,7 @@ where
                         error: None,
                     }
                 },
+                stack: StackGitState::default(),
                 head_sha: None,
                 current_branch: None,
                 detached_head: false,
@@ -1918,11 +1994,14 @@ mod tests {
         compute_branch_git_snapshot_batched(
             &format!("{repo_str}#{branch}#snapshot"),
             run_batch_script_locally,
-            repo_str,
-            branch,
-            "main",
-            FetchMode::Never,
-            WorktreeStatusScope::Full,
+            BatchedGitStateQuery {
+                repo_path: repo_str,
+                branch_name: branch,
+                base_branch: "main",
+                fetch_mode: FetchMode::Never,
+                worktree_scope: WorktreeStatusScope::Full,
+                stack: StackFlagsQuery::default(),
+            },
         )
     }
 
@@ -2034,9 +2113,12 @@ mod tests {
         assert_eq!(state.head_sha.as_deref(), Some("abc"));
         let args = state_calls.borrow();
         assert_eq!(args.len(), 1);
-        assert_eq!(args[0].len(), 9);
+        assert_eq!(args[0].len(), 11);
         assert_eq!(args[0][5], "skip_fetch");
         assert_eq!(args[0][8], "");
+        // No stack flags are asked for: the guards read none.
+        assert_eq!(args[0][9], "");
+        assert_eq!(args[0][10], "");
 
         let snapshot_calls = std::cell::RefCell::new(Vec::new());
         let snapshot = compute_branch_git_snapshot_batched(
@@ -2047,11 +2129,14 @@ mod tests {
                     .push(args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
                 Err("ssh: connection closed".into())
             },
-            ".",
-            "feature",
-            "main",
-            FetchMode::Never,
-            WorktreeStatusScope::Indexed,
+            BatchedGitStateQuery {
+                repo_path: ".",
+                branch_name: "feature",
+                base_branch: "main",
+                fetch_mode: FetchMode::Never,
+                worktree_scope: WorktreeStatusScope::Indexed,
+                stack: StackFlagsQuery::default(),
+            },
         );
         assert_eq!(snapshot_calls.borrow()[0][8], BRANCH_COMMIT_LOG_FORMAT);
         assert_eq!(snapshot_calls.borrow()[0][5], "skip_fetch");
@@ -2093,11 +2178,14 @@ mod tests {
         let snapshot = compute_branch_git_snapshot_batched(
             &key,
             run_batch_script_locally,
-            repo_str,
-            "feature",
-            "main",
-            FetchMode::Never,
-            WorktreeStatusScope::Full,
+            BatchedGitStateQuery {
+                repo_path: repo_str,
+                branch_name: "feature",
+                base_branch: "main",
+                fetch_mode: FetchMode::Never,
+                worktree_scope: WorktreeStatusScope::Full,
+                stack: StackFlagsQuery::default(),
+            },
         );
         assert!(!snapshot.state.upstream.exists);
         assert!(snapshot.state.upstream.sha.is_none());

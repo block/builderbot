@@ -7,10 +7,12 @@
   import Spinner from '../../shared/Spinner.svelte';
   import RepoLabel from '../../shared/RepoLabel.svelte';
   import ParentBranchCommitsHover from './ParentBranchCommitsHover.svelte';
+  import StackChips from './StackChips.svelte';
   import { Button, buttonVariants } from '$lib/components/ui/button';
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu';
   import { cn } from '$lib/components/utils';
   import { headerBranchLabel, headerBranchTitle, type StackBaseCapsule } from './branchCardHelpers';
+  import type { StackChip } from './stackFlags';
   import type { BranchRepoLabel } from '../../types';
 
   interface Props {
@@ -34,6 +36,9 @@
      *  only when that branch is in the project's list; the base capsule is
      *  then a button. */
     onShowStackParent?: () => void;
+    /** What is out of step between the branch and the branch it is stacked
+     *  on, shown after the base capsule (see `stackChips`). */
+    stackChips?: StackChip[];
     parentAheadCount?: number;
     onRebase?: () => void;
     /** Rebase, then force push once the rebase succeeds. Offered from the menu
@@ -57,6 +62,7 @@
     baseBranch = null,
     stackBase = null,
     onShowStackParent,
+    stackChips = [],
     parentAheadCount = 0,
     onRebase,
     onRebaseAndForcePush,
@@ -180,6 +186,7 @@
         {/if}
       </span>
     {/if}
+    <StackChips chips={stackChips} />
   {/if}
 {/snippet}
 

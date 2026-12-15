@@ -542,6 +542,41 @@ export interface BranchGitState {
     fetchedAt: number | null;
     error: string | null;
   };
+  /**
+   * The branch's stack flags, from git (`git::StackGitState` in the
+   * backend). All clear for a branch that is stacked on nothing. Absent on a
+   * state from a build that was not told the branch's place in its project.
+   */
+  stack?: BranchStackGitState;
+}
+
+/**
+ * What git says about a stacked branch. Which branch is stacked on which is
+ * `Branch.stack`, from the branches' bases; these only flag a branch.
+ */
+export interface BranchStackGitState {
+  /** The parent's tip on origin is not in the branch's history. */
+  needsRestack: boolean;
+  /** The branch forked from a tip of its parent that the parent no longer has. */
+  parentRewritten: boolean;
+  /**
+   * The branch carries the head of a merged pull request of another project
+   * branch, which its base does not have.
+   */
+  containsMergedParent: boolean;
+  /** Set when `parentRewritten` or `containsMergedParent` is. */
+  parentCommits: StackParentCommits | null;
+}
+
+/** A parent's commits in a branch's diff and commit list. */
+export interface StackParentCommits {
+  /** The parent's last commit on the branch; everything above it is the branch's own. */
+  tipSha: string;
+  count: number;
+  /** The pull request the commits were merged as; null for a rewritten parent's old commits. */
+  mergedPrNumber: number | null;
+  /** That pull request's branch in the project. */
+  mergedBranchName: string | null;
 }
 
 /** Reply of `get_attachment_thumbnail`; see `attachmentPreview.ts`. */

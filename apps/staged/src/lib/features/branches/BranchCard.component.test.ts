@@ -179,7 +179,7 @@ function mountCard(
     worktreeError?: string;
     repoLabel?: ProjectRepo;
     hasSiblingBranches?: boolean;
-    stackParent?: Pick<Branch, 'prNumber'> | null;
+    stackParent?: Pick<Branch, 'prNumber' | 'prState'> | null;
     onShowStackParent?: () => void;
   } = {}
 ) {
@@ -256,6 +256,12 @@ function timelineBehindBase(behind: number): BranchTimeline {
     fetch: { status: 'fresh', fetchedAt: 1, error: null },
   };
   return { ...emptyTimeline, gitState };
+}
+
+/** A timeline whose git state carries `stack` as the branch's stack flags. */
+function timelineWithStackFlags(stack: BranchGitState['stack']): BranchTimeline {
+  const { gitState } = timelineBehindBase(0);
+  return { ...emptyTimeline, gitState: { ...gitState!, stack } };
 }
 
 /** The card's one drag-drop subscription. */
@@ -644,7 +650,7 @@ describe('BranchCard header repo label', () => {
 
     it('says "Stacked on" with the parent\'s pull request, and marks the capsule', () => {
       const { base, capsules } = stackedHeader(stackedOnApi, {
-        stackParent: { prNumber: 101 },
+        stackParent: { prNumber: 101, prState: 'OPEN' },
         onShowStackParent: () => {},
       });
 
@@ -662,7 +668,7 @@ describe('BranchCard header repo label', () => {
     it('fits the branch-led header of a repo with several branches', () => {
       const { card, base, capsules } = stackedHeader(stackedOnApi, {
         hasSiblingBranches: true,
-        stackParent: { prNumber: 101 },
+        stackParent: { prNumber: 101, prState: 'OPEN' },
         onShowStackParent: () => {},
       });
 
@@ -679,7 +685,7 @@ describe('BranchCard header repo label', () => {
     it("brings the parent's card into view when the capsule is clicked", () => {
       const onShowStackParent = vi.fn();
       const { base } = stackedHeader(stackedOnApi, {
-        stackParent: { prNumber: 101 },
+        stackParent: { prNumber: 101, prState: 'OPEN' },
         onShowStackParent,
       });
 
@@ -735,7 +741,7 @@ describe('BranchCard header repo label', () => {
       const onShowStackParent = vi.fn();
       const { base } = stackedHeader(stackedOnApi, {
         worktreeFailed: true,
-        stackParent: { prNumber: 101 },
+        stackParent: { prNumber: 101, prState: 'OPEN' },
         onShowStackParent,
       });
 
@@ -746,12 +752,12 @@ describe('BranchCard header repo label', () => {
 
     it('follows the parent: its pull request, and its leaving the list', () => {
       const { base, props } = stackedHeader(stackedOnApi, {
-        stackParent: { prNumber: null },
+        stackParent: { prNumber: null, prState: null },
         onShowStackParent: () => {},
       });
       expect(base().title).toBe('Stacked on feat-auth-api');
 
-      props.stackParent = { prNumber: 101 };
+      props.stackParent = { prNumber: 101, prState: 'OPEN' };
       flushSync();
       expect(base().title).toBe('Stacked on feat-auth-api (PR #101)');
 
@@ -760,6 +766,148 @@ describe('BranchCard header repo label', () => {
       flushSync();
       expect(base().tagName).toBe('SPAN');
       expect(base().title).toBe('Stacked on feat-auth-api');
+    });
+
+    // What is out of step in the stack is said in chips after the capsule,
+    // and a branch whose diff includes its parent's commits says so over
+    // its timeline.
+    describe('when the stack is out of step', () => {
+      const chips = (meta: () => HTMLElement) =>
+        [...meta().querySelectorAll<HTMLElement>('[data-stack-chip]')].map((chip) => ({
+          kind: chip.dataset.stackChip,
+          label: chip.textContent,
+        }));
+      const banner = (card: HTMLElement) =>
+        card.querySelector<HTMLElement>('.card-content .stack-stale-banner');
+
+      it('shows no chip and no notice for a stack that is in order', async () => {
+        cmd.getBranchTimeline.mockResolvedValue(
+          timelineWithStackFlags({
+            needsRestack: false,
+            parentRewritten: false,
+            containsMergedParent: false,
+            parentCommits: null,
+          })
+        );
+        const { card, meta } = stackedHeader(stackedOnApi, {
+          stackParent: { prNumber: 101, prState: 'OPEN' },
+        });
+        await timelineShown();
+
+        expect(chips(meta)).toEqual([]);
+        expect(banner(card)).toBeNull();
+      });
+
+      it('shows none for a git state from before the flags', async () => {
+        cmd.getBranchTimeline.mockResolvedValue(timelineBehindBase(0));
+        const { card, meta } = stackedHeader(stackedOnApi);
+        await timelineShown();
+
+        expect(chips(meta)).toEqual([]);
+        expect(banner(card)).toBeNull();
+      });
+
+      it('says "parent merged" from the parent\'s pull request, before any git state', () => {
+        const { meta, props } = stackedHeader(stackedOnApi, {
+          stackParent: { prNumber: 101, prState: 'MERGED' },
+        });
+
+        expect(chips(meta)).toEqual([{ kind: 'parent-merged', label: 'parent merged' }]);
+
+        props.stackParent = { prNumber: 101, prState: 'OPEN' };
+        flushSync();
+        expect(chips(meta)).toEqual([]);
+      });
+
+      it('says "cycle" for a branch on a loop of bases, on a card whose worktree failed too', () => {
+        const onLoop: Partial<Branch> = {
+          ...stackedOnApi,
+          stack: { ...stackedOnApi.stack!, cycle: true },
+        };
+
+        for (const worktreeFailed of [false, true]) {
+          const { meta } = stackedHeader(onLoop, { worktreeFailed });
+          expect(chips(meta)).toEqual([{ kind: 'cycle', label: 'cycle' }]);
+        }
+      });
+
+      it('says "needs restack" once git reports the parent moved, with no notice', async () => {
+        cmd.getBranchTimeline.mockResolvedValue(
+          timelineWithStackFlags({
+            needsRestack: true,
+            parentRewritten: false,
+            containsMergedParent: false,
+            parentCommits: null,
+          })
+        );
+        const { card, meta } = stackedHeader(stackedOnApi, {
+          stackParent: { prNumber: 101, prState: 'OPEN' },
+        });
+
+        await vi.waitFor(() => {
+          flushSync();
+          expect(chips(meta)).toEqual([{ kind: 'needs-restack', label: 'needs restack' }]);
+        });
+        expect(banner(card)).toBeNull();
+      });
+
+      it('names the merged parent a retargeted branch still contains, and says so over the timeline', async () => {
+        cmd.getBranchTimeline.mockResolvedValue(
+          timelineWithStackFlags({
+            needsRestack: false,
+            parentRewritten: false,
+            containsMergedParent: true,
+            parentCommits: {
+              tipSha: 'a'.repeat(40),
+              count: 3,
+              mergedPrNumber: 101,
+              mergedBranchName: 'feat-auth-api',
+            },
+          })
+        );
+        // GitHub moved the branch's base to the parent's base: it is a root.
+        const { card, meta } = stackedHeader({
+          projectRepoId: repo.id,
+          branchName: 'feat-auth-ui',
+          baseBranch: 'origin/main',
+          stack: { parentBranchId: null, externalBase: null, depth: 0, position: 0, cycle: false },
+        });
+
+        await vi.waitFor(() => {
+          flushSync();
+          expect(chips(meta)).toEqual([{ kind: 'contains-merged', label: 'contains merged #101' }]);
+        });
+        expect(banner(card)?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+          "Includes 3 commits from feat-auth-api (merged as #101). They stay in this branch's diff, commit list and pull request until it is restacked."
+        );
+      });
+
+      it('says the parent was rewritten, with the notice naming the base', async () => {
+        cmd.getBranchTimeline.mockResolvedValue(
+          timelineWithStackFlags({
+            needsRestack: true,
+            parentRewritten: true,
+            containsMergedParent: false,
+            parentCommits: {
+              tipSha: 'b'.repeat(40),
+              count: 1,
+              mergedPrNumber: null,
+              mergedBranchName: null,
+            },
+          })
+        );
+        const { card, meta } = stackedHeader(stackedOnApi, {
+          stackParent: { prNumber: 101, prState: 'OPEN' },
+        });
+
+        await vi.waitFor(() => {
+          flushSync();
+          expect(chips(meta)).toEqual([{ kind: 'parent-rewritten', label: 'parent rewritten' }]);
+        });
+        expect(banner(card)?.textContent?.replace(/\s+/g, ' ').trim()).toContain(
+          'Includes 1 commit from an earlier version of feat-auth-api, which was rewritten.'
+        );
+      });
     });
 
     describe('when the branch is behind its parent', () => {
@@ -779,7 +927,7 @@ describe('BranchCard header repo label', () => {
       /** The stacked card once its behind count has arrived. */
       async function behindHeader(onShowStackParent: () => void) {
         const header = stackedHeader(stackedOnApi, {
-          stackParent: { prNumber: 101 },
+          stackParent: { prNumber: 101, prState: 'OPEN' },
           onShowStackParent,
         });
         await vi.waitFor(() => {

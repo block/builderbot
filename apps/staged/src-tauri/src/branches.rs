@@ -1896,26 +1896,15 @@ pub(crate) fn project_branches_with_workdirs_given(
     project_id: &str,
     default_branches: &crate::stack::DefaultBranches,
 ) -> Result<Vec<BranchWithWorkdir>, String> {
-    let branches = store
-        .list_branches_for_project(project_id)
-        .map_err(|e| e.to_string())?;
-
     // NOTE: workstation IDs for remote branches are populated lazily by
     // poll_all_workspace_statuses (a single batched `ws_list` call) rather
     // than eagerly here. Eager per-workspace `ws_info` calls were serial and
     // each took ~1s, causing multi-second UI freezes on project load.
+    let listed = crate::stack::inputs::listed_project_branches(store, project_id)?;
 
     let commit_counts = store
         .count_finalized_commits_by_branch_for_project(project_id)
         .map_err(|e| e.to_string())?;
-
-    let mut listed = Vec::with_capacity(branches.len());
-    for branch in branches {
-        let workdir = store
-            .get_workdir_for_branch(&branch.id)
-            .map_err(|e| e.to_string())?;
-        listed.push((branch, workdir.map(|w| w.path)));
-    }
 
     let mut stack_links =
         crate::stack::inputs::project_stack_links(store, project_id, &listed, default_branches)?;

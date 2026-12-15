@@ -28,6 +28,25 @@ use crate::store::{self, Store};
 /// A branch of the project with the path of its worktree, if it has one.
 pub(crate) type ListedBranch = (store::Branch, Option<String>);
 
+/// Every branch of the project, oldest first as the store lists them, each
+/// with its worktree's path.
+pub(crate) fn listed_project_branches(
+    store: &Store,
+    project_id: &str,
+) -> Result<Vec<ListedBranch>, String> {
+    let branches = store
+        .list_branches_for_project(project_id)
+        .map_err(|e| e.to_string())?;
+    let mut listed = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let workdir = store
+            .get_workdir_for_branch(&branch.id)
+            .map_err(|e| e.to_string())?;
+        listed.push((branch, workdir.map(|w| w.path)));
+    }
+    Ok(listed)
+}
+
 /// The default branch of every repository that has one stored.
 ///
 /// A repository can have a badge per subpath. They describe one repository,
@@ -99,7 +118,7 @@ pub(crate) fn project_stack_links(
 }
 
 /// The `owner/repo` each branch is in, in the order of `branches`.
-fn branch_github_repos(
+pub(super) fn branch_github_repos(
     store: &Store,
     project_id: &str,
     branches: &[ListedBranch],

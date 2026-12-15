@@ -10,6 +10,7 @@ mod independent;
 mod post_checkout_hook;
 mod rebase;
 mod refs;
+mod stack_flags;
 mod state;
 #[cfg(test)]
 mod state_tests;
@@ -81,14 +82,18 @@ pub use refs::{
     get_current_branch, get_remote_url, get_repo_root, is_ancestor, list_branches, list_refs,
     merge_base, origin_ref_for_branch, prune_remote, resolve_ref, BranchRef,
 };
+pub use stack_flags::{
+    MergedParentHead, ParentCommits, StackFlagsInputs, StackFlagsQuery, StackGitState,
+    MAX_MERGED_PARENTS,
+};
 pub use state::{
     compute_branch_git_snapshot_batched, compute_branch_git_state,
-    compute_branch_git_state_batched, compute_local_branch_git_state,
-    compute_local_branch_git_state_bounded, compute_local_branch_git_state_with,
-    ensure_fast_forward_pullable, fast_forward_to_ref, update_repo_fetch_cache, BaseGitState,
-    BatchedBranchGitSnapshot, BoundedGitState, BranchGitState, BranchGitStateQuery, FetchGitState,
-    FetchMode, FetchStatus, UpstreamGitState, UpstreamRelation, WorktreeGitState,
-    WorktreeStatusScope,
+    compute_branch_git_state_batched, compute_branch_git_state_batched_with,
+    compute_local_branch_git_state, compute_local_branch_git_state_bounded,
+    compute_local_branch_git_state_with, ensure_fast_forward_pullable, fast_forward_to_ref,
+    update_repo_fetch_cache, BaseGitState, BatchedBranchGitSnapshot, BatchedGitStateQuery,
+    BoundedGitState, BranchGitState, BranchGitStateQuery, FetchGitState, FetchMode, FetchStatus,
+    UpstreamGitState, UpstreamRelation, WorktreeGitState, WorktreeStatusScope,
 };
 pub use types::*;
 pub use upstream::{upstream_branch_name, upstream_branch_name_with};

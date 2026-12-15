@@ -1,4 +1,5 @@
 use super::cli::{self, run_bounded_while_capturing, BoundedRead, EnvSource, GitError};
+use super::stack_flags::StackFlagsQuery;
 use super::state::{
     compute_branch_git_state_settled, compute_branch_git_state_with,
     compute_local_branch_git_state, compute_local_branch_git_state_bounded, BoundedGitState,
@@ -153,6 +154,7 @@ fn bounded_build_still_fetches() {
         "main",
         FetchMode::Force,
         WorktreeStatusScope::Full,
+        StackFlagsQuery::default(),
     )
     .expect("nothing pending in the test build");
     assert!(!state.provisional, "the test build reads with the lite env");
@@ -177,6 +179,7 @@ fn settled_state(
             base_branch: "main",
             fetch_mode: FetchMode::Never,
             worktree_scope: WorktreeStatusScope::Full,
+            stack: StackFlagsQuery::default(),
         },
     )
 }
@@ -625,6 +628,7 @@ fn recorded_state(
             base_branch: "main",
             fetch_mode,
             worktree_scope: WorktreeStatusScope::Full,
+            stack: StackFlagsQuery::default(),
         },
         |merge_base| merge_base.map(str::to_string),
     );
@@ -759,6 +763,7 @@ fn failed_upstream_count_asks_git_for_the_upstream_merge_base() {
             base_branch: "main",
             fetch_mode: FetchMode::Never,
             worktree_scope: WorktreeStatusScope::Full,
+            stack: StackFlagsQuery::default(),
         },
         |merge_base| merge_base.map(str::to_string),
     );

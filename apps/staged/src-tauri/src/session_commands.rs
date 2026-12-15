@@ -60,6 +60,7 @@ mod independent;
 mod integration;
 pub(crate) mod project_stagedctl;
 mod restart;
+mod review_stack_note;
 mod schedule;
 pub(crate) mod stop_children;
 
@@ -5988,6 +5989,9 @@ async fn prepare_branch_session_start(
         None
     };
 
+    let review_stack_note =
+        review_stack_note::at_session_start(store, branch, &working_dir, &session_type).await;
+
     // Build the full prompt with action instructions + project information + branch context.
     let project_information = build_project_context(store, project, branch);
     let full_prompt = build_full_prompt_with_pikchr_reference(
@@ -6005,6 +6009,7 @@ async fn prepare_branch_session_start(
         stagedctl_session_guidance(app_handle, branch.workspace_name.as_deref()).as_deref(),
         &note_draft_path,
         target.independent_base_sha.as_deref(),
+        review_stack_note.as_deref(),
     );
 
     // Resolve the actual workspace path for remote branches so the remote agent
@@ -7793,6 +7798,9 @@ async fn start_queued_session_for_branch(
         )
     };
 
+    let review_stack_note =
+        review_stack_note::at_session_start(&store, &branch, &working_dir, &session_type).await;
+
     // Build the full prompt with context.
     let project_information = build_project_context(&store, &project, &branch);
     let full_prompt = build_full_prompt_with_pikchr_reference(
@@ -7810,6 +7818,7 @@ async fn start_queued_session_for_branch(
         stagedctl_session_guidance(&app_handle, branch.workspace_name.as_deref()).as_deref(),
         &note_draft_path,
         None,
+        review_stack_note.as_deref(),
     );
 
     // The SHAs the artifact anchors to and the remote working directory are
@@ -9585,6 +9594,9 @@ pub(crate) fn build_full_prompt_with_pikchr_reference(
     // The commit an independent commit session's side worktree is at; only
     // such a session's prompt says where it is working.
     independent_base_sha: Option<&str>,
+    // The parent's commits a stacked branch's diff carries (see
+    // `review_stack_note`); only a review's prompt names them.
+    review_stack_note: Option<&str>,
 ) -> String {
     let mut action_instructions = match session_type {
         BranchSessionType::Note => [
@@ -9611,6 +9623,9 @@ matching `Signed-off-by` trailer.".to_string()
         BranchSessionType::Review => {
             let base_ref = git::origin_ref_for_branch(base_branch.unwrap_or("main"));
             let quoted_base_ref = shell_quote_arg(&base_ref);
+            let stack_note = review_stack_note
+                .map(|note| format!("{note}\n\n"))
+                .unwrap_or_default();
             format!(
                 "The user is requesting an AI code review of the current branch.\n\
 \n\
@@ -9618,7 +9633,7 @@ Review the code changes on this branch by running a diff from the remote-trackin
 `git diff $(git merge-base {quoted_base_ref} HEAD)..HEAD`. Do not compare against the \
 local base branch, which may be stale.\n\
 \n\
-Do NOT create any commits or modify any files.\n\
+{stack_note}Do NOT create any commits or modify any files.\n\
 \n\
 ## Review philosophy\n\
 \n\
@@ -9841,6 +9856,7 @@ mod tests {
             false,
             None,
             TEST_NOTE_DRAFT_PATH,
+            None,
             None,
         )
     }
@@ -15900,6 +15916,7 @@ mod tests {
             None,
             TEST_NOTE_DRAFT_PATH,
             None,
+            None,
         );
 
         assert_pikchr_note_guidance(&prompt, "/tmp/staged/pikchr/grammar.md");
@@ -15926,6 +15943,7 @@ mod tests {
                 false,
                 Some(&guidance),
                 TEST_NOTE_DRAFT_PATH,
+                None,
                 None,
             );
 

@@ -88,6 +88,8 @@
     renamePushTargetRef,
   } from './branchCardHelpers';
   import BranchCardHeaderInfo from './BranchCardHeaderInfo.svelte';
+  import StackStaleBanner from './StackStaleBanner.svelte';
+  import { stackChips } from './stackFlags';
   import BranchCardActionsBar from './BranchCardActionsBar.svelte';
   import BranchCardPrButton from './BranchCardPrButton.svelte';
   import BranchImagePicker from './BranchImagePicker.svelte';
@@ -156,7 +158,7 @@
     hasSiblingBranches?: boolean;
     /** The project branch this one is stacked on, when the project's list
      *  has it. The base capsule then names it with its pull request. */
-    stackParent?: Pick<Branch, 'prNumber'> | null;
+    stackParent?: Pick<Branch, 'prNumber' | 'prState'> | null;
     /** Bring the card of that branch into view. */
     onShowStackParent?: () => void;
     /** Add another branch of this card's repository to the project. Left
@@ -847,6 +849,12 @@
     }
     return null;
   }
+
+  // What is out of step between this branch and the branch it is stacked
+  // on. The flags from git arrive with the timeline.
+  const stackStateChips = $derived(
+    stackChips(branch, stackParent, timeline?.gitState?.stack, formatBaseBranch(branch.baseBranch))
+  );
 
   let branchIdentityWarning = $derived(gitIdentityWarning(timeline?.gitState));
   let gitUnsafeActionsDisabled = $derived(!!branchIdentityWarning);
@@ -2198,6 +2206,7 @@
         baseBranch={formatBaseBranch(branch.baseBranch)}
         {stackBase}
         {onShowStackParent}
+        stackChips={stackStateChips}
       />
       <div class="header-actions">
         <Button
@@ -2249,6 +2258,7 @@
         baseBranch={formatBaseBranch(branch.baseBranch)}
         {stackBase}
         {onShowStackParent}
+        stackChips={stackStateChips}
         parentAheadCount={timeline?.gitState?.base.commitsSinceFork ?? 0}
         onRebase={rebaseAlreadyInFlight ? undefined : () => startBranchCommandPipeline('rebase')}
         onRebaseAndForcePush={() =>
@@ -2317,6 +2327,10 @@
           <Button variant="outline" size="xs" onclick={() => loadTimeline()}>Retry</Button>
         </div>
       {:else if timeline || isSettingUp}
+        <StackStaleBanner
+          commits={timeline?.gitState?.stack?.parentCommits}
+          baseBranch={formatBaseBranch(branch.baseBranch)}
+        />
         {#if shouldMountInterior}
           <div class="timeline-interior" bind:this={interiorEl}>
             <BranchTimeline

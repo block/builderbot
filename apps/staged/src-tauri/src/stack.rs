@@ -27,6 +27,7 @@ use serde::Serialize;
 
 use crate::git::branch_name_without_origin;
 
+pub(crate) mod git_flag_inputs;
 pub(crate) mod inputs;
 #[cfg(test)]
 mod tests;

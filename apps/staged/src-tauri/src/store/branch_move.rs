@@ -237,10 +237,11 @@ fn session_dir_prefixes(old_path: &str, windows: bool) -> (String, String) {
 /// Make sure a project has exactly one primary repo and that
 /// `projects.github_repo`/`subpath` still denormalize it.
 ///
-/// Same shape as `remove_project_repo`'s re-election: the sitting primary keeps
-/// the job, a project that just lost its primary promotes its oldest remaining
-/// repo, and a project with no repos left denormalizes to NULL.
-fn elect_primary_repo(
+/// The sitting primary keeps the job, a project that just lost its primary
+/// promotes its oldest remaining repo, and a project with no repos left
+/// denormalizes to NULL. Removing a repo row re-elects through this too (see
+/// `remove_unused_repo_row`).
+pub(super) fn elect_primary_repo(
     tx: &rusqlite::Transaction<'_>,
     project_id: &str,
     now: i64,

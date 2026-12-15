@@ -33,7 +33,6 @@
   import NewProjectModal from './NewProjectModal.svelte';
   import SplashScreen from './SplashScreen.svelte';
   import Spinner from '../../shared/Spinner.svelte';
-  import * as AlertDialog from '$lib/components/ui/alert-dialog';
   import { Button } from '$lib/components/ui/button';
   import { toast } from 'svelte-sonner';
   import { workspaceLifecycle } from './workspaceLifecycle.svelte';
@@ -49,6 +48,8 @@
     computeSafeToDeleteSignature,
   } from './projectDeleteSafety';
   import { addRepoBlocker } from './addRepoBlocker';
+  import { BranchDeletion } from '../branches/branchDeletion.svelte';
+  import DeleteBranchDialog from '../branches/DeleteBranchDialog.svelte';
   import { repoSeedFromNewProjectEvent } from './newProjectEvent';
 
   interface Props {
@@ -109,17 +110,17 @@
   let projectTitleElement = $state<HTMLHeadingElement | null>(null);
   let showTopBarProjectName = $state(false);
 
-  // Delete confirmation state (remove-project confirmation lives in the
-  // shared projectActions module + App-level ProjectDeleteDialog)
-  let branchToDelete = $state<{ branch: Branch; project: Project } | null>(null);
-  let deletingBranches = $state<Set<string>>(new Set());
+  // Branch delete confirmation and the deletes in flight (remove-project
+  // confirmation lives in the shared projectActions module + App-level
+  // ProjectDeleteDialog)
+  const branchDeletion = new BranchDeletion();
 
   // Off screen (home shown over this project, or parked under settings / the
   // diff view), these would stay open on top.
   onViewHidden(() => {
     showNewProjectModal = false;
     showAddRepoModal = false;
-    branchToDelete = null;
+    branchDeletion.cancel();
   });
 
   // The workspace's project layer (App.svelte); the home grid stays mounted
@@ -552,7 +553,7 @@
       selectedProjectTransferring ||
       projectActions.pendingDelete ||
       projectActions.pendingTransfer ||
-      branchToDelete ||
+      branchDeletion.pending ||
       showNewProjectModal ||
       showAddRepoModal
     ) {
@@ -578,7 +579,7 @@
       selectedProjectDeleting ||
       projectActions.pendingDelete ||
       projectActions.pendingTransfer ||
-      branchToDelete ||
+      branchDeletion.pending ||
       showNewProjectModal ||
       showAddRepoModal ||
       document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]')
@@ -691,40 +692,7 @@
     const branches = branchesByProject.get(project.id) || [];
     const branch = branches.find((b) => b.id === branchId);
     if (branch) {
-      branchToDelete = { branch, project };
-    }
-  }
-
-  async function confirmDeleteBranch() {
-    if (!branchToDelete) return;
-    const { branch } = branchToDelete;
-    branchToDelete = null;
-
-    // Show "Deleting…" state on the card immediately
-    deletingBranches = new Set([...deletingBranches, branch.id]);
-
-    try {
-      if (branch.projectRepoId) {
-        await commands.removeProjectRepo(branch.projectId, branch.projectRepoId);
-        await projectsDataStore.refreshProject(branch.projectId);
-      } else {
-        await commands.deleteBranch(branch.id);
-        // Fallback for legacy branches without repo linkage
-        const existing = branchesByProject.get(branch.projectId) || [];
-        projectsDataStore.setBranchesByProject(
-          new Map(branchesByProject).set(
-            branch.projectId,
-            existing.filter((b) => b.id !== branch.id)
-          )
-        );
-      }
-    } catch (e) {
-      console.error('Failed to delete branch:', e);
-    } finally {
-      const next = new Set(deletingBranches);
-      next.delete(branch.id);
-      deletingBranches = next;
-      workspaceLifecycle.clearBranchState(branch.id);
+      branchDeletion.request(branch, branches, reposByProject.get(project.id) || []);
     }
   }
 
@@ -984,7 +952,7 @@
             {reposById}
             deleting={deletingProjectNames.has(project.id)}
             transferring={projectsDataStore.isProjectTransferring(project.id)}
-            {deletingBranches}
+            deletingBranches={branchDeletion.deleting}
             {worktreeErrors}
             {workspaceErrors}
             onRenameProject={handleRenameProject}
@@ -1022,28 +990,7 @@
   }}
 />
 
-<!-- Delete branch confirmation -->
-<AlertDialog.Root
-  open={branchToDelete !== null}
-  onOpenChange={(v) => !v && (branchToDelete = null)}
->
-  <AlertDialog.Content>
-    {#if branchToDelete}
-      <AlertDialog.Header>
-        <AlertDialog.Title>Delete Repo</AlertDialog.Title>
-        <AlertDialog.Description>
-          {`Delete repo for branch "${branchToDelete.branch.branchName}"? This removes its tracked branch and local worktree/remote workspace.`}
-        </AlertDialog.Description>
-      </AlertDialog.Header>
-      <AlertDialog.Footer>
-        <AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
-        <AlertDialog.Action variant="destructive" onclick={confirmDeleteBranch}>
-          Delete
-        </AlertDialog.Action>
-      </AlertDialog.Footer>
-    {/if}
-  </AlertDialog.Content>
-</AlertDialog.Root>
+<DeleteBranchDialog deletion={branchDeletion} />
 
 <style>
   .project-home {

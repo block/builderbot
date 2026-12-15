@@ -6486,7 +6486,7 @@ fn change_feed_deletes_publish_only_when_a_row_is_removed() {
     store.delete_branch(&branch.id).unwrap();
     assert!(rx.try_recv().is_err());
 
-    store.delete_project_repo(&repo.id).unwrap();
+    assert!(store.remove_unused_project_repo(&repo.id).unwrap());
     assert_eq!(
         rx.try_recv().unwrap(),
         super::StoreChange::Project {
@@ -6494,7 +6494,7 @@ fn change_feed_deletes_publish_only_when_a_row_is_removed() {
         }
     );
 
-    store.delete_project_repo(&repo.id).unwrap();
+    assert!(!store.remove_unused_project_repo(&repo.id).unwrap());
     assert!(rx.try_recv().is_err());
 }
 

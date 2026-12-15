@@ -2,6 +2,7 @@
 
 use rusqlite::{params, OptionalExtension};
 
+use super::branch_move::elect_primary_repo;
 use super::models::ProjectRepo;
 use super::{now_timestamp, Store, StoreChange, StoreError};
 
@@ -131,22 +132,32 @@ impl Store {
         Ok(())
     }
 
-    pub fn delete_project_repo(&self, repo_id: &str) -> Result<(), StoreError> {
-        let conn = self.conn.lock().unwrap();
-        // Resolved before the row disappears, published only if the delete lands.
-        // A no-op delete would otherwise publish `project_id: None`, which the
-        // frontend reads as its widest tier: drop every cached project-repo list
-        // and refetch in every window.
-        let project_id = Self::lookup_id(
-            &conn,
-            "SELECT project_id FROM project_repos WHERE id = ?1",
-            repo_id,
-        );
-        let rows = conn.execute("DELETE FROM project_repos WHERE id = ?1", params![repo_id])?;
-        if rows > 0 {
-            self.publish(StoreChange::Project { project_id });
+    /// Take a repository out of a project: delete its row, and when it was
+    /// the primary repo, promote the oldest repo left and denormalize it
+    /// onto the project (or clear that when none is left).
+    ///
+    /// Only a row no branch points at is removed, so its branches are
+    /// deleted first. `branches.project_repo_id` is `ON DELETE SET NULL`:
+    /// removing a row from under a branch would leave that branch resolving
+    /// to the project's primary repo instead. Returns whether the row went;
+    /// `false` is a row that still has a branch, or no such row.
+    pub fn remove_unused_project_repo(&self, repo_id: &str) -> Result<bool, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let removed_from = remove_unused_repo_row(&tx, repo_id, now_timestamp())?;
+        tx.commit()?;
+        // Published only if the delete lands. A no-op would otherwise publish
+        // `project_id: None`, which the frontend reads as its widest tier:
+        // drop every cached project-repo list and refetch in every window.
+        match removed_from {
+            Some(project_id) => {
+                self.publish(StoreChange::Project {
+                    project_id: Some(project_id),
+                });
+                Ok(true)
+            }
+            None => Ok(false),
         }
-        Ok(())
     }
 
     /// What `project_repos.branch_name` holds for a row, for tests of what
@@ -179,6 +190,34 @@ impl Store {
             updated_at: row.get(7)?,
         })
     }
+}
+
+/// Delete the repo row `repo_id` if no branch points at it, and return the
+/// project it was in. A row that was the project's primary has the next
+/// one elected in its place. `None` when the row stays or is not there.
+pub(super) fn remove_unused_repo_row(
+    tx: &rusqlite::Transaction<'_>,
+    repo_id: &str,
+    now: i64,
+) -> Result<Option<String>, StoreError> {
+    let removed: Option<(String, bool)> = tx
+        .query_row(
+            "DELETE FROM project_repos
+              WHERE id = ?1
+                AND NOT EXISTS (SELECT 1 FROM branches WHERE project_repo_id = ?1)
+              RETURNING project_id, is_primary",
+            params![repo_id],
+            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
+        )
+        .optional()?;
+    let Some((project_id, was_primary)) = removed else {
+        return Ok(None);
+    };
+    // A repo that was not the primary leaves the project row as it is.
+    if was_primary {
+        elect_primary_repo(tx, &project_id, now)?;
+    }
+    Ok(Some(project_id))
 }
 
 fn is_duplicate_project_repo_error(err: &rusqlite::Error) -> bool {

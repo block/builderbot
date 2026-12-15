@@ -327,7 +327,7 @@
       <DropdownMenu.Separator />
     {/if}
     <DropdownMenu.Item variant="destructive" onSelect={handleDeleteFromMenu}>
-      <Trash2 size={14} /> Delete Repo
+      <Trash2 size={14} /> Delete Branch
     </DropdownMenu.Item>
   </DropdownMenu.Content>
 </DropdownMenu.Root>

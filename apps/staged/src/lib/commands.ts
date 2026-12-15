@@ -815,10 +815,16 @@ export function resumeWorkspace(workspaceName: string): Promise<string[]> {
   return invokeCommand('resume_workspace', { workspaceName });
 }
 
+/**
+ * Delete one branch. Its siblings on the same project repo stay. The last
+ * branch on a repo takes the repo out of the project with it, so the repo
+ * lists are dropped as well as the branch lists.
+ */
 export async function deleteBranch(branchId: string): Promise<void> {
   await invokeCommand('delete_branch', { branchId });
   await Promise.all([
     invalidateCacheByCommand('list_branches_for_project'),
+    invalidateCacheByCommand('list_project_repos'),
     invalidateCache('get_branch_timeline', { branchId }),
   ]);
 }

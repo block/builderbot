@@ -69,13 +69,12 @@ fn project_row(id: &str, name: &str, location: &str) -> Value {
     json!({ "id": id, "name": name, "location": location, "createdBy": "session:s-1" })
 }
 
-fn repo_row(id: &str, repo: &str, subpath: Option<&str>, branch: &str, primary: bool) -> Value {
+fn repo_row(id: &str, repo: &str, subpath: Option<&str>, primary: bool) -> Value {
     json!({
         "id": id,
         "projectId": "p1",
         "githubRepo": repo,
         "subpath": subpath,
-        "branchName": branch,
         "isPrimary": primary,
         "reason": null,
     })
@@ -117,6 +116,17 @@ fn attached(rows: Vec<Value>) -> Vec<RepoRow> {
 
 fn message(err: &CtlError) -> String {
     err.to_string()
+}
+
+/// [`ensure_not_attached`] against an app whose project has `branches`.
+fn check_not_attached(
+    project: &Project,
+    rows: &[RepoRow],
+    branches: Value,
+    address: &RepoAddress,
+) -> Result<(), CtlError> {
+    let app = App::default().answer("list_branches_for_project", branches);
+    ensure_not_attached(app.invoke(), project, rows, address)
 }
 
 // -----------------------------------------------------------------------
@@ -345,13 +355,7 @@ fn create_reads_the_new_project_back_by_its_id_and_prints_it() {
         .answer("create_project", project_row("p1", "Fix login", "local"))
         .answer(
             "list_project_repos",
-            json!([repo_row(
-                "r1",
-                "acme/widgets",
-                Some("services/auth"),
-                "mt/fix-login",
-                true
-            )]),
+            json!([repo_row("r1", "acme/widgets", Some("services/auth"), true)]),
         )
         .answer(
             "list_branches_for_project",
@@ -402,7 +406,7 @@ fn create_reads_the_new_project_back_by_its_id_and_prints_it() {
             "ok": true,
             "project": project_row("p1", "Fix login", "local"),
             "repos": [{
-                "repo": repo_row("r1", "acme/widgets", Some("services/auth"), "mt/fix-login", true),
+                "repo": repo_row("r1", "acme/widgets", Some("services/auth"), true),
                 "branches": [local_branch("b1", "r1", "mt/fix-login")],
             }],
         })
@@ -435,7 +439,7 @@ fn a_remote_project_says_its_workspace_is_being_provisioned() {
         .answer("create_project", project_row("p1", "Fix login", "remote"))
         .answer(
             "list_project_repos",
-            json!([repo_row("r1", "acme/widgets", None, "fix-login", true)]),
+            json!([repo_row("r1", "acme/widgets", None, true)]),
         )
         .answer(
             "list_branches_for_project",
@@ -473,7 +477,7 @@ fn a_pull_request_adds_the_note_its_description_was_saved_as() {
         .answer("create_project", project_row("p1", "Fix login", "local"))
         .answer(
             "list_project_repos",
-            json!([repo_row("r1", "acme/widgets", None, "fix-login", true)]),
+            json!([repo_row("r1", "acme/widgets", None, true)]),
         )
         .answer("list_branches_for_project", json!([branch]))
         .answer(
@@ -527,7 +531,7 @@ fn a_branch_whose_pull_request_the_app_found_gets_its_note_too() {
         .answer("create_project", project_row("p1", "Fix login", "local"))
         .answer(
             "list_project_repos",
-            json!([repo_row("r1", "acme/widgets", None, "fix-login", true)]),
+            json!([repo_row("r1", "acme/widgets", None, true)]),
         )
         .answer("list_branches_for_project", json!([branch]))
         .answer("list_project_notes", json!([]));
@@ -593,7 +597,7 @@ fn a_create_that_landed_is_reported_when_the_re_read_fails() {
         .answer("create_project", project_row("p1", "Fix login", "local"))
         .answer(
             "list_project_repos",
-            json!([repo_row("r1", "acme/widgets", None, "fix-login", true)]),
+            json!([repo_row("r1", "acme/widgets", None, true)]),
         );
     let repo = repo_flags("acme/widgets");
     let err = create_with(
@@ -654,18 +658,16 @@ fn a_create_whose_answer_cannot_be_read_is_still_reported_as_landed() {
 fn a_repo_and_subpath_the_project_has_is_refused_naming_its_branch() {
     let project = project("p1", "Fix login");
     let rows = attached(vec![
-        repo_row(
-            "r1",
-            "acme/widgets",
-            Some("services/auth"),
-            "mt/fix-login",
-            true,
-        ),
-        repo_row("r2", "acme/gadgets", None, "mt/fix-login", false),
+        repo_row("r1", "acme/widgets", Some("services/auth"), true),
+        repo_row("r2", "acme/gadgets", None, false),
+    ]);
+    let branches = json!([
+        local_branch("b1", "r1", "mt/fix-login"),
+        local_branch("b2", "r2", "mt/fix-gadgets"),
     ]);
 
     let address = RepoAddress::parse("acme/widgets:services/auth").unwrap();
-    let err = ensure_not_attached(&project, &rows, &address).unwrap_err();
+    let err = check_not_attached(&project, &rows, branches.clone(), &address).unwrap_err();
     assert_eq!(err.exit_code(), 1);
     assert_eq!(
         message(&err),
@@ -683,7 +685,7 @@ fn a_repo_and_subpath_the_project_has_is_refused_naming_its_branch() {
         "acme/widgets: services/auth ",
     ] {
         let address = RepoAddress::parse(typed).unwrap();
-        let err = ensure_not_attached(&project, &rows, &address).unwrap_err();
+        let err = check_not_attached(&project, &rows, branches.clone(), &address).unwrap_err();
         assert!(
             message(&err).starts_with("already_attached: acme/widgets:services/auth is"),
             "{typed}: {err}"
@@ -692,12 +694,70 @@ fn a_repo_and_subpath_the_project_has_is_refused_naming_its_branch() {
     // The repo root, however it is spelt.
     for typed in ["Acme/Gadgets", "acme/gadgets:", "acme/gadgets:/"] {
         let address = RepoAddress::parse(typed).unwrap();
-        let err = ensure_not_attached(&project, &rows, &address).unwrap_err();
+        let err = check_not_attached(&project, &rows, branches.clone(), &address).unwrap_err();
         assert!(
-            message(&err).starts_with("already_attached: acme/gadgets is"),
+            message(&err).starts_with(
+                "already_attached: acme/gadgets is already attached to project \
+                 \"Fix login\", on branch mt/fix-gadgets."
+            ),
             "{typed}: {err}"
         );
     }
+}
+
+/// A repo row has no branch name of its own. The refusal names the branches
+/// that point at the row, oldest first whatever order the app lists them
+/// in, and leaves out the branches of the project's other repos.
+#[test]
+fn a_repo_with_several_branches_is_refused_naming_each() {
+    let project = project("p1", "Fix login");
+    let rows = attached(vec![
+        repo_row("r1", "acme/widgets", None, true),
+        repo_row("r2", "acme/gadgets", None, false),
+    ]);
+    let branch = |id: &str, repo: &str, name: &str, created_at: i64| {
+        let mut row = local_branch(id, repo, name);
+        row["createdAt"] = json!(created_at);
+        row
+    };
+    // The app lists the newest first.
+    let branches = json!([
+        branch("b3", "r1", "mt/fix-login-part-2", 300),
+        branch("b2", "r2", "mt/fix-gadgets", 200),
+        branch("b1", "r1", "mt/fix-login", 100),
+    ]);
+
+    let address = RepoAddress::parse("acme/widgets").unwrap();
+    let err = check_not_attached(&project, &rows, branches, &address).unwrap_err();
+    assert_eq!(err.exit_code(), 1);
+    assert_eq!(
+        message(&err),
+        "already_attached: acme/widgets is already attached to project \"Fix login\", on \
+         branches mt/fix-login, mt/fix-login-part-2. A project holds a repo once per subpath: \
+         address the existing one with --repo acme/widgets, or give a different subpath"
+    );
+}
+
+/// A repo whose branches are all gone, or whose branches cannot be read,
+/// is still attached: the refusal stands and names no branch.
+#[test]
+fn an_attached_repo_is_refused_when_no_branch_can_be_named() {
+    let project = project("p1", "Fix login");
+    let rows = attached(vec![repo_row("r1", "acme/widgets", None, true)]);
+    let address = RepoAddress::parse("acme/widgets").unwrap();
+    let expected = "already_attached: acme/widgets is already attached to project \
+                    \"Fix login\". A project holds a repo once per subpath: address the \
+                    existing one with --repo acme/widgets, or give a different subpath";
+
+    let err = check_not_attached(&project, &rows, json!([]), &address).unwrap_err();
+    assert_eq!(message(&err), expected);
+
+    // No answer scripted: the branch read fails in transport.
+    let app = App::default();
+    let err = ensure_not_attached(app.invoke(), &project, &rows, &address).unwrap_err();
+    assert_eq!(err.exit_code(), 1);
+    assert_eq!(message(&err), expected);
+    assert_eq!(app.commands(), vec!["list_branches_for_project"]);
 }
 
 #[test]
@@ -707,9 +767,9 @@ fn another_subpath_of_an_attached_repo_is_not_a_duplicate() {
         "r1",
         "acme/widgets",
         Some("services/auth"),
-        "mt/fix-login",
         true,
     )]);
+    let app = App::default();
     for typed in [
         "acme/widgets",
         "acme/widgets:services/billing",
@@ -719,13 +779,14 @@ fn another_subpath_of_an_attached_repo_is_not_a_duplicate() {
     ] {
         let address = RepoAddress::parse(typed).unwrap();
         assert!(
-            ensure_not_attached(&project, &rows, &address).is_ok(),
+            ensure_not_attached(app.invoke(), &project, &rows, &address).is_ok(),
             "{typed}"
         );
     }
-    assert!(
-        ensure_not_attached(&project, &[], &RepoAddress::parse("acme/widgets").unwrap()).is_ok()
-    );
+    let address = RepoAddress::parse("acme/widgets").unwrap();
+    assert!(ensure_not_attached(app.invoke(), &project, &[], &address).is_ok());
+    // A repo that is free is not worth a read of the project's branches.
+    assert!(app.commands().is_empty());
 }
 
 #[test]
@@ -737,12 +798,34 @@ fn a_duplicate_is_refused_before_anything_is_written() {
         )
         .answer(
             "list_project_repos",
-            json!([repo_row("r1", "acme/widgets", None, "mt/fix-login", true)]),
+            json!([repo_row("r1", "acme/widgets", None, true)]),
+        )
+        .answer(
+            "list_branches_for_project",
+            json!([local_branch("b1", "r1", "mt/fix-login")]),
         );
     let err =
         add_repo_with(app.invoke(), "Fix login", &repo_flags("Acme/Widgets"), None).unwrap_err();
-    assert!(message(&err).starts_with("already_attached: "), "{err}");
-    assert_eq!(app.commands(), vec!["list_projects", "list_project_repos"]);
+    assert!(
+        message(&err).starts_with(
+            "already_attached: acme/widgets is already attached to project \"Fix login\", \
+             on branch mt/fix-login."
+        ),
+        "{err}"
+    );
+    // Reads only: the branches are read to name them in the refusal.
+    assert_eq!(
+        app.commands(),
+        vec![
+            "list_projects",
+            "list_project_repos",
+            "list_branches_for_project"
+        ]
+    );
+    assert_eq!(
+        app.args_of("list_branches_for_project"),
+        json!({ "projectId": "p1" })
+    );
 }
 
 // -----------------------------------------------------------------------
@@ -836,18 +919,15 @@ fn args_of(calls: &[(String, Value)], command: &str) -> Value {
 
 #[test]
 fn add_repo_resolves_a_created_project_by_name_or_id_and_prints_the_repo() {
-    let added = repo_row("r2", "acme/gadgets", Some("api"), "created", false);
+    let added = repo_row("r2", "acme/gadgets", Some("api"), false);
     let script = AddScript {
         projects: json!([
             project_row("p1", "Mine", "local"),
             project_row("p2", "One I created", "local"),
         ]),
-        before: json!([repo_row("r1", "acme/widgets", None, "created", true)]),
+        before: json!([repo_row("r1", "acme/widgets", None, true)]),
         added: added.clone(),
-        after: json!([
-            repo_row("r1", "acme/widgets", None, "created", true),
-            added.clone()
-        ]),
+        after: json!([repo_row("r1", "acme/widgets", None, true), added.clone()]),
         branches: json!([
             local_branch("b1", "r1", "created"),
             local_branch("b2", "r2", "created"),
@@ -902,16 +982,13 @@ fn add_repo_resolves_a_created_project_by_name_or_id_and_prints_the_repo() {
 
 #[test]
 fn a_local_add_starts_a_worktree_and_shows_the_reason() {
-    let mut added = repo_row("r2", "acme/gadgets", None, "fix-login", false);
+    let mut added = repo_row("r2", "acme/gadgets", None, false);
     added["reason"] = json!("needs the client library");
     let script = AddScript {
         projects: json!([project_row("p1", "Fix login", "local")]),
-        before: json!([repo_row("r1", "acme/widgets", None, "fix-login", true)]),
+        before: json!([repo_row("r1", "acme/widgets", None, true)]),
         added: added.clone(),
-        after: json!([
-            repo_row("r1", "acme/widgets", None, "fix-login", true),
-            added
-        ]),
+        after: json!([repo_row("r1", "acme/widgets", None, true), added]),
         branches: json!([
             local_branch("b1", "r1", "fix-login"),
             local_branch("b2", "r2", "fix-login"),
@@ -939,7 +1016,7 @@ fn a_local_add_starts_a_worktree_and_shows_the_reason() {
 
 #[test]
 fn the_first_repo_of_a_remote_project_provisions_its_workspace() {
-    let added = repo_row("r1", "acme/widgets", None, "fix-login", true);
+    let added = repo_row("r1", "acme/widgets", None, true);
     let script = AddScript {
         projects: json!([project_row("p1", "Fix login", "remote")]),
         before: json!([]),
@@ -961,15 +1038,12 @@ fn the_first_repo_of_a_remote_project_provisions_its_workspace() {
 
 #[test]
 fn a_repo_joining_a_remote_projects_workspace_is_cloned_into_it() {
-    let added = repo_row("r2", "acme/gadgets", None, "fix-login", false);
+    let added = repo_row("r2", "acme/gadgets", None, false);
     let script = AddScript {
         projects: json!([project_row("p1", "Fix login", "remote")]),
-        before: json!([repo_row("r1", "acme/widgets", None, "fix-login", true)]),
+        before: json!([repo_row("r1", "acme/widgets", None, true)]),
         added: added.clone(),
-        after: json!([
-            repo_row("r1", "acme/widgets", None, "fix-login", true),
-            added
-        ]),
+        after: json!([repo_row("r1", "acme/widgets", None, true), added]),
         branches: json!([
             remote_branch("b1", "r1", "fix-login", "fix-login-1a2b3c"),
             remote_branch("b2", "r2", "fix-login", "fix-login-1a2b3c"),
@@ -1019,7 +1093,7 @@ fn setup_is_read_off_the_projects_branches() {
 
 #[test]
 fn add_repo_with_a_pull_request_names_the_note() {
-    let added = repo_row("r1", "acme/widgets", None, "fix-login", true);
+    let added = repo_row("r1", "acme/widgets", None, true);
     let mut branch = local_branch("b1", "r1", "fix-login");
     branch["prNumber"] = json!(42);
     let repo = RepoRequest::from_flags("acme/widgets", None, Some(42), None, false).unwrap();
@@ -1059,7 +1133,7 @@ fn add_repo_with_a_pull_request_names_the_note() {
 /// branches are listed.
 #[test]
 fn the_note_is_that_of_the_branch_the_add_made() {
-    let added = repo_row("r1", "acme/widgets", None, "fix-login", true);
+    let added = repo_row("r1", "acme/widgets", None, true);
     let mut made = local_branch("b1", "r1", "fix-login");
     made["prNumber"] = json!(42);
     made["createdAt"] = json!(10);
@@ -1117,13 +1191,7 @@ fn the_branch_made_with_a_repo_is_its_oldest() {
 
 #[test]
 fn an_add_that_landed_is_reported_when_the_re_read_fails() {
-    let added = repo_row(
-        "r1",
-        "acme/widgets",
-        Some("services/auth"),
-        "fix-login",
-        true,
-    );
+    let added = repo_row("r1", "acme/widgets", Some("services/auth"), true);
     let mut branch = local_branch("b1", "r1", "fix-login");
     branch["prNumber"] = json!(42);
     let repo =

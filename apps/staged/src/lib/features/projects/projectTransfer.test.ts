@@ -380,7 +380,6 @@ describe('placeholderPreflight', () => {
     id: 'r1',
     projectId: 'p1',
     githubRepo: 'org/beta',
-    branchName: 'feature',
     subpath: 'apps/beta',
     isPrimary: false,
     reason: null,

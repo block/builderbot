@@ -162,7 +162,6 @@ function repo(projectId: string, overrides: Partial<ProjectRepo>): ProjectRepo {
     id: `${projectId}-repo`,
     projectId,
     githubRepo: 'org/repo',
-    branchName: 'main',
     subpath: null,
     isPrimary: true,
     reason: null,

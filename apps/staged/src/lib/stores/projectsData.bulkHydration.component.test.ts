@@ -67,15 +67,15 @@ function branch(projectId: string, overrides: Partial<Branch> = {}): Branch {
   };
 }
 
+/** A project's one repo. `reason` marks which read a list came from. */
 function repo(projectId: string, overrides: Partial<ProjectRepo> = {}): ProjectRepo {
   return {
     id: `${projectId}-r`,
     projectId,
     githubRepo: `org/${projectId}`,
-    branchName: 'bulk',
     subpath: null,
     isPrimary: true,
-    reason: null,
+    reason: 'bulk',
     createdAt: 0,
     updatedAt: 0,
     ...overrides,
@@ -87,9 +87,9 @@ function branchesOf(name: string, ids: string[] = IDS): Record<string, Branch[]>
   return Object.fromEntries(ids.map((id) => [id, [branch(id, { branchName: name })]]));
 }
 
-/** An all-projects repo reply: one repo per project, on branch `name`. */
+/** An all-projects repo reply: one repo per project, marked `name`. */
 function reposOf(name: string, ids: string[] = IDS): Record<string, ProjectRepo[]> {
-  return Object.fromEntries(ids.map((id) => [id, [repo(id, { branchName: name })]]));
+  return Object.fromEntries(ids.map((id) => [id, [repo(id, { reason: name })]]));
 }
 
 function swr<T>(data: T, revalidating: Promise<T> | null = null): SwrResult<T> {
@@ -243,8 +243,9 @@ function branchNames(store: Store, ids: string[] = IDS): Record<string, string |
   );
 }
 
-function repoBranchNames(store: Store, ids: string[] = IDS): Record<string, string | undefined> {
-  return Object.fromEntries(ids.map((id) => [id, store.reposByProject.get(id)?.[0]?.branchName]));
+/** The reason each project's repo shows: which read its list came from. */
+function repoReads(store: Store, ids: string[] = IDS): Record<string, string | null | undefined> {
+  return Object.fromEntries(ids.map((id) => [id, store.reposByProject.get(id)?.[0]?.reason]));
 }
 
 beforeEach(() => {
@@ -264,7 +265,7 @@ beforeEach(() => {
     swr([branch(projectId, { branchName: 'single' })])
   );
   listProjectRepos = vi.fn(async (projectId: string) =>
-    swr([repo(projectId, { branchName: 'single' })])
+    swr([repo(projectId, { reason: 'single' })])
   );
   listBranchesByProject = vi.fn().mockResolvedValue(swr(branchesOf('bulk')));
   listProjectReposByProject = vi.fn().mockResolvedValue(swr(reposOf('bulk')));
@@ -324,7 +325,7 @@ describe('bulk hydration', () => {
     expect(listBranchesForProject).not.toHaveBeenCalled();
     expect(listProjectRepos).not.toHaveBeenCalled();
     expect(branchNames(store)).toEqual({ p1: 'bulk', p2: 'bulk', p3: 'bulk', p4: 'bulk' });
-    expect(repoBranchNames(store)).toEqual({ p1: 'bulk', p2: 'bulk', p3: 'bulk', p4: 'bulk' });
+    expect(repoReads(store)).toEqual({ p1: 'bulk', p2: 'bulk', p3: 'bulk', p4: 'bulk' });
     expect(store.allProjectsHydrated).toBe(true);
     expect(store.repoCountsByProject.get('p3')).toBe(1);
   });
@@ -457,7 +458,7 @@ describe('bulk hydration', () => {
     expect(listBranchesForProject.mock.calls.map(([id]) => id)).toEqual(['p4']);
     expect(listProjectRepos.mock.calls.map(([id]) => id)).toEqual(['p4']);
     expect(branchNames(store)).toEqual({ p1: 'bulk', p2: 'bulk', p3: 'bulk', p4: 'single' });
-    expect(repoBranchNames(store).p4).toBe('single');
+    expect(repoReads(store).p4).toBe('single');
     expect(store.allProjectsHydrated).toBe(true);
   });
 
@@ -479,7 +480,7 @@ describe('bulk hydration', () => {
     own.resolve(swr([branch('p4', { branchName: 'single' })]));
     await sweep;
     expect(branchNames(store).p4).toBe('single');
-    expect(repoBranchNames(store).p4).toBe('single');
+    expect(repoReads(store).p4).toBe('single');
   });
 
   it('applies neither list of a project that only the branch reply lacks', async () => {
@@ -495,12 +496,12 @@ describe('bulk hydration', () => {
     // Holding a project's repos is what says its fetch succeeded (the
     // project-delete check): p4's did not.
     expect(store.reposByProject.has('p4')).toBe(false);
-    expect(repoBranchNames(store)).toEqual({ p1: 'bulk', p2: 'bulk', p3: 'bulk', p4: undefined });
+    expect(repoReads(store)).toEqual({ p1: 'bulk', p2: 'bulk', p3: 'bulk', p4: undefined });
     expect(store.isProjectHydrated('p4')).toBe(true);
     // It is owed a read, which brings both lists.
     await store.ensureProjectHydrated('p4');
     expect(branchNames(store).p4).toBe('single');
-    expect(repoBranchNames(store).p4).toBe('single');
+    expect(repoReads(store).p4).toBe('single');
   });
 
   it('skips a project that left the list while the read was out', async () => {
@@ -575,7 +576,7 @@ describe('bulk hydration: load generation', () => {
 
     expect(listBranchesByProject).toHaveBeenCalledTimes(2);
     expect(branchNames(store)).toEqual({ p1: 'fresh', p2: 'fresh', p3: 'fresh', p4: 'fresh' });
-    expect(repoBranchNames(store)).toEqual({
+    expect(repoReads(store)).toEqual({
       p1: 'fresh',
       p2: 'fresh',
       p3: 'fresh',
@@ -602,7 +603,7 @@ describe('bulk hydration: read ordering per project', () => {
 
     // The bulk reply was read before p2's refresh: it must not put p2 back.
     expect(branchNames(store)).toEqual({ p1: 'bulk', p2: 'single', p3: 'bulk', p4: 'bulk' });
-    expect(repoBranchNames(store)).toEqual({
+    expect(repoReads(store)).toEqual({
       p1: 'bulk',
       p2: 'single',
       p3: 'bulk',
@@ -623,11 +624,11 @@ describe('bulk hydration: read ordering per project', () => {
     expect(branchNames(store).p2).toBe('bulk');
 
     early.resolve(swr([branch('p2', { branchName: 'early' })]));
-    earlyRepos.resolve(swr([repo('p2', { branchName: 'early' })]));
+    earlyRepos.resolve(swr([repo('p2', { reason: 'early' })]));
     await refresh;
 
     expect(branchNames(store).p2).toBe('bulk');
-    expect(repoBranchNames(store).p2).toBe('bulk');
+    expect(repoReads(store).p2).toBe('bulk');
   });
 
   it('sets aside the entry of a project written locally meanwhile, and reads it again', async () => {
@@ -750,13 +751,13 @@ describe('bulk hydration: cached reads (web)', () => {
       p3: 'cached',
       p4: 'cached',
     });
-    expect(repoBranchNames(store).p1).toBe('cached');
+    expect(repoReads(store).p1).toBe('cached');
     expect(store.allProjectsHydrated).toBe(true);
 
     // The two revalidations land on their own, in either order.
     freshRepos.resolve(reposOf('fresh'));
     await settle();
-    expect(repoBranchNames(store)).toEqual({
+    expect(repoReads(store)).toEqual({
       p1: 'fresh',
       p2: 'fresh',
       p3: 'fresh',
@@ -855,7 +856,7 @@ describe('bulk hydration: cached reads (web)', () => {
       p3: 'cached',
       p4: 'cached',
     });
-    expect(repoBranchNames(store).p1).toBe('cached');
+    expect(repoReads(store).p1).toBe('cached');
     store.stopListeners();
   });
 
@@ -938,7 +939,7 @@ describe('bulk hydration: projects a cached reply lacks (web)', () => {
 
     const allFresh = { p1: 'fresh', p2: 'fresh', p3: 'fresh', p4: 'fresh' };
     expect(branchNames(store)).toEqual(allFresh);
-    expect(repoBranchNames(store)).toEqual(allFresh);
+    expect(repoReads(store)).toEqual(allFresh);
     expect(store.allProjectsHydrated).toBe(true);
     expect(listBranchesByProject).toHaveBeenCalledTimes(1);
     expect(listBranchesForProject).not.toHaveBeenCalled();
@@ -998,7 +999,7 @@ describe('bulk hydration: projects a cached reply lacks (web)', () => {
     await sweep;
 
     expect(branchNames(store)).toEqual({ p1: 'fresh', p2: 'fresh', p3: 'fresh', p4: 'fresh' });
-    expect(repoBranchNames(store)).toEqual({
+    expect(repoReads(store)).toEqual({
       p1: 'cached',
       p2: 'cached',
       p3: 'cached',
@@ -1068,7 +1069,7 @@ describe('bulk hydration: projects a cached reply lacks (web)', () => {
 
     expect(listBranchesForProject.mock.calls.map(([id]) => id)).toEqual(LACKING);
     expect(branchNames(store)).toEqual({ p1: 'cached', p2: 'single', p3: 'single', p4: 'single' });
-    expect(repoBranchNames(store)).toEqual({
+    expect(repoReads(store)).toEqual({
       p1: 'fresh',
       p2: 'single',
       p3: 'single',
@@ -1158,7 +1159,7 @@ describe('bulk hydration: projects a cached reply lacks (web)', () => {
     // them: older than that refresh, for p2 alone.
     const names = { p1: 'fresh', p2: 'single', p3: 'fresh', p4: 'fresh' };
     expect(branchNames(store)).toEqual(names);
-    expect(repoBranchNames(store)).toEqual(names);
+    expect(repoReads(store)).toEqual(names);
     expect(store.allProjectsHydrated).toBe(true);
   });
 
@@ -1213,7 +1214,7 @@ describe('bulk hydration: projects a cached reply lacks (web)', () => {
     expect(branchNames(store).p4).toBeUndefined();
     await store.ensureProjectHydrated('p4');
     expect(branchNames(store).p4).toBe('single');
-    expect(repoBranchNames(store).p4).toBe('single');
+    expect(repoReads(store).p4).toBe('single');
   });
 });
 
@@ -1246,7 +1247,7 @@ describe('bulk hydration: reloads', () => {
       p3: 'reloaded',
       p4: 'reloaded',
     });
-    expect(repoBranchNames(store).p4).toBe('reloaded');
+    expect(repoReads(store).p4).toBe('reloaded');
     store.stopListeners();
   });
 
@@ -1342,7 +1343,7 @@ describe('bulk hydration: a read that fails', () => {
     expect(listProjectReposByProject).toHaveBeenCalledTimes(2);
     expect(listBranchesForProject).not.toHaveBeenCalled();
     expect(branchNames(store)).toEqual(ALL_BULK);
-    expect(repoBranchNames(store)).toEqual(ALL_BULK);
+    expect(repoReads(store)).toEqual(ALL_BULK);
     expect(store.allProjectsHydrated).toBe(true);
     expect(warn).toHaveBeenCalledWith(
       '[projectsData] Reading 4 projects in bulk failed, trying once more:',
@@ -1458,7 +1459,7 @@ describe('bulk hydration: a read that fails', () => {
 
     expect(listBranchesByProject).toHaveBeenCalledTimes(2);
     expect(listProjectReposByProject).toHaveBeenCalledTimes(2);
-    expect(repoBranchNames(store)).toEqual(ALL_BULK);
+    expect(repoReads(store)).toEqual(ALL_BULK);
   });
 
   it('retries a forced read as a forced read', async () => {
@@ -1527,7 +1528,7 @@ describe('bulk hydration: a read that fails', () => {
     expect(listBranchesByProject).toHaveBeenCalledTimes(3);
     expect(listBranchesForProject).not.toHaveBeenCalled();
     expect(branchNames(store)).toEqual(ALL_BULK);
-    expect(repoBranchNames(store)).toEqual(ALL_BULK);
+    expect(repoReads(store)).toEqual(ALL_BULK);
     // Read now, so the next ask is a no-op again.
     await store.ensureProjectsHydrated();
     expect(listBranchesByProject).toHaveBeenCalledTimes(3);
@@ -1757,7 +1758,7 @@ describe('bulk hydration: the feed’s lag recovery', () => {
     expect(listBranchesForProject).not.toHaveBeenCalled();
     expect(listProjectRepos).not.toHaveBeenCalled();
     expect(branchNames(store)).toEqual(ALL_RECOVERED);
-    expect(repoBranchNames(store)).toEqual(ALL_RECOVERED);
+    expect(repoReads(store)).toEqual(ALL_RECOVERED);
     store.stopListeners();
   });
 

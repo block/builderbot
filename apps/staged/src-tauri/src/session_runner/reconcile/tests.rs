@@ -453,9 +453,8 @@ impl Fixture {
         // A project repo gives the branch a checkout on the workstation
         // (`home:test-repo`), which the attach and a Stop's backfill load the
         // session in.
-        let project_repo =
-            store::ProjectRepo::new(&project.id, "test-owner/test-repo", "main", None);
-        store.create_project_repo(&project_repo).unwrap();
+        let project_repo = store::ProjectRepo::new(&project.id, "test-owner/test-repo", None);
+        store.create_project_repo(&project_repo, "main").unwrap();
         let branch = store::Branch::new_remote(&project.id, "remote", "main", "ws-1")
             .with_project_repo(&project_repo.id);
         store.create_branch(&branch).unwrap();

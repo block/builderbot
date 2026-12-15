@@ -185,42 +185,75 @@ fn normalize_subpath(subpath: Option<&str>) -> Option<&str> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
-/// Refuse a repo and subpath the project already has, naming the branch it
-/// has there. Repo names compare without case, as GitHub's do. Subpaths
-/// compare exactly, once normalised.
+/// Refuse a repo and subpath the project already has, naming the branches
+/// it has there. Repo names compare without case, as GitHub's do. Subpaths
+/// compare exactly, once normalised. The branches are read only for a
+/// refusal, so a repo that is free costs no extra call.
 ///
 /// The app refuses the same thing when the row is written. This answers
 /// first, before the app asks GitHub about the repo, and says more. It
 /// cannot see a fork that a pull request swaps for its parent. The app's
 /// own refusal covers that.
 pub(crate) fn ensure_not_attached(
+    mut invoke: impl FnMut(&str, Value) -> Result<Value, CtlError>,
     project: &Project,
     attached: &[RepoRow],
     address: &RepoAddress,
 ) -> Result<(), CtlError> {
-    let wanted_repo = address.github_repo.trim();
-    let wanted_subpath = normalize_subpath(address.subpath.as_deref());
-    let Some(existing) = attached.iter().find(|row| {
-        row.github_repo.eq_ignore_ascii_case(wanted_repo)
-            && normalize_subpath(row.subpath.as_deref()) == wanted_subpath
-    }) else {
+    let Some(existing) = find_attached(attached, address) else {
         return Ok(());
     };
+    // The refusal stands whether or not the branches can be read; they
+    // only say more about it.
+    let branches = invoke(
+        "list_branches_for_project",
+        json!({ "projectId": project.id }),
+    )
+    .and_then(|raw| parse::<Vec<BranchRow>>(&raw, "branch list"))
+    .unwrap_or_default();
+    Err(already_attached(project, existing, &branches))
+}
+
+/// The repo row a project already has for `address`, if any.
+fn find_attached<'a>(attached: &'a [RepoRow], address: &RepoAddress) -> Option<&'a RepoRow> {
+    let wanted_repo = address.github_repo.trim();
+    let wanted_subpath = normalize_subpath(address.subpath.as_deref());
+    attached.iter().find(|row| {
+        row.github_repo.eq_ignore_ascii_case(wanted_repo)
+            && normalize_subpath(row.subpath.as_deref()) == wanted_subpath
+    })
+}
+
+/// The `already_attached` refusal for `existing`, naming the branches the
+/// project has on it, oldest first. `project_branches` is every branch of
+/// the project. A repo row carries no branch name of its own: its branches
+/// are the ones that point at it.
+fn already_attached(
+    project: &Project,
+    existing: &RepoRow,
+    project_branches: &[BranchRow],
+) -> CtlError {
     let shown = repo_address(&existing.github_repo, existing.subpath.as_deref());
-    let branch = if existing.branch_name.is_empty() {
-        String::new()
-    } else {
-        format!(", on branch {}", existing.branch_name)
+    let mut on_repo: Vec<&BranchRow> = project_branches
+        .iter()
+        .filter(|b| b.project_repo_id.as_deref() == Some(existing.id.as_str()))
+        .collect();
+    on_repo.sort_by_key(|b| b.created_at);
+    let names: Vec<&str> = on_repo.iter().map(|b| b.branch_name.as_str()).collect();
+    let branches = match names.as_slice() {
+        [] => String::new(),
+        [name] => format!(", on branch {name}"),
+        names => format!(", on branches {}", names.join(", ")),
     };
-    Err(CtlError::command(
+    CtlError::command(
         "already_attached",
         format!(
-            "{shown} is already attached to project {:?}{branch}. A project holds a repo \
+            "{shown} is already attached to project {:?}{branches}. A project holds a repo \
              once per subpath: address the existing one with --repo {shown}, or give a \
              different subpath",
             project.name
         ),
-    ))
+    )
 }
 
 // =============================================================================
@@ -596,7 +629,7 @@ pub(crate) fn add_repo_with(
 
     let attached_raw = invoke("list_project_repos", json!({ "projectId": project.id }))?;
     let attached: Vec<RepoRow> = parse(&attached_raw, "project repo list")?;
-    ensure_not_attached(&project, &attached, &repo.address)?;
+    ensure_not_attached(&mut invoke, &project, &attached, &repo.address)?;
 
     let args = add_repo_args(&project.id, repo, reason);
     let added = invoke("add_project_repo", args.clone())?;

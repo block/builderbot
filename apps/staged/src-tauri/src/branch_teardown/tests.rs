@@ -175,13 +175,8 @@ fn cleanup_lanes_follow_the_clone_directory() {
     let project = Project::new("block/builderbot");
     store.create_project(&project).unwrap();
     let repo = |github_repo: &str, subpath: &str| {
-        let repo = ProjectRepo::new(
-            &project.id,
-            github_repo,
-            "feature",
-            Some(subpath.to_string()),
-        );
-        store.create_project_repo(&repo).unwrap();
+        let repo = ProjectRepo::new(&project.id, github_repo, Some(subpath.to_string()));
+        store.create_project_repo(&repo, "feature").unwrap();
         repo
     };
     let staged = repo("block/builderbot", "apps/staged");

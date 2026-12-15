@@ -495,7 +495,6 @@ describe('BranchCard header repo label', () => {
     id: 'repo-1',
     projectId: 'project-1',
     githubRepo: 'acme/widgets',
-    branchName: 'feature',
     subpath: null,
     isPrimary: true,
     reason: null,

@@ -164,13 +164,12 @@ mod tests {
         let beta = project(&store, "beta");
         let empty = project(&store, "empty");
 
-        let secondary =
-            ProjectRepo::new(&alpha.id, "acme/tools", "feature", Some("cli".to_string()));
-        store.create_project_repo(&secondary).unwrap();
-        let primary = ProjectRepo::new(&alpha.id, "acme/storefront", "feature", None).primary();
-        store.create_project_repo(&primary).unwrap();
-        let other = ProjectRepo::new(&beta.id, "acme/ledger", "other", None).primary();
-        store.create_project_repo(&other).unwrap();
+        let secondary = ProjectRepo::new(&alpha.id, "acme/tools", Some("cli".to_string()));
+        store.create_project_repo(&secondary, "feature").unwrap();
+        let primary = ProjectRepo::new(&alpha.id, "acme/storefront", None).primary();
+        store.create_project_repo(&primary, "feature").unwrap();
+        let other = ProjectRepo::new(&beta.id, "acme/ledger", None).primary();
+        store.create_project_repo(&other, "other").unwrap();
 
         let listed = list_project_repos_by_project_impl(&store).unwrap();
 

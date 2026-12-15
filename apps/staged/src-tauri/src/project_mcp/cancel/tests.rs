@@ -40,8 +40,8 @@ impl Fixture {
         let store = Arc::new(Store::in_memory().unwrap());
         let project = Project::new("test-owner/test-repo");
         store.create_project(&project).unwrap();
-        let repo = ProjectRepo::new(&project.id, "test-owner/test-repo", "main", None);
-        store.create_project_repo(&repo).unwrap();
+        let repo = ProjectRepo::new(&project.id, "test-owner/test-repo", None);
+        store.create_project_repo(&repo, "main").unwrap();
         let branch = Branch::new(&project.id, "feature", "main").with_project_repo(&repo.id);
         store.create_branch(&branch).unwrap();
 

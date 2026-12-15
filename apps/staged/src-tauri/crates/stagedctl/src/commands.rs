@@ -589,9 +589,6 @@ pub(crate) struct RepoRow {
     pub(crate) subpath: Option<String>,
     #[serde(default)]
     pub(crate) is_primary: bool,
-    /// The branch the repo was attached with.
-    #[serde(default)]
-    pub(crate) branch_name: String,
     /// Why the repo was added, when the caller that added it said.
     #[serde(default)]
     pub(crate) reason: Option<String>,

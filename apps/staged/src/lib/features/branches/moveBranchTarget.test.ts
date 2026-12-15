@@ -23,7 +23,6 @@ function project(overrides: Partial<Project> & { id: string; name: string }): Pr
 function repo(overrides: Partial<ProjectRepo> & { id: string; githubRepo: string }): ProjectRepo {
   return {
     projectId: 'p',
-    branchName: 'main',
     subpath: null,
     isPrimary: false,
     reason: null,

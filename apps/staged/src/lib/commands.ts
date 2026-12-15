@@ -407,14 +407,6 @@ export async function addProjectRepo(
   return repo;
 }
 
-export function updateProjectRepoBranchName(
-  projectId: string,
-  projectRepoId: string,
-  branchName: string
-): Promise<void> {
-  return invokeCommand('update_project_repo_branch_name', { projectId, projectRepoId, branchName });
-}
-
 export async function removeProjectRepo(projectId: string, projectRepoId: string): Promise<void> {
   await invokeCommand('remove_project_repo', { projectId, projectRepoId });
   await invalidateCache('list_project_repos', { projectId });

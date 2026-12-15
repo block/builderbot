@@ -3548,11 +3548,10 @@ fn test_branch_head_repo_migration_copies_the_repo_rows_fork_to_its_branches() {
     let store = Store::new(&path).unwrap();
     let project = Project::new("acme/widgets");
     store.create_project(&project).unwrap();
-    let fork_row = ProjectRepo::new(&project.id, "acme/widgets", "fix-login", None).primary();
-    let plain_row = ProjectRepo::new(&project.id, "acme/gadgets", "feature", None);
-    for repo in [&fork_row, &plain_row] {
-        store.create_project_repo(repo).unwrap();
-    }
+    let fork_row = ProjectRepo::new(&project.id, "acme/widgets", None).primary();
+    let plain_row = ProjectRepo::new(&project.id, "acme/gadgets", None);
+    store.create_project_repo(&fork_row, "fix-login").unwrap();
+    store.create_project_repo(&plain_row, "feature").unwrap();
     let on = |repo: &ProjectRepo, name: &str| {
         let branch = Branch::new(&project.id, name, "origin/main").with_project_repo(&repo.id);
         store.create_branch(&branch).unwrap();

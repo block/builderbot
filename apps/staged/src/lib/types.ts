@@ -82,11 +82,15 @@ export interface NewTag {
 /** What `deleteTagGroup` does with the group's tags. */
 export type DeleteTagGroupMode = 'ungroup' | 'deleteTags';
 
+/**
+ * A repository and subpath attached to a project. It carries no branch
+ * name: a project can have several branches on one repo, and they are the
+ * `Branch` rows whose `projectRepoId` is this row's id.
+ */
 export interface ProjectRepo {
   id: string;
   projectId: string;
   githubRepo: string;
-  branchName: string;
   subpath: string | null;
   isPrimary: boolean;
   reason: string | null;

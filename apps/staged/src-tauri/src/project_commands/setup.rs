@@ -176,8 +176,8 @@ mod tests {
         let store = Store::in_memory().unwrap();
         let project = store::Project::named("Two branches");
         store.create_project(&project).unwrap();
-        let repo = store::ProjectRepo::new(&project.id, "acme/widgets", "feature-a", None);
-        store.create_project_repo(&repo).unwrap();
+        let repo = store::ProjectRepo::new(&project.id, "acme/widgets", None);
+        store.create_project_repo(&repo, "feature-a").unwrap();
         let mut older =
             store::Branch::new(&project.id, "feature-a", "origin/main").with_project_repo(&repo.id);
         older.created_at = 1_000;

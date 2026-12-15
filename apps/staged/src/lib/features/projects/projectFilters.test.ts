@@ -29,7 +29,6 @@ function projectRepo(overrides: Partial<ProjectRepo> = {}): ProjectRepo {
     id: 'r1',
     projectId: 'p1',
     githubRepo: 'org/alpha',
-    branchName: 'feature',
     subpath: null,
     isPrimary: true,
     reason: null,

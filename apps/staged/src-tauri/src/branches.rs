@@ -2089,17 +2089,12 @@ pub(crate) fn create_and_link_worktree<R: tauri::Runtime>(
         }
     }
 
-    // If we picked a different local branch name, persist it. The branch on
-    // origin is not stored; the upstream set above carries it.
+    // If we picked a different local branch name, persist it on the branch.
+    // The branch on origin is not stored; the upstream set above carries it.
     if local_branch_name != branch.branch_name {
         store
             .update_branch_name(&branch.id, &local_branch_name)
             .map_err(|e| e.to_string())?;
-        if let Some(repo_id) = &branch.project_repo_id {
-            store
-                .update_project_repo_branch_name(&branch.project_id, repo_id, &local_branch_name)
-                .map_err(|e| e.to_string())?;
-        }
     }
 
     let worktree_str = worktree_path
@@ -2819,7 +2814,6 @@ fn plan_branch_move(
                 let mut clone = store::ProjectRepo::new(
                     target_project_id,
                     &repo.github_repo,
-                    &repo.branch_name,
                     repo.subpath.clone(),
                 );
                 clone.reason = repo.reason.clone();
@@ -2836,7 +2830,6 @@ fn plan_branch_move(
         None => store::RepoPlacement::Clone(store::ProjectRepo::new(
             target_project_id,
             &github_repo,
-            &branch.branch_name,
             subpath.clone(),
         )),
     };
@@ -3151,7 +3144,8 @@ pub(crate) fn rename_local_branch(
     record_branch_rename(store, branch, new_name)
 }
 
-/// Store the new local name for `branch` (and its project-repo row, if any).
+/// Store the new local name for `branch`. Its project-repo row is not
+/// written: the row can hold other branches, and it carries no branch name.
 pub(crate) fn record_branch_rename(
     store: &Arc<Store>,
     branch: &store::Branch,
@@ -3160,13 +3154,7 @@ pub(crate) fn record_branch_rename(
     crate::project_transfer::ensure_branch_not_transferring(&branch.id)?;
     store
         .update_branch_name(&branch.id, new_name)
-        .map_err(|e| e.to_string())?;
-    if let Some(repo_id) = &branch.project_repo_id {
-        store
-            .update_project_repo_branch_name(&branch.project_id, repo_id, new_name)
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+        .map_err(|e| e.to_string())
 }
 
 /// Parse a git/gh progress line into a phase name and percentage.
@@ -3753,10 +3741,9 @@ mod tests {
         let repo = store::ProjectRepo::new(
             &project.id,
             "block/builderbot",
-            "feature",
             Some("apps/staged".to_string()),
         );
-        store.create_project_repo(&repo).unwrap();
+        store.create_project_repo(&repo, "feature").unwrap();
         let branch = store::Branch::new_remote(&project.id, "feature", "main", "ws-1")
             .with_project_repo(&repo.id);
 
@@ -3830,10 +3817,9 @@ mod tests {
         let repo = store::ProjectRepo::new(
             &project.id,
             "block/builderbot",
-            "feature",
             Some("apps/staged".to_string()),
         );
-        store.create_project_repo(&repo).unwrap();
+        store.create_project_repo(&repo, "feature").unwrap();
 
         let branch = store::Branch::new(&project.id, "feature", "main").with_project_repo(&repo.id);
         let working_dir = local_branch_session_working_dir(
@@ -3897,10 +3883,9 @@ mod tests {
         let repo = store::ProjectRepo::new(
             &project.id,
             "block/builderbot",
-            "feature",
             Some("apps/staged".to_string()),
         );
-        store.create_project_repo(&repo).unwrap();
+        store.create_project_repo(&repo, "feature").unwrap();
         let branch = store::Branch::new_remote(&project.id, "feature", "main", "ws-1")
             .with_project_repo(&repo.id);
 
@@ -3924,8 +3909,8 @@ mod tests {
         let store = Store::in_memory().unwrap();
         let project = store::Project::new("squareup/g2");
         store.create_project(&project).unwrap();
-        let repo = store::ProjectRepo::new(&project.id, "squareup/g2", "feature", None);
-        store.create_project_repo(&repo).unwrap();
+        let repo = store::ProjectRepo::new(&project.id, "squareup/g2", None);
+        store.create_project_repo(&repo, "feature").unwrap();
         let branch = store::Branch::new_remote(&project.id, "feature", "main", "ws-1")
             .with_project_repo(&repo.id);
 
@@ -4357,8 +4342,8 @@ mod tests {
         store.create_project(&source).unwrap();
         store.create_project(&target).unwrap();
 
-        let repo = store::ProjectRepo::new(&source.id, "acme/widgets", "feature", None).primary();
-        store.create_project_repo(&repo).unwrap();
+        let repo = store::ProjectRepo::new(&source.id, "acme/widgets", None).primary();
+        store.create_project_repo(&repo, "feature").unwrap();
         let branch =
             store::Branch::new(&source.id, "feature", "origin/main").with_project_repo(&repo.id);
         store.create_branch(&branch).unwrap();
@@ -4419,7 +4404,7 @@ mod tests {
         match plan.mv.repo {
             store::RepoPlacement::Clone(repo) => {
                 assert_eq!(repo.github_repo, "acme/widgets");
-                assert_eq!(repo.branch_name, "legacy");
+                assert_eq!(repo.project_id, f.target.id);
             }
             other => panic!("expected a materialized repo row, got {other:?}"),
         }
@@ -4456,9 +4441,10 @@ mod tests {
         assert!(err.contains("remote workspace"), "unexpected error: {err}");
 
         // …and the same when the branch is leaving a remote project.
-        let remote_repo =
-            store::ProjectRepo::new(&remote.id, "acme/other", "feature", None).primary();
-        f.store.create_project_repo(&remote_repo).unwrap();
+        let remote_repo = store::ProjectRepo::new(&remote.id, "acme/other", None).primary();
+        f.store
+            .create_project_repo(&remote_repo, "feature")
+            .unwrap();
         let remote_branch = store::Branch::new(&remote.id, "feature", "origin/main")
             .with_project_repo(&remote_repo.id);
         f.store.create_branch(&remote_branch).unwrap();
@@ -4556,12 +4542,10 @@ mod tests {
     fn plan_move_rejects_a_destination_that_already_has_the_repo() {
         let f = move_fixture();
         f.store
-            .create_project_repo(&store::ProjectRepo::new(
-                &f.target.id,
-                "acme/widgets",
+            .create_project_repo(
+                &store::ProjectRepo::new(&f.target.id, "acme/widgets", None),
                 "main",
-                None,
-            ))
+            )
             .unwrap();
 
         let err = plan_branch_move(&f.store, &f.branch.id, &f.target.id).unwrap_err();
@@ -4578,12 +4562,10 @@ mod tests {
     fn plan_move_treats_a_null_and_an_empty_subpath_as_the_same_repo() {
         let f = move_fixture();
         f.store
-            .create_project_repo(&store::ProjectRepo::new(
-                &f.target.id,
-                "acme/widgets",
+            .create_project_repo(
+                &store::ProjectRepo::new(&f.target.id, "acme/widgets", Some(String::new())),
                 "main",
-                Some(String::new()),
-            ))
+            )
             .unwrap();
 
         let err = plan_branch_move(&f.store, &f.branch.id, &f.target.id).unwrap_err();
@@ -5829,9 +5811,8 @@ mod upstream_tracking_tests {
     fn a_fork_pr_worktree_tracks_nothing_even_when_origin_has_the_same_name() {
         let (origin, clone, _stale) = clone_of_origin(false);
         let (store, project) = store_with_project();
-        let repo =
-            store::ProjectRepo::new(&project.id, "acme/widgets", "feature-x", None).primary();
-        store.create_project_repo(&repo).unwrap();
+        let repo = store::ProjectRepo::new(&project.id, "acme/widgets", None).primary();
+        store.create_project_repo(&repo, "feature-x").unwrap();
         let branch = store::Branch::new(&project.id, "feature-x", "main")
             .with_pr(7)
             .with_project_repo(&repo.id)
@@ -5867,8 +5848,8 @@ mod upstream_tracking_tests {
         let (store, project) = store_with_project();
         // One repo slug per case: a repo can be attached to a project once.
         let branch_with = |github_repo: &str, head_repo: Option<&str>| {
-            let repo = store::ProjectRepo::new(&project.id, github_repo, "feature-x", None);
-            store.create_project_repo(&repo).unwrap();
+            let repo = store::ProjectRepo::new(&project.id, github_repo, None);
+            store.create_project_repo(&repo, "feature-x").unwrap();
             store::Branch::new(&project.id, "feature-x", "main")
                 .with_pr(7)
                 .with_project_repo(&repo.id)
@@ -5893,8 +5874,8 @@ mod upstream_tracking_tests {
     #[test]
     fn a_fork_headed_branch_and_its_sibling_on_one_repo_answer_for_themselves() {
         let (store, project) = store_with_project();
-        let repo = store::ProjectRepo::new(&project.id, "acme/widgets", "fix-login", None);
-        store.create_project_repo(&repo).unwrap();
+        let repo = store::ProjectRepo::new(&project.id, "acme/widgets", None);
+        store.create_project_repo(&repo, "fix-login").unwrap();
         let from_fork = store::Branch::new(&project.id, "fix-login", "main")
             .with_pr(7)
             .with_project_repo(&repo.id)

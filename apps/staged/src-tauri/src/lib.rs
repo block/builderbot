@@ -850,27 +850,6 @@ async fn set_primary_project_repo(
     .map_err(|e| format!("set_primary_project_repo task failed: {e}"))?
 }
 
-#[tauri::command(rename_all = "camelCase")]
-async fn update_project_repo_branch_name(
-    store: tauri::State<'_, Mutex<Option<Arc<Store>>>>,
-    project_id: String,
-    project_repo_id: String,
-    branch_name: String,
-) -> Result<(), String> {
-    let store = get_store(&store)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let trimmed = branch_name.trim();
-        if trimmed.is_empty() {
-            return Err("Branch name is required".to_string());
-        }
-        store
-            .update_project_repo_branch_name(&project_id, &project_repo_id, trimmed)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| format!("update_project_repo_branch_name task failed: {e}"))?
-}
-
 #[tauri::command]
 async fn delete_project(
     app_handle: tauri::AppHandle,
@@ -2616,7 +2595,6 @@ pub fn run() {
             list_recent_repos,
             get_suggested_repos,
             add_project_repo,
-            update_project_repo_branch_name,
             clear_project_repo_reason,
             remove_project_repo,
             set_primary_project_repo,

@@ -229,9 +229,8 @@ mod tests {
         let store = Store::in_memory().unwrap();
         let project = store::Project::new("owner/widgets");
         store.create_project(&project).unwrap();
-        let repo =
-            store::ProjectRepo::new(&project.id, "owner/widgets", "fix-login", None).primary();
-        store.create_project_repo(&repo).unwrap();
+        let repo = store::ProjectRepo::new(&project.id, "owner/widgets", None).primary();
+        store.create_project_repo(&repo, "fix-login").unwrap();
         let branch =
             store::Branch::new(&project.id, "fix-login", "main").with_project_repo(&repo.id);
         store.create_branch(&branch).unwrap();

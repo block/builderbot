@@ -138,8 +138,6 @@ pub struct ProjectRepo {
     pub id: String,
     pub project_id: String,
     pub github_repo: String,
-    /// Preferred branch name for this repository inside the project.
-    pub branch_name: String,
     pub subpath: Option<String>,
     pub is_primary: bool,
     pub reason: Option<String>,
@@ -148,18 +146,12 @@ pub struct ProjectRepo {
 }
 
 impl ProjectRepo {
-    pub fn new(
-        project_id: &str,
-        github_repo: &str,
-        branch_name: &str,
-        subpath: Option<String>,
-    ) -> Self {
+    pub fn new(project_id: &str, github_repo: &str, subpath: Option<String>) -> Self {
         let now = now_timestamp();
         Self {
             id: Uuid::new_v4().to_string(),
             project_id: project_id.to_string(),
             github_repo: github_repo.to_string(),
-            branch_name: branch_name.to_string(),
             subpath,
             is_primary: false,
             reason: None,

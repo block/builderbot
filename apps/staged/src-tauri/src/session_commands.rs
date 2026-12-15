@@ -16618,9 +16618,8 @@ draft file holds."
         let store = Arc::new(Store::in_memory().unwrap());
         let project = store::Project::new("acme/widgets");
         store.create_project(&project).unwrap();
-        let repo =
-            store::ProjectRepo::new(&project.id, "acme/widgets", "fix-login", None).primary();
-        store.create_project_repo(&repo).unwrap();
+        let repo = store::ProjectRepo::new(&project.id, "acme/widgets", None).primary();
+        store.create_project_repo(&repo, "fix-login").unwrap();
         let from_fork = store::Branch::new(&project.id, "fix-login", "origin/main")
             .with_pr(12)
             .with_project_repo(&repo.id)

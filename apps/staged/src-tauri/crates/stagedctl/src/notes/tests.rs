@@ -102,7 +102,6 @@ fn repo_row() -> Value {
         "projectId": "p2",
         "githubRepo": "acme/widgets",
         "subpath": "apps/web",
-        "branchName": "max/target",
         "isPrimary": true,
     })
 }

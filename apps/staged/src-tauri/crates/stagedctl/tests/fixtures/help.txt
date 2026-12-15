@@ -331,7 +331,7 @@ list`).
 --repo names the repo and, for part of a monorepo, its subpath. One repo
 may be attached several times under different subpaths. A repo and
 subpath the project already has is refused before anything is written
-(exit 1, `already_attached`), naming the branch it has there.
+(exit 1, `already_attached`), naming the branches it has there.
 
 The branch is chosen as in `stagedctl project create`: --branch for an
 existing remote branch or a new one, --pr for a pull request's branch

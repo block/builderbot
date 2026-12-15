@@ -91,22 +91,35 @@ impl Store {
                 .map_err(|e| duplicate_repo_error(&e))?;
             }
             RepoPlacement::Clone(repo) => {
+                // `project_repos.branch_name` is `NOT NULL` and written once
+                // (see `create_project_repo`). The clone exists for the moved
+                // branch, so it is named after that branch, not after
+                // whichever branch the source row was attached with. A
+                // branch that is gone has no name to give, which fails the
+                // insert before anything else is rewritten.
                 tx.execute(
                     "INSERT INTO project_repos (id, project_id, github_repo, branch_name, subpath,
                         is_primary, reason, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8)",
+                     VALUES (?1, ?2, ?3, (SELECT branch_name FROM branches WHERE id = ?4), ?5,
+                        0, ?6, ?7, ?8)",
                     params![
                         repo.id,
                         mv.target_project_id,
                         repo.github_repo,
-                        repo.branch_name,
+                        mv.branch_id,
                         repo.subpath,
                         repo.reason,
                         repo.created_at,
                         now,
                     ],
                 )
-                .map_err(|e| duplicate_repo_error(&e))?;
+                .map_err(|e| {
+                    if is_constraint_violation(&e, &["project_repos.branch_name"]) {
+                        StoreError(format!("Branch not found: {}", mv.branch_id))
+                    } else {
+                        duplicate_repo_error(&e)
+                    }
+                })?;
             }
         }
 
@@ -281,7 +294,7 @@ fn elect_primary_repo(
 /// The index or column name only comes back as message text, so the code has to
 /// be checked too: without it any future error that happens to mention
 /// `project_repos` would be rewritten into a confidently wrong explanation.
-fn is_unique_violation(err: &rusqlite::Error, needles: &[&str]) -> bool {
+fn is_constraint_violation(err: &rusqlite::Error, needles: &[&str]) -> bool {
     match err {
         rusqlite::Error::SqliteFailure(inner, Some(msg))
             if inner.code == rusqlite::ErrorCode::ConstraintViolation =>
@@ -293,7 +306,7 @@ fn is_unique_violation(err: &rusqlite::Error, needles: &[&str]) -> bool {
 }
 
 fn duplicate_repo_error(err: &rusqlite::Error) -> StoreError {
-    if is_unique_violation(
+    if is_constraint_violation(
         err,
         &["idx_project_repos_unique", "project_repos.github_repo"],
     ) {
@@ -305,7 +318,7 @@ fn duplicate_repo_error(err: &rusqlite::Error) -> StoreError {
 }
 
 pub(super) fn duplicate_branch_error(err: &rusqlite::Error) -> StoreError {
-    if is_unique_violation(err, &["branches.branch_name"]) {
+    if is_constraint_violation(err, &["branches.branch_name"]) {
         return StoreError(
             "The destination project already tracks a branch with this name for this repository."
                 .to_string(),
@@ -315,7 +328,7 @@ pub(super) fn duplicate_branch_error(err: &rusqlite::Error) -> StoreError {
 }
 
 pub(super) fn duplicate_workdir_error(err: &rusqlite::Error) -> StoreError {
-    if is_unique_violation(err, &["workdirs.path"]) {
+    if is_constraint_violation(err, &["workdirs.path"]) {
         return StoreError(
             "The destination project already has a worktree at that path.".to_string(),
         );
@@ -352,8 +365,8 @@ mod tests {
         store.create_project(&source).unwrap();
         store.create_project(&target).unwrap();
 
-        let repo = ProjectRepo::new(&source.id, "acme/widgets", "feature", None).primary();
-        store.create_project_repo(&repo).unwrap();
+        let repo = ProjectRepo::new(&source.id, "acme/widgets", None).primary();
+        store.create_project_repo(&repo, "feature").unwrap();
 
         let branch = Branch::new(&source.id, "feature", "origin/main").with_project_repo(&repo.id);
         store.create_branch(&branch).unwrap();
@@ -503,8 +516,8 @@ mod tests {
         f.store.create_project_note(&parent).unwrap();
         let child = Note::new(&f.branch.id, "Step 1", "body").with_parent_project_note(&parent.id);
         f.store.create_note(&child).unwrap();
-        let other_repo = ProjectRepo::new(&f.source.id, "acme/other", "main", None);
-        f.store.create_project_repo(&other_repo).unwrap();
+        let other_repo = ProjectRepo::new(&f.source.id, "acme/other", None);
+        f.store.create_project_repo(&other_repo, "main").unwrap();
         let staying =
             Branch::new(&f.source.id, "main", "origin/main").with_project_repo(&other_repo.id);
         f.store.create_branch(&staying).unwrap();
@@ -674,7 +687,7 @@ mod tests {
             Branch::new(&f.source.id, "other", "origin/main").with_project_repo(&f.repo.id);
         f.store.create_branch(&sibling).unwrap();
 
-        let clone = ProjectRepo::new(&f.target.id, "acme/widgets", "feature", None);
+        let clone = ProjectRepo::new(&f.target.id, "acme/widgets", None);
         f.store
             .move_branch_to_project(&BranchMove {
                 repo: RepoPlacement::Clone(clone.clone()),
@@ -704,6 +717,58 @@ mod tests {
                 .project_id,
             f.target.id
         );
+    }
+
+    /// A cloned row's own `branch_name` column is the moved branch's name.
+    /// The source row was attached with another branch, and its name stays
+    /// with the source.
+    #[test]
+    fn a_cloned_repo_row_is_named_after_the_moved_branch() {
+        let f = fixture();
+        let sibling =
+            Branch::new(&f.source.id, "other", "origin/main").with_project_repo(&f.repo.id);
+        f.store.create_branch(&sibling).unwrap();
+
+        let clone = ProjectRepo::new(&f.target.id, "acme/widgets", None);
+        f.store
+            .move_branch_to_project(&BranchMove {
+                branch_id: sibling.id.clone(),
+                repo: RepoPlacement::Clone(clone.clone()),
+                ..reparent(&f, None)
+            })
+            .unwrap();
+
+        assert_eq!(
+            f.store.project_repo_first_branch_name(&clone.id).as_deref(),
+            Some("other")
+        );
+        assert_eq!(
+            f.store
+                .project_repo_first_branch_name(&f.repo.id)
+                .as_deref(),
+            Some("feature")
+        );
+    }
+
+    /// A clone for a branch that is not there has no name to take, and the
+    /// move writes nothing.
+    #[test]
+    fn a_clone_for_a_missing_branch_is_refused_and_writes_nothing() {
+        let f = fixture();
+        let clone = ProjectRepo::new(&f.target.id, "acme/widgets", None);
+
+        let err = f
+            .store
+            .move_branch_to_project(&BranchMove {
+                branch_id: "no-such-branch".to_string(),
+                repo: RepoPlacement::Clone(clone.clone()),
+                ..reparent(&f, None)
+            })
+            .unwrap_err();
+
+        assert_eq!(err.0, "Branch not found: no-such-branch");
+        assert!(f.store.get_project_repo(&clone.id).unwrap().is_none());
+        assert!(f.store.list_project_repos(&f.target.id).unwrap().is_empty());
     }
 
     #[test]
@@ -740,8 +805,8 @@ mod tests {
     #[test]
     fn leaves_the_destinations_own_primary_in_place() {
         let f = fixture();
-        let existing = ProjectRepo::new(&f.target.id, "acme/other", "main", None).primary();
-        f.store.create_project_repo(&existing).unwrap();
+        let existing = ProjectRepo::new(&f.target.id, "acme/other", None).primary();
+        f.store.create_project_repo(&existing, "main").unwrap();
 
         f.store.move_branch_to_project(&reparent(&f, None)).unwrap();
 
@@ -765,8 +830,8 @@ mod tests {
     #[test]
     fn re_elects_the_sources_next_repo_when_the_primary_leaves() {
         let f = fixture();
-        let remaining = ProjectRepo::new(&f.source.id, "acme/other", "main", None);
-        f.store.create_project_repo(&remaining).unwrap();
+        let remaining = ProjectRepo::new(&f.source.id, "acme/other", None);
+        f.store.create_project_repo(&remaining, "main").unwrap();
 
         f.store.move_branch_to_project(&reparent(&f, None)).unwrap();
 
@@ -795,8 +860,8 @@ mod tests {
     #[test]
     fn rolls_back_when_the_destination_already_has_the_repo() {
         let f = fixture();
-        let conflict = ProjectRepo::new(&f.target.id, "acme/widgets", "main", None);
-        f.store.create_project_repo(&conflict).unwrap();
+        let conflict = ProjectRepo::new(&f.target.id, "acme/widgets", None);
+        f.store.create_project_repo(&conflict, "main").unwrap();
         let parent = ProjectNote::new(&f.source.id, "Plan", "body");
         f.store.create_project_note(&parent).unwrap();
         let child = Note::new(&f.branch.id, "Step 1", "body").with_parent_project_note(&parent.id);

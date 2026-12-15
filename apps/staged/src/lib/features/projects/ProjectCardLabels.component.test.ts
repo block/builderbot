@@ -55,7 +55,6 @@ function repo(githubRepo: string, overrides: Partial<ProjectRepo> = {}): Project
     id: `${githubRepo}:${overrides.subpath ?? ''}`,
     projectId: 'p1',
     githubRepo,
-    branchName: 'main',
     subpath: null,
     isPrimary: false,
     reason: null,

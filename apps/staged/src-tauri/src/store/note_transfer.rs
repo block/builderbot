@@ -670,10 +670,10 @@ mod tests {
         store.create_project(&source).unwrap();
         store.create_project(&target).unwrap();
 
-        let source_repo = ProjectRepo::new(&source.id, "acme/widgets", "feature", None).primary();
-        let target_repo = ProjectRepo::new(&target.id, "acme/widgets", "other", None).primary();
-        store.create_project_repo(&source_repo).unwrap();
-        store.create_project_repo(&target_repo).unwrap();
+        let source_repo = ProjectRepo::new(&source.id, "acme/widgets", None).primary();
+        let target_repo = ProjectRepo::new(&target.id, "acme/widgets", None).primary();
+        store.create_project_repo(&source_repo, "feature").unwrap();
+        store.create_project_repo(&target_repo, "other").unwrap();
 
         let source_branch =
             Branch::new(&source.id, "feature", "origin/main").with_project_repo(&source_repo.id);
@@ -694,13 +694,8 @@ mod tests {
     #[test]
     fn finds_the_repo_and_branch_by_repo_and_subpath() {
         let f = fixture();
-        let sub = ProjectRepo::new(
-            &f.target.id,
-            "acme/widgets",
-            "other-apps-web",
-            Some("apps/web".into()),
-        );
-        f.store.create_project_repo(&sub).unwrap();
+        let sub = ProjectRepo::new(&f.target.id, "acme/widgets", Some("apps/web".into()));
+        f.store.create_project_repo(&sub, "other-apps-web").unwrap();
         let sub_branch =
             Branch::new(&f.target.id, "other-apps-web", "origin/main").with_project_repo(&sub.id);
         f.store.create_branch(&sub_branch).unwrap();

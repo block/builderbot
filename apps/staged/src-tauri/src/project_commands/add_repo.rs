@@ -193,12 +193,7 @@ pub(crate) async fn add_project_repo_impl(
     } else {
         subpath.clone()
     };
-    let mut repo = store::ProjectRepo::new(
-        &project_id,
-        &github_repo,
-        &resolved_branch_name,
-        repo_subpath,
-    );
+    let mut repo = store::ProjectRepo::new(&project_id, &github_repo, repo_subpath);
     if set_as_primary.unwrap_or(false) {
         repo = repo.primary();
     }
@@ -216,7 +211,7 @@ pub(crate) async fn add_project_repo_impl(
                 RemoteWorkspace::Provision(claim) => (
                     Some(branches::infer_workspace_name(
                         &project_id,
-                        &repo.branch_name,
+                        &resolved_branch_name,
                     )),
                     Some(claim),
                 ),
@@ -263,7 +258,7 @@ pub(crate) async fn add_project_repo_impl(
         (false, _) => None,
     };
     store
-        .create_project_repo(&repo)
+        .create_project_repo(&repo, &resolved_branch_name)
         .map_err(|e| e.to_string())?;
 
     store
@@ -301,9 +296,9 @@ pub(crate) async fn add_project_repo_impl(
     }
 
     let mut branch = match &remote_workspace {
-        None => store::Branch::new(&project_id, &repo.branch_name, &effective_base),
+        None => store::Branch::new(&project_id, &resolved_branch_name, &effective_base),
         Some(ws_name) => {
-            store::Branch::new_remote(&project_id, &repo.branch_name, &effective_base, ws_name)
+            store::Branch::new_remote(&project_id, &resolved_branch_name, &effective_base, ws_name)
         }
     }
     .with_project_repo(&repo.id)
@@ -565,8 +560,8 @@ mod tests {
         assert!(err.contains("being provisioned"), "unexpected error: {err}");
 
         // The first add's branch lands, then its claim is released.
-        let repo = store::ProjectRepo::new(&project.id, "acme/widgets", "racing", None);
-        store.create_project_repo(&repo).unwrap();
+        let repo = store::ProjectRepo::new(&project.id, "acme/widgets", None);
+        store.create_project_repo(&repo, "racing").unwrap();
         let branch = store::Branch::new_remote(&project.id, "racing", "origin/main", "stg-racing")
             .with_project_repo(&repo.id);
         store.create_branch(&branch).unwrap();

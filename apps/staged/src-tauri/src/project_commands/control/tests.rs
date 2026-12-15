@@ -82,13 +82,8 @@ fn created_by(store: &Store, project_id: &str) -> Option<String> {
 fn project_with_widgets(store: &Store, branch: &str, subpath: Option<&str>) -> String {
     let project = store::Project::named("alpha");
     store.create_project(&project).unwrap();
-    let repo = store::ProjectRepo::new(
-        &project.id,
-        "acme/widgets",
-        branch,
-        subpath.map(str::to_string),
-    );
-    store.create_project_repo(&repo).unwrap();
+    let repo = store::ProjectRepo::new(&project.id, "acme/widgets", subpath.map(str::to_string));
+    store.create_project_repo(&repo, branch).unwrap();
     store
         .create_branch(
             &store::Branch::new(&project.id, branch, "origin/main").with_project_repo(&repo.id),
@@ -478,7 +473,7 @@ fn a_pull_request_brings_its_branch_base_number_and_note() {
     .unwrap();
 
     let initial = created.initial_repo.expect("created with the repo");
-    assert_eq!(initial.repo.branch_name, "fix-login");
+    assert_eq!(initial.branch.branch_name, "fix-login");
     assert_eq!(initial.branch.head_repo.as_deref(), Some("fork/widgets"));
     assert_eq!(initial.branch.pr_number, Some(42));
     assert_eq!(initial.branch.base_branch, "origin/develop");
@@ -834,12 +829,15 @@ fn racing_adds_of_one_branch_write_exactly_one() {
 
     assert_eq!(written, 1);
     let attached = store
-        .list_project_repos(&project_id)
+        .list_branches_for_project(&project_id)
         .unwrap()
         .iter()
-        .filter(|repo| repo.branch_name == "fix-login")
+        .filter(|branch| branch.branch_name == "fix-login")
         .count();
     assert_eq!(attached, 1);
+    // The six adds were of six subpaths: only the winner's repo row is there,
+    // beside the one the project began with.
+    assert_eq!(store.list_project_repos(&project_id).unwrap().len(), 2);
 }
 
 /// A request from a form is not held to the check, as before: the body
@@ -862,7 +860,14 @@ fn an_add_from_a_form_is_not_refused_at_the_write() {
     )
     .unwrap();
 
-    assert_eq!(repo.branch_name, "fix-login");
+    let on_repo: Vec<String> = store
+        .list_branches_for_project(&project_id)
+        .unwrap()
+        .into_iter()
+        .filter(|branch| branch.project_repo_id.as_deref() == Some(repo.id.as_str()))
+        .map(|branch| branch.branch_name)
+        .collect();
+    assert_eq!(on_repo, ["fix-login"]);
 }
 
 /// A pull request already attached is refused by its number, whatever the
@@ -874,8 +879,8 @@ fn a_pull_request_whose_branch_was_renamed_is_refused_by_its_number() {
     store.create_project(&project).unwrap();
     // As the worktree code leaves it when another project's worktree holds
     // `fix-login`: both rows renamed, the pull request number kept.
-    let attached = store::ProjectRepo::new(&project.id, "acme/widgets", "fix-login-2", None);
-    store.create_project_repo(&attached).unwrap();
+    let attached = store::ProjectRepo::new(&project.id, "acme/widgets", None);
+    store.create_project_repo(&attached, "fix-login-2").unwrap();
     let branch = store::Branch::new(&project.id, "fix-login-2", "origin/main")
         .with_project_repo(&attached.id)
         .with_pr(42);

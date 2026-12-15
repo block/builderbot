@@ -1120,8 +1120,8 @@ fn test_session_started_by_round_trips_and_defaults_to_none() {
 pub(super) fn child_session_fixture(store: &Store) -> (Project, Branch, ProjectRepo, Session) {
     let project = Project::new("test-owner/test-repo");
     store.create_project(&project).unwrap();
-    let repo = ProjectRepo::new(&project.id, "test-owner/test-repo", "main", None);
-    store.create_project_repo(&repo).unwrap();
+    let repo = ProjectRepo::new(&project.id, "test-owner/test-repo", None);
+    store.create_project_repo(&repo, "main").unwrap();
     let branch = Branch::new(&project.id, "feature", "main").with_project_repo(&repo.id);
     store.create_branch(&branch).unwrap();
     let parent = Session::new_running("project session", Path::new("/tmp"));
@@ -6466,8 +6466,8 @@ fn change_feed_deletes_publish_only_when_a_row_is_removed() {
     store.create_project(&project).unwrap();
     let branch = Branch::new(&project.id, "feature", "main");
     store.create_branch(&branch).unwrap();
-    let repo = ProjectRepo::new(&project.id, "test-owner/test-repo", "main", None).primary();
-    store.create_project_repo(&repo).unwrap();
+    let repo = ProjectRepo::new(&project.id, "test-owner/test-repo", None).primary();
+    store.create_project_repo(&repo, "main").unwrap();
     while rx.try_recv().is_ok() {}
 
     // The delete that lands carries the enrichment resolved before the row went.

@@ -274,13 +274,9 @@ mod tests {
     ) -> String {
         let project = store::Project::named("alpha");
         store.create_project(&project).unwrap();
-        let repo = store::ProjectRepo::new(
-            &project.id,
-            "acme/widgets",
-            branch,
-            subpath.map(str::to_string),
-        );
-        store.create_project_repo(&repo).unwrap();
+        let repo =
+            store::ProjectRepo::new(&project.id, "acme/widgets", subpath.map(str::to_string));
+        store.create_project_repo(&repo, branch).unwrap();
         let mut row =
             store::Branch::new(&project.id, branch, "origin/main").with_project_repo(&repo.id);
         if let Some(pr) = pr_number {
@@ -513,7 +509,10 @@ mod tests {
         second_branch(&store, &project_id, "feature-b", None);
         store.delete_branch(&first.id).unwrap();
         let repo = store.list_project_repos(&project_id).unwrap().remove(0);
-        assert_eq!(repo.branch_name, "feature-a");
+        assert_eq!(
+            store.project_repo_first_branch_name(&repo.id).as_deref(),
+            Some("feature-a")
+        );
 
         ensure_branch_is_free_with(
             &store,
@@ -704,13 +703,9 @@ mod tests {
             let _adding = adding
                 .try_lock()
                 .expect("the lock is free during the lookup");
-            let repo = store::ProjectRepo::new(
-                &project_id,
-                "acme/widgets",
-                "fix-login",
-                Some("docs".to_string()),
-            );
-            store.create_project_repo(&repo).unwrap();
+            let repo =
+                store::ProjectRepo::new(&project_id, "acme/widgets", Some("docs".to_string()));
+            store.create_project_repo(&repo, "fix-login").unwrap();
             store
                 .create_branch(
                     &store::Branch::new(&project_id, "fix-login", "origin/main")

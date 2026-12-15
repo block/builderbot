@@ -70,15 +70,15 @@ function branch(projectId: string, overrides: Partial<Branch> = {}): Branch {
   };
 }
 
+/** A project's one repo. `reason` marks which read a list came from. */
 function repo(projectId: string, overrides: Partial<ProjectRepo> = {}): ProjectRepo {
   return {
     id: `${projectId}-r`,
     projectId,
     githubRepo: `org/${projectId}`,
-    branchName: 'bulk',
     subpath: null,
     isPrimary: true,
-    reason: null,
+    reason: 'bulk',
     createdAt: 0,
     updatedAt: 0,
     ...overrides,
@@ -230,8 +230,9 @@ function branchNames(store: Store, ids: string[] = IDS): Record<string, string |
   );
 }
 
-function repoBranchNames(store: Store, ids: string[] = IDS): Record<string, string | undefined> {
-  return Object.fromEntries(ids.map((id) => [id, store.reposByProject.get(id)?.[0]?.branchName]));
+/** The reason each project's repo shows: which read its list came from. */
+function repoReads(store: Store, ids: string[] = IDS): Record<string, string | null | undefined> {
+  return Object.fromEntries(ids.map((id) => [id, store.reposByProject.get(id)?.[0]?.reason]));
 }
 
 function projectIds(store: Store): string[] {
@@ -254,7 +255,7 @@ beforeEach(() => {
     swr([branch(projectId, { branchName: 'single' })])
   );
   listProjectRepos = vi.fn(async (projectId: string) =>
-    swr([repo(projectId, { branchName: 'single' })])
+    swr([repo(projectId, { reason: 'single' })])
   );
   listBranchesByProject = vi.fn(async () =>
     swr(Object.fromEntries(rows.map(({ id }) => [id, [branch(id)]])))
@@ -323,7 +324,7 @@ describe('project-changed: which reload', () => {
     expect(listBranchesByProject).not.toHaveBeenCalled();
     expect(listProjectReposByProject).not.toHaveBeenCalled();
     expect(branchNames(store)).toEqual({ p1: 'bulk', p2: 'single', p3: 'bulk', p4: 'bulk' });
-    expect(repoBranchNames(store)).toEqual({ p1: 'bulk', p2: 'single', p3: 'bulk', p4: 'bulk' });
+    expect(repoReads(store)).toEqual({ p1: 'bulk', p2: 'single', p3: 'bulk', p4: 'bulk' });
     expect(store.allProjectsHydrated).toBe(true);
   });
 
@@ -428,7 +429,7 @@ describe('project-changed: which reload', () => {
     await settle();
 
     expect(branchNames(store).p2).toBe('bulk');
-    expect(repoBranchNames(store).p2).toBe('bulk');
+    expect(repoReads(store).p2).toBe('bulk');
     expect(store.isProjectHydrated('p2')).toBe(true);
     expect(error).toHaveBeenCalledWith(
       '[projectsData] Failed to refetch branches for project p2:',
@@ -791,7 +792,7 @@ describe('project-changed: delete', () => {
     // the one that landed, and the lists as those of an unlisted project.
     staleList.resolve(swr(beforeDelete));
     staleBranches.resolve(swr([branch('p2', { branchName: 'stale' })]));
-    staleRepos.resolve(swr([repo('p2', { branchName: 'stale' })]));
+    staleRepos.resolve(swr([repo('p2', { reason: 'stale' })]));
     await refreshing;
     await settle();
 
@@ -848,7 +849,7 @@ describe('project-changed: create', () => {
 
     // The repo attached to the new project lands with the event's refetch.
     listProjectRepos.mockResolvedValueOnce(
-      swr([repo('p5', { branchName: 'attached' }), repo('p5', { id: 'p5-r2', isPrimary: false })])
+      swr([repo('p5', { reason: 'attached' }), repo('p5', { id: 'p5-r2', isPrimary: false })])
     );
     emit('project-changed', { projectId: 'p5' });
     await settle();
@@ -913,7 +914,7 @@ describe('project-changed: create', () => {
     expect(listBranchesForProject.mock.calls).toEqual([['p5'], ['p5', FORCED]]);
     expect(listProjectRepos.mock.calls).toEqual([['p5'], ['p5', FORCED]]);
     expect(branchNames(store, ['p5'])).toEqual({ p5: 'single' });
-    expect(repoBranchNames(store, ['p5'])).toEqual({ p5: 'single' });
+    expect(repoReads(store, ['p5'])).toEqual({ p5: 'single' });
     expect(store.isProjectHydrated('p5')).toBe(true);
   });
 });
@@ -1256,7 +1257,7 @@ describe('project-changed: racing a hydration', () => {
     expect(listBranchesForProject.mock.calls).toEqual([['p2', FORCED]]);
     expect(listProjectRepos.mock.calls).toEqual([['p2', FORCED]]);
     expect(branchNames(store)).toEqual({ p1: 'bulk', p2: 'single', p3: 'bulk', p4: 'bulk' });
-    expect(repoBranchNames(store)).toEqual({ p1: 'bulk', p2: 'single', p3: 'bulk', p4: 'bulk' });
+    expect(repoReads(store)).toEqual({ p1: 'bulk', p2: 'single', p3: 'bulk', p4: 'bulk' });
     expect(store.allProjectsHydrated).toBe(true);
   });
 
@@ -1278,12 +1279,12 @@ describe('project-changed: racing a hydration', () => {
     // No new generation discards it: it is refused as sent before the list
     // that landed.
     staleBranches.resolve(swr([branch('p2', { branchName: 'stale' })]));
-    staleRepos.resolve(swr([repo('p2', { branchName: 'stale' })]));
+    staleRepos.resolve(swr([repo('p2', { reason: 'stale' })]));
     await hydrating;
     await settle();
 
     expect(branchNames(store).p2).toBe('single');
-    expect(repoBranchNames(store).p2).toBe('single');
+    expect(repoReads(store).p2).toBe('single');
   });
 
   it('refuses the named project’s entry in a bulk reply that lands after its refetch', async () => {
@@ -1303,12 +1304,11 @@ describe('project-changed: racing a hydration', () => {
     await settle();
     expect(branchNames(store).p2).toBe('single');
 
-    const reloaded = (name: string) => ({ branchName: name });
     bulkBranches.resolve(
-      swr(Object.fromEntries(IDS.map((id) => [id, [branch(id, reloaded('reloaded'))]])))
+      swr(Object.fromEntries(IDS.map((id) => [id, [branch(id, { branchName: 'reloaded' })]])))
     );
     bulkRepos.resolve(
-      swr(Object.fromEntries(IDS.map((id) => [id, [repo(id, reloaded('reloaded'))]])))
+      swr(Object.fromEntries(IDS.map((id) => [id, [repo(id, { reason: 'reloaded' })]])))
     );
     await settle();
 
@@ -1319,7 +1319,7 @@ describe('project-changed: racing a hydration', () => {
       p3: 'reloaded',
       p4: 'reloaded',
     });
-    expect(repoBranchNames(store)).toEqual({
+    expect(repoReads(store)).toEqual({
       p1: 'reloaded',
       p2: 'single',
       p3: 'reloaded',
@@ -1393,7 +1393,7 @@ describe('project-changed: racing a refresh', () => {
     expect(listBranchesForProject.mock.calls).toEqual([['p2', FORCED]]);
 
     staleBranches.resolve(swr([branch('p2', { branchName: 'stale' })]));
-    staleRepos.resolve(swr([repo('p2', { branchName: 'stale' })]));
+    staleRepos.resolve(swr([repo('p2', { reason: 'stale' })]));
     await refreshing;
     await settle();
 
@@ -1406,14 +1406,14 @@ describe('project-changed: racing a refresh', () => {
       ['p2', FORCED],
     ]);
     expect(branchNames(store).p2).toBe('single');
-    expect(repoBranchNames(store).p2).toBe('single');
+    expect(repoReads(store).p2).toBe('single');
 
     // The idle hydration passes over p2, already fetched under this load,
     // so the refetch is what keeps the stale read from staying painted.
     idle.run();
     await settle();
     expect(branchNames(store)).toEqual({ p1: 'bulk', p2: 'single', p3: 'bulk', p4: 'bulk' });
-    expect(repoBranchNames(store)).toEqual({ p1: 'bulk', p2: 'single', p3: 'bulk', p4: 'bulk' });
+    expect(repoReads(store)).toEqual({ p1: 'bulk', p2: 'single', p3: 'bulk', p4: 'bulk' });
   });
 
   it('waits for an earlier refresh still out when a later one has settled', async () => {
@@ -1571,17 +1571,15 @@ describe('project-changed: other reloads', () => {
   it('applies the refetched repos’ background revalidation', async () => {
     const { store } = await hydratedStore();
     const fresh = deferred<ProjectRepo[]>();
-    listProjectRepos.mockResolvedValueOnce(
-      swr([repo('p2', { branchName: 'cached' })], fresh.promise)
-    );
+    listProjectRepos.mockResolvedValueOnce(swr([repo('p2', { reason: 'cached' })], fresh.promise));
 
     emit('project-changed', { projectId: 'p2' });
     await settle();
-    expect(repoBranchNames(store).p2).toBe('cached');
+    expect(repoReads(store).p2).toBe('cached');
 
-    fresh.resolve([repo('p2', { branchName: 'fresh' })]);
+    fresh.resolve([repo('p2', { reason: 'fresh' })]);
     await settle();
-    expect(repoBranchNames(store).p2).toBe('fresh');
+    expect(repoReads(store).p2).toBe('fresh');
   });
 
   it('prunes a deleted project on the re-read when a local rename set the event’s list aside', async () => {

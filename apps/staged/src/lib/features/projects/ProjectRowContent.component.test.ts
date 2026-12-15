@@ -76,7 +76,6 @@ function repo(projectId: string, githubRepo: string): ProjectRepo {
     id: `${projectId}:${githubRepo}`,
     projectId,
     githubRepo,
-    branchName: 'main',
     subpath: null,
     isPrimary: false,
     reason: null,

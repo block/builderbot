@@ -1325,14 +1325,8 @@ mod tests {
         let target = Project::named("target");
         store.create_project(&source).unwrap();
         store.create_project(&target).unwrap();
-        let repo = ProjectRepo::new(
-            &source.id,
-            "acme/widgets",
-            "feature",
-            Some("apps/web".into()),
-        )
-        .primary();
-        store.create_project_repo(&repo).unwrap();
+        let repo = ProjectRepo::new(&source.id, "acme/widgets", Some("apps/web".into())).primary();
+        store.create_project_repo(&repo, "feature").unwrap();
         let source_branch =
             Branch::new(&source.id, "feature", "origin/main").with_project_repo(&repo.id);
         store.create_branch(&source_branch).unwrap();
@@ -1379,14 +1373,9 @@ mod tests {
         /// What `add_project_repo_impl` leaves behind, minus git: the repo row
         /// and the branch that tracks it.
         fn attach_repo(&self, key: RepoKey) -> Result<(), String> {
-            let repo = ProjectRepo::new(
-                &self.target.id,
-                &key.github_repo,
-                "target-feature",
-                key.subpath,
-            );
+            let repo = ProjectRepo::new(&self.target.id, &key.github_repo, key.subpath);
             self.store
-                .create_project_repo(&repo)
+                .create_project_repo(&repo, "target-feature")
                 .map_err(|e| e.to_string())?;
             let branch = Branch::new(&self.target.id, "target-feature", "origin/main")
                 .with_project_repo(&repo.id);
@@ -3092,8 +3081,8 @@ mod tests {
     async fn failed_second_repo_add_names_the_repo_added_before_it() {
         let f = fixture();
         let (parent, child, session) = f.family();
-        let gadgets = ProjectRepo::new(&f.source.id, "acme/gadgets", "gadgets", None);
-        f.store.create_project_repo(&gadgets).unwrap();
+        let gadgets = ProjectRepo::new(&f.source.id, "acme/gadgets", None);
+        f.store.create_project_repo(&gadgets, "gadgets").unwrap();
         let gadgets_branch =
             Branch::new(&f.source.id, "gadgets", "origin/main").with_project_repo(&gadgets.id);
         f.store.create_branch(&gadgets_branch).unwrap();

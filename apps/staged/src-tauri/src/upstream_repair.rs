@@ -646,8 +646,8 @@ mod tests {
         // One repo slug per case: a repo can be attached to a project once.
         let mut dirs = Vec::new();
         let mut branch_in = |github_repo: &str, head_repo: Option<&str>, name: &str, pr: u64| {
-            let repo = store::ProjectRepo::new(&project.id, github_repo, "main", None);
-            store.create_project_repo(&repo).unwrap();
+            let repo = store::ProjectRepo::new(&project.id, github_repo, None);
+            store.create_project_repo(&repo, "main").unwrap();
             let branch = store::Branch::new(&project.id, name, "main")
                 .with_pr(pr)
                 .with_project_repo(&repo.id)

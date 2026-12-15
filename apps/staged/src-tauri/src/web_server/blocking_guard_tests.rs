@@ -263,7 +263,6 @@ const OFFLOADED_COMMANDS: &[(&str, &str)] = &[
     ("lib.rs", "get_suggested_repos"),
     ("lib.rs", "clear_project_repo_reason"),
     ("lib.rs", "set_primary_project_repo"),
-    ("lib.rs", "update_project_repo_branch_name"),
     ("lib.rs", "delete_repo_badge"),
     ("lib.rs", "update_repo_badge"),
     ("lib.rs", "unpin_repo"),

@@ -11,32 +11,33 @@ use crate::cli::{Cli, Noun, ProjectVerb};
 // -----------------------------------------------------------------------
 
 /// Answers each command from a table and records every call, so a test can
-/// say what the app was asked and in what order.
+/// say what the app was asked and in what order. The `add_branch` tests
+/// script the app with it too.
 #[derive(Default)]
-struct App {
+pub(super) struct App {
     answers: HashMap<&'static str, Result<Value, (&'static str, &'static str)>>,
     calls: RefCell<Vec<(String, Value)>>,
 }
 
 impl App {
-    fn answer(mut self, command: &'static str, value: Value) -> Self {
+    pub(super) fn answer(mut self, command: &'static str, value: Value) -> Self {
         self.answers.insert(command, Ok(value));
         self
     }
 
     /// `command` fails the way the app's own refusal does (HTTP 400).
-    fn refuse(mut self, command: &'static str, message: &'static str) -> Self {
+    pub(super) fn refuse(mut self, command: &'static str, message: &'static str) -> Self {
         self.answers.insert(command, Err(("app_error", message)));
         self
     }
 
     /// `command` is refused by scope (HTTP 403, exit 4).
-    fn deny(mut self, command: &'static str, message: &'static str) -> Self {
+    pub(super) fn deny(mut self, command: &'static str, message: &'static str) -> Self {
         self.answers.insert(command, Err(("scope_denied", message)));
         self
     }
 
-    fn invoke(&self) -> impl FnMut(&str, Value) -> Result<Value, CtlError> + '_ {
+    pub(super) fn invoke(&self) -> impl FnMut(&str, Value) -> Result<Value, CtlError> + '_ {
         move |command, args| {
             self.calls.borrow_mut().push((command.to_string(), args));
             match self.answers.get(command) {
@@ -51,11 +52,11 @@ impl App {
         }
     }
 
-    fn commands(&self) -> Vec<String> {
+    pub(super) fn commands(&self) -> Vec<String> {
         self.calls.borrow().iter().map(|(c, _)| c.clone()).collect()
     }
 
-    fn args_of(&self, command: &str) -> Value {
+    pub(super) fn args_of(&self, command: &str) -> Value {
         self.calls
             .borrow()
             .iter()
@@ -65,11 +66,11 @@ impl App {
     }
 }
 
-fn project_row(id: &str, name: &str, location: &str) -> Value {
+pub(super) fn project_row(id: &str, name: &str, location: &str) -> Value {
     json!({ "id": id, "name": name, "location": location, "createdBy": "session:s-1" })
 }
 
-fn repo_row(id: &str, repo: &str, subpath: Option<&str>, primary: bool) -> Value {
+pub(super) fn repo_row(id: &str, repo: &str, subpath: Option<&str>, primary: bool) -> Value {
     json!({
         "id": id,
         "projectId": "p1",
@@ -80,7 +81,7 @@ fn repo_row(id: &str, repo: &str, subpath: Option<&str>, primary: bool) -> Value
     })
 }
 
-fn local_branch(id: &str, repo_id: &str, name: &str) -> Value {
+pub(super) fn local_branch(id: &str, repo_id: &str, name: &str) -> Value {
     json!({
         "id": id,
         "projectId": "p1",
@@ -114,7 +115,7 @@ fn attached(rows: Vec<Value>) -> Vec<RepoRow> {
     serde_json::from_value(Value::Array(rows)).unwrap()
 }
 
-fn message(err: &CtlError) -> String {
+pub(super) fn message(err: &CtlError) -> String {
     err.to_string()
 }
 
@@ -673,8 +674,9 @@ fn a_repo_and_subpath_the_project_has_is_refused_naming_its_branch() {
         message(&err),
         "already_attached: acme/widgets:services/auth is already attached to project \
          \"Fix login\", on branch mt/fix-login. A project holds a repo once per subpath: \
-         address the existing one with --repo acme/widgets:services/auth, or give a different \
-         subpath"
+         add another branch of it with `stagedctl project add-branch p1 --repo \
+         acme/widgets:services/auth --branch <name>`, address the existing one with --repo \
+         acme/widgets:services/auth, or give a different subpath"
     );
 
     // GitHub names compare without case, and the address printed is the
@@ -734,8 +736,97 @@ fn a_repo_with_several_branches_is_refused_naming_each() {
         message(&err),
         "already_attached: acme/widgets is already attached to project \"Fix login\", on \
          branches mt/fix-login, mt/fix-login-part-2. A project holds a repo once per subpath: \
-         address the existing one with --repo acme/widgets, or give a different subpath"
+         add another branch of it with `stagedctl project add-branch p1 --repo acme/widgets \
+         --branch <name>`, address one of them with --repo acme/widgets --branch <name>, or \
+         give a different subpath"
     );
+}
+
+/// The refusal says what to run instead: `add-branch`, with the project's
+/// id and the repo's address as the project has it, so the line can be run
+/// once a name is filled in. The id is used because a project's name may
+/// need quoting.
+#[test]
+fn the_refusal_of_an_attached_repo_points_at_add_branch() {
+    let project = project("p-7f3a", "Fix the login page");
+    let rows = attached(vec![repo_row(
+        "r1",
+        "acme/widgets",
+        Some("services/auth"),
+        true,
+    )]);
+    let branches = json!([local_branch("b1", "r1", "mt/fix-login")]);
+    // Typed loosely. The hint carries the attached spelling.
+    let address = RepoAddress::parse("ACME/Widgets:/services/auth/").unwrap();
+    let err = check_not_attached(&project, &rows, branches, &address).unwrap_err();
+    let text = message(&err);
+    assert!(
+        text.contains(
+            "`stagedctl project add-branch p-7f3a --repo acme/widgets:services/auth --branch \
+             <name>`"
+        ),
+        "{text}"
+    );
+    // The hinted flags are ones the verb takes, and they pass its pairing
+    // rules once the name is filled in.
+    let cli = Cli::try_parse_from([
+        "stagedctl",
+        "project",
+        "add-branch",
+        "p-7f3a",
+        "--repo",
+        "acme/widgets:services/auth",
+        "--branch",
+        "mt/part-2",
+    ])
+    .unwrap();
+    match cli.command {
+        Noun::Project(ProjectVerb::AddBranch {
+            project,
+            repo,
+            branch,
+            pr,
+            base,
+        }) => {
+            assert_eq!(project, "p-7f3a");
+            BranchRequest::from_flags(&repo, branch.as_deref(), pr, base.as_deref()).unwrap();
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A remote project cannot take another branch of a repo: the app refuses
+/// `add-branch` there. The hint does not send the caller to that refusal,
+/// and says why there is nothing to add.
+#[test]
+fn a_remote_projects_refusal_does_not_point_at_add_branch() {
+    let project: Project =
+        serde_json::from_value(project_row("p1", "Fix login", "remote")).unwrap();
+    let rows = attached(vec![repo_row("r1", "acme/widgets", None, true)]);
+    let mut branch = local_branch("b1", "r1", "mt/fix-login");
+    branch["workspaceName"] = json!("ws-1");
+    let address = RepoAddress::parse("acme/widgets").unwrap();
+    let err = check_not_attached(&project, &rows, json!([branch]), &address).unwrap_err();
+    assert_eq!(
+        message(&err),
+        "already_attached: acme/widgets is already attached to project \"Fix login\", on \
+         branch mt/fix-login. A project holds a repo once per subpath, and a remote project \
+         holds one branch of it, since a workspace has one checkout per repository: address \
+         the existing one with --repo acme/widgets, or give a different subpath"
+    );
+    assert!(!message(&err).contains("add-branch"));
+
+    // The app's own refusal of the verb, which this wording follows.
+    let app_side = include_str!("../../../../src/project_commands/add_branch.rs");
+    for said in [
+        "it is a remote project",
+        "workspace has one checkout per repository",
+    ] {
+        assert!(
+            app_side.contains(said),
+            "the app no longer refuses a remote project with {said:?}; reword the hint"
+        );
+    }
 }
 
 /// A repo whose branches are all gone, or whose branches cannot be read,
@@ -746,8 +837,10 @@ fn an_attached_repo_is_refused_when_no_branch_can_be_named() {
     let rows = attached(vec![repo_row("r1", "acme/widgets", None, true)]);
     let address = RepoAddress::parse("acme/widgets").unwrap();
     let expected = "already_attached: acme/widgets is already attached to project \
-                    \"Fix login\". A project holds a repo once per subpath: address the \
-                    existing one with --repo acme/widgets, or give a different subpath";
+                    \"Fix login\". A project holds a repo once per subpath: add another \
+                    branch of it with `stagedctl project add-branch p1 --repo acme/widgets \
+                    --branch <name>`, address the existing one with --repo acme/widgets, or \
+                    give a different subpath";
 
     let err = check_not_attached(&project, &rows, json!([]), &address).unwrap_err();
     assert_eq!(message(&err), expected);

@@ -19,11 +19,11 @@ in a remote project the project session is the only session that holds
 one, and anything done there through `stagedctl` is done by it.
 
 A project session also has MCP tools for its project's repositories
-(`start_repo_session` and its follow-up tools, `add_project_repo`), and
-those stay the way to do that work: a repo session started through them
-can be waited on, continued and cancelled by the project session, and its
-note can attach to the project note. Use `stagedctl` there for what those
-tools do not cover.
+(`start_repo_session` and its follow-up tools, `add_project_repo`,
+`add_repo_branch`), and those stay the way to do that work: a repo
+session started through them can be waited on, continued and cancelled by
+the project session, and its note can attach to the project note. Use
+`stagedctl` there for what those tools do not cover.
 
 Outside a Staged-spawned session (a terminal, a script, an agent the user
 started themselves) there is no `$STAGEDCTL_LOCK`. Run
@@ -70,8 +70,8 @@ reason to act outside the session's own project. Hold to these defaults
 unless the user's request says otherwise:
 
 - Work in the session's own project. Read another project, or start a
-  session, add a repo, set tags or send a note in one, only when the
-  user's request names that project or cannot be done without it.
+  session, add a repo or a branch, set tags or send a note in one, only
+  when the user's request names that project or cannot be done without it.
 - Do not cancel a session you did not start. `stagedctl session cancel`
   takes any session's id, the ones the user is running elsewhere included.
   The sessions that are yours to cancel are the ones you started and the
@@ -179,6 +179,35 @@ directory in it, and the root of a monorepo is refused unless
 already in use is refused. A session may add a repo to any project. A
 connected app approved for one project can add repos to that project and
 cannot create projects.
+
+Adding a branch to a repo a project already has
+(`stagedctl project add-branch`) fits the invariant too: the branch shows
+at once as its own card in the project, where the user can delete it with
+Delete Branch. It cannot be undone from the CLI. `project add-repo`
+attaches a repo with its first branch and refuses a repo the project has
+(`already_attached`); this is the verb for each branch after that.
+
+- Name the branch with `--branch` (an existing remote branch or a new
+  one) or `--pr`. One is required: only a repo's first branch is named
+  after the project. `--pr` saves the pull request's description as a
+  project note, and so does `--branch` for a branch with an open pull
+  request.
+- As for a new repo, a worktree is checked out for the branch and the
+  repo's setup actions run in it, in the background after the command
+  returns. A session started on the branch before then is queued.
+- Local projects only. A remote project is refused, since a workspace has
+  one checkout per repository. So is a branch the repo already has in the
+  project, by name or by pull request.
+- Once a repo has several branches, `--repo` alone no longer names one.
+  `stagedctl timeline show`, `session start` and `image add` are then
+  refused (`ambiguous`, listing the names) until you
+  pass `--branch <name>`, and `session list` takes `--branch` to narrow
+  to one. The names are the ones `stagedctl project get` prints, and
+  `add-branch` prints the `--repo` and `--branch` for the branch it added.
+- Each branch has its own worktree, timeline and session queue. What one
+  branch's sessions wrote is not in another branch's history: only
+  project notes reach every branch. Commit sessions on different branches
+  of one repo run side by side.
 
 Moving and copying a note (`stagedctl note move`, `stagedctl note copy`)
 fit the invariant: they are "Move to project" and "Copy to project" in a

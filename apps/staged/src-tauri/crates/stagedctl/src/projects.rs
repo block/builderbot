@@ -1,5 +1,7 @@
 //! The `project create` and `project add-repo` writes: flag pairing, the
 //! request each sends, the re-read after it, and the rendering.
+//! `project add-branch`, the write for a repo the project already has, is
+//! in [`add_branch`].
 //!
 //! Like [`crate::commands`], this is a flag→JSON mapper. The app checks the
 //! repository and the project name (`project_commands::control` in the
@@ -14,6 +16,10 @@
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+
+mod add_branch;
+
+pub use add_branch::{project_add_branch, BranchRequest, ADD_BRANCH_COMMAND};
 
 use crate::cli::ProjectLocation;
 use crate::client::{Client, CtlError};
@@ -228,6 +234,11 @@ fn find_attached<'a>(attached: &'a [RepoRow], address: &RepoAddress) -> Option<&
 /// project has on it, oldest first. `project_branches` is every branch of
 /// the project. A repo row carries no branch name of its own: its branches
 /// are the ones that point at it.
+///
+/// It ends with what to do instead. In a local project that starts with
+/// `project add-branch`, spelt out with the project's id and the repo's
+/// address. A remote project cannot take another branch of the repo, so
+/// the verb is not named there: it would only be refused in turn.
 fn already_attached(
     project: &Project,
     existing: &RepoRow,
@@ -245,12 +256,30 @@ fn already_attached(
         [name] => format!(", on branch {name}"),
         names => format!(", on branches {}", names.join(", ")),
     };
+    // With several branches, --repo alone names none of them.
+    let address = if names.len() > 1 {
+        format!("address one of them with --repo {shown} --branch <name>")
+    } else {
+        format!("address the existing one with --repo {shown}")
+    };
+    let instead = if project.location.as_deref() == Some("remote") {
+        format!(
+            "A project holds a repo once per subpath, and a remote project holds one branch \
+             of it, since a workspace has one checkout per repository: {address}, or give a \
+             different subpath"
+        )
+    } else {
+        format!(
+            "A project holds a repo once per subpath: add another branch of it with \
+             `stagedctl project add-branch {} --repo {shown} --branch <name>`, {address}, or \
+             give a different subpath",
+            project.id
+        )
+    };
     CtlError::command(
         "already_attached",
         format!(
-            "{shown} is already attached to project {:?}{branches}. A project holds a repo \
-             once per subpath: address the existing one with --repo {shown}, or give a \
-             different subpath",
+            "{shown} is already attached to project {:?}{branches}. {instead}",
             project.name
         ),
     )

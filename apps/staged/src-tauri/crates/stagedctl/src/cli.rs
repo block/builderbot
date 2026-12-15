@@ -28,6 +28,9 @@ Addressing:
   <project>   a project name or id, as printed by `stagedctl project list`
   --repo      a repo address of the form <owner>/<repo>[:<subpath>], as
               printed by `stagedctl project get <project>`
+  --branch    with --repo, a branch name as printed by `stagedctl project
+              get <project>`; needed only when the repo has several
+              branches in the project
   <tag>       a tag id, <group>/<name>, or a bare tag name when only one
               tag has it, as printed by `stagedctl tag list`
   <group>     a tag group name or id, as printed by `stagedctl tag list`
@@ -74,8 +77,8 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Noun {
-    /// Inspect and create projects, attach repos to them, and show one in
-    /// the app
+    /// Inspect and create projects, attach repos and add branches to them,
+    /// and show one in the app
     #[command(alias = "projects", subcommand)]
     Project(ProjectVerb),
 
@@ -198,7 +201,9 @@ with its base branch, PR status, and worktree location.
 
 The printed repo addresses (<owner>/<repo>[:<subpath>]) are exactly what
 the --repo flag of `timeline show`, `session start`, `session list`, and
-`image add` expects.")]
+`image add` expects. A repo with several branches lists each of them.
+The name after `branch` is what --branch takes, and those verbs need it
+to tell the repo's branches apart.")]
     Get {
         /// Project name or id (see `stagedctl project list`)
         project: String,
@@ -370,7 +375,8 @@ list`).
 --repo names the repo and, for part of a monorepo, its subpath. One repo
 may be attached several times under different subpaths. A repo and
 subpath the project already has is refused before anything is written
-(exit 1, `already_attached`), naming the branches it has there.
+(exit 1, `already_attached`), naming the branches it has there. Another
+branch of that repo is added with `stagedctl project add-branch`.
 
 The branch is chosen as in `stagedctl project create`: --branch for an
 existing remote branch or a new one, --pr for a pull request's branch
@@ -436,6 +442,85 @@ remove.")]
         /// Accept the root of a monorepo
         #[arg(long)]
         allow_monorepo_root: bool,
+    },
+
+    /// Add a branch to a repo a project already has
+    #[command(long_about = "\
+Add a branch to a repo a project already has. <PROJECT> is a name or id
+among the projects this credential covers (see `stagedctl project
+list`).
+
+--repo names the repo as `stagedctl project get` prints it, with its
+subpath where it has one. A repo the project does not have is refused
+(exit 1, `not_found`): attach it, with its first branch, using
+`stagedctl project add-repo`.
+
+The branch is one of:
+
+  --branch   an existing remote branch, or the name of a new one. When
+             the branch has an open pull request, the pull request is
+             linked as with --pr.
+  --pr       the pull request's branch and base. Its description is
+             saved as a project note titled
+             \"PR #<number>: <title>\". The pull request must be one the
+             repo itself has, from a branch of it or from a fork.
+
+One of them is required. Only a repo's first branch is named after the
+project.
+
+--base is the branch a new branch starts from and the one the branch is
+compared against (main and origin/main mean the same). Without it the
+repo's default branch is used. A --base the repo does not have is
+refused, and so is a branch name git would not accept.
+
+The app refuses, before it writes anything:
+
+  - a branch the repo already has in the project, by name or by pull
+    request, under this subpath or another: a branch can be checked out
+    once per project;
+  - a remote project, where a workspace has one checkout per repository.
+
+Staged creates a git worktree for the branch on this machine and then
+runs the repo's setup actions, in the background after the command
+returns. A failure there is written to the app's log, not reported
+here. `stagedctl project get` shows the branch's worktree once it
+exists.
+
+Each branch has its own worktree, timeline and sessions: a session on
+one does not see the commits and notes of another. Once a repo has
+several branches, --repo alone no longer names one, and `timeline show`,
+`session start` and `image add` are refused without --branch (exit 1,
+`ambiguous`, listing the names). The output prints the --repo and
+--branch that address the new branch.
+
+Needs write access to the project (exit 4, `scope_denied`, under a
+read-only credential, or a grant approved for another project). A
+session may add branches to any project. The branch shows at once in
+the project as its own card, where the user can delete it. stagedctl
+has no delete.")]
+    AddBranch {
+        /// Project name or id (see `stagedctl project list`)
+        project: String,
+
+        /// The repo to add the branch to, <owner>/<repo>[:<subpath>] (see
+        /// `stagedctl project get`)
+        #[arg(long, value_name = "REPO")]
+        repo: String,
+
+        /// An existing remote branch, or the name of a new one (this or
+        /// --pr is required, not both)
+        #[arg(long, value_name = "BRANCH")]
+        branch: Option<String>,
+
+        /// A pull request number: use its branch and base (not with
+        /// --branch or --base)
+        #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(u64).range(1..))]
+        pr: Option<u64>,
+
+        /// The base branch; default: the repo's default branch (not with
+        /// --pr)
+        #[arg(long, value_name = "BRANCH")]
+        base: Option<String>,
     },
 
     /// Show one project's tags: its choice in each group, then its free tags
@@ -1000,9 +1085,13 @@ in the timeline marked as cancelled. Undo by starting a new session.")]
     /// List queued, running, and disconnected sessions
     #[command(long_about = "\
 List every queued, running, and disconnected session in the app,
-optionally narrowed to one project or one repo. Completed sessions are not
-listed — find them through their artifact in `timeline show`, or directly
-with `session status <id>`.")]
+optionally narrowed to one project, one repo, or one branch of a repo.
+Completed sessions are not listed — find them through their artifact in
+`timeline show`, or directly with `session status <id>`.
+
+--repo keeps the sessions on every branch the project has of that repo.
+--branch keeps one branch's. A name the repo has no branch of is refused
+(exit 1, `not_found`), so a mistyped name does not read as no sessions.")]
     List {
         /// Only sessions in this project (name or id)
         #[arg(long, value_name = "PROJECT")]
@@ -1011,6 +1100,10 @@ with `session status <id>`.")]
         /// Only sessions on this repo's branches; requires --project
         #[arg(long, value_name = "REPO")]
         repo: Option<String>,
+
+        /// Only sessions on this branch of the repo; requires --repo
+        #[arg(long, value_name = "BRANCH")]
+        branch: Option<String>,
     },
 }
 

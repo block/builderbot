@@ -202,7 +202,7 @@ pub const ALLOWED_COMMANDS: &[&str] = &[
     // project create / project add-repo
     "create_project",
     "add_project_repo",
-    // a branch on a repo the project already has
+    // project add-branch
     "add_project_branch",
     // timeline show
     "get_branch_timeline",

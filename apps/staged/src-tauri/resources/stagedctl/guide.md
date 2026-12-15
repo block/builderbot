@@ -208,6 +208,22 @@ attaches a repo with its first branch and refuses a repo the project has
   branch's sessions wrote is not in another branch's history: only
   project notes reach every branch. Commit sessions on different branches
   of one repo run side by side.
+- A branch whose base is another branch of the project is stacked on it:
+  its diff, its pull request and its reviews are read against that
+  branch, not against the repo's default branch. `stagedctl project get`
+  lists a repo's branches in stack order, a branch after the one it is
+  stacked on, and marks a stacked branch `stacked on <branch>`. With
+  `--json` each branch has `stackedOn` (the name of the project branch
+  under it, or null) and `depth`.
+- To stack a new branch, pass the branch it goes on as `--base` to
+  `add-branch`. That branch must be pushed, with no commits that are not
+  on origin, or the add is refused: the new branch starts from it as it
+  is on origin. Work on a stack from the bottom up. A branch gets the new
+  commits of the branch under it only when it is restacked, which the
+  user does in the app (Rebase, shown as Restack), as are changing a
+  branch's base and creating its pull request. stagedctl has no verb for
+  any of them, and a session on a stacked branch must not rebase it onto
+  another branch.
 
 Moving and copying a note (`stagedctl note move`, `stagedctl note copy`)
 fit the invariant: they are "Move to project" and "Copy to project" in a

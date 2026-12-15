@@ -51,6 +51,7 @@ use crate::blox;
 use crate::git;
 use crate::pipeline_dependency::DependencyGate;
 use crate::session_runner::{self, SessionConfig};
+use crate::stack::describe::ProjectStacks;
 use crate::store::{self, Store};
 
 pub(crate) mod child_sessions;
@@ -62,6 +63,7 @@ pub(crate) mod project_stagedctl;
 mod restart;
 mod review_stack_note;
 mod schedule;
+mod stack_context;
 pub(crate) mod stop_children;
 
 #[cfg(test)]
@@ -5401,7 +5403,9 @@ per repository, so a repository here keeps the one branch it was added with.\n"
         "- add_repo_branch: Use this when work in a repository that is already in the project \
 belongs on another branch of it, for example a change that should be a separate pull request. \
 Pass the repo slug, its subpath if it has one, and the new branch's name. `add_project_repo` \
-refuses a repository the project already has.\n"
+refuses a repository the project already has. To stack the new branch on another branch of the \
+project, pass that branch as `base_branch`: it has to be pushed first, and the new branch's \
+diff and pull request are then read against it.\n"
     };
 
     let branch_addressing_guidance = if is_remote {
@@ -5993,7 +5997,7 @@ async fn prepare_branch_session_start(
         review_stack_note::at_session_start(store, branch, &working_dir, &session_type).await;
 
     // Build the full prompt with action instructions + project information + branch context.
-    let project_information = build_project_context(store, project, branch);
+    let project_information = project_context_at_session_start(store, project, branch).await?;
     let full_prompt = build_full_prompt_with_pikchr_reference(
         prompt,
         &project_information,
@@ -7802,7 +7806,7 @@ async fn start_queued_session_for_branch(
         review_stack_note::at_session_start(&store, &branch, &working_dir, &session_type).await;
 
     // Build the full prompt with context.
-    let project_information = build_project_context(&store, &project, &branch);
+    let project_information = project_context_at_session_start(&store, &project, &branch).await?;
     let full_prompt = build_full_prompt_with_pikchr_reference(
         &prompt,
         &project_information,
@@ -8474,6 +8478,28 @@ fn format_repo_label(repo_slug: &str, subpath: Option<&str>) -> String {
     }
 }
 
+/// [`build_project_context`] for a session that is about to start, on the
+/// blocking pool: reading the project's stacks can spawn git.
+async fn project_context_at_session_start(
+    store: &Arc<Store>,
+    project: &store::Project,
+    branch: &store::Branch,
+) -> Result<String, String> {
+    let store = Arc::clone(store);
+    let project = project.clone();
+    let branch = branch.clone();
+    tauri::async_runtime::spawn_blocking(move || build_project_context(&store, &project, &branch))
+        .await
+        .map_err(|e| format!("Failed to build project information: {e}"))
+}
+
+/// Build the project information block for a session on `branch`: the
+/// project, the branch's repository and its other branches there, the
+/// branch's place in a stack, and the project's other repositories.
+///
+/// Blocking: the stacks are read with the branch list's resolver, which
+/// asks git for a branch's name on origin in a project that has several
+/// branches of one repository with different bases.
 pub(crate) fn build_project_context(
     store: &Arc<Store>,
     project: &store::Project,
@@ -8578,6 +8604,11 @@ pub(crate) fn build_project_context(
         );
     }
 
+    // What the branch is stacked on and what is stacked on it. Nothing for
+    // a branch that is in no stack.
+    let stacks = ProjectStacks::read_or_unstacked(store, &project.id);
+    lines.extend(stack_context::repo_session_lines(&stacks, branch));
+
     if related_repo_labels.is_empty() {
         lines
             .push("No additional repositories are currently attached to this project.".to_string());
@@ -8624,6 +8655,11 @@ fn sibling_branch_names(store: &Store, branch: &store::Branch) -> Vec<String> {
 /// the branches of a repo that has several, and per-repo branch timelines),
 /// and existing project notes.
 ///
+/// Branches are in the order the project view shows them, which puts a
+/// stacked branch after the one it is stacked on, and each branch in a
+/// stack says what it is stacked on (see [`stack_context`]). Reading the
+/// stacks can spawn git, like the branch timelines below.
+///
 /// A project session runs on this machine even when its branches live on Blox
 /// workspaces, so every note, review and image it points at is written to a
 /// local temp file.
@@ -8640,10 +8676,10 @@ pub(crate) fn build_project_session_context(
 
     let mut lines = vec![format!("You are working in project \"{project_name}\".")];
 
-    // Oldest first, which is the order a repo's branches are named in below.
-    let all_branches = store
-        .list_branches_for_project(&project.id)
-        .unwrap_or_default();
+    // In stack order, which is the order a repo's branches are named and
+    // described in below.
+    let stacks = ProjectStacks::read_or_unstacked(store, &project.id);
+    let all_branches = stacks.branches();
 
     // List all repos
     let repos = store.list_project_repos(&project.id).unwrap_or_default();
@@ -8684,6 +8720,11 @@ pub(crate) fn build_project_session_context(
         }
     }
 
+    if stacks.any() {
+        lines.push(String::new());
+        lines.push(stack_context::PROJECT_SESSION_NOTICE.to_string());
+    }
+
     // Per-repo branch timelines — gives the project-level agent the same
     // awareness of branch activity that branch-level agents receive.
     for repo in &repos {
@@ -8713,6 +8754,10 @@ pub(crate) fn build_project_session_context(
                     "This branch's pull request comes from the fork `{fork}`."
                 ));
             }
+            if let Some(stack_line) = stack_context::project_session_branch_line(&stacks, branch) {
+                lines.push(String::new());
+                lines.push(stack_line);
+            }
             lines.push(String::new());
 
             let timeline = build_branch_timeline_summary(store, branch);
@@ -8735,6 +8780,10 @@ pub(crate) fn build_project_session_context(
         for branch in &unlinked_branches {
             lines.push(String::new());
             lines.push(format!("### Branch: {}", branch.branch_name));
+            if let Some(stack_line) = stack_context::project_session_branch_line(&stacks, branch) {
+                lines.push(String::new());
+                lines.push(stack_line);
+            }
             lines.push(String::new());
 
             let timeline = build_branch_timeline_summary(store, branch);

@@ -205,7 +205,20 @@ The printed repo addresses (<owner>/<repo>[:<subpath>]) are exactly what
 the --repo flag of `timeline show`, `session start`, `session list`, and
 `image add` expects. A repo with several branches lists each of them.
 The name after `branch` is what --branch takes, and those verbs need it
-to tell the repo's branches apart.")]
+to tell the repo's branches apart.
+
+A repo's branches are listed in the order the app shows them. A stacked
+branch is one whose base is another branch instead of the repo's default
+branch; its diff and pull request are read against that branch. Each
+stack is one block, a branch after the one it is stacked on, and such a
+branch is marked `stacked on <branch>`, with the name --branch takes. A
+base that is a branch the project does not have is marked
+`stacked on <base> (not in project)`.
+
+With --json each branch also has `stackedOn`, the name of the project
+branch it is stacked on or null, and `depth`, the number of project
+branches under it in its stack. Both are absent from a Staged that does
+not know stacks.")]
     Get {
         /// Project name or id (see `stagedctl project list`)
         project: String,
@@ -475,11 +488,22 @@ compared against (main and origin/main mean the same). Without it the
 repo's default branch is used. A --base the repo does not have is
 refused, and so is a branch name git would not accept.
 
+To stack the new branch on a branch the project already has, give that
+branch as --base, by the name it has on origin. That is the name
+`stagedctl project get` prints for it, except for a pull request that
+was checked out under a de-duplicated name (<name>-2), which goes by
+the pull request's branch name. The new branch then starts from that
+branch, and its diff and pull request are read against it.
+`stagedctl project get` marks it `stacked on <branch>`.
+
 The app refuses, before it writes anything:
 
   - a branch the repo already has in the project, by name or by pull
     request, under this subpath or another: a branch can be checked out
     once per project;
+  - a --base that is a project branch with commits that are not on
+    origin, or that was never pushed: the new branch would start
+    without them. Push that branch in the app first;
   - a remote project, where a workspace has one checkout per repository.
 
 Staged creates a git worktree for the branch on this machine and then

@@ -17,6 +17,11 @@
 //!    project and a branch the repository already has in the project.
 //! 3. The worktree is made before the reply ([`super::branch_setup`]), so
 //!    the reply can say whether a session can start on the branch.
+//!
+//! A branch whose `base_branch` is another branch of the project is stacked
+//! on it. Nothing more is written for that: the stack is read off the base
+//! (`crate::stack`). The reply says what the new branch is stacked on
+//! ([`added_branch_stack_note`]).
 
 use std::sync::Arc;
 
@@ -26,6 +31,7 @@ use super::branch_setup::BranchSetup;
 use super::repo_target::{find_project_repo, repo_label};
 use super::ProjectToolsHandler;
 use crate::project_commands::ControlAddBranch;
+use crate::stack::describe::{named_with_pull_request, ProjectStacks, StackedOn};
 use crate::store::{Branch, ProjectRepo, Store};
 
 pub(super) const DESCRIPTION: &str = "Add another branch to a repository that is already in \
@@ -37,7 +43,11 @@ and reviews, and its own session queue. To add a repository the project does not
 already in the project. A name the repository already has in the project is refused. Not \
 available in a remote project, where a workspace has one checkout per repository. Returns once \
 the branch's worktree is ready; any setup actions then run in the background. After this the \
-repository has several branches, so `start_repo_session` calls for it must pass `branch`.";
+repository has several branches, so `start_repo_session` calls for it must pass `branch`. To \
+stack the new branch on another branch of the project, pass that branch as `base_branch`: the \
+new branch starts from it and its diff and pull request are read against it, not against the \
+repository's default branch. The branch it is stacked on must be pushed, with no commits that \
+are not on GitHub; the reply names the branch the new one is stacked on.";
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub(super) struct AddRepoBranchParams {
@@ -53,10 +63,13 @@ pub(super) struct AddRepoBranchParams {
     /// belongs to the repository's first branch.
     pub branch_name: String,
     /// Base branch the new branch starts from (e.g. "main", "develop"). It
-    /// must be a branch the repository has on GitHub, so a branch of this
-    /// project that has not been pushed cannot be a base. If omitted, the
-    /// repository's default branch is used, or the base of the pull request
-    /// when `branch_name` is a branch with an open one.
+    /// must be a branch the repository has on GitHub. Name another branch
+    /// of this project to stack the new branch on it: the new branch's diff
+    /// and pull request are then read against that branch. Such a branch
+    /// must be pushed first, with no commits that are not on GitHub, and is
+    /// named as GitHub has it. If omitted, the repository's default branch
+    /// is used, or the base of the pull request when `branch_name` is a
+    /// branch with an open one.
     pub base_branch: Option<String>,
 }
 
@@ -130,6 +143,60 @@ pub(super) fn added_branch_reply(
     }
 }
 
+/// What `add_repo_branch`'s reply says about the stack the branch it added
+/// is in: `None` for a branch that is stacked on nothing, which is every
+/// branch added on its repository's default branch.
+///
+/// The stack is the one the branch list shows, read after the write, so
+/// the reply names the parent the project view draws the branch under. The
+/// branches are named as the project has them, which is what
+/// `start_repo_session` takes as `branch`. Blocking: resolving a stack can
+/// spawn git. A stack that cannot be read is logged and says nothing; the
+/// branch was added all the same.
+pub(super) fn added_branch_stack_note(store: &Store, branch: &Branch) -> Option<String> {
+    let stacks = ProjectStacks::read(store, &branch.project_id)
+        .map_err(|error| {
+            log::warn!(
+                "[project_mcp] add_repo_branch: could not read the stack of branch {}: {error}",
+                branch.id
+            )
+        })
+        .ok()?;
+    let name = &branch.branch_name;
+    match stacks.place(&branch.id)?.on? {
+        StackedOn::ProjectBranch {
+            branch: parent,
+            name_on_origin,
+        } => {
+            let mut stack: Vec<String> = stacks
+                .below(&branch.id)
+                .iter()
+                .map(|below| format!("`{}`", below.branch_name))
+                .collect();
+            stack.push(format!("`{name}`"));
+            Some(format!(
+                "`{name}` is stacked on {}: it starts from `origin/{name_on_origin}`, and its \
+                 diff and pull request are read against that branch. The stack, from the \
+                 bottom: {}.",
+                named_with_pull_request(&parent.branch_name, parent),
+                stack.join(", ")
+            ))
+        }
+        StackedOn::Outside(base) => Some(format!(
+            "`{name}` is stacked on `{base}`, a branch this project does not have: it starts \
+             from `origin/{base}`, and its diff and pull request are read against that branch."
+        )),
+    }
+}
+
+/// `reply` followed by what [`added_branch_stack_note`] found.
+fn with_stack_note(reply: String, stack_note: Option<String>) -> String {
+    match stack_note {
+        Some(stack_note) => format!("{reply} {stack_note}"),
+        None => reply,
+    }
+}
+
 impl ProjectToolsHandler {
     /// The `add_repo_branch` tool's body.
     pub(super) async fn add_repo_branch_now(&self, params: AddRepoBranchParams) -> String {
@@ -171,7 +238,13 @@ impl ProjectToolsHandler {
         };
 
         let setup = self.set_up_added_branch(&branch, "add_repo_branch").await;
-        added_branch_reply(&repo, &branch, &setup)
+        let stack_note = {
+            let branch = branch.clone();
+            self.blocking(move |handler| added_branch_stack_note(&handler.store, &branch))
+                .await
+                .unwrap_or(None)
+        };
+        with_stack_note(added_branch_reply(&repo, &branch, &setup), stack_note)
     }
 }
 

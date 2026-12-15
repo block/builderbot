@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 use crate::git::strip_git_env;
 
+pub mod stack_project;
 pub mod stack_repos;
 
 /// A temporary git repository for use in tests.

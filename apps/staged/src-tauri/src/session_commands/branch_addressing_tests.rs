@@ -162,8 +162,9 @@ fn a_branch_under_another_subpath_is_not_a_sibling() {
 // The project session's block
 // =============================================================================
 
-/// The repo list names the branches of a repository that has several,
-/// oldest first, as the names `start_repo_session` takes. A repository
+/// The repo list names the branches of a repository that has several, as
+/// the names `start_repo_session` takes. They are in the order the project
+/// view shows them, which without stacks is newest first. A repository
 /// with one branch keeps the line it had.
 #[test]
 fn the_project_sessions_repo_list_names_the_branches_of_a_repo_with_several() {
@@ -178,16 +179,16 @@ fn the_project_sessions_repo_list_names_the_branches_of_a_repo_with_several() {
         context.contains(
             "Repositories in this project:\n\
              - `acme/widgets` (primary)\n  \
-             - Branches (name one as `branch` in `start_repo_session`): `fix-login`, \
-             `follow-up`\n\
+             - Branches (name one as `branch` in `start_repo_session`): `follow-up`, \
+             `fix-login`\n\
              - `acme/gadgets` — the client\n\n"
         ),
         "{context}"
     );
     // Each branch still has its own section under its repository.
     for heading in [
-        "## Repository: acme/widgets\n\n### Branch: fix-login\n",
-        "### Branch: follow-up\n",
+        "## Repository: acme/widgets\n\n### Branch: follow-up\n",
+        "### Branch: fix-login\n",
         "## Repository: acme/gadgets\n\n### Branch: client-work\n",
     ] {
         assert!(context.contains(heading), "missing {heading:?}: {context}");
@@ -252,6 +253,14 @@ fn the_local_prompt_explains_branch_addressing_and_the_add_branch_tool() {
         "{local}"
     );
     assert!(local.contains("`add_project_repo` refuses a repository the project already has"));
+    // And how a branch is stacked on another with it.
+    assert!(
+        local.contains(
+            "To stack the new branch on another branch of the project, pass that branch as \
+             `base_branch`: it has to be pushed first"
+        ),
+        "{local}"
+    );
     assert!(local.contains(
         "`add_project_repo`, `add_repo_branch` and `start_repo_session` are MCP tools, not \
          shell commands"
@@ -274,6 +283,7 @@ fn the_remote_prompt_says_a_repo_keeps_its_one_branch() {
     );
     assert!(!remote.contains(PROJECT_SESSION_BRANCH_ADDRESSING_GUIDANCE));
     assert!(!remote.contains("belongs on another branch of it"));
+    assert!(!remote.contains("To stack the new branch"));
 }
 
 /// Nothing in either prompt still says that a repository is one line of

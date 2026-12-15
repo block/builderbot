@@ -1,6 +1,6 @@
 //! Tests for `add_repo_branch`: what the call asks of the shared add, the
-//! shared refusals reaching it, the reply, and what the agent is told
-//! about the tool.
+//! shared refusals reaching it, the reply, what it says of the stack a
+//! branch is added to, and what the agent is told about the tool.
 //!
 //! The tool holds a concrete app handle and cannot be driven under the
 //! mock runtime, and its request is resolved against GitHub. So these
@@ -11,6 +11,7 @@ use super::super::repo_target::resolve_repo_target;
 use super::*;
 use crate::project_commands::{add_project_branch_impl, AddProjectBranchRequest};
 use crate::store::{Project, ProjectLocation, Workdir};
+use crate::test_utils::stack_project::StackProject;
 
 /// A local project holding `acme/widgets` on one branch, `fix-login`, with
 /// its worktree.
@@ -263,6 +264,131 @@ fn the_reply_reports_a_failed_worktree_as_one() {
 }
 
 // ---------------------------------------------------------------------------
+// The stack in the reply
+// ---------------------------------------------------------------------------
+
+/// The request the tool writes for a branch named `name` on `base`, as
+/// `control_add_branch_request` resolves a name that is new to the
+/// repository.
+fn add_on(project: &StackProject, name: &str, base: &str) -> Branch {
+    add_project_branch_impl(
+        &project.store,
+        &project.project.id,
+        AddProjectBranchRequest {
+            project_repo_id: project.repo.id.clone(),
+            branch_name: name.to_string(),
+            default_branch: Some(base.to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+/// A branch added with another project branch as its `base_branch` is
+/// stacked on it, and the reply says so: the parent as the project names
+/// it, with its pull request, what the new branch starts from, and the
+/// stack from the bottom.
+#[test]
+fn the_reply_of_adding_a_stacked_branch_reports_its_parent() {
+    let project = StackProject::new();
+    project.branch_with_pr("feat-a", "origin/main", 101, "OPEN");
+
+    // The parent has no worktree here, so it is not asked whether it is
+    // pushed (`stack::unpushed`).
+    let added = add_on(&project, "feat-b", "feat-a");
+    let note = added_branch_stack_note(&project.store, &added);
+
+    assert_eq!(
+        note.as_deref(),
+        Some(
+            "`feat-b` is stacked on `feat-a` (PR #101, open): it starts from `origin/feat-a`, \
+             and its diff and pull request are read against that branch. The stack, from the \
+             bottom: `feat-a`, `feat-b`."
+        )
+    );
+    let reply = with_stack_note(
+        added_branch_reply(
+            &project.repo,
+            &added,
+            &BranchSetup::WorktreeReady {
+                runs_setup_actions: false,
+            },
+        ),
+        note,
+    );
+    assert!(
+        reply.starts_with("Added branch `feat-b` to acme/widgets in this project"),
+        "{reply}"
+    );
+    assert!(
+        reply.ends_with(
+            "\"feat-b\" for this one. `feat-b` is stacked on `feat-a` (PR #101, open): it \
+             starts from `origin/feat-a`, and its diff and pull request are read against that \
+             branch. The stack, from the bottom: `feat-a`, `feat-b`."
+        ),
+        "{reply}"
+    );
+
+    // One more on top: the stack is given whole.
+    let top = add_on(&project, "feat-c", "origin/feat-b");
+    let note = added_branch_stack_note(&project.store, &top).expect("feat-c is stacked");
+    assert!(
+        note.starts_with("`feat-c` is stacked on `feat-b`: it starts from `origin/feat-b`"),
+        "{note}"
+    );
+    assert!(
+        note.ends_with("The stack, from the bottom: `feat-a`, `feat-b`, `feat-c`."),
+        "{note}"
+    );
+}
+
+/// A branch added on its repository's default branch is stacked on
+/// nothing, and its reply is the one every added branch had. A base the
+/// project does not have is named as an outside branch.
+#[test]
+fn the_reply_says_nothing_of_a_stack_for_a_branch_on_the_default_branch() {
+    let project = StackProject::new();
+    project.branch("feat-a", "origin/main");
+
+    let added = add_on(&project, "docs", "main");
+    let note = added_branch_stack_note(&project.store, &added);
+    assert_eq!(note, None);
+    let setup = BranchSetup::WorktreeReady {
+        runs_setup_actions: false,
+    };
+    let reply = added_branch_reply(&project.repo, &added, &setup);
+    assert_eq!(with_stack_note(reply.clone(), note), reply);
+
+    let hotfix = add_on(&project, "hotfix", "release");
+    assert_eq!(
+        added_branch_stack_note(&project.store, &hotfix).as_deref(),
+        Some(
+            "`hotfix` is stacked on `release`, a branch this project does not have: it starts \
+             from `origin/release`, and its diff and pull request are read against that branch."
+        )
+    );
+}
+
+/// The stack is read after the branch is set up, on the blocking pool, and
+/// goes after the reply. Pinned by source text: see the module docs.
+#[test]
+fn the_tool_reads_the_stack_off_the_runtime_after_the_setup() {
+    let source = include_str!("../add_branch.rs");
+    let start = "pub(super) async fn add_repo_branch_now(";
+    let body = &source[source.find(start).expect(start)..];
+    let body = &body[..body.find("#[cfg(test)]").expect("the tests module")];
+    let position = |needle: &str| {
+        body.find(needle)
+            .unwrap_or_else(|| panic!("no `{needle}` in {body}"))
+    };
+    let setup = position("self.set_up_added_branch(&branch, \"add_repo_branch\")");
+    let stack =
+        position("self.blocking(move |handler| added_branch_stack_note(&handler.store, &branch))");
+    let reply = position("with_stack_note(added_branch_reply(&repo, &branch, &setup), stack_note)");
+    assert!(setup < stack && stack < reply);
+}
+
+// ---------------------------------------------------------------------------
 // What the agent is told about the tool
 // ---------------------------------------------------------------------------
 
@@ -281,6 +407,10 @@ fn the_tool_is_offered_beside_add_project_repo_and_each_names_the_other() {
         "A name the repository already has in the project is refused",
         "Not available in a remote project",
         "`start_repo_session` calls for it must pass `branch`",
+        "To stack the new branch on another branch of the project, pass that branch as \
+         `base_branch`",
+        "The branch it is stacked on must be pushed",
+        "the reply names the branch the new one is stacked on",
     ] {
         assert!(
             description.contains(phrase),

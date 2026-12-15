@@ -19,7 +19,8 @@
 //! [`resolve_stack`] is the rule, as a pure function. [`inputs`] reads what
 //! it needs from the store and from git. The result is attached to the
 //! branch list as [`crate::BranchWithWorkdir::stack`], so the desktop app,
-//! the web app and `stagedctl` read one answer.
+//! the web app and `stagedctl` read one answer. [`describe`] reads the same
+//! answer for what agents are told about a stack.
 
 use std::collections::HashMap;
 
@@ -27,6 +28,7 @@ use serde::Serialize;
 
 use crate::git::branch_name_without_origin;
 
+pub(crate) mod describe;
 pub(crate) mod git_flag_inputs;
 pub(crate) mod inputs;
 #[cfg(test)]

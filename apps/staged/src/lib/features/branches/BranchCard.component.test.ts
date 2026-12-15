@@ -40,6 +40,24 @@ interface NewSessionModalProps {
   hasSiblingBranches?: boolean;
 }
 
+/** The props the card hands its "Change base" dialog, which is stubbed out. */
+interface ChangeBaseDialogProps {
+  open: boolean;
+  mode?: 'change' | 'retarget-and-restack';
+  branchName: string;
+  currentBase: string;
+  initialBase?: string | null;
+  prNumber?: number | null;
+  onChangeBase?: (baseBranch: string) => unknown;
+  onRestack?: () => void | Promise<void>;
+  restackUnavailableReason?: string | null;
+}
+
+/** The props the card hands its "more" menu, which is stubbed out. */
+interface ActionsBarProps {
+  onChangeBase?: () => void;
+}
+
 const {
   subscribeDragDrop,
   toast,
@@ -48,6 +66,8 @@ const {
   noteModal,
   sessionModal,
   newSessionModal,
+  changeBaseDialog,
+  actionsBar,
   headerInfo,
 } = vi.hoisted(() => {
   const emptyTimeline: BranchTimeline = {
@@ -62,6 +82,8 @@ const {
     noteModal: { props: null as NoteModalProps | null },
     sessionModal: { props: null as SessionModalProps | null },
     newSessionModal: { props: null as NewSessionModalProps | null },
+    changeBaseDialog: { props: null as ChangeBaseDialogProps | null },
+    actionsBar: { props: null as ActionsBarProps | null },
     headerInfo: { real: false },
     subscribeDragDrop: vi.fn((_sub: DragDropSubscription) => () => {}),
     toast: { success: vi.fn(), error: vi.fn() },
@@ -99,6 +121,13 @@ const {
       listParentBranchCommits: vi.fn(
         async (_branchId: string): Promise<ParentBranchCommit[]> => []
       ),
+      changeBranchBase: vi.fn(
+        async (_branchId: string, baseBranch: string) => `origin/${baseBranch}`
+      ),
+      rebaseBranch: vi.fn(async (_branchId: string, _provider?: string) => ({
+        sessionId: 'session-rebase',
+        sessionStatus: 'running',
+      })),
     },
   };
 });
@@ -160,7 +189,19 @@ vi.mock('./BranchCardHeaderInfo.svelte', async (importOriginal) => {
       headerInfo.real ? RealHeaderInfo(...args) : undefined,
   };
 });
-vi.mock('./BranchCardActionsBar.svelte', () => import('../sessions/testStubs/EmptyStub.svelte'));
+// The "more" menu renders nothing and records the props the card gave it.
+vi.mock('./BranchCardActionsBar.svelte', () => ({
+  default: (_anchor: unknown, props: ActionsBarProps) => {
+    actionsBar.props = props;
+  },
+}));
+// The "Change base" dialog renders nothing and records the props the card
+// gave it. The dialog itself is covered by its own component test.
+vi.mock('./ChangeBaseDialog.svelte', () => ({
+  default: (_anchor: unknown, props: ChangeBaseDialogProps) => {
+    changeBaseDialog.props = props;
+  },
+}));
 vi.mock('./BranchCardPrButton.svelte', () => import('../sessions/testStubs/EmptyStub.svelte'));
 vi.mock(
   './BranchImagePicker.svelte',
@@ -179,7 +220,7 @@ function mountCard(
     worktreeError?: string;
     repoLabel?: ProjectRepo;
     hasSiblingBranches?: boolean;
-    stackParent?: Pick<Branch, 'prNumber' | 'prState'> | null;
+    stackParent?: (Pick<Branch, 'prNumber' | 'prState'> & { baseBranch?: string }) | null;
     onShowStackParent?: () => void;
   } = {}
 ) {
@@ -322,6 +363,8 @@ afterEach(() => {
   noteModal.props = null;
   sessionModal.props = null;
   newSessionModal.props = null;
+  changeBaseDialog.props = null;
+  actionsBar.props = null;
   headerInfo.real = false;
   subscribeDragDrop.mockClear();
   toast.success.mockClear();
@@ -817,6 +860,116 @@ describe('BranchCard header repo label', () => {
         props.stackParent = { prNumber: 101, prState: 'OPEN' };
         flushSync();
         expect(chips(meta)).toEqual([]);
+      });
+
+      describe('a merged parent', () => {
+        const mergedParent = { prNumber: 101, prState: 'MERGED', baseBranch: 'origin/main' };
+        const withPr: Partial<Branch> = { ...stackedOnApi, prNumber: 102, prState: 'OPEN' };
+
+        function mergedChip(meta: () => HTMLElement): HTMLElement {
+          return meta().querySelector<HTMLElement>('[data-stack-chip="parent-merged"]')!;
+        }
+
+        it('offers "Retarget and restack" on the chip, onto the parent\'s own base', () => {
+          const { meta } = stackedHeader(withPr, { stackParent: mergedParent });
+          const chip = mergedChip(meta);
+
+          expect(chip.tagName).toBe('BUTTON');
+          expect(chip.getAttribute('aria-label')).toBe(
+            'feat-auth-api (PR #101) has been merged. This branch is still based on it. Retarget this branch to main and restack it.'
+          );
+          expect(changeBaseDialog.props!.open).toBe(false);
+
+          chip.click();
+          flushSync();
+
+          const dialog = changeBaseDialog.props!;
+          expect(dialog.open).toBe(true);
+          expect(dialog.mode).toBe('retarget-and-restack');
+          expect(dialog.initialBase).toBe('main');
+          expect(dialog.branchName).toBe('feat-auth-ui');
+          expect(dialog.currentBase).toBe('origin/feat-auth-api');
+          // The branch's own pull request is the one retargeted.
+          expect(dialog.prNumber).toBe(102);
+        });
+
+        it('changes the base in the app, then starts the rebase that restacks', async () => {
+          const { meta } = stackedHeader(withPr, { stackParent: mergedParent });
+          mergedChip(meta).click();
+          flushSync();
+          const dialog = changeBaseDialog.props!;
+
+          await dialog.onChangeBase!('main');
+          expect(cmd.changeBranchBase).toHaveBeenCalledWith('branch-1', 'main');
+          expect(cmd.rebaseBranch).not.toHaveBeenCalled();
+
+          await dialog.onRestack!();
+          expect(cmd.rebaseBranch).toHaveBeenCalledTimes(1);
+          expect(cmd.rebaseBranch.mock.calls[0][0]).toBe('branch-1');
+        });
+
+        it('leaves the chip as text on a card whose worktree failed', () => {
+          const { meta } = stackedHeader(withPr, {
+            stackParent: mergedParent,
+            worktreeFailed: true,
+          });
+
+          expect(mergedChip(meta).tagName).toBe('SPAN');
+          expect(mergedChip(meta).textContent).toBe('parent merged');
+        });
+
+        it("leaves the chip as text while the parent's base is not known", () => {
+          const { meta } = stackedHeader(withPr, {
+            stackParent: { prNumber: 101, prState: 'MERGED' },
+          });
+
+          expect(mergedChip(meta).tagName).toBe('SPAN');
+        });
+      });
+
+      describe('"Change Base…" in the menu', () => {
+        it("opens the dialog on the branch's own base, to change it and offer a restack", () => {
+          stackedHeader(stackedOnApi, { stackParent: { prNumber: 101, prState: 'OPEN' } });
+          expect(changeBaseDialog.props!.open).toBe(false);
+
+          actionsBar.props!.onChangeBase!();
+          flushSync();
+
+          const dialog = changeBaseDialog.props!;
+          expect(dialog.open).toBe(true);
+          expect(dialog.mode).toBe('change');
+          expect(dialog.initialBase).toBeNull();
+          expect(dialog.currentBase).toBe('origin/feat-auth-api');
+          expect(dialog.prNumber).toBeNull();
+          expect(dialog.onRestack).toBeTypeOf('function');
+        });
+
+        it('retargets no pull request that is merged or closed', () => {
+          for (const prState of ['MERGED', 'CLOSED']) {
+            stackedHeader({ ...stackedOnApi, prNumber: 102, prState });
+            expect(changeBaseDialog.props!.prNumber).toBeNull();
+          }
+          stackedHeader({ ...stackedOnApi, prNumber: 102, prState: null });
+          expect(changeBaseDialog.props!.prNumber).toBe(102);
+        });
+
+        it('opens from the menu again after the chip, on the current base', () => {
+          const { meta } = stackedHeader(stackedOnApi, {
+            stackParent: { prNumber: 101, prState: 'MERGED', baseBranch: 'main' },
+          });
+          meta().querySelector<HTMLElement>('[data-stack-chip="parent-merged"]')!.click();
+          flushSync();
+          expect(changeBaseDialog.props!.mode).toBe('retarget-and-restack');
+          changeBaseDialog.props!.open = false;
+          flushSync();
+
+          actionsBar.props!.onChangeBase!();
+          flushSync();
+
+          expect(changeBaseDialog.props!.open).toBe(true);
+          expect(changeBaseDialog.props!.mode).toBe('change');
+          expect(changeBaseDialog.props!.initialBase).toBeNull();
+        });
       });
 
       it('says "cycle" for a branch on a loop of bases, on a card whose worktree failed too', () => {

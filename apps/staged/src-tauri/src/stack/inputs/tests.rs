@@ -468,3 +468,76 @@ fn unreadable_default_branches_cost_only_the_external_base() {
         2
     );
 }
+
+// =============================================================================
+// A base that would put a branch under itself
+// =============================================================================
+
+fn would_loop(store: &Store, project: &Project, branch: &Branch, base: &str) -> bool {
+    let listed = listed_project_branches(store, &project.id).unwrap();
+    base_would_loop(store, &project.id, &listed, &branch.id, base).unwrap()
+}
+
+/// A branch is its own ancestor under its own name, a child's or a deeper
+/// descendant's, in either spelling. Under any other branch it is not.
+#[test]
+fn a_base_in_the_branchs_own_stack_would_loop() {
+    let store = Store::in_memory().unwrap();
+    let (project, repo) = project_with_repo(&store);
+    let root = branch_on(&store, &repo, "a", "origin/main", 1);
+    let middle = branch_on(&store, &repo, "b", "origin/a", 2);
+    branch_on(&store, &repo, "c", "origin/b", 3);
+    branch_on(&store, &repo, "sibling", "origin/a", 4);
+
+    for base in ["a", "b", "c", "origin/c"] {
+        assert!(would_loop(&store, &project, &root, base), "{base}");
+    }
+    for base in ["main", "release", "origin/release"] {
+        assert!(!would_loop(&store, &project, &root, base), "{base}");
+    }
+    assert!(would_loop(&store, &project, &middle, "c"));
+    for base in ["a", "sibling", "main"] {
+        assert!(!would_loop(&store, &project, &middle, base), "{base}");
+    }
+    // Nothing was written: the question is asked of the stored rows.
+    assert_eq!(
+        store.get_branch(&root.id).unwrap().unwrap().base_branch,
+        "origin/main"
+    );
+}
+
+/// A loop the project already has, among other branches, does not make
+/// every base a loop: a branch outside it can be based on a member. And a
+/// member can leave it.
+#[test]
+fn a_loop_among_other_branches_is_not_this_branchs() {
+    let store = Store::in_memory().unwrap();
+    let (project, repo) = project_with_repo(&store);
+    let x = branch_on(&store, &repo, "x", "origin/y", 1);
+    branch_on(&store, &repo, "y", "origin/x", 2);
+    let outside = branch_on(&store, &repo, "outside", "origin/main", 3);
+
+    assert!(!would_loop(&store, &project, &outside, "x"));
+    assert!(!would_loop(&store, &project, &x, "main"));
+    assert!(would_loop(&store, &project, &x, "y"), "as it is stored");
+}
+
+/// A fork-headed branch is never a parent, and a branch of the same name in
+/// another repository is another branch: neither closes a loop.
+#[test]
+fn a_branch_that_cannot_be_a_parent_closes_no_loop() {
+    let store = Store::in_memory().unwrap();
+    let (project, repo) = project_with_repo(&store);
+    let root = branch_on(&store, &repo, "a", "origin/main", 1);
+    let mut forked = Branch::new(&project.id, "from-fork", "origin/a");
+    forked.project_repo_id = Some(repo.id.clone());
+    forked.head_repo = Some("someone/app".to_string());
+    forked.created_at = 2;
+    store.create_branch(&forked).unwrap();
+    let other = ProjectRepo::new(&project.id, "org/other", None);
+    store.create_project_repo(&other, "elsewhere").unwrap();
+    branch_on(&store, &other, "elsewhere", "origin/a", 3);
+
+    assert!(!would_loop(&store, &project, &root, "from-fork"));
+    assert!(!would_loop(&store, &project, &root, "elsewhere"));
+}

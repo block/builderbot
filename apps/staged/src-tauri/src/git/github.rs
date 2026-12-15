@@ -2986,6 +2986,92 @@ pub fn create_pull_request(
     Ok(CreatePrResult { number, url })
 }
 
+/// The `gh` arguments that change the branch pull request `pr_number` of
+/// `github_repo` targets to `base`, a bare branch name.
+///
+/// The REST call, not `gh pr edit --base`: `gh pr edit` reads the pull
+/// request with a query that names the retired `projectCards` field, which
+/// fails on the `gh` versions that still ask for it (see
+/// [`update_pull_request`]). `-f` sends the name as a string whatever it
+/// looks like.
+fn retarget_pull_request_args(github_repo: &str, pr_number: u64, base: &str) -> Vec<String> {
+    vec![
+        "api".to_string(),
+        "--method".to_string(),
+        "PATCH".to_string(),
+        format!("repos/{github_repo}/pulls/{pr_number}"),
+        "-f".to_string(),
+        format!("base={base}"),
+    ]
+}
+
+/// Why GitHub refused to retarget a pull request, from what `gh api` printed.
+///
+/// `gh api` writes GitHub's answer to stdout and one line to stderr that
+/// has the status and no reason ("gh: Validation Failed (HTTP 422)"). The
+/// reason is in the answer's `errors`: a base that does not exist, a base
+/// with nothing between it and the head, a pull request that is closed.
+/// Each entry is a string or an object with a `message`. Without one the
+/// stderr line stands.
+fn retarget_refusal(stdout: &str, stderr: &str) -> String {
+    let stderr = stderr.trim();
+    let Ok(answer) = serde_json::from_str::<serde_json::Value>(stdout) else {
+        return stderr.to_string();
+    };
+    let reasons: Vec<&str> = answer
+        .get("errors")
+        .and_then(|errors| errors.as_array())
+        .map(|errors| {
+            errors
+                .iter()
+                .filter_map(|error| {
+                    error
+                        .as_str()
+                        .or_else(|| error.get("message").and_then(|message| message.as_str()))
+                })
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if reasons.is_empty() {
+        return stderr.to_string();
+    }
+    let reasons = reasons.join("; ");
+    if stderr.is_empty() {
+        reasons
+    } else {
+        format!("{stderr}: {reasons}")
+    }
+}
+
+/// Change the branch a pull request targets: its base on GitHub. `base` is
+/// a bare branch name of `github_repo`, the repository the pull request is
+/// in. The one write to a pull request Staged makes without an agent.
+pub fn retarget_pull_request(
+    github_repo: &str,
+    pr_number: u64,
+    base: &str,
+) -> Result<(), GitError> {
+    let gh_path = find_gh().ok_or_else(|| GitError::CommandFailed(GH_NOT_FOUND.to_string()))?;
+    let args = retarget_pull_request_args(github_repo, pr_number, base);
+    let output = spawn_gh_with_timeout(Command::new(&gh_path).args(&args))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    match check_gh_output(output) {
+        Err(GitError::CommandFailed(stderr))
+            if stderr != GH_NOT_AUTHENTICATED && !is_gh_connectivity_error(&stderr) =>
+        {
+            Err(GitError::CommandFailed(retarget_refusal(&stdout, &stderr)))
+        }
+        Err(e) => Err(e),
+        // Not reached: the status was not a success.
+        Ok(_) => Ok(()),
+    }
+}
+
 /// Update an existing pull request's title and/or body.
 pub async fn update_pull_request(
     repo: &Path,
@@ -4004,6 +4090,65 @@ mod tests {
     /// The branch the PR targets rides along with the status every poll
     /// already fetches, so a retarget on GitHub costs no extra `gh` call to
     /// see.
+    /// The retarget is the REST update of the pull request with `base`
+    /// alone, in the repository the pull request is in. Nothing else of the
+    /// pull request is sent, so nothing else can change.
+    #[test]
+    fn a_retarget_patches_the_pull_requests_base_and_nothing_else() {
+        assert_eq!(
+            retarget_pull_request_args("acme/widgets", 12, "main"),
+            [
+                "api",
+                "--method",
+                "PATCH",
+                "repos/acme/widgets/pulls/12",
+                "-f",
+                "base=main"
+            ]
+        );
+        // A name with a slash, or one `-F` would read as a file or a
+        // number, goes as the string it is.
+        assert_eq!(
+            retarget_pull_request_args("acme/widgets", 7, "release/1.2")[4..],
+            ["-f", "base=release/1.2"]
+        );
+        assert_eq!(
+            retarget_pull_request_args("acme/widgets", 7, "@2024")[4..],
+            ["-f", "base=@2024"]
+        );
+    }
+
+    #[test]
+    fn a_refused_retarget_says_githubs_reason() {
+        let stderr = "gh: Validation Failed (HTTP 422)\n";
+        // The usual shape: objects with a message.
+        let answer = r#"{"message":"Validation Failed","errors":[{"resource":"PullRequest","field":"base","code":"invalid","message":"Proposed base branch 'nope' was not found"}],"status":"422"}"#;
+        assert_eq!(
+            retarget_refusal(answer, stderr),
+            "gh: Validation Failed (HTTP 422): Proposed base branch 'nope' was not found"
+        );
+        // Plain strings, and several of them.
+        let answer = r#"{"message":"Validation Failed","errors":["one", {"message":" two "}, {"code":"invalid"}]}"#;
+        assert_eq!(
+            retarget_refusal(answer, stderr),
+            "gh: Validation Failed (HTTP 422): one; two"
+        );
+        assert_eq!(retarget_refusal(answer, ""), "one; two");
+        // No reason given, or no JSON at all: what gh said.
+        assert_eq!(
+            retarget_refusal(r#"{"message":"Not Found"}"#, "gh: Not Found (HTTP 404)"),
+            "gh: Not Found (HTTP 404)"
+        );
+        assert_eq!(
+            retarget_refusal("", "gh: Not Found (HTTP 404)\n"),
+            "gh: Not Found (HTTP 404)"
+        );
+        assert_eq!(
+            retarget_refusal(r#"{"errors":[{"code":"invalid"}]}"#, "gh: no"),
+            "gh: no"
+        );
+    }
+
     #[test]
     fn pr_status_parse_reads_the_base_branch() {
         let output = r#"{

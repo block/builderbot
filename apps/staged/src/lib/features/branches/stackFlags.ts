@@ -20,6 +20,34 @@ export interface StackChip {
   label: string;
   /** The tooltip, which says what the label abbreviates. */
   title: string;
+  /** What the chip offers to do about it. The chip is then a button. */
+  action?: StackChipAction;
+}
+
+/**
+ * "Retarget and restack", on the chip of a branch whose parent is merged:
+ * give the branch its parent's base, which is where the parent's commits
+ * went, and restack it there.
+ */
+export interface StackChipAction {
+  /** The base the branch is given, as a bare branch name. */
+  base: string;
+  /** The words on the chip after its label. */
+  label: string;
+  /** The chip's tooltip and accessible name: the chip's title, then what a
+   *  click does. */
+  title: string;
+}
+
+/**
+ * The project branch a branch is stacked on, as much of it as the chips
+ * read. Its base is what "Retarget and restack" moves the branch onto.
+ */
+export type StackParent = Pick<Branch, 'prNumber' | 'prState'> &
+  Partial<Pick<Branch, 'baseBranch'>>;
+
+function bareBranchName(ref: string): string {
+  return ref.trim().replace(/^origin\//, '');
 }
 
 function commitCount(count: number): string {
@@ -77,10 +105,12 @@ function gitChip(
  *
  * `parent` is the project branch `branch.stack.parentBranchId` names, when
  * the list has it. `baseName` is the branch's base as its capsule shows it.
+ * With the parent's own base known, "parent merged" offers to move the
+ * branch onto it (`StackChipAction`).
  */
 export function stackChips(
   branch: Pick<Branch, 'stack'>,
-  parent: Pick<Branch, 'prNumber' | 'prState'> | null,
+  parent: StackParent | null,
   gitStack: BranchStackGitState | null | undefined,
   baseName: string
 ): StackChip[] {
@@ -95,10 +125,23 @@ export function stackChips(
   }
   if (branch.stack?.parentBranchId != null && parent?.prState === 'MERGED') {
     const pr = parent.prNumber != null ? ` (PR #${parent.prNumber})` : '';
+    const title = `${baseName}${pr} has been merged. This branch is still based on it.`;
+    const parentBase = parent.baseBranch ? bareBranchName(parent.baseBranch) : '';
     chips.push({
       kind: 'parent-merged',
       label: 'parent merged',
-      title: `${baseName}${pr} has been merged. This branch is still based on it.`,
+      title,
+      // A parent based on this branch's own base name has nowhere to send
+      // it: that is a loop of bases, which "cycle" already says.
+      ...(parentBase && parentBase !== baseName
+        ? {
+            action: {
+              base: parentBase,
+              label: 'Retarget…',
+              title: `${title} Retarget this branch to ${parentBase} and restack it.`,
+            },
+          }
+        : {}),
     });
   }
   const fromGit = gitChip(gitStack, baseName);

@@ -59,6 +59,8 @@ const OFFLOADED: &[&str] = &[
     "run_blox_blocking(",
     "store_blocking(",
     "store_blocking_background(",
+    // `StoreLane::run`, which is one of the two above, by lane.
+    "lane.run(",
 ];
 
 /// The calls that take an [`OFFLOADED_COMMANDS`] body off the runtime:
@@ -360,6 +362,9 @@ const OFFLOADED_COMMANDS: &[(&str, &str)] = &[
     ("branches.rs", "get_workspace_info"),
     ("github_commands.rs", "check_existing_local_branch"),
     ("prs/commands.rs", "get_pr_url"),
+    // Never inline: store reads, `git config` and the retarget's `gh` call
+    // in one handoff, listed so that it stays one.
+    ("prs/commands.rs", "change_branch_base"),
     // As those: `async`, with the store called inline on a runtime worker.
     // Asking for a workspace's setup reads and writes the branch row; the
     // detection mode is a read and a write of the action.

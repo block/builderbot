@@ -2436,6 +2436,21 @@ export function linkBranchPr(branchId: string, prNumber: number): Promise<Linked
   return invokeCommand('link_branch_pr', { branchId, prNumber });
 }
 
+/**
+ * "Change base": give a branch another base. An open pull request is
+ * retargeted on GitHub first, and the base is written only once GitHub has
+ * accepted, so a refusal leaves the branch as it was. Resolves to the base
+ * as stored (`origin/<name>`); `baseBranch` is taken with or without
+ * `origin/`.
+ *
+ * Nothing is dropped from the cache here: the app publishes the branch
+ * change, which refetches the branch list, the timeline and the diff like
+ * any other branch write.
+ */
+export function changeBranchBase(branchId: string, baseBranch: string): Promise<string> {
+  return invokeCommand('change_branch_base', { branchId, baseBranch });
+}
+
 /** Check whether a branch has local commits not yet pushed to the remote. */
 export function hasUnpushedCommits(branchId: string): Promise<boolean> {
   return invokeCommand('has_unpushed_commits', { branchId });

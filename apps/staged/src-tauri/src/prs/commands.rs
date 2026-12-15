@@ -25,6 +25,7 @@ use super::pull::pull_or_queue_branch_for_branch;
 use super::push::{
     has_unpushed_commits_impl, start_or_queue_push_pipeline_for_branch, PushVariant,
 };
+use super::retarget::change_base_of_branch;
 
 fn get_store(store: &tauri::State<'_, Mutex<Option<Arc<Store>>>>) -> Result<Arc<Store>, String> {
     store
@@ -320,4 +321,19 @@ pub async fn squash_commits(
         false,
     )
     .await
+}
+
+/// "Change base": retarget the branch's open pull request on GitHub, then
+/// give the branch the new base. Returns the base as stored. A retarget
+/// GitHub refuses leaves the base as it was (see `prs::retarget`).
+#[tauri::command(rename_all = "camelCase")]
+pub async fn change_branch_base(
+    store: tauri::State<'_, Mutex<Option<Arc<Store>>>>,
+    branch_id: String,
+    base_branch: String,
+) -> Result<String, String> {
+    let store = get_store(&store)?;
+    crate::store::store_blocking(move || change_base_of_branch(&store, &branch_id, &base_branch))
+        .await
+        .map_err(|e| format!("changing the branch's base did not finish: {e}"))?
 }

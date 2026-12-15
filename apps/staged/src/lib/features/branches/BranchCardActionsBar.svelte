@@ -50,6 +50,9 @@
      *  rename dialog's hint; `null` when a rename simply moves the target. */
     renameRemoteRef?: string | null;
     onMove?: (targetProjectId: string) => void | Promise<void>;
+    /** Open "Change Base…" for this branch. The menu item is left out when
+     *  this is. */
+    onChangeBase?: () => void;
     /** Add another branch of this branch's repository to the project. The
      *  menu item is left out when this is. */
     onAddBranch?: () => void;
@@ -80,6 +83,7 @@
     onRename,
     renameRemoteRef = null,
     onMove,
+    onChangeBase,
     onAddBranch,
     onNoteCreated,
     onRebaseBranch,
@@ -320,6 +324,14 @@
       {#if isLocal}
         <DropdownMenu.Item onSelect={handleMoveFromMenu}>
           <FolderInput size={14} /> Move to Project…
+        </DropdownMenu.Item>
+      {/if}
+      {#if onChangeBase}
+        <DropdownMenu.Item
+          title="Base this branch on another branch. Its open pull request is retargeted on GitHub first."
+          onSelect={() => onChangeBase()}
+        >
+          <GitBranch size={14} /> Change Base…
         </DropdownMenu.Item>
       {/if}
       {#if onAddBranch}

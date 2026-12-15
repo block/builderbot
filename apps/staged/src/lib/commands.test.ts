@@ -564,6 +564,20 @@ describe('cached mutation command wrappers', () => {
     await expect(result).resolves.toBe(branch);
   });
 
+  it('sends changeBranchBase the arguments the app reads and resolves to the stored base', async () => {
+    invokeCommand.mockResolvedValue('origin/main');
+
+    const { changeBranchBase } = await import('./commands');
+
+    await expect(changeBranchBase('branch-1', 'main')).resolves.toBe('origin/main');
+    expect(invokeCommand).toHaveBeenCalledWith('change_branch_base', {
+      branchId: 'branch-1',
+      baseBranch: 'main',
+    });
+    // The app's branch change refetches what the base decides.
+    expect(invalidateCache).not.toHaveBeenCalled();
+  });
+
   it('waits for all project cache invalidations before resolving deleteProject', async () => {
     const projectsInvalidated = deferred();
     const branchesInvalidated = deferred();

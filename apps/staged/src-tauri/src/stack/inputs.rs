@@ -89,6 +89,43 @@ pub(crate) fn project_stack_links(
     if branches.is_empty() {
         return Ok(HashMap::new());
     }
+    let inputs = stack_branches(store, project_id, branches, None)?;
+    Ok(resolve_stack(&inputs, default_branches))
+}
+
+/// Whether `branch_id` would be its own ancestor with `base` as its base:
+/// `base` names the branch itself, or a branch stacked on it at any depth.
+/// `branches` is every branch of the project, as stored.
+///
+/// The project is resolved as it would be with that base, and the branch
+/// must not come out on a loop. A branch has one parent, so any loop it is
+/// on runs through its base.
+pub(crate) fn base_would_loop(
+    store: &Store,
+    project_id: &str,
+    branches: &[ListedBranch],
+    branch_id: &str,
+    base: &str,
+) -> Result<bool, String> {
+    let inputs = stack_branches(store, project_id, branches, Some((branch_id, base)))?;
+    let links = resolve_stack(&inputs, &DefaultBranches::default());
+    Ok(links.get(branch_id).is_some_and(|link| link.cycle))
+}
+
+/// What [`resolve_stack`] reads of each branch in `branches`, in their
+/// order. With `rebased`, the branch of that id is given that base in place
+/// of its stored one.
+///
+/// A name on origin is read from git for the branch as it is stored, under
+/// its stored base, whichever base it is resolved with here. Git's upstream
+/// is read as "nothing" when it is the branch's base, and that is a fact
+/// about the checkout as it stands.
+fn stack_branches(
+    store: &Store,
+    project_id: &str,
+    branches: &[ListedBranch],
+    rebased: Option<(&str, &str)>,
+) -> Result<Vec<StackBranch>, String> {
     let github_repos = branch_github_repos(store, project_id, branches)?;
 
     let mut inputs: Vec<StackBranch> = branches
@@ -97,7 +134,10 @@ pub(crate) fn project_stack_links(
         .map(|((branch, _), github_repo)| StackBranch {
             id: branch.id.clone(),
             created_at: branch.created_at,
-            base_branch: branch.base_branch.clone(),
+            base_branch: match rebased {
+                Some((id, base)) if id == branch.id => base.to_string(),
+                _ => branch.base_branch.clone(),
+            },
             fork_headed: match (&branch.head_repo, &github_repo) {
                 (Some(head), Some(repo)) => !head.eq_ignore_ascii_case(repo),
                 _ => false,
@@ -113,8 +153,7 @@ pub(crate) fn project_stack_links(
             inputs[index].origin_name = origin_name_in_worktree(branch, worktree.as_deref());
         }
     }
-
-    Ok(resolve_stack(&inputs, default_branches))
+    Ok(inputs)
 }
 
 /// The `owner/repo` each branch is in, in the order of `branches`.

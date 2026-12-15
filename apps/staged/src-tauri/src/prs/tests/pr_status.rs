@@ -930,3 +930,404 @@ fn every_refresh_follows_the_base_it_read_before_the_fetch() {
     };
     assert!(arm.contains("&base_branch,"), "{arm}");
 }
+
+// =============================================================================
+// A merged pull request and the ones stacked on it
+// =============================================================================
+
+use super::super::pr_status::{live_pull_request, stacked_pull_requests};
+use crate::pr_poll_scheduler::PrPollScheduler;
+
+/// A project whose `feat-a` links pull request #5, with the poll scheduler
+/// the app manages. Children are added per test with [`stacked_on`].
+fn parent_with_a_pr() -> (
+    Arc<Store>,
+    store::ProjectRepo,
+    store::Branch,
+    tauri::App<tauri::test::MockRuntime>,
+    Arc<PrPollScheduler>,
+) {
+    use tauri::Manager;
+
+    let store = Arc::new(Store::in_memory().unwrap());
+    let project = store::Project::new("owner/widgets");
+    store.create_project(&project).unwrap();
+    let repo = store::ProjectRepo::new(&project.id, "owner/widgets", None).primary();
+    store.create_project_repo(&repo, "feat-a").unwrap();
+    let parent =
+        store::Branch::new(&project.id, "feat-a", "origin/main").with_project_repo(&repo.id);
+    store.create_branch(&parent).unwrap();
+    store
+        .update_branch_pr_number(&parent.id, Some(5), Some("Parent"))
+        .unwrap();
+    let app = mock_app();
+    let scheduler = Arc::new(PrPollScheduler::new());
+    app.manage(Arc::clone(&scheduler));
+    (store, repo, parent, app, scheduler)
+}
+
+/// Write a branch based on `base`, with pull request `pr` if given.
+fn stacked_on(
+    store: &Store,
+    repo: &store::ProjectRepo,
+    name: &str,
+    base: &str,
+    pr: Option<u64>,
+) -> store::Branch {
+    let branch = store::Branch::new(&repo.project_id, name, base).with_project_repo(&repo.id);
+    store.create_branch(&branch).unwrap();
+    if let Some(pr_number) = pr {
+        store
+            .update_branch_pr_number(&branch.id, Some(pr_number), Some(name))
+            .unwrap();
+    }
+    branch
+}
+
+/// GitHub retargets a child when its parent is merged and the parent's
+/// branch deleted. The child was fetched in the same round as the parent,
+/// so its new base would wait for the next one. The status that first says
+/// the parent is merged asks for that round now.
+#[tokio::test]
+async fn a_newly_merged_pull_request_polls_the_ones_stacked_on_it() {
+    let (store, repo, parent, app, scheduler) = parent_with_a_pr();
+    stacked_on(&store, &repo, "feat-b", "origin/feat-a", Some(7));
+
+    record(
+        &store,
+        &app,
+        &parent.id,
+        5,
+        &parent.base_branch,
+        pr_status_on("OPEN", Some("main")),
+    )
+    .await;
+    assert!(
+        !scheduler.is_forced(&parent.project_id),
+        "an open pull request asks for nothing"
+    );
+
+    record(
+        &store,
+        &app,
+        &parent.id,
+        5,
+        &parent.base_branch,
+        pr_status_on("MERGED", Some("main")),
+    )
+    .await;
+
+    assert!(scheduler.is_forced(&parent.project_id));
+}
+
+/// The nudge is for the children. A merged pull request with nothing
+/// stacked on it, with a child that has no pull request, or whose only
+/// child's pull request is itself merged or closed, has nothing for GitHub
+/// to retarget, and a branch that merely shares its base is not its child.
+#[tokio::test]
+async fn a_merged_pull_request_with_no_stacked_pull_request_asks_for_nothing() {
+    type Children = fn(&Store, &store::ProjectRepo);
+    let cases: [(&str, Children); 5] = [
+        ("no other branch", |_, _| {}),
+        ("a child with no pull request", |store, repo| {
+            stacked_on(store, repo, "feat-b", "origin/feat-a", None);
+        }),
+        ("a sibling on the same base", |store, repo| {
+            stacked_on(store, repo, "feat-s", "origin/main", Some(8));
+        }),
+        ("a child whose pull request is merged", |store, repo| {
+            let child = stacked_on(store, repo, "feat-b", "origin/feat-a", Some(7));
+            store
+                .update_branch_pr_status(
+                    &child.id,
+                    Some(7),
+                    Some("MERGED".to_string()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+        }),
+        (
+            "a branch of the same base in another repository",
+            |store, repo| {
+                let other = store::ProjectRepo::new(&repo.project_id, "owner/gadgets", None);
+                store.create_project_repo(&other, "feat-b").unwrap();
+                stacked_on(store, &other, "feat-b", "origin/feat-a", Some(9));
+            },
+        ),
+    ];
+    for (case, children) in cases {
+        let (store, repo, parent, app, scheduler) = parent_with_a_pr();
+        children(&store, &repo);
+
+        let written = record(
+            &store,
+            &app,
+            &parent.id,
+            5,
+            &parent.base_branch,
+            pr_status_on("MERGED", Some("main")),
+        )
+        .await;
+
+        assert!(written, "{case}");
+        assert!(!scheduler.is_forced(&parent.project_id), "{case}");
+    }
+}
+
+/// Only the direct children are counted. A grandchild's pull request
+/// targets the child, which GitHub leaves alone when the parent merges.
+#[tokio::test]
+async fn only_the_branches_stacked_directly_on_it_are_counted() {
+    let (store, repo, parent, _app, _scheduler) = parent_with_a_pr();
+    let child = stacked_on(&store, &repo, "feat-b", "origin/feat-a", Some(7));
+    let second = stacked_on(&store, &repo, "feat-b2", "feat-a", Some(8));
+    stacked_on(&store, &repo, "feat-c", "origin/feat-b", Some(9));
+    stacked_on(&store, &repo, "feat-d", "origin/feat-a", None);
+
+    let (project_id, mut children) = stacked_pull_requests(&store, &parent.id)
+        .unwrap()
+        .expect("the branch is in the store");
+    children.sort();
+    let mut expected = vec![child.id.clone(), second.id.clone()];
+    expected.sort();
+
+    assert_eq!(project_id, parent.project_id);
+    assert_eq!(children, expected);
+    assert_eq!(stacked_pull_requests(&store, "gone").unwrap(), None);
+}
+
+/// Every poll after the merge reads `MERGED` again. Only the first one is
+/// news: a repeat would poll the project on every round for as long as the
+/// merged branch stays in it.
+#[tokio::test]
+async fn a_pull_request_already_known_to_be_merged_asks_for_nothing() {
+    let (store, repo, parent, app, scheduler) = parent_with_a_pr();
+    stacked_on(&store, &repo, "feat-b", "origin/feat-a", Some(7));
+    // An earlier poll recorded the merge, and the scheduler acted on its
+    // nudge.
+    store
+        .update_branch_pr_status(
+            &parent.id,
+            Some(5),
+            Some("MERGED".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let written = record(
+        &store,
+        &app,
+        &parent.id,
+        5,
+        &parent.base_branch,
+        pr_status_on("MERGED", Some("main")),
+    )
+    .await;
+
+    assert!(written);
+    assert!(!scheduler.is_forced(&parent.project_id));
+}
+
+/// A status whose write is skipped, because the branch was relinked while
+/// GitHub answered, is about a pull request the branch no longer has. It
+/// nudges nothing.
+#[tokio::test]
+async fn a_merged_status_that_is_not_written_asks_for_nothing() {
+    let (store, repo, parent, app, scheduler) = parent_with_a_pr();
+    stacked_on(&store, &repo, "feat-b", "origin/feat-a", Some(7));
+    store
+        .update_branch_pr_number(&parent.id, Some(6), Some("Another"))
+        .unwrap();
+
+    let written = record(
+        &store,
+        &app,
+        &parent.id,
+        5,
+        &parent.base_branch,
+        pr_status_on("MERGED", Some("main")),
+    )
+    .await;
+
+    assert!(!written);
+    assert!(!scheduler.is_forced(&parent.project_id));
+}
+
+/// An app with no scheduler managed, as in the tests above this section,
+/// records a merge without one.
+#[tokio::test]
+async fn a_merge_is_recorded_without_a_scheduler() {
+    let (store, repo, parent, _app, _scheduler) = parent_with_a_pr();
+    stacked_on(&store, &repo, "feat-b", "origin/feat-a", Some(7));
+    let bare = mock_app();
+
+    let written = record(
+        &store,
+        &bare,
+        &parent.id,
+        5,
+        &parent.base_branch,
+        pr_status_on("MERGED", Some("main")),
+    )
+    .await;
+
+    assert!(written);
+}
+
+/// A pull request GitHub may still retarget: linked, and not known to be
+/// merged or closed.
+#[test]
+fn a_live_pull_request_is_one_not_known_to_be_merged_or_closed() {
+    let mut branch = store::Branch::new("p", "feat", "origin/main");
+    assert_eq!(live_pull_request(&branch), None);
+    branch.pr_number = Some(7);
+    assert_eq!(live_pull_request(&branch), Some(7), "state not fetched");
+    for (state, live) in [
+        ("OPEN", true),
+        ("MERGED", false),
+        ("CLOSED", false),
+        ("merged", false),
+    ] {
+        branch.pr_state = Some(state.to_string());
+        assert_eq!(live_pull_request(&branch).is_some(), live, "{state}");
+    }
+}
+
+/// The nudge is sent from the handoff that wrote the status, after the
+/// write, and only for a status that was written.
+#[test]
+fn the_merged_nudge_follows_the_status_write_inside_the_handoff() {
+    let source = include_str!("../pr_status.rs");
+    let record = source
+        .find("pub(crate) async fn record_pr_status")
+        .expect("record_pr_status");
+    let body = &source[record..record + source[record..].find("\n}\n").expect("its end")];
+    let handoff = body.find("lane.run(").expect("the handoff");
+    let read = body.find("already_merged(").expect("the earlier state");
+    let status_write = body
+        .find("store.update_branch_pr_status(")
+        .expect("the status write");
+    let written = body.find("if written {").expect("the written guard");
+    let nudge = body.find("poll_stacked_pull_requests(").expect("the nudge");
+    let awaited = body.rfind(".await").expect("the await");
+    assert!(
+        handoff < read && read < status_write && status_write < written && written < nudge,
+        "{body}"
+    );
+    assert!(nudge < awaited);
+    assert_eq!(source.matches("scheduler.force(").count(), 1);
+}
+
+// =============================================================================
+// The upstream on a base the poll leaves
+// =============================================================================
+
+/// A scratch checkout on `feat-b` whose upstream is `merge` on origin,
+/// registered as the worktree of `branch`.
+fn worktree_tracking(
+    store: &Store,
+    branch: &store::Branch,
+    merge: &str,
+) -> crate::test_utils::TempGitRepo {
+    let scratch = crate::test_utils::TempGitRepo::new();
+    scratch.write_file("a.txt", "one\n");
+    scratch.commit("first");
+    scratch.run_git(&["checkout", "-b", "feat-b"]);
+    scratch.run_git(&["config", "branch.feat-b.remote", "origin"]);
+    scratch.run_git(&[
+        "config",
+        "branch.feat-b.merge",
+        &format!("refs/heads/{merge}"),
+    ]);
+    store
+        .create_workdir(
+            &store::Workdir::new(&branch.project_id, scratch.path().to_str().unwrap())
+                .with_branch(&branch.id),
+        )
+        .unwrap();
+    scratch
+}
+
+fn merge_ref(scratch: &crate::test_utils::TempGitRepo) -> Option<String> {
+    scratch
+        .try_run_git(&["config", "--get", "branch.feat-b.merge"])
+        .ok()
+        .map(|value| value.trim().to_string())
+}
+
+/// A child made by hand from `origin/feat-a` tracks it. When GitHub moves
+/// the child's pull request to `main` and the poll follows, that entry
+/// would become the child's name on origin, and a push would go to
+/// `feat-a`. The poll drops it with the base, as "Change base" does.
+#[tokio::test]
+async fn a_base_followed_from_github_drops_the_upstream_on_the_old_base() {
+    let (store, child, _rx) = stacked_branch_with_a_pr();
+    let scratch = worktree_tracking(&store, &child, "feat-a");
+    let app = mock_app();
+
+    record(
+        &store,
+        &app,
+        &child.id,
+        7,
+        &child.base_branch,
+        pr_status_on("OPEN", Some("main")),
+    )
+    .await;
+
+    assert_eq!(stored_base(&store, &child.id), "origin/main");
+    assert_eq!(merge_ref(&scratch), None);
+    assert_eq!(
+        git::upstream_branch_name(scratch.path(), "feat-b", "origin/main"),
+        "feat-b"
+    );
+}
+
+/// The branch's own upstream is kept when the base follows GitHub, and an
+/// upstream on the base is kept while the base does not move.
+#[tokio::test]
+async fn a_followed_base_keeps_any_other_upstream() {
+    let (store, child, _rx) = stacked_branch_with_a_pr();
+    let scratch = worktree_tracking(&store, &child, "feat-b-pushed");
+    let app = mock_app();
+    record(
+        &store,
+        &app,
+        &child.id,
+        7,
+        &child.base_branch,
+        pr_status_on("OPEN", Some("main")),
+    )
+    .await;
+    assert_eq!(stored_base(&store, &child.id), "origin/main");
+    assert_eq!(
+        merge_ref(&scratch).as_deref(),
+        Some("refs/heads/feat-b-pushed")
+    );
+
+    let (store, child, _rx) = stacked_branch_with_a_pr();
+    let scratch = worktree_tracking(&store, &child, "feat-a");
+    let app = mock_app();
+    for status in [
+        pr_status_on("OPEN", Some("feat-a")),
+        pr_status_on("MERGED", Some("main")),
+    ] {
+        record(&store, &app, &child.id, 7, &child.base_branch, status).await;
+    }
+    assert_eq!(stored_base(&store, &child.id), "origin/feat-a");
+    assert_eq!(merge_ref(&scratch).as_deref(), Some("refs/heads/feat-a"));
+}

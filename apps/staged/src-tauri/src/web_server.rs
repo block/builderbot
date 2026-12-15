@@ -4056,6 +4056,18 @@ pub(crate) async fn dispatch(
                 crate::pr_detection::link_branch_pr_impl(store, branch_id, pr_number).await?;
             Ok(serde_json::to_value(linked).unwrap())
         }
+        "change_branch_base" => {
+            let store = get_store(store_mutex)?;
+            let branch_id: String = arg(&args, "branchId")?;
+            let base_branch: String = arg(&args, "baseBranch")?;
+            // One handoff to the blocking pool, which runs to its end: a
+            // browser that goes away after GitHub was retargeted still
+            // leaves the base written.
+            blocking_json(move || {
+                crate::prs::change_base_of_branch(&store, &branch_id, &base_branch)
+            })
+            .await
+        }
         "refresh_pr_status" => {
             let store = get_store(store_mutex)?;
             let branch_id: String = arg(&args, "branchId")?;

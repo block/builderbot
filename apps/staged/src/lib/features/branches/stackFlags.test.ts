@@ -135,6 +135,55 @@ describe('stackChips', () => {
     ]);
   });
 
+  it('offers to retarget onto the merged parent’s own base and restack', () => {
+    const [chip] = stackChips(
+      { stack: stacked },
+      { prNumber: 101, prState: 'MERGED', baseBranch: 'origin/main' },
+      clear,
+      'feat-auth-api'
+    );
+
+    expect(chip).toEqual({
+      kind: 'parent-merged',
+      label: 'parent merged',
+      title: 'feat-auth-api (PR #101) has been merged. This branch is still based on it.',
+      action: {
+        base: 'main',
+        label: 'Retarget…',
+        title:
+          'feat-auth-api (PR #101) has been merged. This branch is still based on it. Retarget this branch to main and restack it.',
+      },
+    });
+  });
+
+  it('offers nothing when the parent’s base is unknown or is the parent itself', () => {
+    for (const baseBranch of [undefined, '', 'origin/feat-auth-api', 'feat-auth-api']) {
+      const [chip] = stackChips(
+        { stack: stacked },
+        { prNumber: 101, prState: 'MERGED', baseBranch },
+        clear,
+        'feat-auth-api'
+      );
+      expect(chip.label).toBe('parent merged');
+      expect(chip.action).toBeUndefined();
+    }
+  });
+
+  it('offers the action on "parent merged" alone', () => {
+    const chips = stackChips(
+      { stack: { ...stacked, cycle: true } },
+      { prNumber: 101, prState: 'MERGED', baseBranch: 'origin/main' },
+      { ...clear, needsRestack: true },
+      'feat-auth-api'
+    );
+
+    expect(chips.map((chip) => [chip.kind, !!chip.action])).toEqual([
+      ['cycle', false],
+      ['parent-merged', true],
+      ['needs-restack', false],
+    ]);
+  });
+
   it('does not say "parent merged" for a closed or open parent, or without the parent', () => {
     for (const prState of ['OPEN', 'CLOSED', null]) {
       expect(labels({ stack: stacked }, { prNumber: 101, prState }, clear, 'feat-a')).toEqual([]);

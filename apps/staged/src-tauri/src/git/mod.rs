@@ -46,10 +46,10 @@ pub use github::{
     list_github_repos, list_issues, list_issues_for_repo, list_prs_for_head_branch,
     list_pull_requests, list_pull_requests_for_repo, list_repo_directories, list_user_repos,
     post_single_comment_to_github, prune_remote_for_repo, resolve_default_branch,
-    search_github_repos, search_issues, search_pull_requests, update_clone_to_remote_head,
-    update_comment_on_github, update_pull_request, validate_subpath_in_repo, ChecksSummary,
-    CreatePrResult, FailedCheck, GitHubAuthStatus, GitHubCommentResult, GitHubRepo, HeadBranchPr,
-    Issue, PrListState, PrStatus, PullRequest,
+    retarget_pull_request, search_github_repos, search_issues, search_pull_requests,
+    update_clone_to_remote_head, update_comment_on_github, update_pull_request,
+    validate_subpath_in_repo, ChecksSummary, CreatePrResult, FailedCheck, GitHubAuthStatus,
+    GitHubCommentResult, GitHubRepo, HeadBranchPr, Issue, PrListState, PrStatus, PullRequest,
 };
 /// The two-worktree fixture of the independent session helpers, for tests
 /// elsewhere that need a branch worktree and a side worktree.
@@ -101,7 +101,7 @@ pub use state::{
     UpstreamGitState, UpstreamRelation, WorktreeGitState, WorktreeStatusScope,
 };
 pub use types::*;
-pub use upstream::{upstream_branch_name, upstream_branch_name_with};
+pub use upstream::{unset_upstream_on_base, upstream_branch_name, upstream_branch_name_with};
 pub(crate) use worktree::force_delete_branch;
 /// For tests that make a worktree where Staged's layout puts it.
 #[cfg(test)]

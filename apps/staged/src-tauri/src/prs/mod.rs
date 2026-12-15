@@ -23,6 +23,8 @@
 //!   row that fires once the branch and its project are idle.
 //! - [`create_pr`] pushes and opens a pull request through an agent.
 //! - [`pr_status`] fetches, caches and clears GitHub PR status.
+//! - [`retarget`] is "Change base": retarget the pull request on GitHub,
+//!   then write the branch's base.
 //! - [`commands`] holds the Tauri command wrappers; the web server reaches
 //!   the same `*_impl` / `*_for_branch` entry points directly.
 
@@ -37,6 +39,7 @@ mod pipeline;
 mod pr_status;
 mod pull;
 mod push;
+mod retarget;
 #[cfg(test)]
 mod tests;
 
@@ -62,3 +65,4 @@ pub(crate) use push::build_push_pipeline_steps;
 pub(crate) use push::{
     has_unpushed_commits_impl, start_or_queue_push_pipeline_for_branch, PushVariant,
 };
+pub(crate) use retarget::change_base_of_branch;

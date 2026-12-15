@@ -132,6 +132,36 @@ describe('BranchCardActionsBar menu', () => {
     ]);
   });
 
+  it('opens "Change Base…" for the branch, after "Move to Project…"', () => {
+    const onChangeBase = vi.fn();
+    const onDelete = vi.fn();
+    mountBar({ onChangeBase, onDelete });
+
+    expect(items().map((entry) => entry.textContent?.trim())).toEqual([
+      'Copy Worktree Path',
+      'Rename Branch',
+      'Move to Project…',
+      'Change Base…',
+      'Rebase Branch',
+      'Delete Branch',
+    ]);
+    item('Change Base…')!.click();
+
+    expect(onChangeBase).toHaveBeenCalledTimes(1);
+    expect(onDelete).not.toHaveBeenCalled();
+  });
+
+  it('offers "Change Base…" for a remote branch too, and not during setup', () => {
+    mountBar({ onChangeBase: vi.fn(), isLocal: false, isRemote: true });
+    expect(item('Change Base…')).toBeDefined();
+    unmount(component!);
+    component = null;
+    document.body.innerHTML = '';
+
+    mountBar({ onChangeBase: vi.fn(), isSettingUp: true });
+    expect(item('Change Base…')).toBeUndefined();
+  });
+
   it('deletes the branch, not the repository, from "Delete Branch"', () => {
     const onDelete = vi.fn();
     mountBar({ onDelete, onAddBranch: vi.fn() });

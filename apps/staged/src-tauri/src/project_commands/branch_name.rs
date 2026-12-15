@@ -9,7 +9,7 @@
 
 /// `Ok` when git would accept `name` as a branch name. The error says which
 /// rule it breaks, ready to follow "is not a valid branch name:".
-pub(super) fn check_branch_name(name: &str) -> Result<(), &'static str> {
+pub(crate) fn check_branch_name(name: &str) -> Result<(), &'static str> {
     if name.is_empty() {
         return Err("it is empty");
     }

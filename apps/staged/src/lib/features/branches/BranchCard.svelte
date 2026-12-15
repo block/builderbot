@@ -89,7 +89,9 @@
   } from './branchCardHelpers';
   import BranchCardHeaderInfo from './BranchCardHeaderInfo.svelte';
   import StackStaleBanner from './StackStaleBanner.svelte';
-  import { restackAction, stackChips } from './stackFlags';
+  import { restackAction, stackChips, type StackChip, type StackParent } from './stackFlags';
+  import ChangeBaseDialog from './ChangeBaseDialog.svelte';
+  import { retargetedPrNumber, type ChangeBaseMode } from './changeBase';
   import BranchCardActionsBar from './BranchCardActionsBar.svelte';
   import BranchCardPrButton from './BranchCardPrButton.svelte';
   import BranchImagePicker from './BranchImagePicker.svelte';
@@ -157,8 +159,10 @@
      *  header leads with the branch name instead of the repo label. */
     hasSiblingBranches?: boolean;
     /** The project branch this one is stacked on, when the project's list
-     *  has it. The base capsule then names it with its pull request. */
-    stackParent?: Pick<Branch, 'prNumber' | 'prState'> | null;
+     *  has it. The base capsule then names it with its pull request, and
+     *  once it is merged its own base is where "Retarget and restack" moves
+     *  this branch. */
+    stackParent?: StackParent | null;
     /** Bring the card of that branch into view. */
     onShowStackParent?: () => void;
     /** Add another branch of this card's repository to the project. Left
@@ -677,6 +681,7 @@
     if (sessionMgr.openSessionId) void handleSessionModalClose();
     showForcePushDialog = false;
     showResetToOriginDialog = false;
+    changeBaseOpen = false;
     confirmDelete = null;
   });
 
@@ -863,6 +868,22 @@
     restackAction(timeline?.gitState?.stack, formatBaseBranch(branch.baseBranch))
   );
 
+  // "Change base": from the card's menu on any base, or from the "parent
+  // merged" chip on the parent's own base, which also restacks.
+  let changeBaseOpen = $state(false);
+  let changeBaseMode = $state<ChangeBaseMode>('change');
+  let changeBaseInitial = $state<string | null>(null);
+
+  function openChangeBase(mode: ChangeBaseMode, initialBase: string | null = null) {
+    changeBaseMode = mode;
+    changeBaseInitial = initialBase;
+    changeBaseOpen = true;
+  }
+
+  function handleStackChipAction(chip: StackChip) {
+    if (chip.action) openChangeBase('retarget-and-restack', chip.action.base);
+  }
+
   let branchIdentityWarning = $derived(gitIdentityWarning(timeline?.gitState));
   let gitUnsafeActionsDisabled = $derived(!!branchIdentityWarning);
   /**
@@ -881,6 +902,11 @@
    * timeline reload that surfaces the pipeline's pending row.
    */
   let rebaseAlreadyInFlight = $derived(rebaseInFlight(timeline?.commits));
+  /** Why a base change cannot be followed by a restack right now. */
+  let restackUnavailableReason = $derived(
+    branchCommandDisabledReason ??
+      (rebaseAlreadyInFlight ? 'A rebase is already queued or running' : null)
+  );
   /**
    * Gate for reset to origin, which still executes immediately: it is validated
    * against a point-in-time preview of what would be discarded, so a busy branch
@@ -2266,6 +2292,7 @@
         {stackBase}
         {onShowStackParent}
         stackChips={stackStateChips}
+        onStackChipAction={handleStackChipAction}
         parentAheadCount={timeline?.gitState?.base.commitsSinceFork ?? 0}
         onRebase={rebaseAlreadyInFlight ? undefined : () => startBranchCommandPipeline('rebase')}
         onRebaseAndForcePush={() =>
@@ -2291,6 +2318,7 @@
           {onRename}
           {renameRemoteRef}
           {onMove}
+          onChangeBase={() => openChangeBase('change')}
           {onAddBranch}
           onNoteCreated={() => loadTimeline()}
           onRebaseBranch={() => startBranchCommandPipeline('rebase')}
@@ -2652,6 +2680,18 @@
     onHashtagClick={handleHashtagClick}
   />
 {/if}
+
+<ChangeBaseDialog
+  bind:open={changeBaseOpen}
+  mode={changeBaseMode}
+  branchName={branch.branchName}
+  currentBase={branch.baseBranch}
+  initialBase={changeBaseInitial}
+  prNumber={retargetedPrNumber(branch)}
+  onChangeBase={(baseBranch) => commands.changeBranchBase(branch.id, baseBranch)}
+  onRestack={restackUnavailableReason ? undefined : () => startBranchCommandPipeline('rebase')}
+  {restackUnavailableReason}
+/>
 
 {#if showForcePushDialog}
   <AlertDialog.Root bind:open={showForcePushDialog}>

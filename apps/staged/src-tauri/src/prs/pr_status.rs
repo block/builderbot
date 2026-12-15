@@ -8,11 +8,20 @@
 //! is merged and deleted, and anyone can retarget one by hand. So recording
 //! a status also moves the stored base to GitHub's when they differ
 //! ([`base_to_follow`]), and says so with `branch-base-changed`.
+//!
+//! A pull request that has just been merged is also when GitHub retargets
+//! the pull requests stacked on it, if its branch was deleted with the
+//! merge. Those were fetched in the same round, before or after the merge.
+//! So the first status that says `MERGED` asks the poll for one more round
+//! of the project, when the project has a branch stacked on the merged one
+//! with a pull request of its own ([`stacked_pull_requests`]).
 
 use serde::Serialize;
 use std::sync::Arc;
 
 use crate::git;
+use crate::pr_poll_scheduler::PrPollScheduler;
+use crate::stack::inputs::{listed_project_branches, project_stack_links, stored_default_branches};
 use crate::store::{self, Store};
 
 use super::context::resolve_branch_repo_and_subpath;
@@ -77,6 +86,100 @@ pub(crate) fn base_to_follow(pr_status: &git::PrStatus, seen_base: &str) -> Opti
         return None;
     }
     Some(format!("origin/{base_ref}"))
+}
+
+/// The branch's pull request, while GitHub's base for it is the branch's
+/// base: it links one that is not known to be merged or closed. One whose
+/// state has not been fetched yet counts.
+pub(crate) fn live_pull_request(branch: &store::Branch) -> Option<u64> {
+    let settled = branch.pr_state.as_deref().is_some_and(|state| {
+        state.eq_ignore_ascii_case("MERGED") || state.eq_ignore_ascii_case("CLOSED")
+    });
+    branch.pr_number.filter(|_| !settled)
+}
+
+/// The project of `branch_id` and the branches stacked directly on it that
+/// have a pull request GitHub may retarget ([`live_pull_request`]), by id.
+/// A branch the store no longer has answers with none.
+pub(crate) fn stacked_pull_requests(
+    store: &Store,
+    branch_id: &str,
+) -> Result<Option<(String, Vec<String>)>, String> {
+    let Some(branch) = store.get_branch(branch_id).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let branches = listed_project_branches(store, &branch.project_id)?;
+    let links = project_stack_links(
+        store,
+        &branch.project_id,
+        &branches,
+        &stored_default_branches(store),
+    )?;
+    let children = branches
+        .iter()
+        .filter(|(child, _)| {
+            links
+                .get(&child.id)
+                .is_some_and(|link| link.parent_branch_id.as_deref() == Some(branch_id))
+        })
+        .filter(|(child, _)| live_pull_request(child).is_some())
+        .map(|(child, _)| child.id.clone())
+        .collect();
+    Ok(Some((branch.project_id, children)))
+}
+
+/// Whether the branch's stored status already says pull request `pr_number`
+/// is merged. A failed read answers yes: the nudge it gates is then left to
+/// the poll's own interval.
+fn already_merged(store: &Store, branch_id: &str, pr_number: u64) -> bool {
+    match store.get_branch(branch_id) {
+        Ok(Some(branch)) => {
+            branch.pr_number == Some(pr_number)
+                && branch
+                    .pr_state
+                    .as_deref()
+                    .is_some_and(|state| state.eq_ignore_ascii_case("MERGED"))
+        }
+        Ok(None) => true,
+        Err(e) => {
+            log::warn!("Branch {branch_id}: could not read its stored PR state: {e}");
+            true
+        }
+    }
+}
+
+/// Ask the poll for another round of the project of `branch_id`, whose pull
+/// request was just seen merged, if a branch stacked on it has a pull
+/// request: see the module docs. The nudge is the scheduler's `refresh_now`,
+/// which is keyed by project, so the round refreshes the whole project once.
+/// A merged branch with nothing stacked on it asks for nothing.
+fn poll_stacked_pull_requests<R: tauri::Runtime>(
+    store: &Store,
+    app_handle: &tauri::AppHandle<R>,
+    branch_id: &str,
+) {
+    use tauri::Manager;
+
+    let (project_id, children) = match stacked_pull_requests(store, branch_id) {
+        Ok(Some(found)) => found,
+        Ok(None) => return,
+        Err(e) => {
+            log::warn!("Branch {branch_id}: could not read what is stacked on it: {e}");
+            return;
+        }
+    };
+    if children.is_empty() {
+        return;
+    }
+    let Some(scheduler) = app_handle.try_state::<Arc<PrPollScheduler>>() else {
+        return;
+    };
+    log::info!(
+        "Branch {branch_id}: its pull request was merged; polling the {} pull request(s) \
+         stacked on it again",
+        children.len()
+    );
+    scheduler.force(project_id);
 }
 
 /// Core implementation of the single-branch PR status refresh, shared by the
@@ -348,6 +451,9 @@ pub(crate) fn branches_to_refresh(
 /// with `branch-base-changed`, from here for the reason above. A base write
 /// that fails is logged and does not fail the status: the stored base still
 /// differs, so the next fetch tries again.
+///
+/// A status that says `MERGED` for the first time also nudges the poll for
+/// the pull requests stacked on the branch ([`poll_stacked_pull_requests`]).
 pub(crate) async fn record_pr_status<R: tauri::Runtime>(
     store: &Arc<Store>,
     app_handle: &tauri::AppHandle<R>,
@@ -365,6 +471,9 @@ pub(crate) async fn record_pr_status<R: tauri::Runtime>(
     lane.run(move || {
         let mergeable = pr_status.mergeable == "MERGEABLE";
         let followed_base = base_to_follow(&pr_status, &seen_base);
+        // Read before the write below makes it true.
+        let newly_merged =
+            pr_status.state == "MERGED" && !already_merged(&store, &branch_id, pr_number);
         let written = store.update_branch_pr_status(
             &branch_id,
             Some(pr_number),
@@ -388,6 +497,9 @@ pub(crate) async fn record_pr_status<R: tauri::Runtime>(
                     &seen_base,
                     &base,
                 );
+            }
+            if newly_merged {
+                poll_stacked_pull_requests(&store, &app_handle, &branch_id);
             }
             crate::web_server::emit_to_all(
                 &app_handle,
@@ -422,6 +534,7 @@ fn follow_base<R: tauri::Runtime>(
     seen_base: &str,
     base: &str,
 ) {
+    drop_upstream_on_followed_base(store, branch_id, seen_base);
     match store.update_branch_base_for_pr(branch_id, pr_number, seen_base, base) {
         Ok(true) => {
             let from = git::branch_name_without_origin(seen_base).to_string();
@@ -452,6 +565,32 @@ fn follow_base<R: tauri::Runtime>(
         Err(e) => log::warn!(
             "Branch {branch_id}: failed to follow PR #{pr_number} to base {base}: {e}"
         ),
+    }
+}
+
+/// Drop the branch's upstream if it names `seen_base`, the base the branch
+/// is about to leave for GitHub's: see
+/// [`drop_upstream_on_base`](super::retarget::drop_upstream_on_base). This
+/// is the case of a child made by hand with `git checkout -b child
+/// origin/parent` and then adopted: when the parent merges and GitHub
+/// retargets the child, the entry would otherwise turn into the child's
+/// push target, the parent's branch.
+///
+/// It goes before the base write, while it is still unread. A failure is
+/// logged and does not stop the base following GitHub, whose base is the
+/// pull request's whatever the checkout says.
+fn drop_upstream_on_followed_base(store: &Store, branch_id: &str, seen_base: &str) {
+    let dropped = store
+        .get_branch(branch_id)
+        .map_err(|e| e.to_string())
+        .and_then(|branch| match branch {
+            Some(branch) => super::retarget::drop_upstream_on_base(store, &branch, seen_base),
+            None => Ok(false),
+        });
+    if let Err(e) = dropped {
+        log::warn!(
+            "Branch {branch_id}: could not drop the upstream on its old base {seen_base}: {e}"
+        );
     }
 }
 

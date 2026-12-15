@@ -39,6 +39,9 @@
     /** What is out of step between the branch and the branch it is stacked
      *  on, shown after the base capsule (see `stackChips`). */
     stackChips?: StackChip[];
+    /** Run the action a stack chip offers ("Retarget and restack" on
+     *  "parent merged"). Left out, the chips are plain text. */
+    onStackChipAction?: (chip: StackChip) => void;
     parentAheadCount?: number;
     onRebase?: () => void;
     /** Rebase, then force push once the rebase succeeds. Offered from the menu
@@ -66,6 +69,7 @@
     stackBase = null,
     onShowStackParent,
     stackChips = [],
+    onStackChipAction,
     parentAheadCount = 0,
     onRebase,
     onRebaseAndForcePush,
@@ -191,7 +195,7 @@
         {/if}
       </span>
     {/if}
-    <StackChips chips={stackChips} />
+    <StackChips chips={stackChips} onAction={onStackChipAction} />
   {/if}
 {/snippet}
 

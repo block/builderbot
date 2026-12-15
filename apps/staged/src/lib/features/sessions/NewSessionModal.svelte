@@ -37,7 +37,7 @@
     CommitMode,
     HashtagItem,
     Project,
-    ProjectRepo,
+    BranchRepoLabel,
   } from '../../types';
   import AcpConfigPicker from '../agents/AcpConfigPicker.svelte';
   import type { AcpConfigPickerSelection } from '../agents/acpConfigSelection';
@@ -77,7 +77,7 @@
     branch?: Branch;
     project?: Project;
     mode?: BranchSessionType;
-    repoLabel?: ProjectRepo | null;
+    repoLabel?: BranchRepoLabel | null;
     hashtagItems?: HashtagItem[];
     initialPrompt?: string;
     initialImageIds?: string[];

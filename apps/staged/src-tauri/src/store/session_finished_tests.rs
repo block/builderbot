@@ -324,6 +324,7 @@ fn the_backfill_decides_every_status_and_reason_as_the_trigger_does() {
         "DROP TRIGGER trg_stamp_session_finished_at;
          DROP INDEX idx_sessions_finished;
          ALTER TABLE sessions DROP COLUMN finished_at;
+         ALTER TABLE branches DROP COLUMN head_repo;
          PRAGMA user_version = 59;",
     )
     .unwrap();

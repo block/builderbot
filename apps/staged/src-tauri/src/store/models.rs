@@ -143,10 +143,6 @@ pub struct ProjectRepo {
     pub subpath: Option<String>,
     pub is_primary: bool,
     pub reason: Option<String>,
-    /// For fork PRs, the head (fork) repo that differs from `github_repo` (the
-    /// base repo used for cloning and API calls).  `None` when the PR is not
-    /// from a fork.
-    pub head_repo: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -167,7 +163,6 @@ impl ProjectRepo {
             subpath,
             is_primary: false,
             reason: None,
-            head_repo: None,
             created_at: now,
             updated_at: now,
         }
@@ -273,6 +268,12 @@ pub struct Branch {
     pub branch_name: String,
     pub base_branch: String,
     pub pr_number: Option<u64>,
+    /// For a branch imported from a fork's pull request, the fork
+    /// (`owner/name`) its head lives in. `None` when the head is in the
+    /// repository the branch's project repo names (`github_repo`, the one
+    /// cloned and used for API calls), which is where a branch created here
+    /// is pushed. Per branch, because siblings on one project repo can differ.
+    pub head_repo: Option<String>,
     /// Whether this branch is local or remote. Defaults to `Local`.
     pub branch_type: BranchType,
     /// The Blox workspace name (remote branches only).
@@ -368,6 +369,7 @@ impl Branch {
             branch_name: branch_name.to_string(),
             base_branch: base_branch.to_string(),
             pr_number: None,
+            head_repo: None,
             branch_type: BranchType::Local,
             workspace_name: None,
             workspace_status: None,
@@ -403,6 +405,7 @@ impl Branch {
             branch_name: branch_name.to_string(),
             base_branch: base_branch.to_string(),
             pr_number: None,
+            head_repo: None,
             branch_type: BranchType::Remote,
             workspace_name: Some(workspace_name.to_string()),
             workspace_status: Some(WorkspaceStatus::Starting),
@@ -425,6 +428,13 @@ impl Branch {
 
     pub fn with_pr(mut self, pr_number: u64) -> Self {
         self.pr_number = Some(pr_number);
+        self
+    }
+
+    /// Record the fork the branch's pull request is headed in; see
+    /// [`Branch::head_repo`].
+    pub fn with_head_repo(mut self, head_repo: Option<String>) -> Self {
+        self.head_repo = head_repo;
         self
     }
 

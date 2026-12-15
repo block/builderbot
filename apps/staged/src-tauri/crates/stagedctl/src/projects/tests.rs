@@ -78,7 +78,6 @@ fn repo_row(id: &str, repo: &str, subpath: Option<&str>, branch: &str, primary: 
         "branchName": branch,
         "isPrimary": primary,
         "reason": null,
-        "headRepo": null,
     })
 }
 

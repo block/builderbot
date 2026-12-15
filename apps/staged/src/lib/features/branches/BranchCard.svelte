@@ -41,6 +41,7 @@
   import Spinner from '../../shared/Spinner.svelte';
   import { isSessionActive } from '../../shared/sessionStatus';
   import { deleteSessionLinkedItem } from '../../shared/deleteSessionLinkedItem';
+  import { branchRepoLabel } from '../../shared/headRepo';
   import { LatestWins } from '../../shared/latestWins';
   import { subscribeDragDrop } from './dragDrop';
   import { rebaseInFlight } from './rebaseInFlight';
@@ -155,7 +156,7 @@
 
   let {
     branch,
-    repoLabel = null,
+    repoLabel: projectRepo = null,
     projectName,
     deleting = false,
     worktreeError,
@@ -166,6 +167,12 @@
     onRetryWorktree,
     onRetryWorkspace,
   }: Props = $props();
+
+  // The repo as this branch's surfaces label it: the fork is the branch's
+  // own. Rebuilt only when the repo row or the fork changes, not on every
+  // refresh of the branch, since panes hold the label by reference.
+  const headRepo = $derived(branch.headRepo);
+  const repoLabel = $derived(branchRepoLabel(projectRepo, { headRepo }));
 
   // Determine if this is a local or remote branch
   const isLocal = $derived(branch.branchType === 'local');
@@ -2233,7 +2240,7 @@
         {/if}
         <BranchCardActionsBar
           {branch}
-          {repoLabel}
+          repoLabel={projectRepo}
           {isLocal}
           {isRemote}
           {isSettingUp}

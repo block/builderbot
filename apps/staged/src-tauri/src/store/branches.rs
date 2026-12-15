@@ -26,7 +26,7 @@ const BRANCH_COLUMNS: &str = "id, project_id, project_repo_id, branch_name, base
     branch_type, workspace_name, workspace_status,
     pr_state, pr_checks_status, pr_review_decision, pr_mergeable, pr_draft,
     pr_url, pr_updated_at, pr_fetched_at, pr_head_sha, setup_complete,
-    created_at, updated_at, pr_title, deferred_push, deferred_push_requested_at";
+    created_at, updated_at, pr_title, deferred_push, deferred_push_requested_at, head_repo";
 
 impl Store {
     pub fn create_branch(&self, branch: &Branch) -> Result<(), StoreError> {
@@ -36,8 +36,8 @@ impl Store {
                 branch_type, workspace_name, workspace_status,
                 pr_state, pr_checks_status, pr_review_decision, pr_mergeable, pr_draft,
                 pr_url, pr_updated_at, pr_fetched_at, pr_head_sha, setup_complete, created_at, updated_at,
-                pr_title, deferred_push, deferred_push_requested_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                pr_title, deferred_push, deferred_push_requested_at, head_repo)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
             params![
                 branch.id,
                 branch.project_id,
@@ -63,6 +63,7 @@ impl Store {
                 branch.pr_title,
                 branch.deferred_push.map(|d| d.as_column_name()),
                 branch.deferred_push.map(|d| d.requested_at),
+                branch.head_repo,
             ],
         ) {
             if is_duplicate_branch_error(&e) {
@@ -473,6 +474,7 @@ impl Store {
             branch_name: row.get(3)?,
             base_branch: row.get(4)?,
             pr_number: pr_number.map(|n| n as u64),
+            head_repo: row.get(24)?,
             branch_type: branch_type_str.parse().unwrap_or(BranchType::Local),
             workspace_name: row.get(7)?,
             workspace_status: workspace_status_str.and_then(|s| s.parse().ok()),

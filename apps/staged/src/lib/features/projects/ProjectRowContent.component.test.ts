@@ -80,7 +80,6 @@ function repo(projectId: string, githubRepo: string): ProjectRepo {
     subpath: null,
     isPrimary: false,
     reason: null,
-    headRepo: null,
     createdAt: 1,
     updatedAt: 1,
   };

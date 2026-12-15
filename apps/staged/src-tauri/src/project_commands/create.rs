@@ -307,9 +307,7 @@ fn write_initial_repo(
         .record_recent_repo(&github_repo, subpath.clone())
         .map_err(|e| e.to_string())?;
 
-    let mut repo =
-        store::ProjectRepo::new(&project.id, &github_repo, &branch_name, subpath).primary();
-    repo.head_repo = head_repo;
+    let repo = store::ProjectRepo::new(&project.id, &github_repo, &branch_name, subpath).primary();
     store
         .create_project_repo(&repo)
         .map_err(|e| e.to_string())?;
@@ -325,7 +323,8 @@ fn write_initial_repo(
             store::Branch::new_remote(&project.id, &branch_name, &effective_base, &workspace_name)
         }
     }
-    .with_project_repo(&repo.id);
+    .with_project_repo(&repo.id)
+    .with_head_repo(head_repo);
     if let Some(pr) = pr_number {
         branch = branch.with_pr(pr);
     }
@@ -671,7 +670,6 @@ mod tests {
         assert_eq!(repo.github_repo, "acme/widgets");
         assert_eq!(repo.subpath.as_deref(), Some("services/auth"));
         assert_eq!(repo.branch_name, "fix-login");
-        assert_eq!(repo.head_repo.as_deref(), Some("forker/widgets"));
         assert!(repo.is_primary);
 
         let branches = store.list_branches_for_project(&project.id).unwrap();
@@ -679,6 +677,8 @@ mod tests {
         let branch = &branches[0];
         assert_eq!(branch.id, initial.branch.id);
         assert_eq!(branch.project_repo_id.as_deref(), Some(repo.id.as_str()));
+        // The fork is the branch's: it is where this branch's head lives.
+        assert_eq!(branch.head_repo.as_deref(), Some("forker/widgets"));
         assert_eq!(branch.branch_name, "fix-login");
         assert_eq!(branch.base_branch, "origin/main");
         assert_eq!(branch.branch_type, store::BranchType::Local);

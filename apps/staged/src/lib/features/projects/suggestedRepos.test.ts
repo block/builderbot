@@ -11,7 +11,6 @@ function repo(overrides: Partial<ProjectRepo> = {}): ProjectRepo {
     subpath: null,
     isPrimary: true,
     reason: null,
-    headRepo: null,
     createdAt: 0,
     updatedAt: 0,
     ...overrides,

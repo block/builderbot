@@ -20,7 +20,7 @@
  */
 import { mount as svelteMount, unmount as svelteUnmount } from 'svelte';
 import type { HashtagClickInfo } from '../references/referenceHistory.svelte';
-import type { HashtagItem, ProjectRepo, Session } from '../../types';
+import type { HashtagItem, BranchRepoLabel, Session } from '../../types';
 import type { ComposerNewSessionDraft, ComposerNewSessionKind } from './composerSendControl';
 import type { LinkedNoteContext } from './noteFreshness';
 import type { DisplayRootInput } from './pathDisplayRoots';
@@ -50,7 +50,7 @@ export class PaneProps {
   repoDir = $state.raw<DisplayRootInput | undefined>(undefined);
   branchId = $state.raw<string | null | undefined>(undefined);
   projectId = $state.raw<string | null | undefined>(undefined);
-  repoLabel = $state.raw<Pick<ProjectRepo, 'githubRepo' | 'subpath' | 'headRepo'> | null>(null);
+  repoLabel = $state.raw<BranchRepoLabel | null>(null);
   hashtagItems = $state.raw<HashtagItem[] | undefined>(undefined);
   noteInfo = $state.raw<LinkedNoteContext | null | undefined>(undefined);
   compact = $state.raw(false);

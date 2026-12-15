@@ -99,6 +99,7 @@
           <ProjectCardLabels
             {project}
             repos={projectsDataStore.reposByProject.get(project.id) ?? []}
+            {branches}
             excludeTagGroupId={group.id}
           />
         </div>

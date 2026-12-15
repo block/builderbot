@@ -90,10 +90,20 @@ export interface ProjectRepo {
   subpath: string | null;
   isPrimary: boolean;
   reason: string | null;
-  /** For fork PRs, the head (fork) repo slug. Null for non-fork PRs. */
-  headRepo: string | null;
   createdAt: number;
   updatedAt: number;
+}
+
+/**
+ * A repository as one branch's surfaces label it: the project repo's slug and
+ * subpath, with the fork that branch's pull request is headed in
+ * (`Branch.headRepo`). The fork belongs to the branch, so two branches of one
+ * project repo can carry different labels.
+ */
+export interface BranchRepoLabel {
+  githubRepo: string;
+  subpath: string | null;
+  headRepo: string | null;
 }
 
 export interface RecentRepo {
@@ -127,6 +137,11 @@ export interface Branch {
   branchName: string;
   baseBranch: string;
   prNumber: number | null;
+  /**
+   * The fork (`owner/name`) the branch's pull request is headed in. Null when
+   * the head is in the branch's own repository, as for a branch created here.
+   */
+  headRepo: string | null;
   branchType: BranchType;
   workspaceName: string | null;
   workstationId: number | null;

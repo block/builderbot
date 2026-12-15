@@ -8552,8 +8552,10 @@ pub(crate) fn build_project_session_context(
     } else {
         lines.push("Repositories in this project:".to_string());
         for repo in &repos {
-            let display_repo = repo.head_repo.as_deref().unwrap_or(&repo.github_repo);
-            let label = format_repo_label(display_repo, repo.subpath.as_deref());
+            // The slug `start_repo_session` and the other repo tools match:
+            // the repository itself, also when a branch's pull request is
+            // headed in a fork. The fork is named on that branch below.
+            let label = format_repo_label(&repo.github_repo, repo.subpath.as_deref());
             let primary_tag = if repo.is_primary { " (primary)" } else { "" };
             let reason_tag = repo
                 .reason
@@ -8587,6 +8589,16 @@ pub(crate) fn build_project_session_context(
         for branch in &repo_branches {
             lines.push(String::new());
             lines.push(format!("### Branch: {}", branch.branch_name));
+            let fork = branch
+                .head_repo
+                .as_deref()
+                .filter(|fork| !fork.eq_ignore_ascii_case(&repo.github_repo));
+            if let Some(fork) = fork {
+                lines.push(String::new());
+                lines.push(format!(
+                    "This branch's pull request comes from the fork `{fork}`."
+                ));
+            }
             lines.push(String::new());
 
             let timeline = build_branch_timeline_summary(store, branch);
@@ -16595,6 +16607,48 @@ draft file holds."
             "{}",
             entries[0].content
         );
+    }
+
+    /// A project session names a repository to `start_repo_session` by the
+    /// slug the tool matches, `github_repo`, so the repo list shows that slug
+    /// for a fork pull request too. The fork is a fact about the one branch
+    /// headed there, and is named under it; its sibling says nothing.
+    #[test]
+    fn a_fork_pull_request_is_listed_by_its_repo_and_named_on_its_branch() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let project = store::Project::new("acme/widgets");
+        store.create_project(&project).unwrap();
+        let repo =
+            store::ProjectRepo::new(&project.id, "acme/widgets", "fix-login", None).primary();
+        store.create_project_repo(&repo).unwrap();
+        let from_fork = store::Branch::new(&project.id, "fix-login", "origin/main")
+            .with_pr(12)
+            .with_project_repo(&repo.id)
+            .with_head_repo(Some("forker/widgets".to_string()));
+        let created_here =
+            store::Branch::new(&project.id, "follow-up", "origin/main").with_project_repo(&repo.id);
+        for branch in [&from_fork, &created_here] {
+            store.create_branch(branch).unwrap();
+        }
+
+        let context = build_project_session_context(&store, &project);
+
+        assert!(
+            context.contains("Repositories in this project:\n- `acme/widgets` (primary)\n"),
+            "{context}"
+        );
+        let fork_line = "This branch's pull request comes from the fork `forker/widgets`.";
+        assert!(
+            context.contains(&format!(
+                "### Branch: fix-login\n\n{fork_line}\n\nNo activity on this branch yet."
+            )),
+            "{context}"
+        );
+        assert!(
+            context.contains("### Branch: follow-up\n\nNo activity on this branch yet."),
+            "{context}"
+        );
+        assert_eq!(context.matches("forker/widgets").count(), 1, "{context}");
     }
 
     #[test]

@@ -168,6 +168,7 @@ pub(crate) fn to_branch_with_workdir(
         branch_name: branch.branch_name,
         base_branch: branch.base_branch,
         pr_number: branch.pr_number,
+        head_repo: branch.head_repo,
         branch_type: branch.branch_type,
         workspace_name: branch.workspace_name,
         workstation_id,
@@ -990,22 +991,23 @@ fn fallback_worktree_path_for(desired_path: &Path) -> Option<PathBuf> {
 
 /// Generate a unique local branch name by appending `-2`, `-3`, etc.
 /// Whether a PR branch's head lives in a fork rather than on origin: the
-/// `head_repo` the create-project flow records on the project repo when the
-/// PR's head repository is not the one being cloned.
+/// `head_repo` the create-project and add-repo flows record on the branch
+/// when the PR's head repository is not the one being cloned. It is the
+/// branch's own, so a sibling on the same project repo answers for itself.
 pub(crate) fn pr_head_is_in_fork(
     store: &Arc<Store>,
     branch: &store::Branch,
 ) -> Result<bool, String> {
+    let Some(head) = branch.head_repo.as_deref() else {
+        return Ok(false);
+    };
     let Some(repo_id) = &branch.project_repo_id else {
         return Ok(false);
     };
     let Some(repo) = store.get_project_repo(repo_id).map_err(|e| e.to_string())? else {
         return Ok(false);
     };
-    Ok(repo
-        .head_repo
-        .as_deref()
-        .is_some_and(|head| !head.eq_ignore_ascii_case(&repo.github_repo)))
+    Ok(!head.eq_ignore_ascii_case(&repo.github_repo))
 }
 
 /// Undo a worktree whose setup could not be completed, so the next attempt
@@ -2821,7 +2823,6 @@ fn plan_branch_move(
                     repo.subpath.clone(),
                 );
                 clone.reason = repo.reason.clone();
-                clone.head_repo = repo.head_repo.clone();
                 store::RepoPlacement::Clone(clone)
             } else {
                 store::RepoPlacement::Reparent {
@@ -5828,13 +5829,13 @@ mod upstream_tracking_tests {
     fn a_fork_pr_worktree_tracks_nothing_even_when_origin_has_the_same_name() {
         let (origin, clone, _stale) = clone_of_origin(false);
         let (store, project) = store_with_project();
-        let mut repo =
+        let repo =
             store::ProjectRepo::new(&project.id, "acme/widgets", "feature-x", None).primary();
-        repo.head_repo = Some("fork-owner/widgets".to_string());
         store.create_project_repo(&repo).unwrap();
         let branch = store::Branch::new(&project.id, "feature-x", "main")
             .with_pr(7)
-            .with_project_repo(&repo.id);
+            .with_project_repo(&repo.id)
+            .with_head_repo(Some("fork-owner/widgets".to_string()));
         store.create_branch(&branch).unwrap();
         assert!(git::remote_branch_exists(clone.path(), "feature-x").unwrap());
 
@@ -5865,23 +5866,53 @@ mod upstream_tracking_tests {
     fn a_head_repo_is_a_fork_only_when_it_differs_from_the_repo() {
         let (store, project) = store_with_project();
         // One repo slug per case: a repo can be attached to a project once.
-        let repo_with = |github_repo: &str, head_repo: Option<&str>| {
-            let mut repo = store::ProjectRepo::new(&project.id, github_repo, "feature-x", None);
-            repo.head_repo = head_repo.map(str::to_string);
+        let branch_with = |github_repo: &str, head_repo: Option<&str>| {
+            let repo = store::ProjectRepo::new(&project.id, github_repo, "feature-x", None);
             store.create_project_repo(&repo).unwrap();
             store::Branch::new(&project.id, "feature-x", "main")
                 .with_pr(7)
                 .with_project_repo(&repo.id)
+                .with_head_repo(head_repo.map(str::to_string))
         };
 
-        let fork = repo_with("acme/widgets", Some("fork-owner/widgets"));
+        let fork = branch_with("acme/widgets", Some("fork-owner/widgets"));
         assert!(pr_head_is_in_fork(&store, &fork).unwrap());
-        let same_repo = repo_with("acme/gadgets", Some("ACME/Gadgets"));
+        let same_repo = branch_with("acme/gadgets", Some("ACME/Gadgets"));
         assert!(!pr_head_is_in_fork(&store, &same_repo).unwrap());
-        let no_head_repo = repo_with("acme/gizmos", None);
+        let no_head_repo = branch_with("acme/gizmos", None);
         assert!(!pr_head_is_in_fork(&store, &no_head_repo).unwrap());
-        let no_repo = store::Branch::new(&project.id, "feature-x", "main").with_pr(7);
+        let no_repo = store::Branch::new(&project.id, "feature-x", "main")
+            .with_pr(7)
+            .with_head_repo(Some("fork-owner/widgets".to_string()));
         assert!(!pr_head_is_in_fork(&store, &no_repo).unwrap());
+    }
+
+    /// Two branches of one project repo: the one imported from a fork's pull
+    /// request is headed in the fork, and the one created here is not. Read
+    /// back from the store, so the answer is the stored branch's own.
+    #[test]
+    fn a_fork_headed_branch_and_its_sibling_on_one_repo_answer_for_themselves() {
+        let (store, project) = store_with_project();
+        let repo = store::ProjectRepo::new(&project.id, "acme/widgets", "fix-login", None);
+        store.create_project_repo(&repo).unwrap();
+        let from_fork = store::Branch::new(&project.id, "fix-login", "main")
+            .with_pr(7)
+            .with_project_repo(&repo.id)
+            .with_head_repo(Some("fork-owner/widgets".to_string()));
+        let created_here = store::Branch::new(&project.id, "follow-up", "main")
+            .with_pr(8)
+            .with_project_repo(&repo.id);
+        for branch in [&from_fork, &created_here] {
+            store.create_branch(branch).unwrap();
+        }
+
+        let stored = |id: &str| store.get_branch(id).unwrap().unwrap();
+        let from_fork = stored(&from_fork.id);
+        let created_here = stored(&created_here.id);
+        assert_eq!(from_fork.head_repo.as_deref(), Some("fork-owner/widgets"));
+        assert_eq!(created_here.head_repo, None);
+        assert!(pr_head_is_in_fork(&store, &from_fork).unwrap());
+        assert!(!pr_head_is_in_fork(&store, &created_here).unwrap());
     }
 
     /// When the upstream cannot be set after `git worktree add` succeeded,

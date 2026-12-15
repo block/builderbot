@@ -1259,7 +1259,7 @@ impl ProjectToolsHandler {
 
         // Detect fork repos: if the provided github_repo is a fork, use the
         // parent (upstream) repo for cloning/API calls and record the fork as
-        // head_repo so the UI displays the correct source.
+        // the new branch's head_repo so the UI displays the correct source.
         let (effective_repo, head_repo) = {
             let slug = p.github_repo.clone();
             match tauri::async_runtime::spawn_blocking(move || {

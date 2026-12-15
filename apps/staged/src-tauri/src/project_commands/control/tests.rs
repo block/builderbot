@@ -472,7 +472,7 @@ fn a_pull_request_brings_its_branch_base_number_and_note() {
 
     let initial = created.initial_repo.expect("created with the repo");
     assert_eq!(initial.repo.branch_name, "fix-login");
-    assert_eq!(initial.repo.head_repo.as_deref(), Some("fork/widgets"));
+    assert_eq!(initial.branch.head_repo.as_deref(), Some("fork/widgets"));
     assert_eq!(initial.branch.pr_number, Some(42));
     assert_eq!(initial.branch.base_branch, "origin/develop");
     // The forms write this note with a second command. A control caller

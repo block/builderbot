@@ -31,6 +31,7 @@
  */
 
 import type { Branch, Project, ProjectRepo, ProjectSearchItemKind } from '../../types';
+import { repoHeadRepo } from '../../shared/headRepo';
 import { queryTerms, termPrNumber } from '../../shared/textSearch';
 import { projectDisplayName } from '../../shared/utils';
 import type { ProjectSort } from './projectSort';
@@ -276,9 +277,11 @@ function repoLabels(project: Project, ctx: SearchContext): string[] {
     if (shortName) labels.push(shortName.toLowerCase());
   };
   const repos = ctx.reposByProject.get(project.id) ?? [];
+  const branches = ctx.branchesByProject.get(project.id);
   for (const r of repos) {
     addRepo(r.githubRepo, r.subpath);
-    if (r.headRepo) labels.push(repoPath(r.headRepo, r.subpath).toLowerCase());
+    const headRepo = repoHeadRepo(r, branches);
+    if (headRepo) labels.push(repoPath(headRepo, r.subpath).toLowerCase());
   }
   if (repos.length === 0 && project.githubRepo) addRepo(project.githubRepo, project.subpath);
   return labels;

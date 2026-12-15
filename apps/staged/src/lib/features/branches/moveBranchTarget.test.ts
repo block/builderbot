@@ -27,7 +27,6 @@ function repo(overrides: Partial<ProjectRepo> & { id: string; githubRepo: string
     subpath: null,
     isPrimary: false,
     reason: null,
-    headRepo: null,
     createdAt: 0,
     updatedAt: 0,
     ...overrides,

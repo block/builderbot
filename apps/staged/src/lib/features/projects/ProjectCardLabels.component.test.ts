@@ -6,7 +6,7 @@
 // stands for.
 import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { Project, ProjectRepo, TagState } from '../../types';
+import type { Branch, Project, ProjectRepo, TagState } from '../../types';
 import { tag, tagState } from '../tags/testStubs/tagFixtures';
 
 const { backend, badges } = vi.hoisted(() => ({
@@ -59,7 +59,6 @@ function repo(githubRepo: string, overrides: Partial<ProjectRepo> = {}): Project
     subpath: null,
     isPrimary: false,
     reason: null,
-    headRepo: null,
     createdAt: 1,
     updatedAt: 1,
     ...overrides,
@@ -75,11 +74,13 @@ async function mountLabels(
   {
     project = PROJECT,
     repos = REPOS,
+    branches,
     excludeTagGroupId = null,
     state = tagState(),
   }: {
     project?: Project;
     repos?: ProjectRepo[];
+    branches?: Branch[];
     excludeTagGroupId?: string | null;
     state?: TagState;
   } = {}
@@ -94,7 +95,7 @@ async function mountLabels(
   document.body.appendChild(target);
   component = mount(ProjectCardLabels, {
     target,
-    props: { project, repos, excludeTagGroupId },
+    props: { project, repos, branches, excludeTagGroupId },
   });
   flushSync();
   return target;
@@ -176,7 +177,10 @@ describe('ProjectCardLabels', () => {
 
   it('names a fork-backed repo by its badge, with the fork’s path as the tooltip', async () => {
     const target = await mountLabels([], {
-      repos: [repo('block/builderbot', { headRepo: 'someone/builderbot' })],
+      repos: [repo('block/builderbot')],
+      branches: [
+        { id: 'b1', projectRepoId: 'block/builderbot:', headRepo: 'someone/builderbot' } as Branch,
+      ],
     });
 
     expect(repoLabels(target)).toEqual([{ text: 'bb', title: 'someone/builderbot' }]);

@@ -199,7 +199,6 @@ pub(crate) async fn add_project_repo_impl(
         repo = repo.primary();
     }
     repo.reason = reason;
-    repo.head_repo = head_repo;
     // A remote project's repos share one Blox workspace, and a repo joining
     // it is cloned into it, so it must be running. A project created without
     // a repo has no workspace yet: this repo's branch provisions it, created
@@ -303,7 +302,8 @@ pub(crate) async fn add_project_repo_impl(
             store::Branch::new_remote(&project_id, &repo.branch_name, &effective_base, ws_name)
         }
     }
-    .with_project_repo(&repo.id);
+    .with_project_repo(&repo.id)
+    .with_head_repo(head_repo);
     if let Some(pr) = pr_number {
         branch = branch.with_pr(pr);
     }
@@ -409,6 +409,40 @@ mod tests {
         project.location = store::ProjectLocation::Remote;
         store.create_project(&project).unwrap();
         project
+    }
+
+    /// A pull request headed in a fork: the fork is recorded on the branch
+    /// the add creates, which is the one branch whose head lives there.
+    #[test]
+    fn a_fork_pull_requests_head_repo_is_recorded_on_the_added_branch() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let project = store::Project::named("Fork fix");
+        store.create_project(&project).unwrap();
+
+        let added = tauri::async_runtime::block_on(add_project_repo_impl(
+            Arc::clone(&store),
+            project.id.clone(),
+            "acme/widgets".to_string(),
+            Some("fix-login".to_string()),
+            None,
+            None,
+            None,
+            Some(12),
+            Some("main".to_string()),
+            Some("forker/widgets".to_string()),
+            false,
+        ))
+        .unwrap();
+
+        let branches = store.list_branches_for_project(&project.id).unwrap();
+        assert_eq!(branches.len(), 1);
+        let branch = &branches[0];
+        assert_eq!(
+            branch.project_repo_id.as_deref(),
+            Some(added.repo.id.as_str())
+        );
+        assert_eq!(branch.pr_number, Some(12));
+        assert_eq!(branch.head_repo.as_deref(), Some("forker/widgets"));
     }
 
     /// A remote project created without a repo has no workspace, so its first

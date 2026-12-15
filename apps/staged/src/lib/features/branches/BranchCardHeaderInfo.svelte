@@ -10,7 +10,7 @@
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu';
   import { cn } from '$lib/components/utils';
   import { headerBranchLabel, headerBranchTitle } from './branchCardHelpers';
-  import type { ProjectRepo } from '../../types';
+  import type { BranchRepoLabel } from '../../types';
 
   interface Props {
     branchId?: string;
@@ -20,7 +20,7 @@
      *  shows the remote branch's name in place of the local one, which is a
      *  Staged implementation detail; the tooltip keeps the full mapping. */
     remoteRef?: string | null;
-    repoLabel?: ProjectRepo | null;
+    repoLabel?: BranchRepoLabel | null;
     baseBranch?: string | null;
     parentAheadCount?: number;
     onRebase?: () => void;

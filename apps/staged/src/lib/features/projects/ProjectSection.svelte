@@ -30,6 +30,7 @@
   import BranchCard from '../branches/BranchCard.svelte';
   import { isSessionActive } from '../../shared/sessionStatus';
   import { deleteSessionLinkedItem } from '../../shared/deleteSessionLinkedItem';
+  import { branchRepoLabel } from '../../shared/headRepo';
   import { LatestWins } from '../../shared/latestWins';
   import ConfirmDeleteDialog, {
     type ConfirmDeleteRequest,
@@ -429,7 +430,7 @@
       branchId: child?.branchId ?? null,
       projectId: project.id,
       repoDir: branch?.worktreePath ?? projectDisplayRootCandidates,
-      repoLabel: branch ? repoForBranch(branch) : null,
+      repoLabel: branch ? branchRepoLabel(repoForBranch(branch), branch) : null,
       hashtagItems,
       diffContext: referenceDiffContext,
     });

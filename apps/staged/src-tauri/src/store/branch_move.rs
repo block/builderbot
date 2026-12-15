@@ -93,8 +93,8 @@ impl Store {
             RepoPlacement::Clone(repo) => {
                 tx.execute(
                     "INSERT INTO project_repos (id, project_id, github_repo, branch_name, subpath,
-                        is_primary, reason, head_repo, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9)",
+                        is_primary, reason, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8)",
                     params![
                         repo.id,
                         mv.target_project_id,
@@ -102,7 +102,6 @@ impl Store {
                         repo.branch_name,
                         repo.subpath,
                         repo.reason,
-                        repo.head_repo,
                         repo.created_at,
                         now,
                     ],

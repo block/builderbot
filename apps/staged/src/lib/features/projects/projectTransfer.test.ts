@@ -353,6 +353,7 @@ describe('placeholderPreflight', () => {
     branchName: 'feature',
     baseBranch: 'main',
     prNumber: null,
+    headRepo: null,
     branchType: 'remote',
     workspaceName: 'stg-feature',
     workstationId: null,
@@ -383,7 +384,6 @@ describe('placeholderPreflight', () => {
     subpath: 'apps/beta',
     isPrimary: false,
     reason: null,
-    headRepo: null,
     createdAt: 0,
     updatedAt: 0,
   };

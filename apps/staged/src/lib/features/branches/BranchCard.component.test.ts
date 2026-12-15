@@ -6,6 +6,7 @@ import type {
   BranchTimeline,
   CommitTimelineItem,
   NoteTimelineItem,
+  ProjectRepo,
   WorkspaceStatus,
 } from '../../types';
 import type { ParentBranchCommit } from '../../commands';
@@ -155,7 +156,10 @@ import { addPendingSession, removePendingSession } from './branchSessionLaunch.s
 const mounted: ReturnType<typeof mount>[] = [];
 
 /** Mounts a card. Set `props.deleting` afterwards to flip its delete state. */
-function mountCard(branch: Branch, extra: { worktreeError?: string } = {}) {
+function mountCard(
+  branch: Branch,
+  extra: { worktreeError?: string; repoLabel?: ProjectRepo } = {}
+) {
   const target = document.createElement('div');
   document.body.appendChild(target);
   const props = reactiveProps({ branch, deleting: false, ...extra });
@@ -172,6 +176,7 @@ function remoteBranch(workspaceStatus: WorkspaceStatus): Branch {
     branchName: 'feature',
     baseBranch: 'main',
     prNumber: null,
+    headRepo: null,
     branchType: 'remote',
     workspaceName: 'ws-1',
     workstationId: 1,
@@ -480,6 +485,40 @@ describe('BranchCard header parent pill', () => {
 
     // Not in the text, and not in a tooltip or an aria-label either.
     expect(header.outerHTML).not.toContain('feature-cdb498');
+  });
+});
+
+// The fork a pull request is headed in is recorded on the branch, so two
+// branches of one project repo label that repo differently.
+describe('BranchCard header repo label', () => {
+  const repo: ProjectRepo = {
+    id: 'repo-1',
+    projectId: 'project-1',
+    githubRepo: 'acme/widgets',
+    branchName: 'feature',
+    subpath: null,
+    isPrimary: true,
+    reason: null,
+    createdAt: 0,
+    updatedAt: 0,
+  };
+
+  /** The repo the header of a card for `branch` on `repo` names. */
+  function headerRepo(branch: Partial<Branch>): string | undefined {
+    headerInfo.real = true;
+    const { card } = mountCard(
+      { ...localBranch('/tmp/worktree'), projectRepoId: repo.id, ...branch },
+      { repoLabel: repo }
+    );
+    return card.querySelector<HTMLElement>('.card-header .repo-name .repo-label')?.title;
+  }
+
+  it("names the fork on the branch imported from the fork's pull request", () => {
+    expect(headerRepo({ prNumber: 12, headRepo: 'forker/widgets' })).toBe('forker/widgets');
+  });
+
+  it('names the repo itself on a sibling branch created here', () => {
+    expect(headerRepo({ headRepo: null })).toBe('acme/widgets');
   });
 });
 

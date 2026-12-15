@@ -166,7 +166,6 @@ function repo(projectId: string, overrides: Partial<ProjectRepo>): ProjectRepo {
     subpath: null,
     isPrimary: true,
     reason: null,
-    headRepo: null,
     createdAt: 0,
     updatedAt: 0,
     ...overrides,
@@ -931,8 +930,12 @@ describe('CommandPalette filtering', () => {
 
   it('shows the label a project was found by when the repo path does not say', async () => {
     world.repos = new Map([
-      ['beta', [repo('beta', { githubRepo: 'org/payments', headRepo: 'matt/pay-fork' })]],
+      ['beta', [repo('beta', { githubRepo: 'org/payments' })]],
       ['gamma', [repo('gamma', { githubRepo: 'org/web', subpath: 'apps/site' })]],
+    ]);
+    // The fork is the branch's: beta's one branch is headed in it.
+    world.branches = new Map([
+      ['beta', [{ ...branch('beta', 20), projectRepoId: 'beta-repo', headRepo: 'matt/pay-fork' }]],
     ]);
     world.shortNames = { 'org/web/apps/site': 'storefront' };
     await openPalette();

@@ -135,6 +135,9 @@ pub struct BranchWithWorkdir {
     pub branch_name: String,
     pub base_branch: String,
     pub pr_number: Option<u64>,
+    /// The fork the branch's pull request is headed in; `None` when the head
+    /// is in the branch's own repository. See `store::Branch::head_repo`.
+    pub head_repo: Option<String>,
     pub branch_type: store::BranchType,
     pub workspace_name: Option<String>,
     pub workstation_id: Option<u64>,

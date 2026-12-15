@@ -130,6 +130,7 @@ function knownBranch(overrides: Partial<Branch> = {}): Branch {
     branchName: 'feature',
     baseBranch: 'main',
     prNumber: null,
+    headRepo: null,
     branchType: 'local',
     workspaceName: null,
     workstationId: null,
@@ -162,7 +163,6 @@ const knownRepo: ProjectRepo = {
   subpath: null,
   isPrimary: true,
   reason: null,
-  headRepo: null,
   createdAt: 0,
   updatedAt: 0,
 };

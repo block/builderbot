@@ -190,6 +190,7 @@ pub(crate) fn to_branch_with_workdir(
         created_at: branch.created_at,
         updated_at: branch.updated_at,
         commit_count: None,
+        stack: None,
     }
 }
 
@@ -433,12 +434,7 @@ pub(crate) fn resolve_remote_branch_sync(store: &Arc<Store>, branch: &store::Bra
         return branch.branch_name.clone();
     }
     match store.get_workdir_for_branch(&branch.id) {
-        Ok(Some(wd)) if Path::new(&wd.path).exists() => git::upstream_branch_name(
-            Path::new(&wd.path),
-            &branch.branch_name,
-            &branch.base_branch,
-        ),
-        Ok(_) => branch.branch_name.clone(),
+        Ok(workdir) => origin_name_in_worktree(branch, workdir.as_ref().map(|wd| wd.path.as_str())),
         Err(e) => {
             log::warn!(
                 "Could not look up the worktree of '{}' to resolve its remote branch: {e}",
@@ -446,6 +442,22 @@ pub(crate) fn resolve_remote_branch_sync(store: &Arc<Store>, branch: &store::Bra
             );
             branch.branch_name.clone()
         }
+    }
+}
+
+/// [`resolve_remote_branch_sync`] for a caller that already has the path of
+/// the branch's worktree, `None` when it has none: the branch list, which
+/// reads every branch's worktree anyway. Up to two `git config` reads for a
+/// local branch whose worktree exists, and none otherwise.
+pub(crate) fn origin_name_in_worktree(branch: &store::Branch, worktree: Option<&str>) -> String {
+    if branch.branch_type == store::BranchType::Remote {
+        return branch.branch_name.clone();
+    }
+    match worktree.map(Path::new) {
+        Some(worktree) if worktree.exists() => {
+            git::upstream_branch_name(worktree, &branch.branch_name, &branch.base_branch)
+        }
+        _ => branch.branch_name.clone(),
     }
 }
 
@@ -1842,8 +1854,9 @@ pub async fn list_branches_by_project(
     .map_err(|e| format!("list_branches_by_project task failed: {e}"))?
 }
 
-/// The body of [`list_branches_for_project`]: store reads only, each taking
-/// and releasing the store lock on its own.
+/// The body of [`list_branches_for_project`]: store reads, each taking and
+/// releasing the store lock on its own, and the `git config` reads the stack
+/// links can need (see [`project_branches_with_workdirs`]).
 pub(crate) fn list_branches_for_project_impl(
     store: &Store,
     project_id: &str,
@@ -1857,12 +1870,31 @@ pub(crate) fn list_branches_for_project_impl(
 }
 
 /// A project's branches as the frontend lists them: each with its worktree
-/// path and its count of finalized commits. An unknown project has none.
-/// Shared by the one-project and all-projects lists, on both transports, so
-/// a branch reads the same whichever of them returned it.
+/// path, its count of finalized commits and its place in the project's
+/// stacks. An unknown project has none. Shared by the one-project and
+/// all-projects lists, on both transports, so a branch reads the same
+/// whichever of them returned it.
+///
+/// The list keeps the store's order, oldest first. The order branches are
+/// shown in is each branch's `stack.position`.
+///
+/// Store reads, plus `git config` reads in a project that has several
+/// branches of one repository with different bases (see
+/// [`crate::stack::inputs`]). Every caller is on the blocking pool.
 pub(crate) fn project_branches_with_workdirs(
     store: &Store,
     project_id: &str,
+) -> Result<Vec<BranchWithWorkdir>, String> {
+    let default_branches = crate::stack::inputs::stored_default_branches(store);
+    project_branches_with_workdirs_given(store, project_id, &default_branches)
+}
+
+/// [`project_branches_with_workdirs`] with the repositories' default
+/// branches already read, so the all-projects list reads them once.
+pub(crate) fn project_branches_with_workdirs_given(
+    store: &Store,
+    project_id: &str,
+    default_branches: &crate::stack::DefaultBranches,
 ) -> Result<Vec<BranchWithWorkdir>, String> {
     let branches = store
         .list_branches_for_project(project_id)
@@ -1877,15 +1909,24 @@ pub(crate) fn project_branches_with_workdirs(
         .count_finalized_commits_by_branch_for_project(project_id)
         .map_err(|e| e.to_string())?;
 
-    let mut result = Vec::with_capacity(branches.len());
+    let mut listed = Vec::with_capacity(branches.len());
     for branch in branches {
         let workdir = store
             .get_workdir_for_branch(&branch.id)
             .map_err(|e| e.to_string())?;
+        listed.push((branch, workdir.map(|w| w.path)));
+    }
 
+    let mut stack_links =
+        crate::stack::inputs::project_stack_links(store, project_id, &listed, default_branches)?;
+
+    let mut result = Vec::with_capacity(listed.len());
+    for (branch, worktree_path) in listed {
         let count = commit_counts.get(&branch.id).copied().unwrap_or(0);
-        let mut bw = to_branch_with_workdir(branch, workdir.map(|w| w.path));
+        let stack = stack_links.remove(&branch.id);
+        let mut bw = to_branch_with_workdir(branch, worktree_path);
         bw.commit_count = Some(count);
+        bw.stack = stack;
         result.push(bw);
     }
     Ok(result)

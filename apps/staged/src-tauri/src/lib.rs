@@ -64,6 +64,7 @@ pub mod session_runner;
 pub mod session_stream;
 pub mod session_wakeups;
 pub mod shell_env;
+pub mod stack;
 pub mod stagedctl_link;
 pub mod store;
 pub mod store_events;
@@ -166,6 +167,12 @@ pub struct BranchWithWorkdir {
     /// Only populated by `list_branches_for_project`; `None` elsewhere.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit_count: Option<u64>,
+    /// What the branch is stacked on and where it comes in the project's
+    /// branch list. Derived on each read, never stored: see [`stack`].
+    /// Only populated by the project branch lists, which read every branch
+    /// of the project; `None` elsewhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stack: Option<stack::StackLink>,
 }
 
 /// Result of polling a remote workspace's status.

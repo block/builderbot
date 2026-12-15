@@ -175,6 +175,41 @@ export interface Branch {
   deferredPushRequestedAt: number | null;
   /** Number of finalized commits on this branch (populated by list_branches_for_project). */
   commitCount?: number;
+  /**
+   * What the branch is stacked on and where it comes in the project's branch
+   * list. Set by the project branch lists only: a branch read on its own, or
+   * inserted before the list is read again, has none.
+   */
+  stack?: BranchStack;
+}
+
+/**
+ * A branch's place in its project's stacks (`stack::StackLink` in the
+ * backend). Derived from the branches' bases on every read of the branch
+ * list; nothing stores it.
+ */
+export interface BranchStack {
+  /** The project branch this one is stacked on, or null when there is none. */
+  parentBranchId: string | null;
+  /**
+   * The branch's base, without `origin/`, when it is neither a branch of the
+   * project nor the repository's default branch. Null while the default
+   * branch is not known.
+   */
+  externalBase: string | null;
+  /** How many project branches are under this one in its stack; 0 for a root. */
+  depth: number;
+  /**
+   * The branch's index in the order the project's branches are shown in: a
+   * stack is one block with a parent before its children, and blocks run
+   * newest first.
+   */
+  position: number;
+  /**
+   * The branch's base led back to the branch itself. One edge of the loop was
+   * dropped so the order stays total.
+   */
+  cycle: boolean;
 }
 
 /** The four deferred pushes, as the backend names them (`store::DeferredPush`). */

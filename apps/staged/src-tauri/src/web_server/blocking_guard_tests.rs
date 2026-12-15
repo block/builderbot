@@ -208,6 +208,9 @@ fn async_commands_and_arms_keep_blocking_calls_off_the_runtime() {
 const OFFLOADED_COMMANDS: &[(&str, &str)] = &[
     ("util_commands.rs", "is_sq_available"),
     ("lib.rs", "create_project"),
+    // Never synchronous: written with its body on the blocking pool, like
+    // `create_project`, and listed so that it stays there.
+    ("lib.rs", "add_project_branch"),
     ("lib.rs", "pin_repo"),
     // Arrived from main as a plain `fn` after the conversions: one store
     // write and one read.
@@ -401,6 +404,8 @@ const ARMS_NOT_OFFLOADED: &[&str] = &[
     // `control_create_project_request`, which offloads its own store reads
     // and `gh` calls and is not a handoff this check knows.
     "create_project",
+    // The same shape: `control_add_branch_request` is awaited first.
+    "add_project_branch",
 ];
 
 /// [`OFFLOADED_COMMANDS`] entries `dispatch` refuses in web mode (or leaves

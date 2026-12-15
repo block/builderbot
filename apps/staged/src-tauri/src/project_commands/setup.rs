@@ -8,10 +8,12 @@ use crate::branches;
 use crate::store::Store;
 
 /// Background worktree + prerun-actions setup for the branch a repo was just
-/// attached to a project with — fire and forget. Shared by project creation,
-/// the `add_project_repo` command and the note move that adds a repo on the
-/// way, through [`super::create_project_and_setup`] and
-/// [`super::add_project_repo_and_setup`].
+/// attached to a project with, or a branch just added to an attached repo —
+/// fire and forget. Shared by project creation, the `add_project_repo`
+/// command, the note move that adds a repo on the way and the
+/// `add_project_branch` command, through
+/// [`super::create_project_and_setup`], [`super::add_project_repo_and_setup`]
+/// and [`super::add_project_branch_and_setup`].
 ///
 /// The branch is named by its id, which the caller has from the row it just
 /// wrote. A repo can hold several branches, so the repo alone does not say
@@ -28,8 +30,8 @@ use crate::store::Store;
 ///
 /// `provisions_workspace` is whether the branch provisions the project's
 /// Blox workspace: [`super::add_repo::AddedProjectRepo`]'s field for an
-/// added repo, and always the case for the remote branch a project is
-/// created with. `log_tag` names the entry point in the log lines.
+/// added repo, always the case for the remote branch a project is created
+/// with, and never for a branch added to an attached repo, which is local. `log_tag` names the entry point in the log lines.
 pub(super) fn spawn_project_repo_setup(
     app_handle: tauri::AppHandle,
     store: Arc<Store>,

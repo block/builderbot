@@ -74,12 +74,13 @@
 //! the icon and sidebar flags), each of which Settings › Tags undoes with
 //! one more edit. It also includes creating a project and adding a repo to
 //! one (`create_project`, `add_project_repo`), which the user undoes in the
-//! app by deleting the project or removing the repo. Both do more than
-//! write rows: they clone the repo into a worktree and run its setup
-//! actions, or provision a remote workspace. A session already runs
-//! commands as the user, so that adds no reach to the machine. A caller's
-//! request is checked in the app the way the desktop forms check theirs
-//! (`project_commands::control`).
+//! app by deleting the project or removing the repo, and adding a branch to
+//! a repo a project already has (`add_project_branch`), which the user
+//! undoes by deleting the branch. Each does more than write rows: it clones
+//! the repo into a worktree and runs its setup actions, or provisions a
+//! remote workspace. A session already runs commands as the user, so that
+//! adds no reach to the machine. A caller's request is checked in the app
+//! the way the desktop forms check theirs (`project_commands::control`).
 //!
 //! It includes moving and copying a note to another project too
 //! (`move_note_to_project`, `copy_note_to_project` and their project-note
@@ -201,6 +202,8 @@ pub const ALLOWED_COMMANDS: &[&str] = &[
     // project create / project add-repo
     "create_project",
     "add_project_repo",
+    // a branch on a repo the project already has
+    "add_project_branch",
     // timeline show
     "get_branch_timeline",
     "get_project_timeline",
@@ -1901,6 +1904,7 @@ mod tests {
     #[test]
     fn allowlist_is_exactly_the_command_table() {
         let expected = [
+            "add_project_branch",
             "add_project_repo",
             "cancel_session",
             "copy_note_to_project",

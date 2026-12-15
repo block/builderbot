@@ -7,11 +7,17 @@
 //! branch, is used as it is, and the second checkout would fail in the
 //! background setup, where only the log says so.
 //!
-//! The refusal is a control caller's: a desktop form shows the user the
-//! project while they pick a branch. It runs twice. Once ahead of the GitHub
-//! lookups, to save them ([`ensure_branch_is_free`]), and once beside the
-//! write, under the lock [`claim_free_branch`] returns, so of two parallel
-//! adds of one branch exactly one is written.
+//! For a repository being attached the refusal is a control caller's: a
+//! desktop form shows the user the project while they pick a branch. It
+//! runs twice. Once ahead of the GitHub lookups, to save them
+//! ([`ensure_branch_is_free`]), and once beside the write, under the lock
+//! [`claim_free_branch`] returns, so of two parallel adds of one branch
+//! exactly one is written.
+//!
+//! A branch added to a repository the project already has (`add_branch`) is
+//! held to it whoever asks, beside the write. There the clash is the
+//! likely mistake and not a rare one: the branch goes on a row that has
+//! one, and a pull request's branch can be asked for twice under two names.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -34,8 +40,9 @@ pub(super) struct BranchAsk<'a> {
 /// The one lock adds are written under, for the process.
 static ADDING: Mutex<()> = Mutex::new(());
 
-/// The lock a control caller's add holds from its last look at the project's
-/// branches to the last row it writes, so a second add of the same branch
+/// The lock an add holds from its last look at the project's branches to
+/// the last row it writes (a control caller's add of a repo, and every add
+/// of a branch to an attached repo), so a second add of the same branch
 /// sees the first one's rows. An add that names no branch takes it here; one
 /// that names a branch gets it from [`claim_free_branch`].
 ///

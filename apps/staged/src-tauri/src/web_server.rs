@@ -1401,6 +1401,47 @@ pub(crate) async fn dispatch(
             .await?;
             Ok(serde_json::to_value(repo).unwrap())
         }
+        "add_project_branch" => {
+            let store = get_store(store_mutex)?;
+            let (project_id, request) = match &caller {
+                // As for `add_project_repo`: a control caller's branch is
+                // resolved against the repository here, since no form
+                // checked it.
+                DispatchCaller::Control(_) => {
+                    let (project_id, ask) = control_project_args::add_project_branch(&args)?;
+                    let request = crate::project_commands::control_add_branch_request(
+                        Arc::clone(&store),
+                        project_id.clone(),
+                        ask,
+                    )
+                    .await?;
+                    (project_id, request)
+                }
+                DispatchCaller::Web => (
+                    arg(&args, "projectId")?,
+                    crate::project_commands::AddProjectBranchRequest {
+                        project_repo_id: arg(&args, "projectRepoId")?,
+                        branch_name: arg(&args, "branchName")?,
+                        pr_number: opt_arg(&args, "prNumber")?,
+                        default_branch: opt_arg(&args, "defaultBranch")?,
+                        head_repo: opt_arg(&args, "headRepo")?,
+                        // The form writes the pull request note itself.
+                        pr_note: None,
+                    },
+                ),
+            };
+
+            // The desktop command's body: the branch row, then the worktree
+            // and setup actions in the background. Blocking (the store and
+            // `gh`), so it goes to the blocking pool.
+            let app_handle = app_handle.clone();
+            blocking_json(move || {
+                crate::project_commands::add_project_branch_and_setup(
+                    app_handle, store, project_id, request,
+                )
+            })
+            .await
+        }
         "clear_project_repo_reason" => {
             let store = get_store(store_mutex)?;
             let project_repo_id: String = arg(&args, "projectRepoId")?;
@@ -5268,6 +5309,37 @@ mod tests {
         }
     }
 
+    /// Adding a branch to an attached repo goes through one body as well:
+    /// the row, then the worktree and the setup actions. A transport that
+    /// wrote the row itself would leave a branch with no worktree.
+    #[test]
+    fn web_add_project_branch_shares_the_tauri_body() {
+        let body = "project_commands::add_project_branch_and_setup(";
+        let arm = dispatch_arm_body(include_str!("web_server.rs"), "add_project_branch");
+        let command = tauri_command_source("add_project_branch");
+        for (what, source) in [
+            ("web `add_project_branch` arm", arm.as_str()),
+            ("`add_project_branch` Tauri command", command),
+        ] {
+            assert!(
+                source.contains(body),
+                "the {what} must call the shared body: {source}"
+            );
+            for inline in [
+                "add_project_branch_with(",
+                "spawn_project_repo_setup(",
+                ".create_branch(",
+                "setup_worktree_sync(",
+                "claim_and_run_prerun_actions(",
+            ] {
+                assert!(
+                    !source.contains(inline),
+                    "the {what} must not add around the shared body (`{inline}`): {source}"
+                );
+            }
+        }
+    }
+
     /// The control and web halves of a `dispatch` arm that branches on its
     /// caller ahead of `body`, the shared call both halves feed.
     fn caller_branches<'a>(arm: &'a str, control: &str, body: &str) -> (&'a str, &'a str) {
@@ -5355,6 +5427,42 @@ mod tests {
             assert!(
                 source.contains("refuse_branch_in_use: false"),
                 "the {what} must not refuse a branch the form let the user pick: {source}"
+            );
+            assert!(
+                !source.contains("control_"),
+                "the {what} must not run the control checks: {source}"
+            );
+        }
+    }
+
+    /// The same for a branch added to an attached repo: a control caller's
+    /// branch, pull request and base are resolved in the app, and a form's
+    /// arguments go to the shared body as they are.
+    #[test]
+    fn only_a_control_caller_has_its_added_branch_checked_in_the_app() {
+        let arm = dispatch_arm_body(include_str!("web_server.rs"), "add_project_branch");
+        let (control, web) = caller_branches(
+            &arm,
+            "DispatchCaller::Control(_) =>",
+            "project_commands::add_project_branch_and_setup(",
+        );
+        for needed in [
+            "control_project_args::add_project_branch(&args)?",
+            "project_commands::control_add_branch_request(",
+        ] {
+            assert!(
+                control.contains(needed),
+                "a control `add_project_branch` must go through `{needed}`: {control}"
+            );
+        }
+        let command = tauri_command_source("add_project_branch");
+        for (what, source) in [
+            ("web branch of the `add_project_branch` arm", web),
+            ("`add_project_branch` Tauri command", command),
+        ] {
+            assert!(
+                source.contains("pr_note: None"),
+                "the {what} must write no note: {source}"
             );
             assert!(
                 !source.contains("control_"),

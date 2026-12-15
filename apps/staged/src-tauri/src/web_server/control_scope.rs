@@ -47,7 +47,11 @@
 //! project, and the user's consent named that project. The arm stamps the
 //! new project with the caller's actor string (`project_commands::control`).
 //! `add_project_repo` is an ordinary `projectId` command, so a session may
-//! add repos to any project.
+//! add repos to any project. `add_project_branch` is one too. It also names
+//! a repo row (`projectRepoId`), which this check does not read: the shared
+//! body refuses a row that is not the project's
+//! (`project_commands::add_branch`), so a confined credential cannot put a
+//! branch on another project's repo by sending its own `projectId`.
 //!
 //! # Tags
 //!
@@ -185,6 +189,11 @@ pub(crate) const CONTROL_SCOPE: &[(&str, ScopeKey, Access)] = &[
     ("create_project", ScopeKey::NewProject, Access::ReadWrite),
     ("list_project_repos", ScopeKey::ProjectArg, Access::ReadOnly),
     ("add_project_repo", ScopeKey::ProjectArg, Access::ReadWrite),
+    (
+        "add_project_branch",
+        ScopeKey::ProjectArg,
+        Access::ReadWrite,
+    ),
     (
         "list_branches_for_project",
         ScopeKey::ProjectArg,
@@ -1051,6 +1060,10 @@ mod tests {
             "add_project_repo",
             json!({ "projectId": created.project, "githubRepo": "acme/widgets" }),
         ));
+        calls.push((
+            "add_project_branch",
+            json!({ "projectId": created.project, "projectRepoId": "r", "branchName": "b" }),
+        ));
         for cmd in ["get_branch_timeline", "start_branch_session"] {
             calls.push((cmd, json!({ "branchId": created.branch })));
         }
@@ -1660,14 +1673,38 @@ mod tests {
 
     #[test]
     fn add_project_repo_reaches_a_confined_grants_own_project_only() {
+        adding_reaches_a_confined_grants_own_project_only(
+            "add_project_repo",
+            &json!({ "githubRepo": "a/b" }),
+        );
+    }
+
+    /// The check goes by `projectId` and does not read the repo row: the id
+    /// here names no row at all. Holding the row to that project is the
+    /// shared body's (`project_commands::add_branch`), tested there.
+    #[test]
+    fn add_project_branch_reaches_a_confined_grants_own_project_only() {
+        adding_reaches_a_confined_grants_own_project_only(
+            "add_project_branch",
+            &json!({ "projectRepoId": "r", "branchName": "b" }),
+        );
+    }
+
+    /// `cmd` adds to the project its `projectId` names: `what` is the rest
+    /// of its arguments.
+    fn adding_reaches_a_confined_grants_own_project_only(cmd: &str, what: &Value) {
         let f = fixture();
         let created = create_project_by(&f, "gamma", CALLER);
         let g = scoped(&f.project_a);
-        let add_to = |project_id: &str| json!({ "projectId": project_id, "githubRepo": "a/b" });
-        check_with_store("add_project_repo", &add_to(&f.project_a), &g, &f.store).unwrap();
+        let add_to = |project_id: &str| {
+            let mut args = what.clone();
+            args["projectId"] = json!(project_id);
+            args
+        };
+        check_with_store(cmd, &add_to(&f.project_a), &g, &f.store).unwrap();
         for project_id in [f.project_b.as_str(), created.project.as_str(), "nope"] {
             assert_denied(
-                check_with_store("add_project_repo", &add_to(project_id), &g, &f.store),
+                check_with_store(cmd, &add_to(project_id), &g, &f.store),
                 "another project",
             );
         }
@@ -1675,7 +1712,7 @@ mod tests {
         let other = app_grant("other", &f.project_b);
         for project_id in [&f.project_a, &created.project] {
             assert_denied(
-                check_with_store("add_project_repo", &add_to(project_id), &other, &f.store),
+                check_with_store(cmd, &add_to(project_id), &other, &f.store),
                 "another project",
             );
         }
@@ -1683,7 +1720,7 @@ mod tests {
         for project_id in [&f.project_a, &f.project_b] {
             assert_denied(
                 check_with_store(
-                    "add_project_repo",
+                    cmd,
                     &add_to(project_id),
                     &grant(Scope::Project(f.project_a.clone()), Access::ReadOnly),
                     &f.store,
@@ -1692,20 +1729,14 @@ mod tests {
             );
         }
         check_with_store(
-            "add_project_repo",
+            cmd,
             &add_to(&f.project_b),
             &ControlGrant::test_all_projects(),
             &f.store,
         )
         .unwrap();
         // The project is the one thing the check needs of the arguments.
-        let err = check_with_store(
-            "add_project_repo",
-            &json!({ "githubRepo": "a/b" }),
-            &g,
-            &f.store,
-        )
-        .unwrap_err();
+        let err = check_with_store(cmd, what, &g, &f.store).unwrap_err();
         assert!(err.contains("missing argument: projectId"), "{err}");
     }
 
@@ -1834,6 +1865,10 @@ mod tests {
             (
                 "add_project_repo",
                 json!({ "projectId": f.project_b, "githubRepo": "a/b" }),
+            ),
+            (
+                "add_project_branch",
+                json!({ "projectId": f.project_b, "projectRepoId": "r", "branchName": "b" }),
             ),
             ("get_branch_timeline", json!({ "branchId": f.branch_b })),
             (
@@ -1992,6 +2027,10 @@ mod tests {
             (
                 "add_project_repo",
                 json!({ "projectId": f.project_a, "githubRepo": "acme/widgets" }),
+            ),
+            (
+                "add_project_branch",
+                json!({ "projectId": f.project_a, "projectRepoId": "r", "branchName": "b" }),
             ),
             ("open_project", json!({ "projectId": f.project_a })),
             ("start_branch_session", json!({ "branchId": f.branch_a })),

@@ -1892,6 +1892,7 @@ pub(crate) async fn dispatch(
                             independent_phase: None,
                             session_provider: None,
                             resumes_conversation: false,
+                            waits_on_branch: None,
                             rate_limit_resets_at: None,
                             rate_limit_kind: None,
                             will_auto_resume: false,
@@ -4069,6 +4070,29 @@ pub(crate) async fn dispatch(
             // leaves the base written.
             blocking_json(move || {
                 crate::prs::change_base_of_branch(&store, &branch_id, &base_branch)
+            })
+            .await
+        }
+        "plan_restack_children" => {
+            let store = get_store(store_mutex)?;
+            let branch_id: String = arg(&args, "branchId")?;
+            blocking_json(move || crate::prs::plan_restack_of_children(&store, &branch_id)).await
+        }
+        "restack_children" => {
+            let store = get_store(store_mutex)?;
+            let branch_id: String = arg(&args, "branchId")?;
+            let provider: Option<String> = opt_arg(&args, "provider")?;
+            let app_handle = app_handle.clone();
+            // One handoff to the blocking pool, which runs to its end: every
+            // row is queued and every branch kicked whether or not the
+            // browser is still there for the answer.
+            blocking_json(move || {
+                crate::prs::queue_restack_of_children(
+                    &store,
+                    &app_handle,
+                    &branch_id,
+                    provider.as_deref(),
+                )
             })
             .await
         }

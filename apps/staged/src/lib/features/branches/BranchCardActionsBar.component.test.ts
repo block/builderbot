@@ -267,6 +267,45 @@ describe('BranchCardActionsBar menu', () => {
     });
   });
 
+  // "Restack Children…" opens the offer to restack and force-push the
+  // branches stacked on this card's branch. It queues nothing itself.
+  describe('"Restack Children…"', () => {
+    it('opens the offer for a branch that has branches stacked on it, after its own rebase', () => {
+      const onRestackChildren = vi.fn();
+      const onRebaseBranch = vi.fn();
+      mountBar({ onRestackChildren, onRebaseBranch, onDelete: vi.fn() });
+
+      const labels = items().map((entry) => entry.textContent?.trim());
+      expect(labels.indexOf('Restack Children…')).toBe(labels.indexOf('Rebase Branch') + 1);
+      const entry = item('Restack Children…')!;
+      expect(entry.disabled).toBe(false);
+      expect(entry.title).toBe(
+        'Restack and force-push the branches stacked on this one, each once the branch under it has been pushed. Nothing is queued until you confirm.'
+      );
+      entry.click();
+
+      expect(onRestackChildren).toHaveBeenCalledTimes(1);
+      expect(onRebaseBranch).not.toHaveBeenCalled();
+    });
+
+    it('is left out for a branch nothing is stacked on', () => {
+      mountBar({ onDelete: vi.fn() });
+
+      expect(item('Restack Children…')).toBeUndefined();
+    });
+
+    it('is offered for a remote branch too, and not during setup', () => {
+      mountBar({ onRestackChildren: vi.fn(), isLocal: false, isRemote: true });
+      expect(item('Restack Children…')).toBeDefined();
+      unmount(component!);
+      component = null;
+      document.body.innerHTML = '';
+
+      mountBar({ onRestackChildren: vi.fn(), isSettingUp: true });
+      expect(item('Restack Children…')).toBeUndefined();
+    });
+  });
+
   it('keeps "Add Branch…" out of the menu of a branch still being set up', () => {
     mountBar({ isSettingUp: true, onAddBranch: vi.fn(), onDelete: vi.fn() });
 

@@ -452,9 +452,13 @@ pub(super) fn queue_commit_pipeline_locked(
     let rebase_ref = rebase_ref_for_target(&branch, &branch.branch_name, target);
     let rebase_target = persisted_rebase_target(target, &rebase_ref);
 
+    // A restack that waits for another branch's push ("Restack children") is
+    // a different request from an unconditional one: folding this into it
+    // would make the user's rebase wait on a push they did not ask about.
     if let Some(existing) = find_queued_pipeline(store, branch_id, |pipeline| {
         pipeline.kind.as_ref() == Some(kind)
             && pipeline.rebase_target.as_deref() == rebase_target.as_deref()
+            && pipeline.depends_on_session_id.is_none()
     })? {
         return Ok(Some(existing));
     }
@@ -476,6 +480,80 @@ pub(super) fn queue_commit_pipeline_locked(
     store.create_commit(&commit).map_err(|e| e.to_string())?;
 
     Ok(Some(session.id))
+}
+
+/// The sessions [`queue_restack_and_force_push_locked`] put on a branch's
+/// queue, or found there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct QueuedRestack {
+    pub(super) rebase_session_id: String,
+    pub(super) push_session_id: String,
+}
+
+/// Queue a rebase of the branch onto its base and the force push behind it,
+/// for "Restack children": the rebase starts only once `depends_on` has
+/// succeeded, which is the push of the branch this one is stacked on.
+/// `None` is a parent that needs no push, so the rebase waits for nothing
+/// but the branch's own queue.
+///
+/// Always queues, even on an idle branch, like the force push of "Rebase
+/// and force push": the caller kicks the branch, and the drain is what
+/// starts the row, or holds it while the dependency is active (see
+/// `pipeline_dependency`). The steps are a queue marker, built again when
+/// the row is dequeued with the branch's stack as it is then, which is when
+/// the rebase becomes a restack.
+///
+/// A repeat of the same request finds the rows the first one queued: the
+/// rebase by what it waits on, and the push by its rebase. A rebase with no
+/// dependency folds into a plain rebase the user already queued.
+///
+/// Callers must hold the branch launch lock: the two rows go in together.
+pub(super) fn queue_restack_and_force_push_locked(
+    store: &Arc<Store>,
+    branch_id: &str,
+    provider: Option<&str>,
+    depends_on: Option<&str>,
+) -> Result<QueuedRestack, String> {
+    crate::project_transfer::ensure_branch_not_transferring(branch_id)?;
+    let branch = store
+        .get_branch(branch_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Branch not found: {branch_id}"))?;
+    let kind = PipelineKind::Rebase;
+
+    let rebase_session_id = match find_queued_pipeline(store, branch_id, |pipeline| {
+        pipeline.kind.as_ref() == Some(&kind)
+            && pipeline.rebase_target.is_none()
+            && pipeline.depends_on_session_id.as_deref() == depends_on
+    })? {
+        Some(existing) => existing,
+        None => {
+            let base_branch = base_branch_name(&branch);
+            let steps = build_commit_pipeline_steps(&kind, base_branch, base_branch)?;
+            let pipeline = PipelineExecution::from_steps(&steps)
+                .with_kind(kind.clone())
+                .with_depends_on_session_id(depends_on.map(str::to_string));
+            let mut session =
+                store::Session::new_queued(pipeline_prompt(&kind, PushVariant::default()))
+                    .with_branch(branch_id);
+            if let Some(p) = provider {
+                session = session.with_provider(p);
+            }
+            session.pipeline = Some(pipeline);
+            store.create_session(&session).map_err(|e| e.to_string())?;
+
+            let commit = store::Commit::new_pending(branch_id).with_session(&session.id);
+            store.create_commit(&commit).map_err(|e| e.to_string())?;
+            session.id
+        }
+    };
+    let push_session_id =
+        queue_force_push_after_locked(store, branch_id, provider, &rebase_session_id)?;
+
+    Ok(QueuedRestack {
+        rebase_session_id,
+        push_session_id,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -630,7 +708,15 @@ pub(crate) async fn start_queued_commit_pipeline_for_branch(
     let steps =
         build_commit_pipeline_steps_in_stack(&kind, &base_branch, &rebase_ref, stack.query())?;
     let prompt = pipeline_prompt(&kind, PushVariant::default());
-    let mut pipeline = PipelineExecution::from_steps(&steps).with_kind(kind);
+    // What the row waited on stays on it, as for a queued push or pull: it
+    // is how the row's place in a "Restack children" is read afterwards.
+    let depends_on = session
+        .pipeline
+        .as_ref()
+        .and_then(|pipeline| pipeline.depends_on_session_id.clone());
+    let mut pipeline = PipelineExecution::from_steps(&steps)
+        .with_kind(kind)
+        .with_depends_on_session_id(depends_on);
     if let Some(target) = rebase_target {
         pipeline = pipeline.with_rebase_target(target);
     }

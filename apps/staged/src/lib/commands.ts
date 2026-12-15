@@ -58,6 +58,8 @@ import type {
   PullRequest,
   QueuedSessionMessage,
   RecentRepo,
+  RestackChildrenPlan,
+  RestackChildrenResponse,
   Review,
   Session,
   SessionBackgroundHoldSnapshot,
@@ -2449,6 +2451,34 @@ export function linkBranchPr(branchId: string, prNumber: number): Promise<Linked
  */
 export function changeBranchBase(branchId: string, baseBranch: string): Promise<string> {
   return invokeCommand('change_branch_base', { branchId, baseBranch });
+}
+
+/**
+ * What "Restack children" would queue for `branchId`: the branches stacked
+ * on it in the order their restacks run, and the ones left out with the
+ * reason. Queues nothing. Rejects, in words for the user, when nothing is
+ * stacked on the branch, when it is merged, and when it has commits origin
+ * lacks and no push on the way.
+ */
+export function planRestackChildren(branchId: string): Promise<RestackChildrenPlan> {
+  return invokeCommand('plan_restack_children', { branchId });
+}
+
+/**
+ * Queue a restack and a force push for every branch stacked on `branchId`.
+ * Each restack waits for the push of the branch under it, and `branchId`
+ * itself is neither rebased nor pushed.
+ *
+ * Every row is queued, never started here, so the answer is the rows and
+ * not a status. The rows are session-family writes, which publish nothing:
+ * the caller refreshes the timelines of the branches in `queued`
+ * ({@link invalidateBranchTimeline}).
+ */
+export function restackChildren(
+  branchId: string,
+  provider?: string
+): Promise<RestackChildrenResponse> {
+  return invokeCommand('restack_children', { branchId, provider: provider ?? null });
 }
 
 /** Check whether a branch has local commits not yet pushed to the remote. */

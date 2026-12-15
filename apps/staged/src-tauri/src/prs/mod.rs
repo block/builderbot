@@ -25,6 +25,9 @@
 //! - [`pr_status`] fetches, caches and clears GitHub PR status.
 //! - [`retarget`] is "Change base": retarget the pull request on GitHub,
 //!   then write the branch's base.
+//! - [`restack_children`] is "Restack children": a restack and a force push
+//!   queued for every branch stacked on a branch, each gated on the push of
+//!   the branch under it.
 //! - [`commands`] holds the Tauri command wrappers; the web server reaches
 //!   the same `*_impl` / `*_for_branch` entry points directly.
 
@@ -39,6 +42,7 @@ mod pipeline;
 mod pr_status;
 mod pull;
 mod push;
+mod restack_children;
 mod retarget;
 #[cfg(test)]
 mod tests;
@@ -63,6 +67,9 @@ pub(crate) use pull::pull_or_queue_branch_for_branch;
 #[cfg(test)]
 pub(crate) use push::build_push_pipeline_steps;
 pub(crate) use push::{
-    has_unpushed_commits_impl, start_or_queue_push_pipeline_for_branch, PushVariant,
+    branch_has_unpushed_commits, has_unpushed_commits_impl,
+    start_or_queue_push_pipeline_for_branch, PushVariant,
 };
+pub(crate) use restack_children::{plan_restack_of_children, queue_restack_of_children};
+pub use restack_children::{RestackChildrenPlan, RestackChildrenResponse};
 pub(crate) use retarget::change_base_of_branch;

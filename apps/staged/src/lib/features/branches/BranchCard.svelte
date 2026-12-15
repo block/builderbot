@@ -91,6 +91,7 @@
   import StackStaleBanner from './StackStaleBanner.svelte';
   import { restackAction, stackChips, type StackChip, type StackParent } from './stackFlags';
   import ChangeBaseDialog from './ChangeBaseDialog.svelte';
+  import RestackChildrenDialog from './RestackChildrenDialog.svelte';
   import PushParentFirstDialog from './PushParentFirstDialog.svelte';
   import { NewBranchOnTop } from './newBranchOnTop.svelte';
   import { newBranchOnTopBlocker } from '../projects/addRepoBlocker';
@@ -168,6 +169,10 @@
     stackParent?: StackParent | null;
     /** Bring the card of that branch into view. */
     onShowStackParent?: () => void;
+    /** How many project branches are stacked on this one, at any depth.
+     *  With any, the menu offers "Restack Children…", and "Rebase and force
+     *  push" offers it once the rebase is queued. */
+    stackedBranchCount?: number;
     /** Add another branch of this card's repository to the project. Left
      *  out where the project can't take one. */
     onAddBranch?: () => void;
@@ -192,6 +197,7 @@
     hasSiblingBranches = false,
     stackParent = null,
     onShowStackParent,
+    stackedBranchCount = 0,
     onAddBranch,
     onNewBranchOnTop,
     onRetryWorktree,
@@ -522,6 +528,12 @@
         secondaryMeta: queued ? queuedSessionMeta(timeline) : undefined,
         sessionId: result.sessionId,
       });
+      // The force push rewrites what the branches stacked on this one
+      // carry. Offer their restack; nothing is queued for them unless the
+      // dialog is confirmed.
+      if (result.followUpSessionId && stackedBranchCount > 0) {
+        openRestackChildren(true);
+      }
       await loadTimeline();
     } catch (e) {
       notifyError(kind === 'rebase' ? 'Rebase failed' : 'Squash failed', e);
@@ -690,6 +702,7 @@
     showForcePushDialog = false;
     showResetToOriginDialog = false;
     changeBaseOpen = false;
+    restackChildrenOpen = false;
     newBranchOnTop.cancel();
     confirmDelete = null;
   });
@@ -894,6 +907,31 @@
     changeBaseInitial = initialBase;
     changeBaseReason = reason;
     changeBaseOpen = true;
+  }
+
+  // "Restack children": offered from the menu, and after "Rebase and force
+  // push" on this branch. The dialog reads the plan and queues nothing
+  // until it is confirmed.
+  let restackChildrenOpen = $state(false);
+  let restackChildrenAfterRewrite = $state(false);
+
+  function openRestackChildren(afterRewrite = false) {
+    restackChildrenAfterRewrite = afterRewrite;
+    restackChildrenOpen = true;
+  }
+
+  async function queueRestackOfChildren() {
+    const agents = isRemote ? REMOTE_AGENTS : agentState.providers;
+    const provider = getPreferredAgent(agents) ?? undefined;
+    const response = await commands.restackChildren(branch.id, provider);
+    // The rows are on other branches' queues, and queueing a session
+    // publishes nothing. Their cards read their timelines again, and their
+    // push chips follow the queued force push.
+    for (const step of response.queued) {
+      pushStateStore.trackPushIfIdle(step.branchId, step.pushSessionId, 'queued', true);
+      commands.invalidateBranchTimeline(step.branchId);
+    }
+    return response;
   }
 
   function handleStackChipAction(chip: StackChip) {
@@ -2369,6 +2407,7 @@
           rebaseSquashDisabled={!!branchCommandDisabledReason}
           {rebaseAlreadyInFlight}
           {restack}
+          onRestackChildren={stackedBranchCount > 0 ? () => openRestackChildren() : undefined}
           {commitCount}
         />
       </div>
@@ -2741,6 +2780,14 @@
   onChangeBase={(baseBranch) => commands.changeBranchBase(branch.id, baseBranch)}
   onRestack={restackUnavailableReason ? undefined : () => startBranchCommandPipeline('rebase')}
   {restackUnavailableReason}
+/>
+
+<RestackChildrenDialog
+  bind:open={restackChildrenOpen}
+  branchName={branch.branchName}
+  afterRewrite={restackChildrenAfterRewrite}
+  onPlan={() => commands.planRestackChildren(branch.id)}
+  onRestack={queueRestackOfChildren}
 />
 
 <PushParentFirstDialog

@@ -1,0 +1,117 @@
+import { describe, expect, it } from 'vitest';
+import {
+  restackChildrenCopy,
+  restackLeftOutHeading,
+  restackQueuedSummary,
+  restackStepLabel,
+} from './restackChildren';
+import type { RestackLeftOut, RestackStep } from '../../types';
+
+function step(branchName: string, onto: string, depth = 1): RestackStep {
+  return {
+    branchId: `id-${branchName}`,
+    branchName,
+    parentBranchId: `id-${onto}`,
+    onto,
+    depth,
+  };
+}
+
+const chain = [step('feat-b', 'feat-a'), step('feat-c', 'feat-b', 2)];
+
+describe('restackChildrenCopy', () => {
+  it('asks before anything is queued, and says the branches are force-pushed', () => {
+    const copy = restackChildrenCopy({ branchName: 'feat-a', waitsForPush: false, steps: chain });
+
+    expect(copy.intro).toBe(
+      "2 branches are stacked on 'feat-a'. Restack and force-push them, from the bottom up?"
+    );
+    expect(copy.submit).toBe('Restack and Force Push 2 branches');
+    expect(copy.submitting).toBe('Queueing…');
+    expect(copy.consequences).toEqual([
+      'Each branch is rebased onto the branch under it as origin has it, which leaves behind the commits it carries from that branch. It is then force-pushed.',
+      'A branch waits for the push of the branch under it. If a restack or a push fails, the branches stacked on that branch are skipped and the others carry on.',
+      "'feat-a' itself is not rebased or pushed. The work is queued on each branch's card, where it can be stopped.",
+    ]);
+  });
+
+  it('says one branch in the singular, with no order and no waiting to explain', () => {
+    const copy = restackChildrenCopy({
+      branchName: 'feat-a',
+      waitsForPush: false,
+      steps: [chain[0]],
+    });
+
+    expect(copy.intro).toBe("1 branch is stacked on 'feat-a'. Restack and force-push it?");
+    expect(copy.submit).toBe('Restack and Force Push 1 branch');
+    expect(copy.consequences).toHaveLength(2);
+    expect(copy.consequences.join(' ')).not.toContain('waits for the push of the branch under it');
+  });
+
+  it("says the restacks wait when the branch's own push is on its way", () => {
+    const copy = restackChildrenCopy({ branchName: 'feat-a', waitsForPush: true, steps: chain });
+
+    expect(copy.consequences[1]).toBe(
+      "Nothing starts until the push of 'feat-a' that is on its way has finished."
+    );
+    expect(copy.consequences).toHaveLength(4);
+  });
+
+  it('says why it is offered after "Rebase and force push", and still asks', () => {
+    const several = restackChildrenCopy(
+      { branchName: 'feat-a', waitsForPush: true, steps: chain },
+      true
+    );
+    expect(several.intro).toBe(
+      "2 branches are stacked on 'feat-a'. Rebasing 'feat-a' rewrites commits they carry, so they need a restack once 'feat-a' is pushed. Restack and force-push them too?"
+    );
+
+    const one = restackChildrenCopy(
+      { branchName: 'feat-a', waitsForPush: true, steps: [chain[0]] },
+      true
+    );
+    expect(one.intro).toBe(
+      "1 branch is stacked on 'feat-a'. Rebasing 'feat-a' rewrites commits it carries, so it needs a restack once 'feat-a' is pushed. Restack and force-push it too?"
+    );
+  });
+});
+
+describe('restackStepLabel', () => {
+  it('names the branch and what it is rebased onto', () => {
+    expect(restackStepLabel(chain[1])).toBe('feat-c onto feat-b');
+  });
+});
+
+describe('restackQueuedSummary', () => {
+  const queued = (count: number) => ({
+    queued: Array.from({ length: count }, (_, i) => ({
+      branchId: `b${i}`,
+      branchName: `feat-${i}`,
+      rebaseSessionId: `r${i}`,
+      pushSessionId: `p${i}`,
+    })),
+  });
+
+  it('says where the queued work shows', () => {
+    expect(restackQueuedSummary(queued(1))).toBe(
+      'Queued a restack and a force push for 1 branch. Its card shows the work as queued until the branch under it has been pushed.'
+    );
+    expect(restackQueuedSummary(queued(3))).toBe(
+      'Queued a restack and a force push for 3 branches. Their cards show the work as queued until the branch under each has been pushed.'
+    );
+  });
+});
+
+describe('restackLeftOutHeading', () => {
+  const left = (count: number): RestackLeftOut[] =>
+    Array.from({ length: count }, (_, i) => ({
+      branchId: `b${i}`,
+      branchName: `feat-${i}`,
+      reason: 'It has no worktree to restack in.',
+    }));
+
+  it('counts the branches left out', () => {
+    expect(restackLeftOutHeading(left(1))).toBe('1 branch is left out:');
+    expect(restackLeftOutHeading(left(2))).toBe('2 branches are left out:');
+  });
+});

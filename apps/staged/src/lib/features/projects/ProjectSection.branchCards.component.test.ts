@@ -21,6 +21,7 @@ interface CardProps {
   hasSiblingBranches?: boolean;
   stackParent?: Branch | null;
   onShowStackParent?: () => void;
+  stackedBranchCount?: number;
   onAddBranch?: () => void;
   onNewBranchOnTop?: (base: string) => void;
 }
@@ -324,6 +325,26 @@ describe('ProjectSection branch cards', () => {
       expect(parentOf('tests')).toBe('ui');
       expect(parentOf('docs')).toBe('api');
       expect(parentOf('solo-new')).toBeNull();
+    });
+
+    // A card with branches stacked on it offers "Restack Children…".
+    it('tells each card how many branches are stacked on it, at any depth', async () => {
+      const props = await mountSection({ branches: stacked() });
+
+      const stackedOn = (id: string) =>
+        cards.find((card) => card.branch.id === id)!.stackedBranchCount;
+      // `ui` and `docs` are on `api`, and `tests` is on `ui`.
+      expect(stackedOn('api')).toBe(3);
+      expect(stackedOn('ui')).toBe(1);
+      expect(stackedOn('tests')).toBe(0);
+      expect(stackedOn('docs')).toBe(0);
+      expect(stackedOn('solo-new')).toBe(0);
+
+      // A project being transferred takes no new work, so nothing is offered.
+      props.transferring = true;
+      flushSync();
+      expect(stackedOn('api')).toBe(0);
+      expect(stackedOn('ui')).toBe(0);
     });
 
     it('moves the rows when the list is read again with a new order', async () => {

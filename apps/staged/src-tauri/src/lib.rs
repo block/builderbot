@@ -239,6 +239,13 @@ pub struct CommitTimelineItem {
     /// of its own. Left off the wire when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub resumes_conversation: bool,
+    /// Set on a queued row that waits on a session of another branch that
+    /// has not ended: the name of that branch. It is the restack that
+    /// "Restack children" queued, which starts once the branch it is
+    /// stacked on has been pushed (see `pipeline_dependency`). Derived on
+    /// each read and left off the wire for every other row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waits_on_branch: Option<String>,
     pub rate_limit_resets_at: Option<String>,
     pub rate_limit_kind: Option<String>,
     /// The session's `Session::will_auto_resume`: the row's Resume button
@@ -1234,6 +1241,7 @@ async fn get_repo_default_branch_timeline(
                     independent_phase: None,
                     session_provider: None,
                     resumes_conversation: false,
+                    waits_on_branch: None,
                     rate_limit_resets_at: None,
                     rate_limit_kind: None,
                     will_auto_resume: false,
@@ -2784,6 +2792,8 @@ pub fn run() {
             prs::commands::rebase_branch,
             prs::commands::squash_commits,
             prs::commands::change_branch_base,
+            prs::commands::plan_restack_children,
+            prs::commands::restack_children,
             prs::commands::clear_branch_pr_status,
             pr_detection::recover_branch_pr,
             pr_detection::detect_branch_pr,

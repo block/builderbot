@@ -1437,3 +1437,5 @@ fn flushing_held_follow_ups_goes_through_the_managed_kicker() {
     );
     assert!(kicker.kicked().is_empty(), "a flush is not a kick");
 }
+
+mod cross_branch;

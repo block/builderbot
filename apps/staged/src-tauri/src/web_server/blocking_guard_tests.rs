@@ -365,6 +365,10 @@ const OFFLOADED_COMMANDS: &[(&str, &str)] = &[
     // Never inline: store reads, `git config` and the retarget's `gh` call
     // in one handoff, listed so that it stays one.
     ("prs/commands.rs", "change_branch_base"),
+    // As that: the stack's `git config` reads, the pushed check's git reads
+    // and the queued rows in one handoff each.
+    ("prs/commands.rs", "plan_restack_children"),
+    ("prs/commands.rs", "restack_children"),
     // As those: `async`, with the store called inline on a runtime worker.
     // Asking for a workspace's setup reads and writes the branch row; the
     // detection mode is a read and a write of the action.

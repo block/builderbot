@@ -47,6 +47,20 @@ export interface BranchSessionQueueOptions {
   hasPendingQueuedImplementation?: boolean;
 }
 
+/**
+ * What a queued commit row says when it waits for another branch: the
+ * restack "Restack children" queues, which starts once the branch this one
+ * is stacked on has been pushed. `null` for a row that waits on no other
+ * branch, which says what a queued row of its kind says.
+ */
+export function waitingOnBranchMeta(commit: {
+  sessionStatus: string | null;
+  waitsOnBranch?: string | null;
+}): string | null {
+  if (!isQueued(commit.sessionStatus) || !commit.waitsOnBranch) return null;
+  return `Queued until '${commit.waitsOnBranch}' is pushed`;
+}
+
 function isQueued(status: string | null | undefined): boolean {
   return status === 'queued';
 }

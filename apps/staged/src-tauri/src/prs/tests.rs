@@ -46,6 +46,7 @@ mod pull;
 mod push;
 mod push_fallback;
 mod restack;
+mod restack_children;
 mod retarget;
 
 fn command_at(steps: &[PipelineStep], index: usize) -> (&str, &str, &FailureStrategy) {

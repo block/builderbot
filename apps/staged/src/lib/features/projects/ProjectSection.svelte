@@ -28,6 +28,7 @@
   import { projectStateStore } from '../../stores/projectState.svelte';
   import { sessionWakeupsStore } from '../../stores/sessionWakeups.svelte';
   import BranchCard from '../branches/BranchCard.svelte';
+  import { stackDescendants } from '../branches/stackChildren';
   import StackConnector from './StackConnector.svelte';
   import {
     STACK_INDENT_CAP,
@@ -150,6 +151,19 @@
       viewport.isMobile ? STACK_INDENT_CAP_NARROW : STACK_INDENT_CAP
     )
   );
+  // How many branches are stacked on each branch, at any depth: a card with
+  // any offers "Restack Children…". None while the project is being
+  // transferred or deleted, which takes no new work.
+  let stackedBranchCounts = $derived.by(() => {
+    const counts = new Map<string, number>();
+    if (transferring || deleting) return counts;
+    if (!branches.some((branch) => branch.stack?.parentBranchId)) return counts;
+    for (const branch of branches) {
+      const stacked = stackDescendants(branch, branches).length;
+      if (stacked > 0) counts.set(branch.id, stacked);
+    }
+    return counts;
+  });
   // Cards of a repository with several branches here lead with the branch
   // name: their repo labels are the same.
   let severalBranchRepos = $derived(reposWithSeveralBranches(branches));
@@ -1423,6 +1437,7 @@
             : undefined}
           stackParent={parent}
           onShowStackParent={parent ? () => showBranchCard(parent.id) : undefined}
+          stackedBranchCount={stackedBranchCounts.get(branch.id) ?? 0}
           onRetryWorktree={() => onRetryWorktree?.(branch.id)}
           onRetryWorkspace={onRetryWorkspace ? () => onRetryWorkspace(branch.id) : undefined}
         />

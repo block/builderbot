@@ -72,6 +72,16 @@ export interface FailedArtifactDetails {
 }
 
 /**
+ * How the reason on a queued session that was skipped begins: the session it
+ * waited on failed, was cancelled or was itself skipped (`SKIPPED_BECAUSE`
+ * in the backend's `pipeline_dependency`). The reason is a sentence for the
+ * user, as in "Skipped because the push of 'feat-a' failed.", which is what
+ * "Restack children" leaves on the restack of a branch stacked on one whose
+ * push did not happen.
+ */
+export const DEPENDENCY_SKIPPED_PREFIX = 'Skipped because';
+
+/**
  * What a failed row calls the thing that ended, and what it left undone.
  *
  * An independent commit session names the part that did not finish. One
@@ -120,6 +130,9 @@ export function failedArtifactSubtitle(
   if (errorMessage && RECONCILE_INTERRUPTIONS.has(errorMessage)) {
     return `Session interrupted — no ${noun} created`;
   }
+  // The session never started, so it neither finished nor stopped: the row
+  // says what it was waiting on.
+  if (errorMessage?.startsWith(DEPENDENCY_SKIPPED_PREFIX)) return errorMessage;
   // Only a commit session has a phase, and only a local one: the remote
   // cases above and below never meet it.
   const { subject, nothing, nothingYet } = failureWording(noun, independentPhase);

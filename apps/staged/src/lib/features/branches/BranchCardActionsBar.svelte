@@ -76,6 +76,10 @@
     /** Set while the branch carries commits of its parent: its rebase is a
      *  restack, and it cannot be squashed until then (see `restackAction`). */
     restack?: RestackAction | null;
+    /** Open "Restack Children…": restack and force-push the branches
+     *  stacked on this one. The menu item is left out when this is, which
+     *  is when nothing is stacked on the branch. */
+    onRestackChildren?: () => void;
     commitCount?: number;
   }
 
@@ -100,6 +104,7 @@
     rebaseSquashDisabled = false,
     rebaseAlreadyInFlight = false,
     restack = null,
+    onRestackChildren,
     commitCount = 0,
   }: Props = $props();
 
@@ -369,6 +374,14 @@
         <GitBranch size={14} />
         {restack ? 'Restack Branch' : 'Rebase Branch'}
       </DropdownMenu.Item>
+      {#if onRestackChildren}
+        <DropdownMenu.Item
+          title="Restack and force-push the branches stacked on this one, each once the branch under it has been pushed. Nothing is queued until you confirm."
+          onSelect={() => onRestackChildren()}
+        >
+          <Layers size={14} /> Restack Children…
+        </DropdownMenu.Item>
+      {/if}
       {#if commitCount >= 2}
         <DropdownMenu.Item
           disabled={rebaseSquashDisabled || !!restack}

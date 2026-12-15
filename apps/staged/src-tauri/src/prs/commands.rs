@@ -25,6 +25,10 @@ use super::pull::pull_or_queue_branch_for_branch;
 use super::push::{
     has_unpushed_commits_impl, start_or_queue_push_pipeline_for_branch, PushVariant,
 };
+use super::restack_children::{
+    plan_restack_of_children, queue_restack_of_children, RestackChildrenPlan,
+    RestackChildrenResponse,
+};
 use super::retarget::change_base_of_branch;
 
 fn get_store(store: &tauri::State<'_, Mutex<Option<Arc<Store>>>>) -> Result<Arc<Store>, String> {
@@ -336,4 +340,37 @@ pub async fn change_branch_base(
     crate::store::store_blocking(move || change_base_of_branch(&store, &branch_id, &base_branch))
         .await
         .map_err(|e| format!("changing the branch's base did not finish: {e}"))?
+}
+
+/// What "Restack children" would queue for the branch: the branches stacked
+/// on it, in the order they would be restacked and force-pushed, and the
+/// ones that would be left out. The error is why it cannot be asked for
+/// (see `prs::restack_children`). Reads only.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn plan_restack_children(
+    store: tauri::State<'_, Mutex<Option<Arc<Store>>>>,
+    branch_id: String,
+) -> Result<RestackChildrenPlan, String> {
+    let store = get_store(&store)?;
+    crate::store::store_blocking(move || plan_restack_of_children(&store, &branch_id))
+        .await
+        .map_err(|e| format!("reading the branches to restack did not finish: {e}"))?
+}
+
+/// "Restack children": queue a restack and a force push for every branch
+/// stacked on the branch, each gated on the push of the branch under it.
+/// Every row is queued; the branch queues start them.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn restack_children(
+    store: tauri::State<'_, Mutex<Option<Arc<Store>>>>,
+    app_handle: tauri::AppHandle,
+    branch_id: String,
+    provider: Option<String>,
+) -> Result<RestackChildrenResponse, String> {
+    let store = get_store(&store)?;
+    crate::store::store_blocking(move || {
+        queue_restack_of_children(&store, &app_handle, &branch_id, provider.as_deref())
+    })
+    .await
+    .map_err(|e| format!("queueing the restacks did not finish: {e}"))?
 }

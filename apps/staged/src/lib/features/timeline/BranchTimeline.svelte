@@ -86,7 +86,7 @@
     runningCommitMeta,
   } from './independentSessionCopy';
   import { isImplementingPhase } from '../../shared/independentPhase';
-  import { parallelSlotFree } from '../branches/branchSessionQueue';
+  import { parallelSlotFree, waitingOnBranchMeta } from '../branches/branchSessionQueue';
   import { springLoadTarget } from '../branches/springLoadTarget';
   import { disconnectedSessionsStore } from '../../stores/disconnectedSessions.svelte';
   import { disconnectedLabel } from '../../shared/disconnectedSession';
@@ -861,7 +861,7 @@
         // waiting for.
         secondaryMeta = transferring
           ? queuedMeta
-          : queuedCommitMeta(commit.independentPhase, queuedMeta);
+          : (waitingOnBranchMeta(commit) ?? queuedCommitMeta(commit.independentPhase, queuedMeta));
       } else if (isPending || isRunning) {
         phase = 'running';
         type = 'pending-commit';

@@ -1,6 +1,6 @@
 //! `kick(branch_id)`: ask the backend to move a branch's queue along.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -76,6 +76,18 @@ pub(crate) enum KickSource {
     /// left the line for the branch's worktree, so a row that was held
     /// behind it there may be able to start.
     ConvertedToIndependent,
+    /// A session the branch's oldest queued row waits on, on another branch,
+    /// has ended: the push of the branch this one is stacked on, for a
+    /// restack that "Restack children" queued. Nothing on this branch
+    /// changed, so no other kick would come.
+    DependencyEnded,
+    /// A queued row on the branch was skipped because the session it waited
+    /// on, on another branch, did not succeed. The rows behind it on the
+    /// branch were held by it.
+    DependentsSkipped,
+    /// "Restack children" put a restack and a force push on the branch's
+    /// queue. It never starts a row itself.
+    RestackQueued,
 }
 
 impl KickSource {
@@ -105,6 +117,9 @@ impl KickSource {
             Self::IntegrationRequeued => "integration requeued",
             Self::IndependentQueued => "independent session queued",
             Self::ConvertedToIndependent => "converted to independent",
+            Self::DependencyEnded => "dependency on another branch ended",
+            Self::DependentsSkipped => "dependents skipped",
+            Self::RestackQueued => "restack queued",
         }
     }
 }
@@ -135,6 +150,10 @@ pub(crate) struct BranchQueueKicker {
     /// drain consults it to retry a bounded number of times before ending
     /// the row (see [`super::retry`]).
     start_attempts: QueuedStartAttempts,
+    /// The queued rows whose branch was already kicked because the session
+    /// they wait on, on another branch, ended (see
+    /// [`Self::wake_rows_with_ended_dependency`]).
+    woken: Mutex<HashSet<String>>,
     #[cfg(test)]
     kicks: Mutex<Vec<(String, KickSource)>>,
     #[cfg(test)]
@@ -157,6 +176,7 @@ impl BranchQueueKicker {
             flush,
             in_flight: Mutex::new(HashMap::new()),
             start_attempts: QueuedStartAttempts::default(),
+            woken: Mutex::new(HashSet::new()),
             #[cfg(test)]
             kicks: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -185,10 +205,19 @@ impl BranchQueueKicker {
                     let registry = Arc::clone(
                         &app_handle.state::<Arc<crate::session_runner::SessionRegistry>>(),
                     );
-                    crate::session_commands::drain_branch_queue(
-                        store, registry, app_handle, branch_id, None,
+                    let drained = crate::session_commands::drain_branch_queue(
+                        Arc::clone(&store),
+                        registry,
+                        app_handle.clone(),
+                        branch_id,
+                        None,
                     )
-                    .await
+                    .await;
+                    // Whatever the drain did, a session that ended is what
+                    // brought it here, and a row on another branch may have
+                    // been waiting for that session.
+                    wake_rows_with_ended_dependency(&app_handle, store).await;
+                    drained
                 })
             }),
             Arc::new(move |branch_id: String| {
@@ -278,6 +307,32 @@ impl BranchQueueKicker {
                 }
             }
         });
+    }
+
+    /// Kick the branches of `rows` that have not been kicked for them yet.
+    ///
+    /// `rows` is every queued row whose dependency, a session of another
+    /// branch, has ended, as `(session id, branch id)`: the store's
+    /// `queued_sessions_with_ended_dependency_elsewhere`. The end of that
+    /// session drained its own branch. This is what tells the row's branch.
+    ///
+    /// A row is kicked for once. The kick's drain starts it, skips it, or
+    /// finds the branch busy with something whose own end will drain the
+    /// branch again, so a second kick would add nothing. It would also come
+    /// after every drain of every branch for as long as the row stays
+    /// queued. A row that has left the list is forgotten.
+    pub(crate) fn wake_rows_with_ended_dependency(self: &Arc<Self>, rows: &[(String, String)]) {
+        let branches: BTreeSet<&str> = {
+            let mut woken = self.woken.lock().unwrap();
+            woken.retain(|session_id| rows.iter().any(|(id, _)| id == session_id));
+            rows.iter()
+                .filter(|(session_id, _)| woken.insert(session_id.clone()))
+                .map(|(_, branch_id)| branch_id.as_str())
+                .collect()
+        };
+        for branch_id in branches {
+            self.kick(branch_id, KickSource::DependencyEnded);
+        }
     }
 
     /// Kick `branch_id` once `delay` has passed. The drain schedules these
@@ -373,6 +428,38 @@ pub(crate) fn kick<R: tauri::Runtime>(
         None => log::debug!(
             "[session_queue] no kicker managed; dropping kick for branch {branch_id} ({})",
             source.as_str()
+        ),
+    }
+}
+
+/// Kick the branches whose queue waits on a session of another branch that
+/// has ended, through the app's managed [`BranchQueueKicker`] (see
+/// [`BranchQueueKicker::wake_rows_with_ended_dependency`]).
+///
+/// Called after every drain. A session that ends kicks its own branch, and
+/// that drain is where a row of another branch that waited on the session
+/// is found. The store read runs on the blocking pool. A read that fails is
+/// logged; the next drain reads again.
+pub(crate) async fn wake_rows_with_ended_dependency<R: tauri::Runtime>(
+    app_handle: &tauri::AppHandle<R>,
+    store: Arc<Store>,
+) {
+    let Some(kicker) = app_handle.try_state::<Arc<BranchQueueKicker>>() else {
+        return;
+    };
+    let rows = crate::store::store_blocking(move || {
+        store.queued_sessions_with_ended_dependency_elsewhere()
+    })
+    .await;
+    match rows {
+        Ok(Ok(rows)) => kicker.wake_rows_with_ended_dependency(&rows),
+        Ok(Err(e)) => log::warn!(
+            "[session_queue] could not look for rows whose dependency on another branch \
+             ended: {e}"
+        ),
+        Err(e) => log::warn!(
+            "[session_queue] the look for rows whose dependency on another branch ended \
+             did not finish: {e}"
         ),
     }
 }

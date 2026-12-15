@@ -254,6 +254,7 @@ fn parse_commit_lines(
                 independent_phase: resolved.independent_phase,
                 session_provider: None,
                 resumes_conversation: false,
+                waits_on_branch: None,
                 rate_limit_resets_at: resolved.rate_limit_resets_at,
                 rate_limit_kind: resolved.rate_limit_kind,
                 will_auto_resume: resolved.will_auto_resume,
@@ -298,6 +299,7 @@ fn map_local_commits(
                 independent_phase: resolved.independent_phase,
                 session_provider: None,
                 resumes_conversation: false,
+                waits_on_branch: None,
                 rate_limit_resets_at: resolved.rate_limit_resets_at,
                 rate_limit_kind: resolved.rate_limit_kind,
                 will_auto_resume: resolved.will_auto_resume,
@@ -622,6 +624,10 @@ fn build_branch_timeline_in(
                     )
             });
 
+            let waits_on_branch = session.as_ref().and_then(|session| {
+                crate::pipeline_dependency::waits_on_branch(store, branch_id, session)
+            });
+
             commits.push(CommitTimelineItem {
                 id: Some(dc.id.clone()),
                 sha: String::new(),
@@ -643,6 +649,7 @@ fn build_branch_timeline_in(
                 independent_phase: resolved.independent_phase,
                 session_provider: resolved.provider,
                 resumes_conversation,
+                waits_on_branch,
                 rate_limit_resets_at: resolved.rate_limit_resets_at,
                 rate_limit_kind: resolved.rate_limit_kind,
                 will_auto_resume: resolved.will_auto_resume,
@@ -2264,6 +2271,71 @@ mod tests {
         assert_eq!(kind_of(&plain_commit.id), None);
     }
 
+    /// A queued restack that waits for the push of the branch it is stacked
+    /// on ("Restack children") names that branch on its pending row, so the
+    /// client can say what the row is queued behind. A queued row with no
+    /// such dependency, and one whose dependency is on its own branch, name
+    /// none. Neither does the restack once the push has ended: it is then
+    /// about to start or to be skipped.
+    #[test]
+    fn build_branch_timeline_pending_commit_names_the_branch_it_waits_on() {
+        let (repo, _visible_sha, _stale_sha) = repo_with_visible_and_stale_commit();
+        let (store, branch) = store_with_branch(&repo);
+        let parent = Branch::new(&branch.project_id, "feat-parent", "main");
+        store.create_branch(&parent).unwrap();
+
+        let mut parent_push = Session::new_queued("Push").with_branch(&parent.id);
+        parent_push.pipeline =
+            Some(PipelineExecution::from_steps(&[]).with_kind(PipelineKind::Push));
+        store.create_session(&parent_push).unwrap();
+        let queued_rebase = |depends_on: Option<&str>| {
+            let mut rebase = Session::new_queued("Rebase branch").with_branch(&branch.id);
+            rebase.pipeline = Some(
+                PipelineExecution::from_steps(&[])
+                    .with_kind(PipelineKind::Rebase)
+                    .with_depends_on_session_id(depends_on.map(str::to_string)),
+            );
+            store.create_session(&rebase).unwrap();
+            let commit = Commit::new_pending(&branch.id).with_session(&rebase.id);
+            store.create_commit(&commit).unwrap();
+            (rebase, commit)
+        };
+        let (restack, restack_commit) = queued_rebase(Some(&parent_push.id));
+        let (_, plain_commit) = queued_rebase(None);
+        let (_, same_branch_commit) = queued_rebase(Some(&restack.id));
+
+        let waits_on = |commit_id: &str| {
+            build_branch_timeline(&store, &branch.id)
+                .unwrap()
+                .commits
+                .into_iter()
+                .find(|c| c.id.as_deref() == Some(commit_id))
+                .unwrap()
+                .waits_on_branch
+        };
+        assert_eq!(waits_on(&restack_commit.id).as_deref(), Some("feat-parent"));
+        assert_eq!(waits_on(&plain_commit.id), None);
+        assert_eq!(waits_on(&same_branch_commit.id), None);
+
+        // On the wire it is `waitsOnBranch`, and absent when there is none.
+        let timeline = build_branch_timeline(&store, &branch.id).unwrap();
+        let wire = serde_json::to_value(&timeline.commits).unwrap();
+        let rows = wire.as_array().unwrap();
+        let row = |commit_id: &str| {
+            rows.iter()
+                .find(|row| row["id"] == commit_id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(row(&restack_commit.id)["waitsOnBranch"], "feat-parent");
+        assert!(row(&plain_commit.id).get("waitsOnBranch").is_none());
+
+        store
+            .update_session_status(&parent_push.id, SessionStatus::Completed, None, None)
+            .unwrap();
+        assert_eq!(waits_on(&restack_commit.id), None);
+    }
+
     /// The row of an independent commit session carries the session's phase:
     /// the same `queued` or `running` status reads differently in each one,
     /// and the client's queue rules leave an implementing session out of the
@@ -2967,6 +3039,7 @@ mod tests {
             independent_phase: None,
             session_provider: None,
             resumes_conversation: false,
+            waits_on_branch: None,
             rate_limit_resets_at: None,
             rate_limit_kind: None,
             will_auto_resume: false,

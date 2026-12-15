@@ -364,6 +364,13 @@ export interface CommitTimelineItem {
    * worktree of its own. Absent otherwise.
    */
   resumesConversation?: boolean;
+  /**
+   * Set on a queued row that waits for a session of another branch: the
+   * restack "Restack children" queues, which starts once the branch this
+   * one is stacked on has been pushed. It is that branch's name. Absent
+   * otherwise, and once that session has ended.
+   */
+  waitsOnBranch?: string | null;
   rateLimitResetsAt?: string | null;
   rateLimitKind?: string | null;
   /**
@@ -1106,6 +1113,56 @@ export interface QueuedSessionMessage {
 // =============================================================================
 // Pipelines
 // =============================================================================
+
+/**
+ * What "Restack children" would queue for a branch (`plan_restack_children`):
+ * the branches stacked on it, at any depth, in the order their restacks run.
+ * Nothing is queued by reading it.
+ */
+export interface RestackChildrenPlan {
+  branchId: string;
+  branchName: string;
+  /**
+   * The branch has a push queued or running, which the branches directly on
+   * it wait for. Otherwise it is on origin as it is and they wait on nothing.
+   */
+  waitsForPush: boolean;
+  /** A branch after the one it is stacked on. */
+  steps: RestackStep[];
+  /** Branches stacked on the branch that cannot be restacked and pushed. */
+  leftOut: RestackLeftOut[];
+}
+
+export interface RestackStep {
+  branchId: string;
+  branchName: string;
+  /** The branch it is stacked on: the one asked about, or an earlier step. */
+  parentBranchId: string;
+  /** That branch's name on origin, which is what it is rebased onto. */
+  onto: string;
+  /** 1 for a branch directly on the one asked about. */
+  depth: number;
+}
+
+export interface RestackLeftOut {
+  branchId: string;
+  branchName: string;
+  /** A sentence for the user. */
+  reason: string;
+}
+
+/** A branch "Restack children" queued a rebase and a force push for. */
+export interface QueuedRestackStep {
+  branchId: string;
+  branchName: string;
+  rebaseSessionId: string;
+  pushSessionId: string;
+}
+
+export interface RestackChildrenResponse {
+  queued: QueuedRestackStep[];
+  leftOut: RestackLeftOut[];
+}
 
 export type StepStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'skipped';
 export type StepType = 'command' | 'ai_handoff';

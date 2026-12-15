@@ -307,14 +307,24 @@ pub(crate) async fn has_unpushed_commits_impl(
     // The store reads and the git (or SSH) calls share one trip to the
     // blocking pool: neither a slow store nor a slow cold `git` may hold a
     // runtime worker, and with it every other command's timers and sockets.
-    store::store_blocking(move || has_unpushed_commits_blocking(&store, &branch_id))
+    store::store_blocking(move || branch_has_unpushed_commits(&store, &branch_id))
         .await
         .map_err(|e| format!("has_unpushed_commits task failed: {e}"))?
 }
 
-/// [`has_unpushed_commits_impl`]'s work. Reads the store and waits on git,
-/// so not for a runtime worker.
-fn has_unpushed_commits_blocking(store: &Arc<Store>, branch_id: &str) -> Result<bool, String> {
+/// [`has_unpushed_commits_impl`]'s work: whether the branch's checkout has
+/// commits its branch on origin lacks, by the clone's remote-tracking ref.
+/// Nothing is fetched. A branch that is not on origin has.
+///
+/// Reads the store and waits on git, so not for a runtime worker. Besides
+/// the command, this is what says whether a push that ended `completed`
+/// did push (see `pipeline_dependency`), and whether a branch is ready to
+/// have the branches stacked on it restacked (see
+/// [`super::restack_children`]).
+pub(crate) fn branch_has_unpushed_commits(
+    store: &Arc<Store>,
+    branch_id: &str,
+) -> Result<bool, String> {
     let branch = store
         .get_branch(branch_id)
         .map_err(|e| e.to_string())?

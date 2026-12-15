@@ -91,6 +91,9 @@
   import StackStaleBanner from './StackStaleBanner.svelte';
   import { restackAction, stackChips, type StackChip, type StackParent } from './stackFlags';
   import ChangeBaseDialog from './ChangeBaseDialog.svelte';
+  import PushParentFirstDialog from './PushParentFirstDialog.svelte';
+  import { NewBranchOnTop } from './newBranchOnTop.svelte';
+  import { newBranchOnTopBlocker } from '../projects/addRepoBlocker';
   import { retargetedPrNumber, type ChangeBaseMode } from './changeBase';
   import BranchCardActionsBar from './BranchCardActionsBar.svelte';
   import BranchCardPrButton from './BranchCardPrButton.svelte';
@@ -168,6 +171,10 @@
     /** Add another branch of this card's repository to the project. Left
      *  out where the project can't take one. */
     onAddBranch?: () => void;
+    /** Open the add-branch form for a new branch stacked on this one, with
+     *  `base` (this branch's name on origin) as its base. Left out where
+     *  the project can't take another branch. */
+    onNewBranchOnTop?: (base: string) => void;
     onRetryWorktree?: () => void;
     onRetryWorkspace?: () => void;
   }
@@ -186,6 +193,7 @@
     stackParent = null,
     onShowStackParent,
     onAddBranch,
+    onNewBranchOnTop,
     onRetryWorktree,
     onRetryWorkspace,
   }: Props = $props();
@@ -682,6 +690,7 @@
     showForcePushDialog = false;
     showResetToOriginDialog = false;
     changeBaseOpen = false;
+    newBranchOnTop.cancel();
     confirmDelete = null;
   });
 
@@ -1466,6 +1475,19 @@
       notifyError('Push failed', e);
     }
   }
+
+  // "New Branch on Top…": the form opens on a pushed branch. One with
+  // commits origin lacks is pushed first, from PushParentFirstDialog.
+  const newBranchOnTop = new NewBranchOnTop({
+    branch: () => branch,
+    gitState: () => timeline?.gitState,
+    hasUnpushedCommits: (branchId) => commands.hasUnpushedCommits(branchId),
+    push: handlePushOrigin,
+    pushState: () => storePushState,
+    open: (base) => onNewBranchOnTop?.(base),
+    onError: notifyError,
+  });
+  const onTopBlocker = $derived(newBranchOnTopBlocker(branch, projectRepo?.githubRepo));
 
   /**
    * Drop a push that is still waiting on the branch queue.
@@ -2320,6 +2342,8 @@
           {onMove}
           onChangeBase={() => openChangeBase('change')}
           {onAddBranch}
+          onNewBranchOnTop={onNewBranchOnTop ? () => void newBranchOnTop.request() : undefined}
+          newBranchOnTopBlocker={onTopBlocker}
           onNoteCreated={() => loadTimeline()}
           onRebaseBranch={() => startBranchCommandPipeline('rebase')}
           onSquashCommits={() => startBranchCommandPipeline('squash')}
@@ -2691,6 +2715,12 @@
   onChangeBase={(baseBranch) => commands.changeBranchBase(branch.id, baseBranch)}
   onRestack={restackUnavailableReason ? undefined : () => startBranchCommandPipeline('rebase')}
   {restackUnavailableReason}
+/>
+
+<PushParentFirstDialog
+  flow={newBranchOnTop}
+  branchName={branch.branchName}
+  pushState={storePushState}
 />
 
 {#if showForcePushDialog}

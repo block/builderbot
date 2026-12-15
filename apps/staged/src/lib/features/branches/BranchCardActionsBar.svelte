@@ -12,6 +12,7 @@
   import { onMount, onDestroy } from 'svelte';
   import GitBranch from '@lucide/svelte/icons/git-branch';
   import GitBranchPlus from '@lucide/svelte/icons/git-branch-plus';
+  import Layers from '@lucide/svelte/icons/layers';
   import Copy from '@lucide/svelte/icons/copy';
   import FolderInput from '@lucide/svelte/icons/folder-input';
   import ExternalLink from '@lucide/svelte/icons/external-link';
@@ -56,6 +57,12 @@
     /** Add another branch of this branch's repository to the project. The
      *  menu item is left out when this is. */
     onAddBranch?: () => void;
+    /** Add a new branch stacked on this one. The menu item is left out when
+     *  this is. */
+    onNewBranchOnTop?: () => void;
+    /** Why this branch can take no branch on top (see
+     *  `newBranchOnTopBlocker`). The menu item is disabled with it. */
+    newBranchOnTopBlocker?: string | null;
     onNoteCreated?: () => void;
     onRebaseBranch?: () => void;
     onSquashCommits?: () => void;
@@ -85,6 +92,8 @@
     onMove,
     onChangeBase,
     onAddBranch,
+    onNewBranchOnTop,
+    newBranchOnTopBlocker = null,
     onNoteCreated,
     onRebaseBranch,
     onSquashCommits,
@@ -340,6 +349,16 @@
           onSelect={() => onAddBranch()}
         >
           <GitBranchPlus size={14} /> Add Branch…
+        </DropdownMenu.Item>
+      {/if}
+      {#if onNewBranchOnTop}
+        <DropdownMenu.Item
+          disabled={newBranchOnTopBlocker !== null}
+          title={newBranchOnTopBlocker ??
+            'Add a branch stacked on this one: it starts from this branch on origin, in its own worktree.'}
+          onSelect={() => onNewBranchOnTop()}
+        >
+          <Layers size={14} /> New Branch on Top…
         </DropdownMenu.Item>
       {/if}
       <DropdownMenu.Item

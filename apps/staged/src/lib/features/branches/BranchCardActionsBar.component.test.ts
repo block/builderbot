@@ -220,6 +220,53 @@ describe('BranchCardActionsBar menu', () => {
     });
   });
 
+  // "New Branch on Top…" starts a branch stacked on this card's branch.
+  describe('"New Branch on Top…"', () => {
+    it('asks for a branch on top of this one, after "Add Branch…"', () => {
+      const onAddBranch = vi.fn();
+      const onNewBranchOnTop = vi.fn();
+      mountBar({ onAddBranch, onNewBranchOnTop, onDelete: vi.fn() });
+
+      const labels = items().map((entry) => entry.textContent?.trim());
+      expect(labels.indexOf('New Branch on Top…')).toBe(labels.indexOf('Add Branch…') + 1);
+      const entry = item('New Branch on Top…')!;
+      expect(entry.disabled).toBe(false);
+      expect(entry.title).toBe(
+        'Add a branch stacked on this one: it starts from this branch on origin, in its own worktree.'
+      );
+      entry.click();
+
+      expect(onNewBranchOnTop).toHaveBeenCalledTimes(1);
+      expect(onAddBranch).not.toHaveBeenCalled();
+    });
+
+    it('is left out where the project cannot take another branch', () => {
+      mountBar({ onDelete: vi.fn() });
+
+      expect(item('New Branch on Top…')).toBeUndefined();
+    });
+
+    it('is held, with the reason, on a branch nothing can be stacked on', () => {
+      const onNewBranchOnTop = vi.fn();
+      const reason =
+        'Pull request #7 is merged. Add the new branch on the branch it was merged into.';
+      mountBar({ onNewBranchOnTop, newBranchOnTopBlocker: reason, onDelete: vi.fn() });
+
+      const entry = item('New Branch on Top…')!;
+      expect(entry.disabled).toBe(true);
+      expect(entry.title).toBe(reason);
+      entry.click();
+
+      expect(onNewBranchOnTop).not.toHaveBeenCalled();
+    });
+
+    it('is not in the menu of a branch still being set up', () => {
+      mountBar({ isSettingUp: true, onNewBranchOnTop: vi.fn(), onDelete: vi.fn() });
+
+      expect(item('New Branch on Top…')).toBeUndefined();
+    });
+  });
+
   it('keeps "Add Branch…" out of the menu of a branch still being set up', () => {
     mountBar({ isSettingUp: true, onAddBranch: vi.fn(), onDelete: vi.fn() });
 

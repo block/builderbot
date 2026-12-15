@@ -11,8 +11,10 @@ use crate::git;
 use crate::store::{self, Store};
 use crate::{BranchWithWorkdir, PollWorkspaceResult};
 
+pub(crate) mod create_row;
 pub(crate) mod independent_cleanup;
 mod independent_worktree;
+mod missing_base;
 
 pub(crate) use independent_worktree::{
     create_independent_worktree, remove_independent_worktree, IndependentWorktree,
@@ -1954,18 +1956,19 @@ pub async fn create_branch(
                 .map_err(|e| e.to_string())?,
         };
 
-        // Normalise to "origin/<branch>" so diffs and worktree creation always
+        // Create branch record only — no git worktree yet. The base is
+        // stored as "origin/<branch>" so diffs and worktree creation always
         // use the remote-tracking ref rather than a stale local branch.
-        let effective_base = if effective_base.starts_with("origin/") {
-            effective_base
-        } else {
-            format!("origin/{effective_base}")
-        };
-
-        // Create branch record only — no git worktree yet
-        let branch = store::Branch::new(&project_id, &branch_name, &effective_base)
-            .with_project_repo(&target_repo.id);
-        store.create_branch(&branch).map_err(|e| e.to_string())?;
+        let branch = create_row::create_branch_row(
+            &store,
+            create_row::NewBranchRow {
+                project_id: &project_id,
+                branch_name: &branch_name,
+                base_branch: &effective_base,
+                pr_number: None,
+                project_repo_id: Some(&target_repo.id),
+            },
+        )?;
 
         Ok(to_branch_with_workdir(branch, None))
     })
@@ -3307,7 +3310,20 @@ pub(crate) fn setup_worktree_sync<R: tauri::Runtime>(
         &repo_slug,
         &branch.branch_name,
         &branch.base_branch,
-    )?;
+    )
+    .map_err(|fetch_err| {
+        // The fetch of the branch itself is best-effort, so a ref origin
+        // does not have is the base.
+        if is_missing_remote_ref_fetch_error(&fetch_err) {
+            log::warn!(
+                "The base of '{}' is not on origin of '{repo_slug}': {fetch_err}",
+                branch.branch_name
+            );
+            missing_base::base_not_on_origin(store, &branch, &repo_slug)
+        } else {
+            fetch_err
+        }
+    })?;
     let desired_worktree_path =
         crate::git::project_worktree_path_for(&branch.project_id, &repo_slug, &branch.branch_name)
             .map_err(|e| e.to_string())?;

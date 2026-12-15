@@ -22,6 +22,7 @@ interface CardProps {
   stackParent?: Branch | null;
   onShowStackParent?: () => void;
   onAddBranch?: () => void;
+  onNewBranchOnTop?: (base: string) => void;
 }
 
 const { cards, commandMocks, viewportMock } = vi.hoisted(() => ({
@@ -476,6 +477,49 @@ describe('ProjectSection branch cards', () => {
       flushSync();
 
       expect(card.onAddBranch).toBeUndefined();
+    });
+  });
+
+  // "New Branch on Top…": the card says which base the new branch gets (its
+  // branch's name on origin, once it knows the branch is pushed); the section
+  // adds which branch asked.
+  describe('New Branch on Top on a card', () => {
+    const branches = [branch('widgets-a', 'widgets', 1), branch('no-repo', null, 2)];
+
+    it('asks for a branch on top of that card, with the base the card gives', async () => {
+      const onNewBranchOnTop = vi.fn();
+      await mountSection({ branches, onAddBranch: vi.fn(), onNewBranchOnTop });
+
+      cards.find((c) => c.branch.id === 'widgets-a')!.onNewBranchOnTop!('widgets-a-on-origin');
+
+      expect(onNewBranchOnTop).toHaveBeenCalledExactlyOnceWith('widgets-a', 'widgets-a-on-origin');
+    });
+
+    it('is not offered on a branch with no repository', async () => {
+      await mountSection({ branches, onNewBranchOnTop: vi.fn() });
+
+      expect(cards.find((c) => c.branch.id === 'no-repo')!.onNewBranchOnTop).toBeUndefined();
+    });
+
+    it('is not offered in a remote project, which cannot take a second branch', async () => {
+      await mountSection({
+        project: { ...project, location: 'remote' },
+        branches,
+        onNewBranchOnTop: vi.fn(),
+      });
+
+      expect(cards.map((card) => card.onNewBranchOnTop)).toEqual([undefined, undefined]);
+    });
+
+    it('is withdrawn while the project is being transferred', async () => {
+      const props = await mountSection({ branches, onNewBranchOnTop: vi.fn() });
+      const card = cards.find((c) => c.branch.id === 'widgets-a')!;
+      expect(card.onNewBranchOnTop).toBeTypeOf('function');
+
+      props.transferring = true;
+      flushSync();
+
+      expect(card.onNewBranchOnTop).toBeUndefined();
     });
   });
 });

@@ -56,6 +56,14 @@ interface ChangeBaseDialogProps {
 /** The props the card hands its "more" menu, which is stubbed out. */
 interface ActionsBarProps {
   onChangeBase?: () => void;
+  onNewBranchOnTop?: () => void;
+  newBranchOnTopBlocker?: string | null;
+}
+
+/** The props the card hands its push-first dialog, which is stubbed out. */
+interface PushFirstDialogProps {
+  flow: { step: { step: string } };
+  branchName: string;
 }
 
 const {
@@ -67,6 +75,7 @@ const {
   sessionModal,
   newSessionModal,
   changeBaseDialog,
+  pushFirstDialog,
   actionsBar,
   headerInfo,
 } = vi.hoisted(() => {
@@ -83,6 +92,7 @@ const {
     sessionModal: { props: null as SessionModalProps | null },
     newSessionModal: { props: null as NewSessionModalProps | null },
     changeBaseDialog: { props: null as ChangeBaseDialogProps | null },
+    pushFirstDialog: { props: null as PushFirstDialogProps | null },
     actionsBar: { props: null as ActionsBarProps | null },
     headerInfo: { real: false },
     subscribeDragDrop: vi.fn((_sub: DragDropSubscription) => () => {}),
@@ -128,6 +138,8 @@ const {
         sessionId: 'session-rebase',
         sessionStatus: 'running',
       })),
+      // Whether the branch has commits origin lacks, asked by "New Branch on Top…".
+      hasUnpushedCommits: vi.fn(async (_branchId: string) => false),
     },
   };
 });
@@ -202,6 +214,13 @@ vi.mock('./ChangeBaseDialog.svelte', () => ({
     changeBaseDialog.props = props;
   },
 }));
+// The push-first dialog of "New Branch on Top…" renders nothing and records
+// the flow the card gave it. The dialog is covered by its own component test.
+vi.mock('./PushParentFirstDialog.svelte', () => ({
+  default: (_anchor: unknown, props: PushFirstDialogProps) => {
+    pushFirstDialog.props = props;
+  },
+}));
 vi.mock('./BranchCardPrButton.svelte', () => import('../sessions/testStubs/EmptyStub.svelte'));
 vi.mock(
   './BranchImagePicker.svelte',
@@ -222,6 +241,7 @@ function mountCard(
     hasSiblingBranches?: boolean;
     stackParent?: (Pick<Branch, 'prNumber' | 'prState'> & { baseBranch?: string }) | null;
     onShowStackParent?: () => void;
+    onNewBranchOnTop?: (base: string) => void;
   } = {}
 ) {
   const target = document.createElement('div');
@@ -364,6 +384,7 @@ afterEach(() => {
   sessionModal.props = null;
   newSessionModal.props = null;
   changeBaseDialog.props = null;
+  pushFirstDialog.props = null;
   actionsBar.props = null;
   headerInfo.real = false;
   subscribeDragDrop.mockClear();
@@ -1712,5 +1733,91 @@ describe('BranchCard "Start in parallel" on a queued commit row', () => {
     mountCard(remoteBranch('running'));
     await timelineShown();
     expect(timelineIsRemote()).toBe('true');
+  });
+});
+
+// "New Branch on Top…" in the card's menu. The card asks the app whether its
+// branch has commits origin lacks. It asks for the add-branch form only for a
+// branch that has none, and otherwise leaves the request with the push-first
+// dialog: the form is never opened on an unpushed parent.
+describe('BranchCard "New Branch on Top…"', () => {
+  const repo: ProjectRepo = {
+    id: 'repo-1',
+    projectId: 'project-1',
+    githubRepo: 'acme/widgets',
+    subpath: null,
+    isPrimary: true,
+    reason: null,
+    createdAt: 0,
+    updatedAt: 0,
+  };
+
+  it('is offered only where the project view can open the form', () => {
+    mountCard(localBranch('/work/tree'), { repoLabel: repo });
+    expect(actionsBar.props!.onNewBranchOnTop).toBeUndefined();
+    for (const card of mounted.splice(0)) unmount(card);
+
+    mountCard(localBranch('/work/tree'), { repoLabel: repo, onNewBranchOnTop: vi.fn() });
+    expect(actionsBar.props!.onNewBranchOnTop).toBeTypeOf('function');
+    expect(actionsBar.props!.newBranchOnTopBlocker).toBeNull();
+  });
+
+  it('opens the form on a pushed branch, with the branch as the base', async () => {
+    const onNewBranchOnTop = vi.fn();
+    mountCard(localBranch('/work/tree'), { repoLabel: repo, onNewBranchOnTop });
+
+    actionsBar.props!.onNewBranchOnTop!();
+
+    await vi.waitFor(() => expect(onNewBranchOnTop).toHaveBeenCalledExactlyOnceWith('feature'));
+    expect(cmd.hasUnpushedCommits).toHaveBeenCalledExactlyOnceWith('branch-1');
+    expect(pushFirstDialog.props!.flow.step.step).toBe('idle');
+  });
+
+  it('does not open the form on a branch with commits origin lacks', async () => {
+    cmd.hasUnpushedCommits.mockResolvedValue(true);
+    const onNewBranchOnTop = vi.fn();
+    mountCard(localBranch('/work/tree'), { repoLabel: repo, onNewBranchOnTop });
+
+    actionsBar.props!.onNewBranchOnTop!();
+
+    await vi.waitFor(() => expect(pushFirstDialog.props!.flow.step.step).toBe('offer'));
+    expect(pushFirstDialog.props!.branchName).toBe('feature');
+    expect(onNewBranchOnTop).not.toHaveBeenCalled();
+  });
+
+  it('reports a check that failed, and opens nothing', async () => {
+    cmd.hasUnpushedCommits.mockRejectedValue(new Error('git timed out'));
+    const onNewBranchOnTop = vi.fn();
+    mountCard(localBranch('/work/tree'), { repoLabel: repo, onNewBranchOnTop });
+
+    actionsBar.props!.onNewBranchOnTop!();
+
+    await vi.waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        'Could not check whether the branch is pushed',
+        expect.objectContaining({ description: 'git timed out' })
+      )
+    );
+    expect(onNewBranchOnTop).not.toHaveBeenCalled();
+    expect(pushFirstDialog.props!.flow.step.step).toBe('idle');
+  });
+
+  it('holds the entry, with the reason, on a merged or fork pull request', () => {
+    mountCard(
+      { ...localBranch('/work/tree'), prNumber: 12, prState: 'MERGED' },
+      { repoLabel: repo, onNewBranchOnTop: vi.fn() }
+    );
+    expect(actionsBar.props!.newBranchOnTopBlocker).toBe(
+      'Pull request #12 is merged. Add the new branch on the branch it was merged into.'
+    );
+    for (const card of mounted.splice(0)) unmount(card);
+
+    mountCard(
+      { ...localBranch('/work/tree'), prNumber: 13, headRepo: 'someone/widgets' },
+      { repoLabel: repo, onNewBranchOnTop: vi.fn() }
+    );
+    expect(actionsBar.props!.newBranchOnTopBlocker).toBe(
+      "This branch's pull request comes from the fork someone/widgets, so it has no branch on origin for another branch to be based on."
+    );
   });
 });

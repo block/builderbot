@@ -130,6 +130,53 @@ export function addBranchBlocker(
 }
 
 /**
+ * The branch a new branch is added on top of, as the card's "New Branch on
+ * Top…" opens the add-branch form.
+ */
+export interface StackOn {
+  /** The repo row the parent is on. The base applies to a branch added to it. */
+  projectRepoId: string;
+  /** The parent's name in the project. */
+  branchName: string;
+  /** The parent's name on origin: the base the new branch is given. */
+  base: string;
+}
+
+/**
+ * The base a branch added on top of `stackOn` gets, and the line the form
+ * says it with.
+ *
+ * A pull request keeps the base GitHub has for it: the app follows that
+ * base while the pull request is open, so any other would be overwritten on
+ * the next poll.
+ */
+export function stackOnBase(
+  stackOn: StackOn,
+  pr: { number: number; baseRef: string } | null | undefined
+): { base: string; hint: string } {
+  const parent =
+    stackOn.branchName === stackOn.base
+      ? `'${stackOn.branchName}'`
+      : `'${stackOn.branchName}' (${stackOn.base} on origin)`;
+  if (pr && pr.baseRef !== stackOn.base) {
+    return {
+      base: pr.baseRef,
+      hint: `Pull request #${pr.number} targets ${pr.baseRef}, so it is added on ${pr.baseRef} and not on top of ${parent}.`,
+    };
+  }
+  if (pr) {
+    return {
+      base: stackOn.base,
+      hint: `Pull request #${pr.number} targets ${stackOn.base}, so it is stacked on ${parent}.`,
+    };
+  }
+  return {
+    base: stackOn.base,
+    hint: `Stacked on ${parent}: the branch starts from origin/${stackOn.base}, in its own worktree, and its diff and pull request are read against it.`,
+  };
+}
+
+/**
  * The repo rows that hold more than one of `branches`. A card on one of them
  * leads with its branch name, since the repo label no longer tells the cards
  * apart.

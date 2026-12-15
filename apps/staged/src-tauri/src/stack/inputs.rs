@@ -112,6 +112,57 @@ pub(crate) fn base_would_loop(
     Ok(links.get(branch_id).is_some_and(|link| link.cycle))
 }
 
+/// A branch that is not in the project yet, as the stack resolver would
+/// read it once it is.
+pub(crate) struct NewBranch<'a> {
+    /// The `owner/repo` of the repository the branch is added to.
+    pub github_repo: &'a str,
+    pub branch_name: &'a str,
+    /// The base it is added with, with or without `origin/`.
+    pub base: &'a str,
+}
+
+/// The branch a new branch would be stacked on: its index in `branches`,
+/// which is every branch of the project, and its name on origin. `None` when
+/// the new branch's base names no branch of the project.
+///
+/// The project is resolved as it would be with the new branch in it, so the
+/// answer is the parent the branch list shows once the branch is written.
+/// The name on origin is the base the new branch has to be given for that:
+/// it differs from the parent's local name for a de-duplicated checkout.
+pub(crate) fn parent_of_new_branch(
+    store: &Store,
+    project_id: &str,
+    branches: &[ListedBranch],
+    new: &NewBranch<'_>,
+) -> Result<Option<(usize, String)>, String> {
+    // An id no stored branch has, and the newest of them, so it takes
+    // nothing from the others' order.
+    const NEW_ID: &str = "\0new-branch";
+    let mut inputs = stack_branch_rows(store, project_id, branches, None)?;
+    inputs.push(StackBranch {
+        id: NEW_ID.to_string(),
+        created_at: i64::MAX,
+        base_branch: new.base.to_string(),
+        github_repo: Some(new.github_repo.to_string()),
+        origin_name: new.branch_name.to_string(),
+        fork_headed: false,
+    });
+    read_origin_names(&mut inputs, branches);
+
+    let links = resolve_stack(&inputs, &DefaultBranches::default());
+    let Some(parent_id) = links
+        .get(NEW_ID)
+        .and_then(|link| link.parent_branch_id.as_deref())
+    else {
+        return Ok(None);
+    };
+    Ok(branches
+        .iter()
+        .position(|(branch, _)| branch.id == parent_id)
+        .map(|index| (index, inputs[index].origin_name.clone())))
+}
+
 /// What [`resolve_stack`] reads of each branch in `branches`, in their
 /// order. With `rebased`, the branch of that id is given that base in place
 /// of its stored one.
@@ -126,9 +177,21 @@ fn stack_branches(
     branches: &[ListedBranch],
     rebased: Option<(&str, &str)>,
 ) -> Result<Vec<StackBranch>, String> {
-    let github_repos = branch_github_repos(store, project_id, branches)?;
+    let mut inputs = stack_branch_rows(store, project_id, branches, rebased)?;
+    read_origin_names(&mut inputs, branches);
+    Ok(inputs)
+}
 
-    let mut inputs: Vec<StackBranch> = branches
+/// [`stack_branches`] from the store alone: each branch goes by its local
+/// name until [`read_origin_names`] has asked git.
+fn stack_branch_rows(
+    store: &Store,
+    project_id: &str,
+    branches: &[ListedBranch],
+    rebased: Option<(&str, &str)>,
+) -> Result<Vec<StackBranch>, String> {
+    let github_repos = branch_github_repos(store, project_id, branches)?;
+    Ok(branches
         .iter()
         .zip(github_repos)
         .map(|((branch, _), github_repo)| StackBranch {
@@ -145,15 +208,18 @@ fn stack_branches(
             github_repo,
             origin_name: branch.branch_name.clone(),
         })
-        .collect();
+        .collect())
+}
 
-    for index in 0..inputs.len() {
-        if needs_origin_name(&inputs, index) {
-            let (branch, worktree) = &branches[index];
+/// Give each of `branches` that could be a parent under a name only git
+/// knows its name on origin. `inputs` starts with one entry per branch, in
+/// their order; entries after those are judged against and left as given.
+fn read_origin_names(inputs: &mut [StackBranch], branches: &[ListedBranch]) {
+    for (index, (branch, worktree)) in branches.iter().enumerate() {
+        if needs_origin_name(inputs, index) {
             inputs[index].origin_name = origin_name_in_worktree(branch, worktree.as_deref());
         }
     }
-    Ok(inputs)
 }
 
 /// The `owner/repo` each branch is in, in the order of `branches`.

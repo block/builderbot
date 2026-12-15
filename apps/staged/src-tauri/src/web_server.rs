@@ -2136,14 +2136,18 @@ pub(crate) async fn dispatch(
             blocking_json(move || -> Result<_, String> {
                 crate::project_transfer::ensure_project_not_transferring(&project_id)?;
 
-                let mut branch = crate::store::Branch::new(&project_id, &branch_name, &base_branch);
-                if let Some(pr) = pr_number {
-                    branch = branch.with_pr(pr);
-                }
-                if let Some(ref repo_id) = project_repo_id {
-                    branch = branch.with_project_repo(repo_id);
-                }
-                store.create_branch(&branch).map_err(|e| e.to_string())?;
+                // The one write the desktop command makes, so a base is
+                // stored as `origin/<name>` whichever way it was sent.
+                let branch = crate::branches::create_row::create_branch_row(
+                    &store,
+                    crate::branches::create_row::NewBranchRow {
+                        project_id: &project_id,
+                        branch_name: &branch_name,
+                        base_branch: &base_branch,
+                        pr_number,
+                        project_repo_id: project_repo_id.as_deref(),
+                    },
+                )?;
                 let workdir = store.get_workdir_for_branch(&branch.id).ok().flatten();
                 let enriched =
                     crate::branches::to_branch_with_workdir_public(branch, workdir.map(|w| w.path));

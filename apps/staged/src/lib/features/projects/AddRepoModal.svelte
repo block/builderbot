@@ -13,6 +13,11 @@
   still pick the repos they did while attached repos were left out. A remote
   project's workspace has one checkout per repository, so there an attached
   repo is left out of the picker and refused, as before.
+
+  A card's "New Branch on Top…" opens it on the card's repository with the
+  card's branch as the base (`stackOn`). The form has no base field: the
+  base is said in a line under it and sent with the branch. A pull request
+  picked there keeps the base GitHub has for it.
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
@@ -30,6 +35,8 @@
     branchNamesPhrase,
     inProjectRepoKeys,
     normalizeSubpath,
+    stackOnBase,
+    type StackOn,
   } from './repoBranches';
 
   interface Props {
@@ -43,6 +50,9 @@
     canAddBranch?: boolean;
     /** A repo to open the form on, as a branch card's "Add Branch" does. */
     initialRepo?: RepoSelection | null;
+    /** The project branch a branch added to its repo row goes on top of: the
+     *  base it is given. It applies while the form is on that repo row. */
+    stackOn?: StackOn | null;
     /** A repository the project lacks was chosen. */
     onAdded: (selection: RepoSelection) => void;
     /** A branch was chosen for `repo`, a repo row the project has. The
@@ -57,6 +67,7 @@
     branches = [],
     canAddBranch = true,
     initialRepo = null,
+    stackOn = null,
     onAdded,
     onBranchAdded,
     onClose,
@@ -86,8 +97,15 @@
   );
   /** The form adds a branch to `attachedRepo`, not a repository. */
   const addingBranch = $derived(canAddBranch && attachedRepo !== null);
+  /** The parent the branch goes on top of, with the base that gives it. */
+  const onTop = $derived(
+    stackOn && addingBranch && attachedRepo?.id === stackOn.projectRepoId
+      ? stackOnBase(stackOn, matchedPr)
+      : null
+  );
   const branchModeHint = $derived.by(() => {
     if (!addingBranch || !attachedRepo) return null;
+    if (onTop) return onTop.hint;
     const has = branchNamesPhrase(branchNamesOnRepo(attachedRepo.id, branches));
     const label = attachedRepo.subpath
       ? `${attachedRepo.githubRepo}/${attachedRepo.subpath}`
@@ -198,6 +216,9 @@
 
       // Read again after the wait on the subpath check above.
       const repo = attachedRepoFor(attachedRepos, selectedRepo, normalizedSubpath);
+      if (repo && canAddBranch && stackOn && repo.id === stackOn.projectRepoId) {
+        selection.defaultBranch = stackOnBase(stackOn, matchedPr).base;
+      }
       if (repo && !canAddBranch) {
         error =
           'This repo + subpath is already in the project. A remote project cannot have another branch of it: its workspace has one checkout per repository.';
@@ -254,7 +275,9 @@
        the `[data-full-screen]` rule below). -->
   <Dialog.Content class="sm:max-w-[460px] gap-3.5 mobile:grid-rows-[auto_minmax(0,1fr)]">
     <Dialog.Header>
-      <Dialog.Title>{addingBranch ? 'Add Branch' : 'Add Repository'}</Dialog.Title>
+      <Dialog.Title>
+        {onTop ? 'New Branch on Top' : addingBranch ? 'Add Branch' : 'Add Repository'}
+      </Dialog.Title>
     </Dialog.Header>
 
     <form class="add-repo-form flex flex-col gap-3.5" onsubmit={handleSubmit}>

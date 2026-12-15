@@ -9,6 +9,7 @@ import {
   projectReposLast,
   repoAddressKey,
   reposWithSeveralBranches,
+  stackOnBase,
 } from './repoBranches';
 
 const widgets = { id: 'r1', githubRepo: 'acme/widgets', subpath: null };
@@ -176,5 +177,40 @@ describe('reposWithSeveralBranches', () => {
       branch(null, 'e'),
     ]);
     expect([...several]).toEqual(['r1']);
+  });
+});
+
+describe('stackOnBase', () => {
+  const onFeatureA = { projectRepoId: 'r1', branchName: 'feature-a', base: 'feature-a' };
+
+  it('gives a new branch the parent as its base', () => {
+    expect(stackOnBase(onFeatureA, null)).toEqual({
+      base: 'feature-a',
+      hint: "Stacked on 'feature-a': the branch starts from origin/feature-a, in its own worktree, and its diff and pull request are read against it.",
+    });
+  });
+
+  it("gives the parent's name on origin, which a de-duplicated checkout's is not", () => {
+    const stacked = stackOnBase(
+      { projectRepoId: 'r1', branchName: 'feature-x-2', base: 'feature-x' },
+      undefined
+    );
+    expect(stacked.base).toBe('feature-x');
+    expect(stacked.hint).toContain("Stacked on 'feature-x-2' (feature-x on origin)");
+    expect(stacked.hint).toContain('starts from origin/feature-x,');
+  });
+
+  it('leaves a pull request on the base GitHub has for it', () => {
+    expect(stackOnBase(onFeatureA, { number: 9, baseRef: 'main' })).toEqual({
+      base: 'main',
+      hint: "Pull request #9 targets main, so it is added on main and not on top of 'feature-a'.",
+    });
+  });
+
+  it('says a pull request that targets the parent is stacked on it', () => {
+    expect(stackOnBase(onFeatureA, { number: 9, baseRef: 'feature-a' })).toEqual({
+      base: 'feature-a',
+      hint: "Pull request #9 targets feature-a, so it is stacked on 'feature-a'.",
+    });
   });
 });

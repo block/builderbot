@@ -108,6 +108,9 @@
     onMoveBranch?: (branchId: string, targetProjectId: string) => void | Promise<void>;
     /** Add another branch of the repository `branchId` is on. */
     onAddBranch?: (branchId: string) => void;
+    /** Add a new branch stacked on `branchId`, whose name on origin is
+     *  `base`. */
+    onNewBranchOnTop?: (branchId: string, base: string) => void;
     onProjectTitleElement?: (element: HTMLHeadingElement | null) => void;
     onRepoSelected?: (selection: RepoPickerSelection) => void | Promise<void>;
     onRetryWorktree?: (branchId: string) => void;
@@ -130,6 +133,7 @@
     onRenameBranch,
     onMoveBranch,
     onAddBranch,
+    onNewBranchOnTop,
     onProjectTitleElement,
     onRepoSelected,
     onRetryWorktree,
@@ -1413,6 +1417,9 @@
             severalBranchRepos.has(branch.projectRepoId)}
           onAddBranch={canAddBranch && onAddBranch && branch.projectRepoId
             ? () => onAddBranch(branch.id)
+            : undefined}
+          onNewBranchOnTop={canAddBranch && onNewBranchOnTop && branch.projectRepoId
+            ? (base) => onNewBranchOnTop(branch.id, base)
             : undefined}
           stackParent={parent}
           onShowStackParent={parent ? () => showBranchCard(parent.id) : undefined}

@@ -10,6 +10,7 @@ mod independent;
 mod post_checkout_hook;
 mod rebase;
 mod refs;
+mod restack;
 mod stack_flags;
 mod state;
 #[cfg(test)]
@@ -81,6 +82,10 @@ pub use refs::{
     branch_name_without_origin, detect_default_branch, detect_default_branch_from_remote,
     get_current_branch, get_remote_url, get_repo_root, is_ancestor, list_branches, list_refs,
     merge_base, origin_ref_for_branch, prune_remote, resolve_ref, BranchRef,
+};
+pub use restack::{
+    carried_parent_guard_command, restack_by_hand_note, restack_command, squash_by_hand_note,
+    RESTACK_FIRST,
 };
 pub use stack_flags::{
     MergedParentHead, ParentCommits, StackFlagsInputs, StackFlagsQuery, StackGitState,

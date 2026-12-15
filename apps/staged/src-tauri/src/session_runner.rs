@@ -13733,6 +13733,28 @@ draft file (its path is in your instructions), counting from the first non-blank
         assert_eq!(aborted_pipeline_error(&config, &store, 0), None);
     }
 
+    /// A squash that its guard refused, because the branch carries commits
+    /// of the branch it was stacked on, ends in `error` with the guard's
+    /// words. A completed session would read as a squash that made no commit.
+    #[test]
+    fn a_squash_its_guard_refused_reports_restack_first() {
+        let steps = vec![
+            abort_step("Check for a parent's commits"),
+            abort_step("Fetch latest base"),
+        ];
+        let refusal = format!(
+            "{}: 2 commit(s) up to abc1234 on this branch belong to its parent.\n",
+            crate::git::RESTACK_FIRST
+        );
+        let (store, config) =
+            store_with_aborted_pipeline(PipelineKind::Squash, &steps, 0, Some(&refusal));
+
+        assert_eq!(
+            aborted_pipeline_error(&config, &store, 0).unwrap(),
+            "Check for a parent's commits failed:\n\nRestack first: 2 commit(s) up to abc1234 on this branch belong to its parent."
+        );
+    }
+
     #[test]
     fn rebase_pipeline_completion_deletes_noop_pending_commit() {
         let repo = make_git_repo("rebase-noop");

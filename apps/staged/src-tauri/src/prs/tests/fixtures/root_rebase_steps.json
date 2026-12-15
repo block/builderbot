@@ -1,0 +1,20 @@
+[
+  {
+    "type": "command",
+    "label": "Fetch latest base",
+    "command": "if ! git fetch origin main; then git -c 'url.https://github.com/.insteadOf=git@github.com:' fetch origin main; fi",
+    "onFailure": {
+      "type": "handoffToAi",
+      "promptTemplate": "The fetch failed. Diagnose and fix the issue, then rebase this branch onto `origin/main` with DCO signoffs. Resolve conflicts if present and continue the rebase. Do not push the branch.\n\n{step_outputs}"
+    }
+  },
+  {
+    "type": "command",
+    "label": "Rebase onto base",
+    "command": "<rebase_preserving_merge_edits_command origin/main>",
+    "onFailure": {
+      "type": "handoffToAi",
+      "promptTemplate": "The rebase onto `origin/main` failed. Inspect the output and recover from the actual failure. If the rebase is stopped on a conflict, resolve it, stage the resolution, and run `git rebase --continue` (the rebase already applies DCO signoffs) until it finishes. Never restart the rebase and never run a plain `git rebase`: commits titled \"Preserve hand edits from merge <sha>\" carry content that existed only inside that merge commit and is in no other commit, so a fresh rebase would lose it. Resolve conflicts in those commits so the content is kept, and never drop or skip them. `git rebase --abort` is the user's decision, not yours; if you cannot resolve a conflict, leave the rebase in progress and report why. If the output says the rebase was refused before it started (for example because git is too old), do not attempt it another way; report the reason to the user. Do not push the branch.\n\n{step_outputs}"
+    }
+  }
+]

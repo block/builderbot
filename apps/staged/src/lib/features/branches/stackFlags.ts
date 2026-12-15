@@ -1,6 +1,8 @@
 /**
  * What a branch card says about a stacked branch that is out of step with
- * its parent: the chips in its header and the notice over its timeline.
+ * its parent: the chips in its header, the notice over its timeline, and
+ * what its Rebase and Squash controls become while it carries commits of
+ * its parent.
  *
  * Two sources feed them. `Branch.stack` is the branch's place in the
  * project's stacks, from the branches' bases. `BranchGitState.stack` is what
@@ -114,8 +116,7 @@ export interface StackStaleNotice {
   tail: string;
 }
 
-const UNTIL_RESTACKED =
-  "They stay in this branch's diff, commit list and pull request until it is restacked.";
+const RESTACK_TO_REMOVE = 'Restack to remove them.';
 
 /**
  * The notice for the parent's commits a branch carries, or null when it
@@ -131,12 +132,57 @@ export function stackStaleNotice(
     return {
       lead,
       source: commits.mergedBranchName ?? 'a merged branch',
-      tail: ` (merged as #${commits.mergedPrNumber}). ${UNTIL_RESTACKED}`,
+      tail: ` (merged as #${commits.mergedPrNumber}). ${RESTACK_TO_REMOVE}`,
     };
   }
   return {
     lead: `${lead} an earlier version of`,
     source: baseName,
-    tail: `, which was rewritten. ${UNTIL_RESTACKED}`,
+    tail: `, which was rewritten. ${RESTACK_TO_REMOVE}`,
+  };
+}
+
+/** What a rebase does to the merge commits of a branch, for a tooltip. */
+export const MERGES_LINEARISED =
+  'Merge commits are linearised: pure automatic merges are dropped, and hand edits made inside a merge are kept as their own commit.';
+
+/**
+ * What the Rebase and Squash controls of a branch say while it carries
+ * commits of its parent. Its rebase is then a restack: the app replays only
+ * the branch's own commits. Its squash is refused until then, since it
+ * would fold the parent's commits into the branch's one commit.
+ */
+export interface RestackAction {
+  /** The tooltip of the controls that restack: what stays behind. */
+  title: string;
+  /** Why the branch cannot be squashed yet. */
+  squashBlockedReason: string;
+}
+
+/**
+ * The restack a branch's rebase is, or null for a branch whose rebase is a
+ * plain one: a root, an intact stack, or a parent that only gained commits.
+ * `baseName` is the branch's base as its capsule shows it.
+ *
+ * This is read off the git state the card last loaded. The app looks again,
+ * in the checkout, when the rebase or the squash runs.
+ */
+export function restackAction(
+  gitStack: BranchStackGitState | null | undefined,
+  baseName: string
+): RestackAction | null {
+  if (!gitStack || !(gitStack.parentRewritten || gitStack.containsMergedParent)) return null;
+  const commits = gitStack.parentCommits;
+  const carried =
+    commits && commits.count > 0 ? `the ${commitCount(commits.count)}` : 'the commits';
+  let whose = 'its parent';
+  if (commits?.mergedPrNumber != null) {
+    whose = `${commits.mergedBranchName ?? 'a branch'} (merged as #${commits.mergedPrNumber})`;
+  } else if (commits) {
+    whose = `an earlier version of ${baseName}`;
+  }
+  return {
+    title: `Restack onto ${baseName}: rebase this branch's own commits and leave behind ${carried} it has from ${whose}. ${MERGES_LINEARISED}`,
+    squashBlockedReason: `Restack first. This branch has ${carried.replace(/^the /, '')} from ${whose}, and a squash would fold them into its one commit.`,
   };
 }

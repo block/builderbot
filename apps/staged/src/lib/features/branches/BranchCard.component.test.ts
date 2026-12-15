@@ -878,7 +878,7 @@ describe('BranchCard header repo label', () => {
           expect(chips(meta)).toEqual([{ kind: 'contains-merged', label: 'contains merged #101' }]);
         });
         expect(banner(card)?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
-          "Includes 3 commits from feat-auth-api (merged as #101). They stay in this branch's diff, commit list and pull request until it is restacked."
+          'Includes 3 commits from feat-auth-api (merged as #101). Restack to remove them.'
         );
       });
 
@@ -952,6 +952,48 @@ describe('BranchCard header repo label', () => {
 
         expect(base().textContent?.replace(/\s+/g, '')).toBe('feat-auth-api+2');
         expect(base().tagName).toBe('BUTTON');
+      });
+
+      /** The header's rebase button, whichever of its two names it has. */
+      const rebaseButton = (card: HTMLElement) =>
+        [...card.querySelectorAll<HTMLButtonElement>('.card-header button')].find((button) =>
+          ['Rebase', 'Restack'].includes(button.textContent?.trim() ?? '')
+        );
+
+      it('offers a rebase while the parent has only gained commits', async () => {
+        const { card } = await behindHeader(() => {});
+
+        const button = rebaseButton(card)!;
+        expect(button.textContent?.trim()).toBe('Rebase');
+        expect(button.parentElement!.title).toMatch(/^Rebase onto parent\. Merge commits/);
+      });
+
+      it("offers a restack once the branch carries its parent's old commits", async () => {
+        const { gitState } = timelineBehindBase(2);
+        cmd.getBranchTimeline.mockResolvedValue({
+          ...emptyTimeline,
+          gitState: {
+            ...gitState!,
+            stack: {
+              needsRestack: true,
+              parentRewritten: true,
+              containsMergedParent: false,
+              parentCommits: {
+                tipSha: 'b'.repeat(40),
+                count: 1,
+                mergedPrNumber: null,
+                mergedBranchName: null,
+              },
+            },
+          },
+        });
+        const { card } = await behindHeader(() => {});
+
+        const button = rebaseButton(card)!;
+        expect(button.textContent?.trim()).toBe('Restack');
+        expect(button.parentElement!.title).toMatch(
+          /^Restack onto feat-auth-api: rebase this branch's own commits and leave behind the 1 commit it has from an earlier version of feat-auth-api\./
+        );
       });
 
       it("goes to the parent's card on a mouse click", async () => {

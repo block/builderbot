@@ -142,6 +142,54 @@ describe('BranchCardActionsBar menu', () => {
     expect(onDelete).toHaveBeenCalledTimes(1);
   });
 
+  // A branch that carries commits of its parent is restacked by its
+  // rebase, and cannot be squashed until it has been.
+  describe('for a branch that carries commits of its parent', () => {
+    const restack = {
+      title: 'Restack onto main: what stays behind.',
+      squashBlockedReason: 'Restack first. Why.',
+    };
+
+    it('calls the rebase a restack and says what stays behind', () => {
+      const onRebaseBranch = vi.fn();
+      mountBar({ onDelete: vi.fn(), onRebaseBranch, restack });
+
+      expect(item('Rebase Branch')).toBeUndefined();
+      const entry = item('Restack Branch')!;
+      expect(entry.title).toBe(restack.title);
+      expect(entry.disabled).toBe(false);
+      entry.click();
+
+      expect(onRebaseBranch).toHaveBeenCalledTimes(1);
+    });
+
+    it('holds the squash until the restack, with the reason', () => {
+      const onSquashCommits = vi.fn();
+      mountBar({ onDelete: vi.fn(), onSquashCommits, restack, commitCount: 3 });
+
+      const entry = item('Squash Commits')!;
+      expect(entry.disabled).toBe(true);
+      expect(entry.title).toBe(restack.squashBlockedReason);
+      entry.click();
+
+      expect(onSquashCommits).not.toHaveBeenCalled();
+    });
+
+    it('leaves both as they were for any other branch', () => {
+      const onSquashCommits = vi.fn();
+      mountBar({ onDelete: vi.fn(), onSquashCommits, commitCount: 3 });
+
+      expect(item('Restack Branch')).toBeUndefined();
+      expect(item('Rebase Branch')!.title).toMatch(/^Rebase onto the base branch\. Merge commits/);
+      const squash = item('Squash Commits')!;
+      expect(squash.disabled).toBe(false);
+      expect(squash.title).toBe('');
+      squash.click();
+
+      expect(onSquashCommits).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it('keeps "Add Branch…" out of the menu of a branch still being set up', () => {
     mountBar({ isSettingUp: true, onAddBranch: vi.fn(), onDelete: vi.fn() });
 

@@ -23,6 +23,7 @@
   import RunningActionPills from '../actions/RunningActionPills.svelte';
   import { ActionRunner } from '../actions/actionRunner.svelte';
   import type { MenuItem } from '../actions/actionMenu';
+  import { MERGES_LINEARISED, type RestackAction } from './stackFlags';
   import type { UnlistenFn } from '../../transport';
   import type { Branch, ProjectRepo } from '../../types';
   import * as commands from '../../api/commands';
@@ -62,6 +63,9 @@
      *  second request wouldn't dedupe against a *running* rebase, it would land
      *  a redundant one behind it. Squash still queues normally. */
     rebaseAlreadyInFlight?: boolean;
+    /** Set while the branch carries commits of its parent: its rebase is a
+     *  restack, and it cannot be squashed until then (see `restackAction`). */
+    restack?: RestackAction | null;
     commitCount?: number;
   }
 
@@ -82,6 +86,7 @@
     onSquashCommits,
     rebaseSquashDisabled = false,
     rebaseAlreadyInFlight = false,
+    restack = null,
     commitCount = 0,
   }: Props = $props();
 
@@ -327,13 +332,18 @@
       {/if}
       <DropdownMenu.Item
         disabled={rebaseSquashDisabled || rebaseAlreadyInFlight}
-        title="Rebase onto the base branch. Merge commits are linearised: pure automatic merges are dropped, and hand edits made inside a merge are kept as their own commit."
+        title={restack?.title ?? `Rebase onto the base branch. ${MERGES_LINEARISED}`}
         onSelect={() => onRebaseBranch?.()}
       >
-        <GitBranch size={14} /> Rebase Branch
+        <GitBranch size={14} />
+        {restack ? 'Restack Branch' : 'Rebase Branch'}
       </DropdownMenu.Item>
       {#if commitCount >= 2}
-        <DropdownMenu.Item disabled={rebaseSquashDisabled} onSelect={() => onSquashCommits?.()}>
+        <DropdownMenu.Item
+          disabled={rebaseSquashDisabled || !!restack}
+          title={restack?.squashBlockedReason}
+          onSelect={() => onSquashCommits?.()}
+        >
           <GitBranch size={14} /> Squash Commits
         </DropdownMenu.Item>
       {/if}

@@ -453,4 +453,69 @@ mod tests {
         };
         assert!(!head_is_on_branch(&detached, "feature"));
     }
+
+    /// A restack leaves the parent's old commits behind, so the branch's
+    /// range is its own commits again and every session's commit finds its
+    /// rewrite. The rows never point at a commit of the parent.
+    #[test]
+    fn session_commits_relink_after_a_restack() {
+        use crate::store::{Commit, Project};
+        use crate::test_utils::stack_repos::{commit, run_step, Stack};
+
+        let stack = Stack::new();
+        commit(stack.clone.path(), "child-2.txt", "child 2");
+        let before: Vec<String> = stack
+            .clone(&["rev-list", "--reverse", "origin/parent..child"])
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(before.len(), 2);
+
+        let store = Store::in_memory().unwrap();
+        let project = Project::new("org/app");
+        store.create_project(&project).unwrap();
+        let branch = Branch::new(&project.id, "child", "origin/parent");
+        store.create_branch(&branch).unwrap();
+        let rows: Vec<Commit> = before
+            .iter()
+            .map(|sha| {
+                let row = Commit::new_with_sha(&branch.id, sha);
+                store.create_commit(&row).unwrap();
+                row
+            })
+            .collect();
+
+        let amended = stack.parent_is_amended();
+        let stacked = crate::git::StackFlagsInputs {
+            stacked: true,
+            merged_parents: Vec::new(),
+        };
+        let run = run_step(
+            "sh",
+            stack.clone.path(),
+            &crate::git::restack_command("origin/parent", stacked.query()),
+        );
+        assert!(run.success, "{}", run.output);
+        let after: Vec<String> = stack
+            .clone(&["rev-list", "--reverse", "origin/parent..child"])
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(after.len(), 2);
+        assert!(after.iter().all(|sha| !before.contains(sha)));
+
+        let git = crate::branches::git_runner(stack.clone.path(), None, None);
+        let outcome = reassociate_after_rebase(&store, &branch, &git).unwrap();
+
+        assert_eq!(outcome, Reassociation::Done { remapped: 2 });
+        let stored = store.list_commits_for_branch(&branch.id).unwrap();
+        for (row, new_sha) in rows.iter().zip(&after) {
+            let now = stored.iter().find(|stored| stored.id == row.id).unwrap();
+            assert_eq!(now.sha.as_deref(), Some(new_sha.as_str()));
+        }
+        let parents = [stack.parent_tip.as_str(), amended.as_str()];
+        assert!(stored
+            .iter()
+            .all(|row| !parents.contains(&row.sha.as_deref().unwrap())));
+    }
 }

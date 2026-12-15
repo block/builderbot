@@ -13,134 +13,8 @@ use super::super::state::{
     FetchMode, WorktreeStatusScope,
 };
 use super::*;
-use crate::test_utils::{run_git_in, TempDir, TempGitRepo};
-
-/// `main` with one commit on origin; `parent` one commit above it, pushed
-/// by `author`; `child` one commit above `parent` in `clone`, where
-/// `origin/parent` and `origin/main` are fetched.
-struct Stack {
-    _origin: TempDir,
-    author: TempDir,
-    clone: TempDir,
-    /// The parent's first tip, which `child` forked from.
-    parent_tip: String,
-}
-
-fn clone_of(origin: &Path, label: &str) -> TempDir {
-    let dir = TempDir::new(label);
-    run_git_in(
-        origin,
-        &[
-            "clone",
-            origin.to_str().unwrap(),
-            dir.path().to_str().unwrap(),
-        ],
-    );
-    run_git_in(dir.path(), &["config", "user.email", "test@example.com"]);
-    run_git_in(dir.path(), &["config", "user.name", "Test"]);
-    dir
-}
-
-/// Write `file` and commit it in `repo`. Returns the commit.
-fn commit(repo: &Path, file: &str, message: &str) -> String {
-    fs::write(repo.join(file), format!("{message}\n")).unwrap();
-    run_git_in(repo, &["add", "."]);
-    run_git_in(repo, &["commit", "-m", message]);
-    run_git_in(repo, &["rev-parse", "HEAD"])
-}
-
-impl Stack {
-    fn new() -> Self {
-        let seed = TempGitRepo::new();
-        seed.write_file("base.txt", "base\n");
-        seed.commit("base");
-        let origin = TempDir::new("stack-origin");
-        let origin_str = origin.path().to_str().unwrap();
-        run_git_in(seed.path(), &["clone", "--bare", ".", origin_str]);
-
-        let author = clone_of(origin.path(), "stack-author");
-        run_git_in(author.path(), &["checkout", "-b", "parent"]);
-        let parent_tip = commit(author.path(), "parent.txt", "parent 1");
-        run_git_in(author.path(), &["push", "origin", "parent"]);
-
-        let clone = clone_of(origin.path(), "stack-clone");
-        run_git_in(
-            clone.path(),
-            &["checkout", "--no-track", "-b", "child", "origin/parent"],
-        );
-        commit(clone.path(), "child.txt", "child 1");
-
-        Self {
-            _origin: origin,
-            author,
-            clone,
-            parent_tip,
-        }
-    }
-
-    fn author(&self, args: &[&str]) -> String {
-        run_git_in(self.author.path(), args)
-    }
-
-    fn clone(&self, args: &[&str]) -> String {
-        run_git_in(self.clone.path(), args)
-    }
-
-    /// Bring the clone's remote-tracking refs up to origin, as a state
-    /// build's fetch does.
-    fn fetch(&self) {
-        self.clone(&["fetch", "--prune", "origin"]);
-    }
-
-    /// The parent gains a commit on origin.
-    fn parent_gains_a_commit(&self) -> String {
-        let tip = commit(self.author.path(), "parent-2.txt", "parent 2");
-        self.author(&["push", "origin", "parent"]);
-        self.fetch();
-        tip
-    }
-
-    /// The parent's commit is amended and force-pushed.
-    fn parent_is_amended(&self) -> String {
-        fs::write(self.author.path().join("parent.txt"), "amended\n").unwrap();
-        self.author(&["commit", "-a", "--amend", "-m", "parent 1, amended"]);
-        self.author(&["push", "--force", "origin", "parent"]);
-        self.fetch();
-        self.author(&["rev-parse", "HEAD"])
-    }
-
-    /// The parent is squash-merged into `main` and its branch deleted, as
-    /// GitHub does it, after which the child is retargeted onto `main`.
-    fn parent_is_squash_merged(&self) {
-        self.author(&["checkout", "main"]);
-        self.author(&["merge", "--squash", "parent"]);
-        self.author(&["commit", "-m", "parent (#101)"]);
-        self.author(&["push", "origin", "main"]);
-        self.author(&["push", "origin", "--delete", "parent"]);
-        self.fetch();
-    }
-
-    fn merged_parent(&self) -> MergedParentHead {
-        MergedParentHead {
-            pr_number: 101,
-            branch_name: "parent".to_string(),
-            head_sha: self.parent_tip.clone(),
-        }
-    }
-
-    /// What `git merge-base --fork-point origin/parent HEAD` answers in the
-    /// clone, `None` when git finds none.
-    fn git_fork_point(&self) -> Option<String> {
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(self.clone.path())
-            .args(["merge-base", "--fork-point", "origin/parent", "HEAD"])
-            .output()
-            .unwrap();
-        let fork_point = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        (output.status.success() && !fork_point.is_empty()).then_some(fork_point)
-    }
-}
+use crate::test_utils::run_git_in;
+use crate::test_utils::stack_repos::{clone_of, commit, Stack};
 
 fn stacked() -> StackFlagsInputs {
     StackFlagsInputs {
@@ -471,7 +345,7 @@ fn a_fresh_clone_does_not_see_an_earlier_rewrite() {
     let stack = Stack::new();
     stack.clone(&["push", "origin", "child"]);
     stack.parent_is_amended();
-    let fresh = clone_of(stack._origin.path(), "stack-fresh");
+    let fresh = clone_of(stack.origin.path(), "stack-fresh");
     run_git_in(fresh.path(), &["checkout", "child"]);
 
     assert_eq!(

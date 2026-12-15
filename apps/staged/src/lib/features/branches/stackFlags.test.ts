@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { BranchStack, BranchStackGitState, StackParentCommits } from '../../types';
-import { stackChips, stackStaleNotice } from './stackFlags';
+import { MERGES_LINEARISED, restackAction, stackChips, stackStaleNotice } from './stackFlags';
 
 const root: BranchStack = {
   parentBranchId: null,
@@ -168,7 +168,7 @@ describe('stackStaleNotice', () => {
     expect(stackStaleNotice(mergedCommits, 'main')).toEqual({
       lead: 'Includes 3 commits from',
       source: 'feat-auth-api',
-      tail: " (merged as #101). They stay in this branch's diff, commit list and pull request until it is restacked.",
+      tail: ' (merged as #101). Restack to remove them.',
     });
   });
 
@@ -189,7 +189,64 @@ describe('stackStaleNotice', () => {
     expect(stackStaleNotice(rewrittenCommits, 'feat-auth-api')).toEqual({
       lead: 'Includes 1 commit from an earlier version of',
       source: 'feat-auth-api',
-      tail: ", which was rewritten. They stay in this branch's diff, commit list and pull request until it is restacked.",
+      tail: ', which was rewritten. Restack to remove them.',
     });
+  });
+});
+
+describe('restackAction', () => {
+  it('is null for a branch whose rebase is a plain one', () => {
+    expect(restackAction(null, 'main')).toBeNull();
+    expect(restackAction(undefined, 'main')).toBeNull();
+    expect(restackAction(clear, 'main')).toBeNull();
+    // A parent that only gained commits: the branch has nothing of it to
+    // leave behind.
+    expect(restackAction({ ...clear, needsRestack: true }, 'feat-auth-api')).toBeNull();
+  });
+
+  it("says what stays behind for a merged parent's commits, and holds the squash", () => {
+    expect(
+      restackAction({ ...clear, containsMergedParent: true, parentCommits: mergedCommits }, 'main')
+    ).toEqual({
+      title: `Restack onto main: rebase this branch's own commits and leave behind the 3 commits it has from feat-auth-api (merged as #101). ${MERGES_LINEARISED}`,
+      squashBlockedReason:
+        'Restack first. This branch has 3 commits from feat-auth-api (merged as #101), and a squash would fold them into its one commit.',
+    });
+  });
+
+  it('stands in for a merged branch with no name', () => {
+    const action = restackAction(
+      {
+        ...clear,
+        containsMergedParent: true,
+        parentCommits: { ...mergedCommits, mergedBranchName: null },
+      },
+      'main'
+    );
+
+    expect(action?.squashBlockedReason).toContain('from a branch (merged as #101)');
+  });
+
+  it("names the base for a rewritten parent's old commits", () => {
+    const action = restackAction(
+      { ...clear, needsRestack: true, parentRewritten: true, parentCommits: rewrittenCommits },
+      'feat-auth-api'
+    );
+
+    expect(action?.title).toContain(
+      'leave behind the 1 commit it has from an earlier version of feat-auth-api.'
+    );
+    expect(action?.squashBlockedReason).toBe(
+      'Restack first. This branch has 1 commit from an earlier version of feat-auth-api, and a squash would fold them into its one commit.'
+    );
+  });
+
+  it('still restacks when git gave a flag without the commits', () => {
+    const action = restackAction({ ...clear, parentRewritten: true }, 'feat-auth-api');
+
+    expect(action?.title).toContain('leave behind the commits it has from its parent.');
+    expect(action?.squashBlockedReason).toBe(
+      'Restack first. This branch has commits from its parent, and a squash would fold them into its one commit.'
+    );
   });
 });

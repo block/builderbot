@@ -195,7 +195,7 @@ impl CarriedTips {
 }
 
 /// A full commit id, SHA-1 or SHA-256.
-fn is_commit_id(value: &str) -> bool {
+pub(super) fn is_commit_id(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 

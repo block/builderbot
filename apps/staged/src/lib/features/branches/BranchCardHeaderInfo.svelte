@@ -12,7 +12,7 @@
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu';
   import { cn } from '$lib/components/utils';
   import { headerBranchLabel, headerBranchTitle, type StackBaseCapsule } from './branchCardHelpers';
-  import type { StackChip } from './stackFlags';
+  import { MERGES_LINEARISED, type RestackAction, type StackChip } from './stackFlags';
   import type { BranchRepoLabel } from '../../types';
 
   interface Props {
@@ -48,6 +48,9 @@
      *  Callers withhold `onRebase` instead when the button shouldn't be offered
      *  at all. */
     rebaseDisabledReason?: string | null;
+    /** Set while the branch carries commits of its parent: the button reads
+     *  "Restack" and says what stays behind (see `restackAction`). */
+    restack?: RestackAction | null;
     warning?: string | null;
     refreshingGitState?: boolean;
     fetchError?: string | null;
@@ -67,6 +70,7 @@
     onRebase,
     onRebaseAndForcePush,
     rebaseDisabledReason = null,
+    restack = null,
     warning = null,
     refreshingGitState = false,
     fetchError = null,
@@ -144,7 +148,8 @@
         <span
           class="inline-flex"
           title={rebaseDisabledReason ??
-            'Rebase onto parent. Merge commits are linearised: pure automatic merges are dropped, and hand edits made inside a merge are kept as their own commit.'}
+            restack?.title ??
+            `Rebase onto parent. ${MERGES_LINEARISED}`}
         >
           <Button
             variant="outline"
@@ -152,7 +157,7 @@
             disabled={!!rebaseDisabledReason}
             onclick={onRebase}
             class={cn('touch-hit h-[22px]', onRebaseAndForcePush && 'rounded-r-none')}
-            >Rebase</Button
+            >{restack ? 'Restack' : 'Rebase'}</Button
           >
         </span>
         {#if onRebaseAndForcePush}
@@ -176,10 +181,10 @@
             </span>
             <DropdownMenu.Content align="end" sideOffset={4} class="min-w-[200px]">
               <DropdownMenu.Item
-                title="Rebase onto parent, then force push the rewritten branch to origin once the rebase succeeds."
+                title={`${restack ? 'Restack' : 'Rebase'} onto parent, then force push the rewritten branch to origin once the rebase succeeds.`}
                 onSelect={() => onRebaseAndForcePush()}
               >
-                Rebase and force push
+                {restack ? 'Restack and force push' : 'Rebase and force push'}
               </DropdownMenu.Item>
             </DropdownMenu.Content>
           </DropdownMenu.Root>

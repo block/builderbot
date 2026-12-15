@@ -42,7 +42,7 @@ describe('StackStaleBanner', () => {
     const { banner, text } = render(merged);
 
     expect(text()).toBe(
-      "Includes 3 commits from feat-auth-api (merged as #101). They stay in this branch's diff, commit list and pull request until it is restacked."
+      'Includes 3 commits from feat-auth-api (merged as #101). Restack to remove them.'
     );
     expect(banner()!.querySelector('code')?.textContent).toBe('feat-auth-api');
     expect(banner()!.getAttribute('role')).toBe('note');

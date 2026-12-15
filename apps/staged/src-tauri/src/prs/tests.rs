@@ -44,6 +44,7 @@ mod pr_status;
 mod pull;
 mod push;
 mod push_fallback;
+mod restack;
 
 fn command_at(steps: &[PipelineStep], index: usize) -> (&str, &str, &FailureStrategy) {
     match &steps[index] {

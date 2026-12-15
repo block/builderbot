@@ -89,7 +89,7 @@
   } from './branchCardHelpers';
   import BranchCardHeaderInfo from './BranchCardHeaderInfo.svelte';
   import StackStaleBanner from './StackStaleBanner.svelte';
-  import { stackChips } from './stackFlags';
+  import { restackAction, stackChips } from './stackFlags';
   import BranchCardActionsBar from './BranchCardActionsBar.svelte';
   import BranchCardPrButton from './BranchCardPrButton.svelte';
   import BranchImagePicker from './BranchImagePicker.svelte';
@@ -854,6 +854,13 @@
   // on. The flags from git arrive with the timeline.
   const stackStateChips = $derived(
     stackChips(branch, stackParent, timeline?.gitState?.stack, formatBaseBranch(branch.baseBranch))
+  );
+
+  // Set while git says the branch carries commits of its parent: Rebase is
+  // then a restack and Squash waits for it. The pipelines look again in the
+  // checkout, so this only decides what the controls say.
+  const restack = $derived(
+    restackAction(timeline?.gitState?.stack, formatBaseBranch(branch.baseBranch))
   );
 
   let branchIdentityWarning = $derived(gitIdentityWarning(timeline?.gitState));
@@ -2264,6 +2271,7 @@
         onRebaseAndForcePush={() =>
           startBranchCommandPipeline('rebase', undefined, { thenForcePush: true })}
         rebaseDisabledReason={branchCommandDisabledReason}
+        {restack}
         warning={branchIdentityWarning}
         {refreshingGitState}
         fetchError={timeline?.gitState?.fetch.error ?? null}
@@ -2289,6 +2297,7 @@
           onSquashCommits={() => startBranchCommandPipeline('squash')}
           rebaseSquashDisabled={!!branchCommandDisabledReason}
           {rebaseAlreadyInFlight}
+          {restack}
           {commitCount}
         />
       </div>

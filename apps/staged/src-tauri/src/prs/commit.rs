@@ -5,10 +5,16 @@
 //! the branch's own remote ("rebase onto origin", for a diverged branch), and
 //! "Rebase and force push" queues a force push gated on the rebase succeeding
 //! in the same critical section as the rebase row.
+//!
+//! For a branch that may carry commits of the branch it is stacked on, the
+//! rebase onto the base is a restack and the squash is guarded (see
+//! [`build_commit_pipeline_steps_in_stack`]). Whether it carries any is
+//! decided in the checkout when the step runs, not from the git state the
+//! app last showed.
 
 use std::sync::Arc;
 
-use crate::git;
+use crate::git::{self, StackFlagsInputs, StackFlagsQuery};
 use crate::session_commands::{fail_claimed_queued_start, QueuedSessionClaim, QueuedSessionStart};
 use crate::session_runner;
 use crate::store::{self, FailureStrategy, PipelineExecution, PipelineKind, PipelineStep, Store};
@@ -50,6 +56,27 @@ fn persisted_rebase_target(target: Option<&str>, rebase_ref: &str) -> Option<Str
     matches!(target, Some("origin")).then(|| rebase_ref.to_string())
 }
 
+/// [`build_commit_pipeline_steps_in_stack`] for a branch whose place in its
+/// project's stacks is not known or not asked about: the steps every branch
+/// had before stacks.
+///
+/// This is what a pipeline that only waits in the queue is given. Its steps
+/// are built again when it is dequeued, with the stack as it is then. The
+/// queue path holds the branch launch lock, and reading a stack can spawn
+/// git.
+pub(super) fn build_commit_pipeline_steps(
+    kind: &PipelineKind,
+    base_branch: &str,
+    rebase_target: &str,
+) -> Result<Vec<PipelineStep>, String> {
+    build_commit_pipeline_steps_in_stack(
+        kind,
+        base_branch,
+        rebase_target,
+        StackFlagsQuery::default(),
+    )
+}
+
 /// Build the steps for a rebase or squash pipeline.
 ///
 /// `base_branch` is the branch's configured upstream base (e.g. `main`). For
@@ -71,13 +98,40 @@ fn persisted_rebase_target(target: Option<&str>, rebase_ref: &str) -> Option<Str
 /// commit and belong to the git pipeline path — the only caller that reads the
 /// kind from the database checks it first, so this guards against a misrouted
 /// queued session rather than a reachable input.
-pub(super) fn build_commit_pipeline_steps(
+///
+/// `stack` is the branch's place in its project's stacks, as a git state
+/// build is told it (`stack::git_flag_inputs`). A query that asks nothing
+/// gives the steps a branch had before stacks, byte for byte. One that asks
+/// changes two things, both decided by the step's own shell in the checkout:
+///
+/// - A rebase onto the base is [`git::restack_command`]: when the branch
+///   carries commits of its parent that the base no longer has, only the
+///   commits after them are replayed. A rebase onto the branch's own remote
+///   is not a restack and is unchanged.
+/// - A squash starts with [`git::carried_parent_guard_command`], and runs it
+///   again after the fetch. The squash stops there, with nothing changed,
+///   when the branch carries such commits: the soft reset would fold them
+///   into the branch's commit. The first run is for what the checkout
+///   already knows, which a failed fetch would otherwise hand to the agent
+///   to squash by hand. The second is for what the fetch brought. An agent
+///   that is handed a failed fetch is told to make the same check once the
+///   fetch works ([`git::squash_by_hand_note`]).
+pub(super) fn build_commit_pipeline_steps_in_stack(
     kind: &PipelineKind,
     base_branch: &str,
     rebase_target: &str,
+    stack: StackFlagsQuery<'_>,
 ) -> Result<Vec<PipelineStep>, String> {
     let steps = match kind {
         PipelineKind::Rebase => {
+            // Only a rebase onto the base can be a restack.
+            let stack = if base_branch == rebase_target {
+                stack
+            } else {
+                StackFlagsQuery::default()
+            };
+            let onto = format!("origin/{rebase_target}");
+            let restack_note = git::restack_by_hand_note(&onto, stack);
             let target_note = if base_branch == rebase_target {
                 String::new()
             } else {
@@ -86,7 +140,10 @@ pub(super) fn build_commit_pipeline_steps(
                 )
             };
             let (fetch_label, rebase_label) = if base_branch == rebase_target {
-                ("Fetch latest base".to_string(), "Rebase onto base".to_string())
+                (
+                    "Fetch latest base".to_string(),
+                    "Rebase onto base".to_string(),
+                )
             } else {
                 (
                     format!("Fetch origin/{rebase_target}"),
@@ -99,15 +156,13 @@ pub(super) fn build_commit_pipeline_steps(
                     command: git_fetch_with_fallback(rebase_target),
                     on_failure: FailureStrategy::HandoffToAi {
                         prompt_template: format!(
-                            "The fetch failed. Diagnose and fix the issue, then rebase this branch onto `origin/{rebase_target}` with DCO signoffs. Resolve conflicts if present and continue the rebase. Do not push the branch.{target_note}\n\n{{step_outputs}}"
+                            "The fetch failed. Diagnose and fix the issue, then rebase this branch onto `origin/{rebase_target}` with DCO signoffs. Resolve conflicts if present and continue the rebase. Do not push the branch.{target_note}{restack_note}\n\n{{step_outputs}}"
                         ),
                     },
                 },
                 PipelineStep::Command {
                     label: rebase_label,
-                    command: git::rebase_preserving_merge_edits_command(&format!(
-                        "origin/{rebase_target}"
-                    )),
+                    command: git::restack_command(&onto, stack),
                     on_failure: FailureStrategy::HandoffToAi {
                         prompt_template: format!(
                             "The rebase onto `origin/{rebase_target}` failed. Inspect the output and recover from the actual failure. If the rebase is stopped on a conflict, resolve it, stage the resolution, and run `git rebase --continue` (the rebase already applies DCO signoffs) until it finishes. Never restart the rebase and never run a plain `git rebase`: commits titled \"{hand_edit_prefix}<sha>\" carry content that existed only inside that merge commit and is in no other commit, so a fresh rebase would lose it. Resolve conflicts in those commits so the content is kept, and never drop or skip them. `git rebase --abort` is the user's decision, not yours; if you cannot resolve a conflict, leave the rebase in progress and report why. If the output says the rebase was refused before it started (for example because git is too old), do not attempt it another way; report the reason to the user. Do not push the branch.{target_note}\n\n{{step_outputs}}",
@@ -117,25 +172,43 @@ pub(super) fn build_commit_pipeline_steps(
                 },
             ]
         }
-        PipelineKind::Squash => vec![
+        PipelineKind::Squash => {
+            let base_ref = format!("origin/{base_branch}");
+            let guard = git::carried_parent_guard_command(&base_ref, stack);
+            let by_hand_note = git::squash_by_hand_note(&base_ref, stack);
+            let guard_step = |label: &str| {
+                guard.as_ref().map(|command| PipelineStep::Command {
+                    label: label.to_string(),
+                    command: command.clone(),
+                    // The guard fails only to refuse. Nothing is handed to
+                    // an agent, which would go on to squash by hand.
+                    on_failure: FailureStrategy::Abort { marker: None },
+                })
+            };
+            // The message prompt names the history step by its number, which
+            // the guards move.
+            let history_step = if guard.is_some() { 4 } else { 2 };
+            let mut steps = Vec::new();
+            steps.extend(guard_step("Check for a parent's commits"));
             // Fetch first so origin/{base} is up-to-date before computing the
             // merge-base for the destructive soft reset. Without this, a stale
             // remote-tracking ref could cause the reset to target the wrong commit.
-            PipelineStep::Command {
+            steps.push(PipelineStep::Command {
                 label: "Fetch latest base".to_string(),
                 command: git_fetch_with_fallback(base_branch),
                 on_failure: FailureStrategy::HandoffToAi {
                     prompt_template: format!(
-                        "The fetch failed. Diagnose and fix the issue, then squash only this branch's commits manually. Do not squash beyond the merge-base with `origin/{base_branch}`. Create one signed-off conventional commit from the staged changes and do not push the branch.\n\n{{step_outputs}}"
+                        "The fetch failed. Diagnose and fix the issue, then squash only this branch's commits manually. Do not squash beyond the merge-base with `origin/{base_branch}`. Create one signed-off conventional commit from the staged changes and do not push the branch.{by_hand_note}\n\n{{step_outputs}}"
                     ),
                 },
-            },
-            PipelineStep::Command {
+            });
+            steps.extend(guard_step("Check again after the fetch"));
+            steps.push(PipelineStep::Command {
                 label: "View commit history".to_string(),
                 command: format!("git log --oneline origin/{base_branch}..HEAD"),
                 on_failure: FailureStrategy::Continue,
-            },
-            PipelineStep::Command {
+            });
+            steps.push(PipelineStep::Command {
                 label: "Soft reset to merge-base".to_string(),
                 command: format!(
                     r#"merge_base=$(git merge-base origin/{base_branch} HEAD) && git reset --soft "$merge_base""#
@@ -145,8 +218,8 @@ pub(super) fn build_commit_pipeline_steps(
                         "The soft reset failed. Diagnose and fix the issue, then squash only this branch's commits manually. Do not squash beyond the merge-base with `origin/{base_branch}`. Create one signed-off conventional commit from the staged changes and do not push the branch.\n\n{{step_outputs}}"
                     ),
                 },
-            },
-            PipelineStep::AiHandoff {
+            });
+            steps.push(PipelineStep::AiHandoff {
                 label: "Write squashed commit message".to_string(),
                 prompt_template: r#"<action>
 Create a single conventional-commit from the staged changes.
@@ -163,15 +236,37 @@ Here is the context from the prior steps:
 
 {step_outputs}
 </action>"#
-                    .to_string(),
-            },
-        ],
+                    .replace("(from step 2)", &format!("(from step {history_step})")),
+            });
+            steps
+        }
         PipelineKind::Push | PipelineKind::Pull => {
             return Err(format!("{kind:?} is not a commit pipeline"));
         }
     };
 
     Ok(steps)
+}
+
+/// The branch's place in its project's stacks, for the steps of a pipeline
+/// that is about to run: whether its base is a stack parent, and the merged
+/// pull request heads that could be on it.
+///
+/// Read off the async runtime, since resolving a stack can spawn git to
+/// read a branch's name on origin. A read that fails or panics answers with
+/// no stack, which gives the plain rebase and an unguarded squash, as
+/// before stacks.
+async fn branch_stack_inputs(store: &Arc<Store>, branch: &store::Branch) -> StackFlagsInputs {
+    let store = Arc::clone(store);
+    let branch = branch.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::stack::git_flag_inputs::branch_stack_flags_inputs(&store, &branch)
+    })
+    .await
+    .unwrap_or_else(|error| {
+        log::warn!("Could not read the branch's stack for its pipeline: {error}");
+        StackFlagsInputs::default()
+    })
 }
 
 /// Insert the session and pending-commit rows for a rebase/squash that runs now.
@@ -419,7 +514,9 @@ pub(crate) async fn start_or_queue_commit_pipeline_for_branch(
     let base_branch = base_branch_name(&ctx.branch).to_string();
     let remote_branch = crate::branches::resolve_remote_branch(&store, &ctx.branch).await;
     let rebase_ref = rebase_ref_for_target(&ctx.branch, &remote_branch, target.as_deref());
-    let steps = build_commit_pipeline_steps(&kind, &base_branch, &rebase_ref)?;
+    let stack = branch_stack_inputs(&store, &ctx.branch).await;
+    let steps =
+        build_commit_pipeline_steps_in_stack(&kind, &base_branch, &rebase_ref, stack.query())?;
     let rebase_target = persisted_rebase_target(target.as_deref(), &rebase_ref);
 
     // Re-check and insert under the lock, mirroring
@@ -528,7 +625,10 @@ pub(crate) async fn start_queued_commit_pipeline_for_branch(
     };
     let rebase_ref = rebase_ref_for_target(&ctx.branch, &remote_branch, target);
     let rebase_target = persisted_rebase_target(target, &rebase_ref);
-    let steps = build_commit_pipeline_steps(&kind, &base_branch, &rebase_ref)?;
+    // The stack as it is now, not as it was when the row was queued.
+    let stack = branch_stack_inputs(&store, &ctx.branch).await;
+    let steps =
+        build_commit_pipeline_steps_in_stack(&kind, &base_branch, &rebase_ref, stack.query())?;
     let prompt = pipeline_prompt(&kind, PushVariant::default());
     let mut pipeline = PipelineExecution::from_steps(&steps).with_kind(kind);
     if let Some(target) = rebase_target {

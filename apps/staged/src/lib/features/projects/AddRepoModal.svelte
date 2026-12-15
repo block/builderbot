@@ -1,25 +1,63 @@
 <!--
-  AddRepoModal.svelte - Modal for adding a repository to an existing project
+  AddRepoModal.svelte - Modal for adding a repository to an existing project,
+  or another branch of a repository the project already has
 
-  Wraps RepoConfigForm in a dialog overlay with an "Add Repository" action button.
+  Wraps RepoConfigForm in a dialog overlay with an "Add" action button.
+
+  Picking a repo + subpath the project lacks attaches the repository. Picking
+  one it has switches the form to adding a branch: the title and the button
+  say so, the form names the branches the repository has here, and a branch
+  or pull request is required, since the name inferred from the project's
+  went to the repository's first branch. A remote project's workspace has
+  one checkout per repository, so there an attached repo is left out of the
+  picker and refused, as before.
 -->
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { slide } from 'svelte/transition';
   import * as Dialog from '$lib/components/ui/dialog';
   import { Button } from '$lib/components/ui/button';
   import Spinner from '../../shared/Spinner.svelte';
   import RepoConfigForm from './RepoConfigForm.svelte';
-  import type { PullRequest } from '../../types';
+  import type { Branch, ProjectRepo, PullRequest } from '../../types';
   import type { RepoSelection } from '../../shared/githubUrl';
+  import {
+    addBranchBlocker,
+    attachedRepoFor,
+    branchNamesOnRepo,
+    branchNamesPhrase,
+    normalizeSubpath,
+  } from './repoBranches';
 
   interface Props {
     open: boolean;
-    excludeRepos?: Set<string>;
+    /** The project's repo rows. Picking one of them adds a branch to it. */
+    attachedRepos?: ProjectRepo[];
+    /** The project's branches: the names an attached repo already has. */
+    branches?: Branch[];
+    /** Whether the project can take another branch of a repository it has.
+     *  False for a remote project, where an attached repo is refused. */
+    canAddBranch?: boolean;
+    /** A repo to open the form on, as a branch card's "Add Branch" does. */
+    initialRepo?: RepoSelection | null;
+    /** A repository the project lacks was chosen. */
     onAdded: (selection: RepoSelection) => void;
+    /** A branch was chosen for `repo`, a repo row the project has. The
+     *  selection's `branchName` is set. */
+    onBranchAdded?: (repo: ProjectRepo, selection: RepoSelection) => void;
     onClose: () => void;
   }
 
-  let { open, excludeRepos, onAdded, onClose }: Props = $props();
+  let {
+    open,
+    attachedRepos = [],
+    branches = [],
+    canAddBranch = true,
+    initialRepo = null,
+    onAdded,
+    onBranchAdded,
+    onClose,
+  }: Props = $props();
 
   let selectedRepo = $state<string | null>(null);
   let headRepo = $state<string | null>(null);
@@ -39,11 +77,53 @@
     | undefined
   >(undefined);
 
+  /** The repo row the form's repo + subpath names, when the project has it. */
+  const attachedRepo = $derived(
+    selectedRepo ? attachedRepoFor(attachedRepos, selectedRepo, subpath) : null
+  );
+  /** The form adds a branch to `attachedRepo`, not a repository. */
+  const addingBranch = $derived(canAddBranch && attachedRepo !== null);
+  const branchModeHint = $derived.by(() => {
+    if (!addingBranch || !attachedRepo) return null;
+    const has = branchNamesPhrase(branchNamesOnRepo(attachedRepo.id, branches));
+    const label = attachedRepo.subpath
+      ? `${attachedRepo.githubRepo}/${attachedRepo.subpath}`
+      : attachedRepo.githubRepo;
+    return has
+      ? `This project already has ${label}, with ${has}. This adds another branch of it, in its own worktree.`
+      : `This project already has ${label}. This adds a branch of it, in its own worktree.`;
+  });
+  /** Why the chosen branch can't be added, said before the app refuses it. */
+  const branchBlocker = $derived(
+    addingBranch && attachedRepo && branchName.trim()
+      ? addBranchBlocker(
+          { branchName, prNumber: matchedPr?.number },
+          attachedRepo,
+          attachedRepos,
+          branches
+        )
+      : null
+  );
+  const submitDisabled = $derived(
+    !selectedRepo || saving || (addingBranch && (!branchName.trim() || branchBlocker !== null))
+  );
+  // A project that can't take a second branch keeps its repos out of the
+  // search results and the recent chips.
+  const excludeRepos = $derived(
+    canAddBranch
+      ? undefined
+      : new Set(attachedRepos.map((repo) => `${repo.githubRepo}\x00${repo.subpath ?? ''}`))
+  );
+
+  /** The repo the form opens on, until the form is there to take it. */
+  let preselect = $state<RepoSelection | null>(null);
+
   // The modal stays mounted across open/close cycles, so its state survives.
   // Reset everything on the rising edge of `open` (false -> true) — not on
   // close — so the dialog's exit animation still plays with its final contents.
   let wasOpen = false;
   $effect(() => {
+    if (!open) preselect = null;
     if (open && !wasOpen) {
       selectedRepo = null;
       headRepo = null;
@@ -55,18 +135,31 @@
       saving = false;
       error = null;
       repoConfigApi?.reset();
+      preselect = untrack(() => initialRepo);
     }
     wasOpen = open;
   });
 
-  // Clear error when user edits the subpath
+  // The form mounts with the dialog and clears its api when it goes, so the
+  // api here is always the mounted form's. It can arrive before or after the
+  // reset above; the preselected repo is handed over once both have happened.
+  $effect(() => {
+    const selection = preselect;
+    const api = repoConfigApi;
+    if (!open || !selection || !api) return;
+    preselect = null;
+    untrack(() => api.selectRepo(selection));
+  });
+
+  // Clear error when user edits the subpath or the branch
   $effect(() => {
     subpath;
+    branchName;
     error = null;
   });
 
   async function handleAdd() {
-    if (!selectedRepo || saving) return;
+    if (!selectedRepo || submitDisabled) return;
 
     saving = true;
     error = null;
@@ -82,17 +175,10 @@
         }
       }
 
-      const normalizedSubpath = subpath.trim().replace(/^\/+|\/+$/g, '') || undefined;
+      const normalizedSubpath = normalizeSubpath(subpath) || undefined;
       const normalizedBranch = branchName.trim() || undefined;
       const prNumber = matchedPr?.number ?? undefined;
-
-      if (excludeRepos?.has(`${selectedRepo}\x00${normalizedSubpath ?? ''}`)) {
-        error = 'This repo + subpath is already in the project';
-        saving = false;
-        return;
-      }
-
-      onAdded({
+      const selection: RepoSelection = {
         nameWithOwner: selectedRepo,
         branchName: normalizedBranch,
         subpath: normalizedSubpath,
@@ -101,7 +187,42 @@
         headRepo: headRepo ?? undefined,
         prTitle: matchedPr?.title,
         prBody: matchedPr?.body,
-      });
+      };
+
+      // Read again after the wait on the subpath check above.
+      const repo = attachedRepoFor(attachedRepos, selectedRepo, normalizedSubpath);
+      if (repo && !canAddBranch) {
+        error =
+          'This repo + subpath is already in the project. A remote project cannot have another branch of it: its workspace has one checkout per repository.';
+        saving = false;
+        return;
+      }
+      if (repo) {
+        // The button is off until a branch is chosen and free; this holds a
+        // Return that got here while that was still being worked out.
+        const blocker = normalizedBranch
+          ? addBranchBlocker(
+              { branchName: normalizedBranch, prNumber },
+              repo,
+              attachedRepos,
+              branches
+            )
+          : 'Choose a pull request or name a branch to add.';
+        if (blocker) {
+          error = blocker;
+          saving = false;
+          return;
+        }
+        // The branch goes on the row as the project has it, whatever case
+        // the picker spelled the repository in.
+        onBranchAdded?.(repo, {
+          ...selection,
+          nameWithOwner: repo.githubRepo,
+          subpath: repo.subpath ?? undefined,
+        });
+      } else {
+        onAdded(selection);
+      }
       onClose();
     } catch (e) {
       if (typeof e === 'string') {
@@ -126,7 +247,7 @@
        the `[data-full-screen]` rule below). -->
   <Dialog.Content class="sm:max-w-[460px] gap-3.5 mobile:grid-rows-[auto_minmax(0,1fr)]">
     <Dialog.Header>
-      <Dialog.Title>Add Repository</Dialog.Title>
+      <Dialog.Title>{addingBranch ? 'Add Branch' : 'Add Repository'}</Dialog.Title>
     </Dialog.Header>
 
     <form class="add-repo-form flex flex-col gap-3.5" onsubmit={handleSubmit}>
@@ -140,11 +261,18 @@
         bind:defaultBranch
         bind:api={repoConfigApi}
         {excludeRepos}
+        branchRequired={addingBranch}
         autofocus
       />
 
-      {#if error}
-        <div class="error-message" transition:slide={{ duration: 150 }}>{error}</div>
+      {#if branchModeHint}
+        <div class="branch-mode-hint" transition:slide={{ duration: 150 }}>{branchModeHint}</div>
+      {/if}
+
+      {#if error ?? branchBlocker}
+        <div class="error-message" transition:slide={{ duration: 150 }}>
+          {error ?? branchBlocker}
+        </div>
       {/if}
 
       <!-- Last row: clear of the home indicator when full screen (see dialog-content). -->
@@ -153,7 +281,7 @@
           type="submit"
           variant="outline"
           class="w-full mobile:h-[44px]"
-          disabled={!selectedRepo || saving}
+          disabled={submitDisabled}
         >
           {#if saving}
             <span class="inline-flex items-center gap-1.5">
@@ -161,7 +289,7 @@
               <span>Adding...</span>
             </span>
           {:else}
-            Add
+            {addingBranch ? 'Add Branch' : 'Add'}
           {/if}
         </Button>
       </div>
@@ -177,6 +305,13 @@
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
+  }
+
+  .branch-mode-hint {
+    color: var(--text-muted);
+    font-size: var(--size-xs);
+    line-height: 1.45;
+    overflow-wrap: anywhere;
   }
 
   .error-message {

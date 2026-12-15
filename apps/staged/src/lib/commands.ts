@@ -407,6 +407,40 @@ export async function addProjectRepo(
   return repo;
 }
 
+/**
+ * Add another branch to a repository the project already has. The app writes
+ * the branch on the repo row and starts its setup (the worktree, then the
+ * repo's prerun actions) in the background, so the branch comes back with no
+ * worktree path yet.
+ *
+ * `defaultBranch` is the branch the new one starts from, named as
+ * `addProjectRepo` names it: a branch on origin or a pull request's base.
+ * Left out, the app uses the repository's default branch.
+ *
+ * Refused for a remote project, whose workspace has one checkout per
+ * repository, and for a branch or pull request the repository already has in
+ * the project.
+ */
+export async function addProjectBranch(
+  projectId: string,
+  projectRepoId: string,
+  branchName: string,
+  prNumber?: number,
+  defaultBranch?: string,
+  headRepo?: string
+): Promise<Branch> {
+  const branch = await invokeCommand<Branch>('add_project_branch', {
+    projectId,
+    projectRepoId,
+    branchName,
+    prNumber: prNumber ?? null,
+    defaultBranch: defaultBranch ?? null,
+    headRepo: headRepo ?? null,
+  });
+  await invalidateCache('list_branches_for_project', { projectId });
+  return branch;
+}
+
 export async function removeProjectRepo(projectId: string, projectRepoId: string): Promise<void> {
   await invokeCommand('remove_project_repo', { projectId, projectRepoId });
   await invalidateCache('list_project_repos', { projectId });

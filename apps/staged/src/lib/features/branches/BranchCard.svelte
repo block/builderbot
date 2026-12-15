@@ -150,6 +150,12 @@
     onDelete?: () => void;
     onRename?: (branchName: string) => void | Promise<void>;
     onMove?: (targetProjectId: string) => void | Promise<void>;
+    /** The project has another branch of this card's repository, so the
+     *  header leads with the branch name instead of the repo label. */
+    hasSiblingBranches?: boolean;
+    /** Add another branch of this card's repository to the project. Left
+     *  out where the project can't take one. */
+    onAddBranch?: () => void;
     onRetryWorktree?: () => void;
     onRetryWorkspace?: () => void;
   }
@@ -164,6 +170,8 @@
     onDelete,
     onRename,
     onMove,
+    hasSiblingBranches = false,
+    onAddBranch,
     onRetryWorktree,
     onRetryWorkspace,
   }: Props = $props();
@@ -2176,6 +2184,7 @@
         branchName={branch.branchName}
         {remoteRef}
         {repoLabel}
+        leadWithBranch={hasSiblingBranches}
         baseBranch={formatBaseBranch(branch.baseBranch)}
       />
       <div class="header-actions">
@@ -2224,6 +2233,7 @@
         branchName={branch.branchName}
         {remoteRef}
         {repoLabel}
+        leadWithBranch={hasSiblingBranches}
         baseBranch={formatBaseBranch(branch.baseBranch)}
         parentAheadCount={timeline?.gitState?.base.commitsSinceFork ?? 0}
         onRebase={rebaseAlreadyInFlight ? undefined : () => startBranchCommandPipeline('rebase')}
@@ -2249,6 +2259,7 @@
           {onRename}
           {renameRemoteRef}
           {onMove}
+          {onAddBranch}
           onNoteCreated={() => loadTimeline()}
           onRebaseBranch={() => startBranchCommandPipeline('rebase')}
           onSquashCommits={() => startBranchCommandPipeline('squash')}

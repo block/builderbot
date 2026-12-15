@@ -525,6 +525,45 @@ describe('cached mutation command wrappers', () => {
     await expect(result).resolves.toBe(repo);
   });
 
+  it('sends addProjectBranch the arguments the app reads, and drops the branch list', async () => {
+    const branch = { id: 'branch-2' };
+    const invalidated = deferred();
+    invokeCommand.mockResolvedValue(branch);
+    invalidateCache.mockReturnValue(invalidated.promise);
+
+    const { addProjectBranch } = await import('./commands');
+
+    let settled = false;
+    const result = addProjectBranch('project-1', 'repo-1', 'feature-b', 12, 'main').then(
+      (value) => {
+        settled = true;
+        return value;
+      }
+    );
+
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(invokeCommand).toHaveBeenCalledWith('add_project_branch', {
+      projectId: 'project-1',
+      projectRepoId: 'repo-1',
+      branchName: 'feature-b',
+      prNumber: 12,
+      defaultBranch: 'main',
+      headRepo: null,
+    });
+    expect(invalidateCache).toHaveBeenCalledWith('list_branches_for_project', {
+      projectId: 'project-1',
+    });
+    // The repo row is not written, so its list stays cached.
+    expect(invalidateCache).not.toHaveBeenCalledWith('list_project_repos', expect.anything());
+    expect(settled).toBe(false);
+
+    invalidated.resolve();
+
+    await expect(result).resolves.toBe(branch);
+  });
+
   it('waits for all project cache invalidations before resolving deleteProject', async () => {
     const projectsInvalidated = deferred();
     const branchesInvalidated = deferred();

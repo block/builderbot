@@ -1,6 +1,7 @@
 import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { RecentRepo } from '../../types';
+import type { ComponentProps } from 'svelte';
+import type { Branch, ProjectRepo, RecentRepo } from '../../types';
 
 // The Add Repository dialog with its real form, repo fields and dialog
 // chrome. The recent-repo chips sit inside the form, ahead of Add. While
@@ -31,6 +32,7 @@ vi.mock('../../stores/repoBadges.svelte', () => ({
 }));
 
 import AddRepoModal from './AddRepoModal.svelte';
+import { reactiveProps } from '../sessions/testStubs/reactiveProps.svelte';
 
 const recents: RecentRepo[] = [
   { id: 'r1', githubRepo: 'acme/widgets', subpath: null, lastUsedAt: 2 },
@@ -46,15 +48,21 @@ async function settle() {
   flushSync();
 }
 
-async function open() {
-  const props = { open: true, onAdded: vi.fn(), onClose: vi.fn() };
+async function open(
+  extra: Partial<ComponentProps<typeof AddRepoModal>> = {},
+  { chipCount = recents.length }: { chipCount?: number } = {}
+) {
+  // The handlers go last, so a test always reads its own mocks back.
+  const handlers = { onAdded: vi.fn(), onBranchAdded: vi.fn(), onClose: vi.fn() };
+  // Reactive, so a test can close the dialog and open it again.
+  const live = reactiveProps({ open: true, ...extra, ...handlers });
   const target = document.createElement('div');
   document.body.appendChild(target);
-  component = mount(AddRepoModal, { target, props });
+  component = mount(AddRepoModal, { target, props: live });
   flushSync();
   await settle();
-  await vi.waitFor(() => expect(chips()).toHaveLength(recents.length));
-  return props;
+  await vi.waitFor(() => expect(chips()).toHaveLength(chipCount));
+  return live;
 }
 
 function dialog(): HTMLElement {
@@ -75,6 +83,52 @@ function addButton(): HTMLButtonElement {
   const found = [...form().querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Add');
   if (!found) throw new Error('no Add button');
   return found;
+}
+
+/** The form's one submit button, whatever it says. */
+function submitButton(): HTMLButtonElement {
+  return form().querySelector<HTMLButtonElement>('button[type="submit"]')!;
+}
+
+function title(): string {
+  return dialog().querySelector('[data-slot="dialog-title"]')!.textContent!.trim();
+}
+
+function hint(): string | null {
+  return dialog().querySelector('.branch-mode-hint')?.textContent?.trim() ?? null;
+}
+
+function errorText(): string | null {
+  return dialog().querySelector('.error-message')?.textContent?.trim() ?? null;
+}
+
+function branchBadge(): string {
+  return dialog().querySelector('label[for="project-branch"] .field-badge')!.textContent!.trim();
+}
+
+/** The branch field, once the picker has replaced its read-only stand-in. */
+async function branchInput(): Promise<HTMLInputElement> {
+  return vi.waitFor(() => {
+    const input = dialog().querySelector<HTMLInputElement>('input#project-branch:not([readonly])');
+    if (!input) throw new Error('no branch picker yet');
+    return input;
+  });
+}
+
+async function typeBranch(name: string) {
+  const input = await branchInput();
+  input.value = name;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  flushSync();
+  await settle();
+}
+
+async function typeSubpath(value: string) {
+  const input = dialog().querySelector<HTMLInputElement>('input#project-subpath')!;
+  input.value = value;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  flushSync();
+  await settle();
 }
 
 function pressReturn(el: Element) {
@@ -219,5 +273,232 @@ describe('AddRepoModal', () => {
     });
     expect(props.onClose).toHaveBeenCalledTimes(1);
     expect(event.defaultPrevented).toBe(true);
+  });
+
+  // A project can hold several branches of one repository. Picking a repo +
+  // subpath it already has used to be refused; now it adds a branch there.
+  describe('for a repo the project already has', () => {
+    const widgets: ProjectRepo = {
+      id: 'row-widgets',
+      projectId: 'p1',
+      githubRepo: 'acme/widgets',
+      subpath: null,
+      isPrimary: true,
+      reason: null,
+      createdAt: 0,
+      updatedAt: 0,
+    };
+    const featureA = {
+      id: 'b1',
+      projectId: 'p1',
+      projectRepoId: widgets.id,
+      branchName: 'feature-a',
+      prNumber: 7,
+      createdAt: 1,
+    } as Branch;
+    const project = { attachedRepos: [widgets], branches: [featureA] };
+
+    // The hint and the refusal slide out when they no longer apply. The
+    // file's stand-in for Web Animations never finishes one, which would
+    // leave them in the DOM; here an animation ends on the next task.
+    let neverFinishing: typeof Element.prototype.animate;
+    beforeEach(() => {
+      neverFinishing = Element.prototype.animate;
+      Element.prototype.animate = () => {
+        const animation = { cancel: () => {}, onfinish: null as (() => void) | null };
+        setTimeout(() => animation.onfinish?.(), 0);
+        return animation as unknown as Animation;
+      };
+    });
+    afterEach(() => {
+      Element.prototype.animate = neverFinishing;
+    });
+
+    async function pickWidgets(extra: Partial<ComponentProps<typeof AddRepoModal>> = {}) {
+      const props = await open({ ...project, ...extra });
+      chips()[0].click();
+      flushSync();
+      await settle();
+      return props;
+    }
+
+    it('still offers the repo, and reads as Add Repository until it is picked', async () => {
+      await open(project);
+
+      expect(chips().map((chip) => chip.textContent)).toEqual([
+        expect.stringContaining('widgets'),
+        expect.stringContaining('gadgets'),
+      ]);
+      expect(title()).toBe('Add Repository');
+      expect(hint()).toBeNull();
+    });
+
+    it('switches to adding a branch, and needs one named', async () => {
+      const props = await pickWidgets();
+
+      expect(title()).toBe('Add Branch');
+      expect(hint()).toBe(
+        "This project already has acme/widgets, with the branch 'feature-a'. This adds another branch of it, in its own worktree."
+      );
+      expect(branchBadge()).toBe('Required');
+      expect(submitButton().textContent?.trim()).toBe('Add Branch');
+      expect(submitButton().disabled).toBe(true);
+
+      // A Return gets nowhere either: the name inferred from the project's
+      // went to the repository's first branch.
+      dialog().focus();
+      pressReturn(document.activeElement!);
+      await settle();
+      expect(props.onBranchAdded).not.toHaveBeenCalled();
+      expect(props.onAdded).not.toHaveBeenCalled();
+      expect(props.onClose).not.toHaveBeenCalled();
+    });
+
+    it('adds the named branch to the repo row, and attaches nothing', async () => {
+      const props = await pickWidgets();
+      await typeBranch('feature-b');
+
+      expect(branchBadge()).toBe('New branch');
+      expect(submitButton().disabled).toBe(false);
+      submitButton().click();
+
+      await vi.waitFor(() => expect(props.onBranchAdded).toHaveBeenCalledTimes(1));
+      const [repo, selection] = props.onBranchAdded.mock.calls[0];
+      expect(repo.id).toBe(widgets.id);
+      expect(selection).toMatchObject({
+        nameWithOwner: 'acme/widgets',
+        branchName: 'feature-b',
+        defaultBranch: 'main',
+      });
+      expect(selection.subpath).toBeUndefined();
+      expect(selection.prNumber).toBeUndefined();
+      expect(props.onAdded).not.toHaveBeenCalled();
+      expect(props.onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('refuses a branch the repository already has in the project', async () => {
+      const props = await pickWidgets();
+      await typeBranch('feature-a');
+
+      expect(errorText()).toBe("This project already has the branch 'feature-a' of acme/widgets.");
+      expect(submitButton().disabled).toBe(true);
+
+      await typeBranch('feature-a2');
+      expect(errorText()).toBeNull();
+      expect(submitButton().disabled).toBe(false);
+      expect(props.onBranchAdded).not.toHaveBeenCalled();
+    });
+
+    it('goes back to attaching the repository under a subpath the project lacks', async () => {
+      commands.validateSubpath.mockResolvedValue(true);
+      const props = await pickWidgets();
+      expect(title()).toBe('Add Branch');
+
+      await typeSubpath('packages/app');
+
+      expect(title()).toBe('Add Repository');
+      expect(hint()).toBeNull();
+      expect(branchBadge()).toBe('Optional');
+      expect(addButton().disabled).toBe(false);
+      expect(props.onBranchAdded).not.toHaveBeenCalled();
+    });
+
+    it('opens on the repo a branch card asked to add a branch of', async () => {
+      await open(
+        { ...project, initialRepo: { nameWithOwner: 'acme/widgets' } },
+        // The chips give way to the selected repo.
+        { chipCount: 0 }
+      );
+
+      expect(title()).toBe('Add Branch');
+      expect(dialog().querySelector('.repo-name')?.textContent).toBe('acme/widgets');
+      expect(commands.checkMonorepoModules).toHaveBeenCalledWith('acme/widgets');
+      // The picker mounts for the preselected repo, as it does for a picked one.
+      await branchInput();
+    });
+
+    it("opens on the next card's repo after a close, and on none from the top bar", async () => {
+      const gadgets: ProjectRepo = {
+        ...widgets,
+        id: 'row-gadgets',
+        githubRepo: 'acme/gadgets',
+        subpath: 'packages/app',
+        isPrimary: false,
+      };
+      const props = await open(
+        {
+          attachedRepos: [widgets, gadgets],
+          branches: [featureA],
+          initialRepo: { nameWithOwner: 'acme/widgets' },
+        },
+        { chipCount: 0 }
+      );
+      expect(dialog().querySelector('.repo-name')?.textContent).toBe('acme/widgets');
+
+      props.open = false;
+      flushSync();
+      await settle();
+      await vi.waitFor(() =>
+        expect(document.querySelector('[data-slot="dialog-content"]')).toBeNull()
+      );
+
+      props.initialRepo = { nameWithOwner: 'acme/gadgets', subpath: 'packages/app' };
+      props.open = true;
+      flushSync();
+      await settle();
+
+      await vi.waitFor(() =>
+        expect(dialog().querySelector('.repo-name')?.textContent).toBe('acme/gadgets')
+      );
+      expect(title()).toBe('Add Branch');
+      expect(hint()).toBe(
+        'This project already has acme/gadgets/packages/app. This adds a branch of it, in its own worktree.'
+      );
+      // The form that took the selection is the mounted one: its picker comes up.
+      await branchInput();
+
+      props.open = false;
+      flushSync();
+      await settle();
+      await vi.waitFor(() =>
+        expect(document.querySelector('[data-slot="dialog-content"]')).toBeNull()
+      );
+
+      props.initialRepo = null;
+      props.open = true;
+      flushSync();
+      await settle();
+
+      await vi.waitFor(() => expect(chips()).toHaveLength(recents.length));
+      expect(title()).toBe('Add Repository');
+      expect(dialog().querySelector('.repo-name')).toBeNull();
+    });
+
+    describe('in a remote project, whose workspace has one checkout per repository', () => {
+      it('leaves the repo out of the chips', async () => {
+        await open({ ...project, canAddBranch: false }, { chipCount: 1 });
+
+        expect(chips()[0].textContent).toContain('gadgets');
+      });
+
+      it('refuses the repo, and says why', async () => {
+        const props = await open(
+          { ...project, canAddBranch: false, initialRepo: { nameWithOwner: 'acme/widgets' } },
+          { chipCount: 0 }
+        );
+
+        expect(title()).toBe('Add Repository');
+        expect(hint()).toBeNull();
+        addButton().click();
+
+        await vi.waitFor(() =>
+          expect(errorText()).toContain('This repo + subpath is already in the project.')
+        );
+        expect(errorText()).toContain('one checkout per repository');
+        expect(props.onAdded).not.toHaveBeenCalled();
+        expect(props.onBranchAdded).not.toHaveBeenCalled();
+        expect(props.onClose).not.toHaveBeenCalled();
+      });
+    });
   });
 });

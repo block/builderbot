@@ -21,6 +21,10 @@
      *  Staged implementation detail; the tooltip keeps the full mapping. */
     remoteRef?: string | null;
     repoLabel?: BranchRepoLabel | null;
+    /** The project has other branches of this repository. Their cards carry
+     *  the same repo label, so the branch name takes the title line and the
+     *  repo label moves to the line under it. */
+    leadWithBranch?: boolean;
     baseBranch?: string | null;
     parentAheadCount?: number;
     onRebase?: () => void;
@@ -41,6 +45,7 @@
     branchName,
     remoteRef = null,
     repoLabel = null,
+    leadWithBranch = false,
     baseBranch = null,
     parentAheadCount = 0,
     onRebase,
@@ -145,7 +150,25 @@
 {/snippet}
 
 <div class="header-left">
-  {#if repoLabel}
+  {#if repoLabel && leadWithBranch}
+    <span class="repo-name" title={branchTitle}>{branchLabel}</span>
+    <div class="header-meta">
+      <span class="repo-context"
+        ><RepoLabel
+          githubRepo={repoLabel.headRepo ?? repoLabel.githubRepo}
+          subpath={repoLabel.subpath}
+        /></span
+      >
+      {@render parentPill()}
+      {#if warning}
+        <span class="branch-warning" title={warning}>
+          <AlertTriangle size={12} />
+          <span>{warning}</span>
+        </span>
+      {/if}
+      {@render refreshStatus()}
+    </div>
+  {:else if repoLabel}
     <span class="repo-name"
       ><RepoLabel
         githubRepo={repoLabel.headRepo ?? repoLabel.githubRepo}
@@ -215,6 +238,21 @@
   .header-meta :global(svg) {
     flex-shrink: 0;
     color: var(--text-faint);
+  }
+
+  /* The repo under a branch-led title: it gives way before the base capsule
+     and the Rebase button do. */
+  .repo-context {
+    flex: 0 1 auto;
+    min-width: 0;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .repo-context :global(.repo-label-emphasis) {
+    color: var(--text-secondary);
   }
 
   .branch-capsule {

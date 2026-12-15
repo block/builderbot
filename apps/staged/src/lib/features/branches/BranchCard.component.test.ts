@@ -158,7 +158,7 @@ const mounted: ReturnType<typeof mount>[] = [];
 /** Mounts a card. Set `props.deleting` afterwards to flip its delete state. */
 function mountCard(
   branch: Branch,
-  extra: { worktreeError?: string; repoLabel?: ProjectRepo } = {}
+  extra: { worktreeError?: string; repoLabel?: ProjectRepo; hasSiblingBranches?: boolean } = {}
 ) {
   const target = document.createElement('div');
   document.body.appendChild(target);
@@ -518,6 +518,71 @@ describe('BranchCard header repo label', () => {
 
   it('names the repo itself on a sibling branch created here', () => {
     expect(headerRepo({ headRepo: null })).toBe('acme/widgets');
+  });
+
+  // Several branches of one repository carry the same repo label, so their
+  // cards lead with the branch name. A repo with one branch reads as before.
+  describe('with and without another branch of the repository in the project', () => {
+    /** What the header of a card on `repo` shows, line by line. */
+    function header(extra: { hasSiblingBranches?: boolean; worktreeError?: string } = {}) {
+      headerInfo.real = true;
+      const { card, props } = mountCard(
+        {
+          ...localBranch(extra.worktreeError ? null : '/tmp/worktree'),
+          projectRepoId: repo.id,
+          branchName: 'feature-b',
+          baseBranch: 'origin/main',
+        },
+        { repoLabel: repo, ...extra }
+      );
+      const read = () => {
+        const el = card.querySelector<HTMLElement>('.card-header .header-left')!;
+        return {
+          title: el.querySelector('.repo-name')?.textContent?.trim(),
+          titleIsRepo: el.querySelector('.repo-name .repo-label') !== null,
+          capsules: [...el.querySelectorAll('.header-meta .branch-capsule')].map((capsule) =>
+            capsule.textContent?.trim()
+          ),
+          repoUnderTitle:
+            el.querySelector<HTMLElement>('.header-meta .repo-context .repo-label')?.title ?? null,
+        };
+      };
+      return { read, props };
+    }
+
+    it('leads with the repo, then branch › base, for a repo with one branch', () => {
+      expect(header().read()).toEqual({
+        title: 'acme/widgets',
+        titleIsRepo: true,
+        capsules: ['feature-b', 'main'],
+        repoUnderTitle: null,
+      });
+    });
+
+    it('leads with the branch, then the repo and the base, for a repo with several', () => {
+      expect(header({ hasSiblingBranches: true }).read()).toEqual({
+        title: 'feature-b',
+        titleIsRepo: false,
+        capsules: ['main'],
+        repoUnderTitle: 'acme/widgets',
+      });
+    });
+
+    it('goes back to the repo when the sibling is deleted', () => {
+      const { read, props } = header({ hasSiblingBranches: true });
+      expect(read().title).toBe('feature-b');
+
+      props.hasSiblingBranches = false;
+      flushSync();
+
+      expect(read()).toMatchObject({ title: 'acme/widgets', capsules: ['feature-b', 'main'] });
+    });
+
+    it('leads with the branch on a card whose worktree failed, too', () => {
+      expect(
+        header({ hasSiblingBranches: true, worktreeError: 'already checked out' }).read()
+      ).toMatchObject({ title: 'feature-b', repoUnderTitle: 'acme/widgets' });
+    });
   });
 });
 

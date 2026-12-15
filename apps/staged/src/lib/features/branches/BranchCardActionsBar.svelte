@@ -11,6 +11,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import GitBranch from '@lucide/svelte/icons/git-branch';
+  import GitBranchPlus from '@lucide/svelte/icons/git-branch-plus';
   import Copy from '@lucide/svelte/icons/copy';
   import FolderInput from '@lucide/svelte/icons/folder-input';
   import ExternalLink from '@lucide/svelte/icons/external-link';
@@ -48,6 +49,9 @@
      *  rename dialog's hint; `null` when a rename simply moves the target. */
     renameRemoteRef?: string | null;
     onMove?: (targetProjectId: string) => void | Promise<void>;
+    /** Add another branch of this branch's repository to the project. The
+     *  menu item is left out when this is. */
+    onAddBranch?: () => void;
     onNoteCreated?: () => void;
     onRebaseBranch?: () => void;
     onSquashCommits?: () => void;
@@ -72,6 +76,7 @@
     onRename,
     renameRemoteRef = null,
     onMove,
+    onAddBranch,
     onNoteCreated,
     onRebaseBranch,
     onSquashCommits,
@@ -310,6 +315,14 @@
       {#if isLocal}
         <DropdownMenu.Item onSelect={handleMoveFromMenu}>
           <FolderInput size={14} /> Move to Project…
+        </DropdownMenu.Item>
+      {/if}
+      {#if onAddBranch}
+        <DropdownMenu.Item
+          title="Add another branch of this repository to the project, in its own worktree."
+          onSelect={() => onAddBranch()}
+        >
+          <GitBranchPlus size={14} /> Add Branch…
         </DropdownMenu.Item>
       {/if}
       <DropdownMenu.Item

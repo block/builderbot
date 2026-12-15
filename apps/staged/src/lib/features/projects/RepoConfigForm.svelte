@@ -49,6 +49,9 @@
     disabled?: boolean;
     excludeRepos?: Set<string>;
     autofocus?: boolean;
+    /** The caller needs a branch or pull request, so the field is marked
+     *  "Required" in place of "Optional". The caller enforces it. */
+    branchRequired?: boolean;
 
     // Optional callbacks
     onBranchSelected?: (selection: BranchSelection) => void;
@@ -72,6 +75,7 @@
     disabled = false,
     excludeRepos,
     autofocus = false,
+    branchRequired = false,
     onBranchSelected,
     api = $bindable<
       | {
@@ -130,6 +134,9 @@
 
   onDestroy(() => {
     if (branchPickerTimer) clearTimeout(branchPickerTimer);
+    // A parent that outlives this form (AddRepoModal) must not be left
+    // holding the api of a form that is gone.
+    api = undefined;
   });
 
   async function checkIfMonorepo(repo: string) {
@@ -376,8 +383,13 @@
       <div class="form-group" transition:slide={{ duration: SLIDE_DURATION }}>
         <Label for="project-branch" class="text-muted-foreground text-xs">
           PR or Branch
-          <span class="field-badge {isNewBranch ? 'new-branch' : 'optional'}"
-            >{isNewBranch ? 'New branch' : 'Optional'}</span
+          <span
+            class="field-badge {isNewBranch
+              ? 'new-branch'
+              : branchRequired
+                ? 'required'
+                : 'optional'}"
+            >{isNewBranch ? 'New branch' : branchRequired ? 'Required' : 'Optional'}</span
           >
         </Label>
         {#if showBranchPicker}
@@ -487,7 +499,8 @@
     color: var(--bg-deepest);
   }
 
-  .field-badge.new-branch {
+  .field-badge.new-branch,
+  .field-badge.required {
     background-color: var(--ui-accent);
     color: var(--bg-deepest);
   }

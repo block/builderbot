@@ -3,8 +3,9 @@ import type { HashtagItem } from '../../types';
 /**
  * Whether two hashtag items would render and resolve the same way. Only the
  * fields a consumer can observe are compared: the `type:id` key plus the
- * labels and the note revision, so an edited note still propagates while a
- * rebuilt list with the same content does not.
+ * labels, the branch that heads the item's dropdown section and the note
+ * revision, so an edited note still propagates while a rebuilt list with the
+ * same content does not.
  */
 function sameHashtagItem(a: HashtagItem, b: HashtagItem): boolean {
   return (
@@ -12,6 +13,7 @@ function sameHashtagItem(a: HashtagItem, b: HashtagItem): boolean {
     a.id === b.id &&
     a.title === b.title &&
     a.subtitle === b.subtitle &&
+    a.sectionBranch === b.sectionBranch &&
     a.noteUpdatedAt === b.noteUpdatedAt
   );
 }

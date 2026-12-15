@@ -28,6 +28,7 @@ import {
   transferDirectionFrom,
   transferPhaseLabel,
   transferResultWarnings,
+  transferSubjectLabel,
   transferringTitle,
   uncommittedBreakdown,
   uncommittedCount,
@@ -223,6 +224,70 @@ describe('labels', () => {
     expect(transferPhaseLabel('tearing_down', 'toRemote')).toBe('Removing the old worktrees');
     expect(transferPhaseLabel('tearing_down', 'toLocal')).toBe('Deleting the old workspace');
     expect(transferPhaseLabel('rolling_back', 'toLocal')).toBe('Undoing the transfer');
+  });
+
+  describe('what a phase about one branch names', () => {
+    const repos = [
+      { id: 'r1', githubRepo: 'org/alpha', subpath: null },
+      { id: 'r2', githubRepo: 'org/beta', subpath: 'apps/web' },
+    ];
+    const branchOn = (id: string, projectRepoId: string | null, branchName: string) => ({
+      id,
+      projectRepoId,
+      branchName,
+    });
+
+    it('names the repo alone while it has one branch in the project', () => {
+      const branches = [branchOn('b1', 'r1', 'feature-a'), branchOn('b2', 'r2', 'feature-a')];
+
+      expect(transferSubjectLabel({ projectRepoId: 'r1', branchId: 'b1' }, repos, branches)).toBe(
+        'org/alpha'
+      );
+      expect(transferSubjectLabel({ projectRepoId: 'r2', branchId: 'b2' }, repos, branches)).toBe(
+        'org/beta/apps/web'
+      );
+    });
+
+    it('names the branch too when the project has several branches of the repo', () => {
+      const branches = [
+        branchOn('b1', 'r1', 'feature-a'),
+        branchOn('b2', 'r1', 'feature-b'),
+        branchOn('b3', 'r2', 'feature-a'),
+      ];
+
+      expect(transferSubjectLabel({ projectRepoId: 'r1', branchId: 'b2' }, repos, branches)).toBe(
+        "org/alpha, branch 'feature-b'"
+      );
+      // The other repo still has one.
+      expect(transferSubjectLabel({ projectRepoId: 'r2', branchId: 'b3' }, repos, branches)).toBe(
+        'org/beta/apps/web'
+      );
+      // The size of a bundle being moved follows the branch.
+      expect(
+        transferPhaseLabel(
+          'moving',
+          'toRemote',
+          transferSubjectLabel({ projectRepoId: 'r1', branchId: 'b2' }, repos, branches),
+          70 * 1024 * 1024
+        )
+      ).toBe("Moving org/alpha, branch 'feature-b' (70 MB)");
+    });
+
+    it('falls back to the repo when the branch is not among the ones it knows', () => {
+      const branches = [branchOn('b1', 'r1', 'feature-a'), branchOn('b2', 'r1', 'feature-b')];
+
+      expect(transferSubjectLabel({ projectRepoId: 'r1', branchId: null }, repos, branches)).toBe(
+        'org/alpha'
+      );
+      expect(transferSubjectLabel({ projectRepoId: 'r1', branchId: 'gone' }, repos, branches)).toBe(
+        'org/alpha'
+      );
+    });
+
+    it('names nothing for a phase about no repo, or about one it does not know', () => {
+      expect(transferSubjectLabel({ projectRepoId: null, branchId: null }, repos, [])).toBeNull();
+      expect(transferSubjectLabel({ projectRepoId: 'r9', branchId: 'b1' }, repos, [])).toBeNull();
+    });
   });
 
   it('allows Cancel only before the database switch', () => {

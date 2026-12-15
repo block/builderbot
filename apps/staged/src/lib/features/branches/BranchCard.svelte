@@ -2567,6 +2567,7 @@
     {branch}
     mode={sessionMgr.newSessionMode}
     {repoLabel}
+    {hasSiblingBranches}
     initialPrompt={usePrefill ? prefillText : sessionMgr.draftPrompt}
     initialImageIds={sessionMgr.draftImageIds}
     prefilled={usePrefill}

@@ -384,3 +384,64 @@ describe('NewSessionModal draft autosave', () => {
     unmount(modal);
   });
 });
+
+// The header's repo chip. A repo with one branch in the project names the
+// session's target on its own; with several, the branch is named beside it.
+describe('NewSessionModal header', () => {
+  beforeEach(() => {
+    document.body.innerHTML = '';
+  });
+
+  const repoLabel = { githubRepo: 'acme/widgets', subpath: 'apps/web', headRepo: null };
+
+  function chip() {
+    const el = document.querySelector<HTMLElement>('.modal-header .repo-info');
+    return el
+      ? {
+          repo: el.querySelector<HTMLElement>('.repo-label')?.title ?? null,
+          branch: el.querySelector('.repo-info-branch')?.textContent?.trim() ?? null,
+        }
+      : null;
+  }
+
+  it('shows the repo alone when it has one branch in the project', async () => {
+    const modal = mountModal({ repoLabel });
+    await settle();
+
+    expect(chip()).toEqual({ repo: 'acme/widgets/apps/web', branch: null });
+
+    unmount(modal);
+  });
+
+  it('names the branch beside the repo when the project has several branches of it', async () => {
+    const modal = mountModal({ repoLabel, hasSiblingBranches: true });
+    await settle();
+
+    expect(chip()).toEqual({ repo: 'acme/widgets/apps/web', branch: 'feature-branch' });
+    // The whole name is reachable when the chip is too narrow for it.
+    expect(document.querySelector<HTMLElement>('.repo-info-branch')?.title).toBe('feature-branch');
+
+    unmount(modal);
+  });
+
+  it("labels a fork pull request's branch by the fork, with the branch beside it", async () => {
+    const modal = mountModal({
+      repoLabel: { ...repoLabel, subpath: null, headRepo: 'contributor/widgets' },
+      hasSiblingBranches: true,
+    });
+    await settle();
+
+    expect(chip()).toEqual({ repo: 'contributor/widgets', branch: 'feature-branch' });
+
+    unmount(modal);
+  });
+
+  it('shows no chip without a repo, whatever its siblings', async () => {
+    const modal = mountModal({ repoLabel: null, hasSiblingBranches: true });
+    await settle();
+
+    expect(chip()).toBeNull();
+
+    unmount(modal);
+  });
+});

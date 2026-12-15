@@ -1834,6 +1834,12 @@ export interface HashtagItem {
   branchName?: string;
   repoSlug?: string;
   repoSubpath?: string | null;
+  /**
+   * The branch's name, set only when the project has several branches of the
+   * item's repo. The `#` dropdown then gives the branch a section of its own,
+   * headed by the repo and this name; without it the section is the repo's.
+   */
+  sectionBranch?: string;
   /** Optional context used when resolving a rendered hashtag badge click. */
   branchId?: string;
   projectId?: string | null;

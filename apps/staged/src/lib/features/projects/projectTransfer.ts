@@ -15,6 +15,7 @@ import type {
   ProjectTransferIssue,
   ProjectTransferPhase,
   ProjectTransferPreflight,
+  ProjectTransferProgress,
   ProjectTransferRepoPreflight,
   ProjectTransferRepoState,
   ProjectTransferResult,
@@ -291,8 +292,30 @@ export function isTransferCancellable(phase: ProjectTransferPhase): boolean {
 }
 
 /**
- * The progress banner's headline for `phase`. `repo` names the repo the
- * phase is about, when it is about one; `bytes` is the bundle being moved.
+ * What a phase that is about one branch names in the banner: the branch's
+ * repo, with its subpath. When the project has several branches on that repo
+ * the repo alone does not say which one is being moved, so the branch is
+ * named after it: "org/alpha, branch 'feature'". Null when the phase is about
+ * no repo, or about one the project's lists do not have.
+ */
+export function transferSubjectLabel(
+  progress: Pick<ProjectTransferProgress, 'projectRepoId' | 'branchId'>,
+  repos: readonly Pick<ProjectRepo, 'id' | 'githubRepo' | 'subpath'>[],
+  branches: readonly Pick<Branch, 'id' | 'projectRepoId' | 'branchName'>[]
+): string | null {
+  const repo = progress.projectRepoId && repos.find((row) => row.id === progress.projectRepoId);
+  if (!repo) return null;
+  const label = repo.subpath ? `${repo.githubRepo}/${repo.subpath}` : repo.githubRepo;
+  const onRepo = branches.filter((branch) => branch.projectRepoId === repo.id);
+  const branch = onRepo.find((candidate) => candidate.id === progress.branchId);
+  if (!branch || onRepo.length < 2) return label;
+  return `${label}, branch '${branch.branchName}'`;
+}
+
+/**
+ * The progress banner's headline for `phase`. `repo` names what the phase is
+ * about, when it is about one branch (see `transferSubjectLabel`); `bytes` is
+ * the bundle being moved.
  */
 export function transferPhaseLabel(
   phase: ProjectTransferPhase,

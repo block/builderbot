@@ -1,9 +1,10 @@
 <!--
   ProjectTransferBanner.svelte — a project's transfer in progress, in
-  ProjectHome: the direction, the phase (and the repo it is about), the
-  backend's latest detail line, and Cancel while a cancel can still be
-  honoured (before the database switch). Only the phase is a live region:
-  the detail line changes with every line of clone output.
+  ProjectHome: the direction, the phase (and the repo it is about, with the
+  branch when the project has several branches of that repo), the backend's
+  latest detail line, and Cancel while a cancel can still be honoured (before
+  the database switch). Only the phase is a live region: the detail line
+  changes with every line of clone output.
 -->
 <script lang="ts">
   import Spinner from '../../shared/Spinner.svelte';
@@ -14,6 +15,7 @@
     isTransferCancellable,
     transferDestinationLabel,
     transferPhaseLabel,
+    transferSubjectLabel,
   } from './projectTransfer';
 
   interface Props {
@@ -23,13 +25,15 @@
   let { projectId }: Props = $props();
 
   let transfer = $derived(projectsDataStore.getProjectTransfer(projectId));
-  let repoName = $derived.by(() => {
-    const repoId = transfer?.projectRepoId;
-    if (!repoId) return null;
-    const repo = projectsDataStore.reposByProject.get(projectId)?.find((r) => r.id === repoId);
-    if (!repo) return null;
-    return repo.subpath ? `${repo.githubRepo}/${repo.subpath}` : repo.githubRepo;
-  });
+  let repoName = $derived(
+    transfer
+      ? transferSubjectLabel(
+          transfer,
+          projectsDataStore.reposByProject.get(projectId) ?? [],
+          projectsDataStore.branchesByProject.get(projectId) ?? []
+        )
+      : null
+  );
 
   // Local: the banner unmounts with the transfer, so a new one starts fresh.
   let cancelling = $state(false);

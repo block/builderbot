@@ -78,6 +78,12 @@
     project?: Project;
     mode?: BranchSessionType;
     repoLabel?: BranchRepoLabel | null;
+    /**
+     * The project has other branches of `branch`'s repo. The header then
+     * names the branch beside the repo, which alone no longer says where the
+     * session runs.
+     */
+    hasSiblingBranches?: boolean;
     hashtagItems?: HashtagItem[];
     initialPrompt?: string;
     initialImageIds?: string[];
@@ -123,6 +129,7 @@
     project = undefined,
     mode = 'note',
     repoLabel = null,
+    hasSiblingBranches = false,
     hashtagItems: providedHashtagItems,
     initialPrompt = '',
     initialImageIds = [],
@@ -787,10 +794,15 @@
         {/if}
         {#if !isProjectNote && repoLabel}
           <div class="repo-info">
-            <RepoLabel
-              githubRepo={repoLabel.headRepo ?? repoLabel.githubRepo}
-              subpath={repoLabel.subpath}
-            />
+            <span class="repo-info-repo"
+              ><RepoLabel
+                githubRepo={repoLabel.headRepo ?? repoLabel.githubRepo}
+                subpath={repoLabel.subpath}
+              /></span
+            >
+            {#if hasSiblingBranches && branch}
+              <span class="repo-info-branch" title={branch.branchName}>{branch.branchName}</span>
+            {/if}
           </div>
         {/if}
       </div>
@@ -1064,14 +1076,45 @@
   }
 
   .repo-info {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
     min-width: 0;
     padding: 4px 10px;
     background: var(--bg-hover);
     border-radius: 6px;
     font-size: var(--size-sm);
     overflow: hidden;
-    text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .repo-info-repo {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Beside a branch the repo gives way first, down to its first letters: the
+     branch is what tells this session's target from its siblings. */
+  .repo-info-repo:not(:last-child) {
+    flex-shrink: 1000;
+    min-width: 4ch;
+  }
+
+  /* Kept within the repo's line, so the chip is the height it is without a
+     branch. */
+  .repo-info-branch {
+    flex: 0 1 auto;
+    min-width: 3ch;
+    padding: 0 8px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 999px;
+    color: var(--text-muted);
+    font-size: var(--size-xs);
+    line-height: 1.3;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   /* Body */

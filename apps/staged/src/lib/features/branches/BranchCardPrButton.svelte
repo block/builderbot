@@ -59,7 +59,11 @@
   } from './prButtonMenu';
   import { altKey, trackAltKey } from '../actions/altKey.svelte';
   import type { IconComponent } from '../actions/lucideIcons';
-  import { describePrRejectionReason } from './prDetection';
+  import {
+    describeLinkAnywayBaseChange,
+    describePrRejectionReason,
+    linkAnywayTitle,
+  } from './prDetection';
   import { getPreferredAgent } from '../settings/preferences.svelte';
   import { agentState, REMOTE_AGENTS } from '../agents/agent.svelte';
   import { prStateStore, type PrState } from '../../stores/prState.svelte';
@@ -559,7 +563,11 @@
   //
   // A candidate rejected on its base branch alone (the backend marks it
   // `linkable`) gets a "Link anyway" action: the stored base can be stale after
-  // a stack restructure, or the PR may have been retargeted on GitHub.
+  // a stack restructure, or the PR may have been retargeted on GitHub. Linking
+  // it moves this branch's base to the PR's, since an open PR's base is the
+  // branch's base, and the dialog says so under the candidate before the
+  // button is pressed. The new base reaches the card with the branch list's
+  // refetch on `branch-changed`.
   type PrDetectionFailure =
     | { kind: 'notFound' }
     | { kind: 'rejected'; candidates: RejectedPrCandidate[] }
@@ -1280,6 +1288,7 @@
         </AlertDialog.Header>
         <ul class="max-h-[42vh] space-y-3 overflow-auto text-sm">
           {#each candidates as candidate (candidate.prNumber)}
+            {@const linkBaseChange = describeLinkAnywayBaseChange(candidate)}
             <li>
               <div class="flex items-center justify-between gap-3">
                 <div class="flex min-w-0 items-center gap-2">
@@ -1305,7 +1314,7 @@
                     variant="outline"
                     size="sm"
                     class="h-7 gap-1.5 text-xs"
-                    title="Link PR #{candidate.prNumber} to this branch even though it targets a different base."
+                    title={linkAnywayTitle(candidate)}
                     disabled={linkingPrNumber !== null}
                     onclick={() => handleLinkPrAnyway(candidate)}
                   >
@@ -1322,14 +1331,18 @@
                   <li>{describePrRejectionReason(reason)}</li>
                 {/each}
               </ul>
+              {#if linkBaseChange}
+                <p class="mt-1 text-[var(--text-muted)]">{linkBaseChange}</p>
+              {/if}
             </li>
           {/each}
         </ul>
         {#if anyLinkable}
           <p class="text-xs text-[var(--text-muted)]">
             A base mismatch can be overridden if the PR was retargeted on GitHub or this branch's
-            base is out of date. Closed or merged pull requests and pull requests from another
-            repository cannot be linked.
+            base is out of date. Linking the PR moves this branch's base to the PR's, so its diff
+            and commits are then compared against that branch. Closed or merged pull requests and
+            pull requests from another repository cannot be linked.
           </p>
         {/if}
         {#if prLinkError}

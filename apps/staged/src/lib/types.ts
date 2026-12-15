@@ -230,6 +230,12 @@ export interface PrStatus {
   };
   headSha: string | null;
   failedChecks: PrFailedCheck[];
+  /**
+   * The branch the PR targets on GitHub, as a bare name. While the PR is
+   * open the backend writes it over the branch's stored base when the two
+   * differ, and says so with `branch-base-changed`.
+   */
+  baseRef: string | null;
 }
 
 export interface PrFailedCheck {
@@ -248,6 +254,29 @@ export interface PrStatusChangedEvent {
   prHeadSha: string | null;
   prFetchedAt: number | null;
   failedChecks: PrFailedCheck[];
+}
+
+/**
+ * A branch's base was changed for it, not by the user
+ * (`prs::pr_status::BranchBaseChangedEvent`). The branch list is refetched
+ * on `branch-changed` as for any write; this event is what lets the app say
+ * that the base moved, since the diff, the commit list and the review scope
+ * move with it.
+ */
+export interface BranchBaseChangedEvent {
+  branchId: string;
+  /** The pull request whose base the branch now has. */
+  prNumber: number;
+  /** The base before the change, without `origin/`. */
+  from: string;
+  /** The base after it, without `origin/`. */
+  to: string;
+  /**
+   * What changed it. `github`: the PR status poll found the open pull
+   * request targeting another branch, because GitHub retargeted it when the
+   * branch under it was merged and deleted, or somebody retargeted it.
+   */
+  source: string;
 }
 
 // Store change feed events (src-tauri/src/store_events.rs). Every mutating

@@ -4083,6 +4083,7 @@ pub(crate) async fn dispatch(
                 branch_id,
                 pr_number,
                 github_repo,
+                base_branch,
             } in branches_with_prs
             {
                 let pr_result = {
@@ -4104,6 +4105,7 @@ pub(crate) async fn dispatch(
                             app_handle,
                             &branch_id,
                             pr_number,
+                            &base_branch,
                             pr_status,
                             store::StoreLane::Foreground,
                         )

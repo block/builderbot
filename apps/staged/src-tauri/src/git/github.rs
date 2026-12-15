@@ -64,6 +64,11 @@ pub struct PrStatus {
     pub failed_checks: Vec<FailedCheck>,
     /// The PR's title
     pub title: Option<String>,
+    /// The branch the PR targets, as GitHub names it: a bare branch name in
+    /// the PR's base repository. While the PR is open this is the branch's
+    /// base, and the poll writes it over the stored one when they differ.
+    #[serde(default)]
+    pub base_ref: Option<String>,
 }
 
 /// Summary of CI/status checks for a PR
@@ -2677,6 +2682,8 @@ struct GhPrStatusItem {
     head_ref_oid: Option<String>,
     #[serde(default)]
     title: Option<String>,
+    #[serde(rename = "baseRefName", default)]
+    base_ref_name: Option<String>,
 }
 
 impl From<GhPrStatusItem> for PrStatus {
@@ -2697,13 +2704,15 @@ impl From<GhPrStatusItem> for PrStatus {
             head_sha: item.head_ref_oid,
             failed_checks: checks.failed_checks,
             title: item.title,
+            // An empty name is no name: nothing is based on it.
+            base_ref: item.base_ref_name.filter(|name| !name.trim().is_empty()),
         }
     }
 }
 
 /// The `gh pr view --json` fields [`GhPrStatusItem`] reads.
 const PR_STATUS_JSON_FIELDS: &str =
-    "--json=state,isDraft,mergeable,reviewDecision,statusCheckRollup,headRefOid,title";
+    "--json=state,isDraft,mergeable,reviewDecision,statusCheckRollup,headRefOid,title,baseRefName";
 
 #[derive(Debug, Deserialize)]
 struct GhStatusCheck {
@@ -3990,6 +3999,54 @@ mod tests {
         let item: GhPrStatusItem = serde_json::from_str(output).unwrap();
 
         assert_eq!(PrStatus::from(item).title, None);
+    }
+
+    /// The branch the PR targets rides along with the status every poll
+    /// already fetches, so a retarget on GitHub costs no extra `gh` call to
+    /// see.
+    #[test]
+    fn pr_status_parse_reads_the_base_branch() {
+        let output = r#"{
+            "state": "OPEN",
+            "isDraft": false,
+            "mergeable": "MERGEABLE",
+            "reviewDecision": null,
+            "statusCheckRollup": [],
+            "headRefOid": "abc123",
+            "title": "Fix login redirect",
+            "baseRefName": "feature/login"
+        }"#;
+        let item: GhPrStatusItem = serde_json::from_str(output).unwrap();
+        let status = PrStatus::from(item);
+
+        assert_eq!(status.base_ref.as_deref(), Some("feature/login"));
+        assert!(PR_STATUS_JSON_FIELDS.split(',').any(|f| f == "baseRefName"));
+        // The frontend and the tests read it under its camel-case name.
+        let wire = serde_json::to_value(&status).unwrap();
+        assert_eq!(wire["baseRef"], "feature/login");
+    }
+
+    /// A status with no base, or an empty one, names none: the poll then
+    /// leaves the stored base alone.
+    #[test]
+    fn pr_status_parse_tolerates_a_missing_or_empty_base_branch() {
+        let without = r#"{
+            "state": "OPEN",
+            "isDraft": false,
+            "mergeable": "MERGEABLE",
+            "reviewDecision": null,
+            "statusCheckRollup": [],
+            "headRefOid": "abc123"
+        }"#;
+        let item: GhPrStatusItem = serde_json::from_str(without).unwrap();
+        assert_eq!(PrStatus::from(item).base_ref, None);
+
+        let empty = without.replace(
+            r#""headRefOid": "abc123""#,
+            r#""headRefOid": "abc123", "baseRefName": " ""#,
+        );
+        let item: GhPrStatusItem = serde_json::from_str(&empty).unwrap();
+        assert_eq!(PrStatus::from(item).base_ref, None);
     }
 
     /// `gh pr list --head` output: detection and linking read the title from

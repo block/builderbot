@@ -130,14 +130,23 @@ async fn a_project_refresh_reads_and_writes_in_the_lane_it_is_given() {
         assert_eq!(branches[0].branch_id, linked.id);
         assert_eq!(branches[0].pr_number, 7);
         assert_eq!(branches[0].github_repo, "owner/widgets");
+        assert_eq!(branches[0].base_branch, "main", "the base as stored");
         let reads = watcher.calls();
         assert_offloaded(&reads, background, "a project refresh's reads");
         assert!(reads.iter().all(|call| !call.write), "{reads:?}");
 
-        let written = record_pr_status(&store, app.handle(), &linked.id, 7, open_pr_status(), lane)
-            .await
-            .unwrap()
-            .unwrap();
+        let written = record_pr_status(
+            &store,
+            app.handle(),
+            &linked.id,
+            7,
+            &branches[0].base_branch,
+            open_pr_status(),
+            lane,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(written, "the branch still links #7");
         let write = watcher.calls();
         assert_offloaded(&write, background, "a project refresh's status write");
@@ -260,6 +269,7 @@ async fn a_status_written_for_a_request_that_went_away_is_still_announced() {
         app.handle(),
         &linked.id,
         7,
+        &linked.base_branch,
         failing_pr_status(),
         StoreLane::Foreground,
     ));
@@ -329,6 +339,7 @@ async fn a_status_is_announced_once_it_is_written_and_only_then() {
         app.handle(),
         &linked.id,
         8,
+        &linked.base_branch,
         open_pr_status(),
         StoreLane::Foreground,
     )
@@ -347,6 +358,7 @@ async fn a_status_is_announced_once_it_is_written_and_only_then() {
         app.handle(),
         &linked.id,
         7,
+        &linked.base_branch,
         open_pr_status(),
         StoreLane::Foreground,
     )
@@ -445,4 +457,476 @@ fn every_refresh_announces_a_status_from_the_handoff_that_wrote_it() {
         "{single}"
     );
     assert!(!single.contains("emit_to_all("), "{single}");
+}
+
+// =============================================================================
+// The base follows the pull request on GitHub
+// =============================================================================
+
+use super::super::pr_status::{base_to_follow, BASE_CHANGE_FROM_GITHUB, BRANCH_BASE_CHANGED_EVENT};
+
+/// A fetched status in `state` whose pull request targets `base_ref`.
+fn pr_status_on(state: &str, base_ref: Option<&str>) -> git::PrStatus {
+    serde_json::from_value(serde_json::json!({
+        "state": state,
+        "isDraft": false,
+        "mergeable": "MERGEABLE",
+        "reviewDecision": null,
+        "checksSummary": { "total": 1, "passed": 1, "failed": 0, "pending": 0, "state": "SUCCESS" },
+        "headSha": "abc123",
+        "failedChecks": [],
+        "title": "Fix login",
+        "baseRef": base_ref,
+    }))
+    .unwrap()
+}
+
+/// A project with a branch stacked on `feat-a` that links pull request #7,
+/// and the store's change feed, drained.
+fn stacked_branch_with_a_pr() -> (
+    Arc<Store>,
+    store::Branch,
+    tokio::sync::broadcast::Receiver<store::StoreChange>,
+) {
+    let (tx, mut rx) = tokio::sync::broadcast::channel(64);
+    let store = Arc::new(Store::in_memory().unwrap().with_change_sender(tx));
+    let project = store::Project::new("owner/widgets");
+    store.create_project(&project).unwrap();
+    let repo = store::ProjectRepo::new(&project.id, "owner/widgets", None).primary();
+    store.create_project_repo(&repo, "feat-a").unwrap();
+    let child =
+        store::Branch::new(&project.id, "feat-b", "origin/feat-a").with_project_repo(&repo.id);
+    store.create_branch(&child).unwrap();
+    store
+        .update_branch_pr_number(&child.id, Some(7), Some("Fix login"))
+        .unwrap();
+    while rx.try_recv().is_ok() {}
+    (store, child, rx)
+}
+
+/// Every `branch-base-changed` payload the app emits from here on.
+fn base_events(
+    app: &tauri::App<tauri::test::MockRuntime>,
+) -> Arc<std::sync::Mutex<Vec<serde_json::Value>>> {
+    use tauri::Listener;
+
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&events);
+    app.handle()
+        .listen_any(BRANCH_BASE_CHANGED_EVENT, move |event| {
+            seen.lock()
+                .unwrap()
+                .push(serde_json::from_str(event.payload()).unwrap());
+        });
+    events
+}
+
+/// What the change feed carries for a write to `branch`.
+fn branch_change(branch: &store::Branch) -> store::StoreChange {
+    store::StoreChange::Branch {
+        branch_id: branch.id.clone(),
+        project_id: Some(branch.project_id.clone()),
+    }
+}
+
+fn stored_base(store: &Store, branch_id: &str) -> String {
+    store.get_branch(branch_id).unwrap().unwrap().base_branch
+}
+
+/// Record `status`, fetched for pull request `pr_number` by a caller that
+/// read `seen_base` as the branch's base before it asked GitHub.
+async fn record(
+    store: &Arc<Store>,
+    app: &tauri::App<tauri::test::MockRuntime>,
+    branch_id: &str,
+    pr_number: u64,
+    seen_base: &str,
+    status: git::PrStatus,
+) -> bool {
+    super::super::pr_status::record_pr_status(
+        store,
+        app.handle(),
+        branch_id,
+        pr_number,
+        seen_base,
+        status,
+        store::StoreLane::Foreground,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+/// GitHub's base wins while the pull request is open, and only then. The
+/// stored base is compared by name, whichever spelling the row has.
+#[test]
+fn the_base_to_follow_is_an_open_pull_requests_other_base() {
+    let open_on = |base: &str| pr_status_on("OPEN", Some(base));
+
+    // Another base: followed, as the `origin/` ref the store keeps.
+    assert_eq!(
+        base_to_follow(&open_on("main"), "origin/feat-a").as_deref(),
+        Some("origin/main")
+    );
+    assert_eq!(
+        base_to_follow(&open_on("feature/parent"), "main").as_deref(),
+        Some("origin/feature/parent")
+    );
+
+    // The base it has, under either spelling: nothing to write. A row on a
+    // bare `main` is not rewritten as `origin/main`.
+    assert_eq!(base_to_follow(&open_on("main"), "origin/main"), None);
+    assert_eq!(base_to_follow(&open_on("main"), "main"), None);
+    // Names are compared whole and with their case, as git has them.
+    assert_eq!(
+        base_to_follow(&open_on("Main"), "origin/main").as_deref(),
+        Some("origin/Main")
+    );
+
+    // A merged or closed pull request's base is history.
+    for state in ["MERGED", "CLOSED"] {
+        assert_eq!(
+            base_to_follow(&pr_status_on(state, Some("main")), "origin/feat-a"),
+            None,
+            "{state}"
+        );
+    }
+    // A fetch that named no base says nothing about it.
+    assert_eq!(
+        base_to_follow(&pr_status_on("OPEN", None), "origin/feat-a"),
+        None
+    );
+}
+
+/// The case the poll exists for: the parent merged, its branch was deleted
+/// and GitHub retargeted the child's pull request to `main`. The stored
+/// base follows, the branch list is told to refetch, and the change is
+/// announced with what it was and what it is.
+#[tokio::test]
+async fn an_open_pull_request_on_another_base_moves_the_base_and_announces_it() {
+    let (store, child, mut rx) = stacked_branch_with_a_pr();
+    let app = mock_app();
+    let base_events = base_events(&app);
+    let status_events = status_events(&app);
+
+    let written = record(
+        &store,
+        &app,
+        &child.id,
+        7,
+        &child.base_branch,
+        pr_status_on("OPEN", Some("main")),
+    )
+    .await;
+
+    assert!(written);
+    assert_eq!(stored_base(&store, &child.id), "origin/main");
+    let events = std::mem::take(&mut *base_events.lock().unwrap());
+    assert_eq!(
+        events,
+        vec![serde_json::json!({
+            "branchId": child.id,
+            "prNumber": 7,
+            "from": "feat-a",
+            "to": "main",
+            "source": BASE_CHANGE_FROM_GITHUB,
+        })]
+    );
+    // The status is cached and announced as for any fetch.
+    assert_eq!(status_events.lock().unwrap().len(), 1);
+    let cached = store.get_branch(&child.id).unwrap().unwrap();
+    assert_eq!(cached.pr_state.as_deref(), Some("OPEN"));
+    // Both writes publish the branch, which is what refetches the list, the
+    // diff and the timeline.
+    assert_eq!(rx.try_recv().unwrap(), branch_change(&child));
+    assert_eq!(rx.try_recv().unwrap(), branch_change(&child));
+    assert!(rx.try_recv().is_err());
+
+    // The next poll reads the new base and finds GitHub agrees: silence.
+    let written = record(
+        &store,
+        &app,
+        &child.id,
+        7,
+        "origin/main",
+        pr_status_on("OPEN", Some("main")),
+    )
+    .await;
+    assert!(written);
+    assert!(base_events.lock().unwrap().is_empty());
+    assert!(rx.try_recv().is_err());
+}
+
+/// The steady state of every poll: GitHub names the base the branch has.
+/// Nothing is written to the base, no event is sent, and once the status
+/// itself has settled the change feed stays silent, so no window drops its
+/// caches for a poll that found nothing new.
+#[tokio::test]
+async fn an_unchanged_base_writes_and_publishes_nothing() {
+    let (store, child, mut rx) = stacked_branch_with_a_pr();
+    let app = mock_app();
+    let base_events = base_events(&app);
+
+    // The first fetch moves the status fields off their defaults.
+    assert!(
+        record(
+            &store,
+            &app,
+            &child.id,
+            7,
+            &child.base_branch,
+            pr_status_on("OPEN", Some("feat-a")),
+        )
+        .await
+    );
+    assert_eq!(rx.try_recv().unwrap(), branch_change(&child));
+    assert!(rx.try_recv().is_err());
+    let before = store.get_branch(&child.id).unwrap().unwrap();
+
+    for _ in 0..2 {
+        assert!(
+            record(
+                &store,
+                &app,
+                &child.id,
+                7,
+                &child.base_branch,
+                pr_status_on("OPEN", Some("feat-a")),
+            )
+            .await
+        );
+    }
+
+    assert!(
+        rx.try_recv().is_err(),
+        "an unchanged poll publishes nothing"
+    );
+    assert!(base_events.lock().unwrap().is_empty());
+    let after = store.get_branch(&child.id).unwrap().unwrap();
+    assert_eq!(after.base_branch, before.base_branch);
+    assert_eq!(after.base_branch, "origin/feat-a");
+
+    // A row that has the bare spelling of the base is left as it is.
+    store.update_branch_base(&child.id, "feat-a").unwrap();
+    while rx.try_recv().is_ok() {}
+    assert!(
+        record(
+            &store,
+            &app,
+            &child.id,
+            7,
+            "feat-a",
+            pr_status_on("OPEN", Some("feat-a")),
+        )
+        .await
+    );
+    assert_eq!(stored_base(&store, &child.id), "feat-a");
+    assert!(rx.try_recv().is_err());
+    assert!(base_events.lock().unwrap().is_empty());
+}
+
+/// A merged pull request still names the branch it was merged into, and a
+/// closed one the branch it targeted. Neither is the branch's base any
+/// more: the stored base is the one that counts once the pull request is
+/// not open.
+#[tokio::test]
+async fn a_merged_or_closed_pull_request_does_not_move_the_base() {
+    for state in ["MERGED", "CLOSED"] {
+        let (store, child, _rx) = stacked_branch_with_a_pr();
+        let app = mock_app();
+        let base_events = base_events(&app);
+
+        let written = record(
+            &store,
+            &app,
+            &child.id,
+            7,
+            &child.base_branch,
+            pr_status_on(state, Some("main")),
+        )
+        .await;
+
+        assert!(written, "{state}: the status is still cached");
+        let cached = store.get_branch(&child.id).unwrap().unwrap();
+        assert_eq!(cached.pr_state.as_deref(), Some(state));
+        assert_eq!(cached.base_branch, "origin/feat-a", "{state}");
+        assert!(base_events.lock().unwrap().is_empty(), "{state}");
+    }
+}
+
+/// A poll reads the branch linked to #7 and, while `gh` answers, the branch
+/// is linked to #8. The late answer is about a pull request the branch no
+/// longer has, so its base is not this branch's base.
+#[tokio::test]
+async fn a_base_fetched_for_a_relinked_pull_request_is_not_written() {
+    let (store, child, mut rx) = stacked_branch_with_a_pr();
+    let app = mock_app();
+    let base_events = base_events(&app);
+    let status_events = status_events(&app);
+
+    store
+        .update_branch_pr_number(&child.id, Some(8), Some("Add metrics"))
+        .unwrap();
+    while rx.try_recv().is_ok() {}
+    let written = record(
+        &store,
+        &app,
+        &child.id,
+        7,
+        &child.base_branch,
+        pr_status_on("OPEN", Some("main")),
+    )
+    .await;
+
+    assert!(!written);
+    assert_eq!(stored_base(&store, &child.id), "origin/feat-a");
+    assert!(base_events.lock().unwrap().is_empty());
+    assert!(status_events.lock().unwrap().is_empty());
+    assert!(rx.try_recv().is_err());
+
+    // Unlinked during the fetch: the same.
+    store
+        .update_branch_pr_number(&child.id, None, None)
+        .unwrap();
+    while rx.try_recv().is_ok() {}
+    let written = record(
+        &store,
+        &app,
+        &child.id,
+        8,
+        &child.base_branch,
+        pr_status_on("OPEN", Some("main")),
+    )
+    .await;
+    assert!(!written);
+    assert_eq!(stored_base(&store, &child.id), "origin/feat-a");
+    assert!(base_events.lock().unwrap().is_empty());
+    assert!(rx.try_recv().is_err());
+}
+
+/// A poll reads the base as `feat-a` and, while `gh` answers, the base is
+/// changed in Staged. GitHub's answer was compared against a base the
+/// branch no longer has, and the change made here is the newer of the two,
+/// so it is not put back. The status, which is still this pull request's,
+/// is cached as usual.
+#[tokio::test]
+async fn a_base_changed_during_the_fetch_is_not_overwritten() {
+    let (store, child, mut rx) = stacked_branch_with_a_pr();
+    let app = mock_app();
+    let base_events = base_events(&app);
+
+    store
+        .update_branch_base(&child.id, "origin/release")
+        .unwrap();
+    while rx.try_recv().is_ok() {}
+    let written = record(
+        &store,
+        &app,
+        &child.id,
+        7,
+        // What the poll read before the change.
+        &child.base_branch,
+        pr_status_on("OPEN", Some("main")),
+    )
+    .await;
+
+    assert!(written, "the status is cached");
+    let cached = store.get_branch(&child.id).unwrap().unwrap();
+    assert_eq!(cached.pr_state.as_deref(), Some("OPEN"));
+    assert_eq!(cached.base_branch, "origin/release");
+    assert!(base_events.lock().unwrap().is_empty());
+    // One publish, for the status. None for a base that was not written.
+    assert_eq!(rx.try_recv().unwrap(), branch_change(&child));
+    assert!(rx.try_recv().is_err());
+
+    // The next poll reads the base as it is now and follows GitHub from it.
+    let written = record(
+        &store,
+        &app,
+        &child.id,
+        7,
+        "origin/release",
+        pr_status_on("OPEN", Some("main")),
+    )
+    .await;
+    assert!(written);
+    assert_eq!(stored_base(&store, &child.id), "origin/main");
+    let events = std::mem::take(&mut *base_events.lock().unwrap());
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["from"], "release");
+    assert_eq!(events[0]["to"], "main");
+}
+
+/// Every refresh hands `record_pr_status` the base it read before it asked
+/// GitHub, and the base is followed and announced inside the handoff that
+/// wrote the status, for the reason the status event is: a caller dropped
+/// while the write is pending must not leave a base moved and unannounced.
+#[test]
+fn every_refresh_follows_the_base_it_read_before_the_fetch() {
+    let source = include_str!("../pr_status.rs");
+    let record = source
+        .find("pub(crate) async fn record_pr_status")
+        .expect("record_pr_status");
+    let record_end = record
+        + source[record..]
+            .find("\n}\n")
+            .expect("the end of record_pr_status");
+    let body = &source[record..record_end];
+    let handoff = body.find("lane.run(").expect("the handoff");
+    let awaited = body.rfind(".await").expect("the await");
+    let follow = body.find("follow_base(").expect("the base write");
+    let status_write = body
+        .find("store.update_branch_pr_status(")
+        .expect("the status write");
+    assert!(
+        handoff < status_write && status_write < follow && follow < awaited,
+        "the base follows the status write, inside the handoff"
+    );
+    assert_eq!(
+        source.matches("BRANCH_BASE_CHANGED_EVENT,").count(),
+        1,
+        "one place sends the base event"
+    );
+    assert!(
+        !source.contains("\"branch-base-changed\","),
+        "the event is named by BRANCH_BASE_CHANGED_EVENT alone"
+    );
+
+    // The single refresh reads the base with the pull request number, in
+    // the read it makes before the fetch.
+    let single = {
+        let from = source
+            .find("pub(crate) async fn refresh_pr_status_impl")
+            .expect("refresh_pr_status_impl");
+        &source[from..from + source[from..].find("\n}\n").expect("its end")]
+    };
+    let read = single
+        .find("Ok((pr_number, github_repo, branch.base_branch))")
+        .expect("the base is read with the pull request number");
+    let fetch = single
+        .find("git::fetch_pr_status_for_repo(")
+        .expect("the fetch");
+    assert!(read < fetch);
+    assert!(single.contains("&seen_base,"), "{single}");
+
+    // The project refreshes take it from `branches_to_refresh`, which reads
+    // every branch before any fetch starts.
+    let project = {
+        let from = source
+            .find("pub(crate) async fn refresh_project_pr_statuses")
+            .expect("refresh_project_pr_statuses");
+        &source[from..from + source[from..].find("\n}\n").expect("its end")]
+    };
+    assert!(project.contains("&base_branch,"), "{project}");
+    let web = include_str!("../../web_server.rs");
+    let arm = {
+        let from = web
+            .find("\"refresh_all_pr_statuses\" =>")
+            .expect("the web arm");
+        &web[from..from
+            + web[from..]
+                .find("emit_to_all(app_handle, \"pr-statuses-refreshed\"")
+                .expect("the arm's last event")]
+    };
+    assert!(arm.contains("&base_branch,"), "{arm}");
 }

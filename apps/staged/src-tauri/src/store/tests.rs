@@ -6320,6 +6320,83 @@ fn pr_status_poll_for_a_relinked_or_unlinked_pr_writes_nothing() {
         .unwrap());
 }
 
+/// The base follows a pull request only on the row the caller read: the
+/// branch still links that pull request and still has the base the caller
+/// compared GitHub's against.
+#[test]
+fn a_base_is_moved_for_a_pull_request_only_on_the_branch_as_it_was_read() {
+    let (tx, mut rx) = tokio::sync::broadcast::channel(64);
+    let store = Store::in_memory().unwrap().with_change_sender(tx);
+    let project = Project::new("test-owner/test-repo");
+    store.create_project(&project).unwrap();
+    let branch = Branch::new(&project.id, "feature", "origin/parent").with_pr(7);
+    store.create_branch(&branch).unwrap();
+    let sibling = Branch::new(&project.id, "other", "origin/parent").with_pr(9);
+    store.create_branch(&sibling).unwrap();
+    while rx.try_recv().is_ok() {}
+    let base = |id: &str| store.get_branch(id).unwrap().unwrap().base_branch;
+    let changed = super::StoreChange::Branch {
+        branch_id: branch.id.clone(),
+        project_id: Some(project.id.clone()),
+    };
+
+    // As read: written, and published once, for this branch alone.
+    assert!(store
+        .update_branch_base_for_pr(&branch.id, 7, "origin/parent", "origin/main")
+        .unwrap());
+    assert_eq!(base(&branch.id), "origin/main");
+    assert_eq!(base(&sibling.id), "origin/parent");
+    assert_eq!(rx.try_recv().unwrap(), changed);
+    assert!(rx.try_recv().is_err());
+
+    // The base it already has: no write, nothing published.
+    let before = store.get_branch(&branch.id).unwrap().unwrap();
+    assert!(!store
+        .update_branch_base_for_pr(&branch.id, 7, "origin/main", "origin/main")
+        .unwrap());
+    assert_eq!(
+        store.get_branch(&branch.id).unwrap().unwrap().updated_at,
+        before.updated_at
+    );
+    assert!(rx.try_recv().is_err());
+
+    // The base moved in Staged after the caller read it: left alone.
+    store
+        .update_branch_base(&branch.id, "origin/release")
+        .unwrap();
+    while rx.try_recv().is_ok() {}
+    assert!(!store
+        .update_branch_base_for_pr(&branch.id, 7, "origin/main", "origin/develop")
+        .unwrap());
+    assert_eq!(base(&branch.id), "origin/release");
+    assert!(rx.try_recv().is_err());
+
+    // Linked to another pull request since: this base is not its base.
+    store
+        .update_branch_pr_number(&branch.id, Some(8), None)
+        .unwrap();
+    while rx.try_recv().is_ok() {}
+    assert!(!store
+        .update_branch_base_for_pr(&branch.id, 7, "origin/release", "origin/develop")
+        .unwrap());
+    assert_eq!(base(&branch.id), "origin/release");
+    assert!(rx.try_recv().is_err());
+
+    // Unlinked, and a branch that is gone: nothing to write either way.
+    store
+        .update_branch_pr_number(&branch.id, None, None)
+        .unwrap();
+    while rx.try_recv().is_ok() {}
+    assert!(!store
+        .update_branch_base_for_pr(&branch.id, 8, "origin/release", "origin/develop")
+        .unwrap());
+    assert!(!store
+        .update_branch_base_for_pr("no-such-branch", 8, "origin/release", "origin/develop")
+        .unwrap());
+    assert_eq!(base(&branch.id), "origin/release");
+    assert!(rx.try_recv().is_err());
+}
+
 #[test]
 fn pr_title_round_trips_and_serializes_as_camel_case() {
     let store = Store::in_memory().unwrap();

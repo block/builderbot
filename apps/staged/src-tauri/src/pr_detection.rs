@@ -17,7 +17,10 @@
 //!   stale after a stack restructure), so candidates rejected on that alone
 //!   are flagged `linkable` and `link_branch_pr` adopts one on request. It
 //!   re-runs the same checks so a closed PR or a fork's PR can't be linked by
-//!   hand.
+//!   hand. Linking such a PR also moves the branch's base to the PR's
+//!   (`link_pr_and_follow_its_base`): an open PR's base is the branch's base,
+//!   and the next status poll would write it anyway. Until then the diff, a
+//!   rebase and a review would use a base the PR does not have.
 //! - Mount-time recovery (`recover_branch_pr`) runs unprompted for pushed
 //!   remote branches. It applies the same checks but adopts only a full
 //!   match and never overrides, since nobody is there to decide.
@@ -330,6 +333,40 @@ async fn write_branch_pr(
     .map_err(|e| format!("linking the pull request did not finish: {e}"))?
 }
 
+/// Link `pr` to the branch and give the branch the base the PR targets.
+///
+/// For "Link anyway", where the two differ: the user was told the PR targets
+/// another base and linked it regardless, so the PR's base is the one the
+/// branch has from here on, as for any open PR (see
+/// `prs::pr_status::base_to_follow`, which the status poll applies).
+/// `seen_base` is the branch's stored base as the PR was checked against it.
+/// The base is written only if it is still that
+/// ([`Store::update_branch_base_for_pr`]); otherwise the link stands and the
+/// next poll compares the PR's base with the base the branch has by then.
+/// Bases are compared by name, so a stored `main` is not rewritten as
+/// `origin/main`.
+fn link_pr_and_follow_its_base(
+    store: &Store,
+    branch_id: &str,
+    seen_base: &str,
+    pr: &git::HeadBranchPr,
+) -> Result<bool, String> {
+    store
+        .update_branch_pr_number(branch_id, Some(pr.number), Some(&pr.title))
+        .map_err(|e| e.to_string())?;
+    if pr.base_ref.is_empty() || git::branch_name_without_origin(seen_base) == pr.base_ref {
+        return Ok(false);
+    }
+    store
+        .update_branch_base_for_pr(
+            branch_id,
+            pr.number,
+            seen_base,
+            &format!("origin/{}", pr.base_ref),
+        )
+        .map_err(|e| e.to_string())
+}
+
 async fn list_head_branch_prs(
     repo_slug: String,
     branch_name: String,
@@ -492,14 +529,27 @@ pub(crate) async fn link_branch_pr_impl(
 
     let pr = pick_candidate_to_link(&candidates, pr_number, &expected, &remote_branch)?;
 
-    write_branch_pr(&store, &branch_id, pr.number, Some(&pr.title)).await?;
+    // The link and the base it brings: one trip to the blocking pool.
+    let base_changed = {
+        let store = Arc::clone(&store);
+        let branch_id = branch_id.clone();
+        let seen_base = branch.base_branch.clone();
+        let pr = pr.clone();
+        crate::store::store_blocking(move || {
+            link_pr_and_follow_its_base(&store, &branch_id, &seen_base, &pr)
+        })
+        .await
+        .map_err(|e| format!("linking the pull request did not finish: {e}"))??
+    };
     log::info!(
-        "link_branch_pr: linked PR #{} in {} to branch_id={} (PR base {}, branch base {})",
+        "link_branch_pr: linked PR #{} in {} to branch_id={} \
+         (PR base {}, branch base was {}, base written: {})",
         pr.number,
         repo_slug,
         branch_id,
         pr.base_ref,
-        expected.base_ref
+        expected.base_ref,
+        base_changed
     );
 
     Ok(LinkedBranchPr {
@@ -678,6 +728,122 @@ mod tests {
         .await
         .unwrap_err();
         assert!(refused.contains("already linked to PR #7"), "{refused}");
+    }
+
+    /// A project with one unlinked branch, `fix-login`, on `base`.
+    fn store_with_branch_on(base: &str) -> (Arc<Store>, crate::store::Branch) {
+        use crate::store;
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let project = store::Project::new("acme/widgets");
+        store.create_project(&project).unwrap();
+        let repo = store::ProjectRepo::new(&project.id, "acme/widgets", None).primary();
+        store.create_project_repo(&repo, "fix-login").unwrap();
+        let branch = store::Branch::new(&project.id, "fix-login", base).with_project_repo(&repo.id);
+        store.create_branch(&branch).unwrap();
+        (store, branch)
+    }
+
+    /// "Link anyway" is offered for a PR that targets another base than the
+    /// branch has. Linking it used to write the PR number alone, so Staged
+    /// and GitHub disagreed about the base for as long as the link lasted.
+    /// The link now brings the PR's base with it.
+    #[test]
+    fn linking_a_pr_that_targets_another_base_writes_that_base() {
+        let (store, branch) = store_with_branch_on("origin/main");
+        let candidates = [pr(7, "OPEN", "feature/parent", Some("acme/widgets"))];
+        let (_, expected) = branch_pr_expectations(&store, &branch).unwrap();
+        // Refused by detection on its base alone, so it may be linked by hand.
+        assert_eq!(
+            rejection_reasons(&candidates[0], &expected),
+            vec![PrRejectionReason::WrongBase {
+                expected: "main".to_string(),
+                actual: "feature/parent".to_string(),
+            }]
+        );
+        let picked = pick_candidate_to_link(&candidates, 7, &expected, "fix-login").unwrap();
+
+        let base_written =
+            link_pr_and_follow_its_base(&store, &branch.id, &branch.base_branch, picked).unwrap();
+
+        assert!(base_written);
+        let linked = store.get_branch(&branch.id).unwrap().unwrap();
+        assert_eq!(linked.pr_number, Some(7));
+        assert_eq!(linked.pr_title.as_deref(), Some("PR 7"));
+        assert_eq!(linked.base_branch, "origin/feature/parent");
+        // Linked on that base, the PR is now what detection expects.
+        let (_, expected) = branch_pr_expectations(&store, &linked).unwrap();
+        assert_eq!(expected.base_ref, "feature/parent");
+    }
+
+    /// A base is compared by name: a branch stored on a bare `main` already
+    /// has the base of a PR that targets `main`, and is not rewritten.
+    #[test]
+    fn linking_a_pr_on_the_branchs_own_base_leaves_the_base_as_stored() {
+        for stored in ["main", "origin/main"] {
+            let (store, branch) = store_with_branch_on(stored);
+
+            let base_written = link_pr_and_follow_its_base(
+                &store,
+                &branch.id,
+                &branch.base_branch,
+                &pr(7, "OPEN", "main", Some("acme/widgets")),
+            )
+            .unwrap();
+
+            assert!(!base_written, "{stored}");
+            let linked = store.get_branch(&branch.id).unwrap().unwrap();
+            assert_eq!(linked.pr_number, Some(7));
+            assert_eq!(linked.base_branch, stored);
+        }
+    }
+
+    /// The PR was checked against the base the branch had when it was read.
+    /// A base changed since is newer than that check: the link stands and
+    /// the base is left for the status poll to compare with the PR's.
+    #[test]
+    fn linking_does_not_write_over_a_base_changed_since_the_pr_was_checked() {
+        let (store, branch) = store_with_branch_on("origin/main");
+        store
+            .update_branch_base(&branch.id, "origin/release")
+            .unwrap();
+
+        let base_written = link_pr_and_follow_its_base(
+            &store,
+            &branch.id,
+            &branch.base_branch,
+            &pr(7, "OPEN", "develop", Some("acme/widgets")),
+        )
+        .unwrap();
+
+        assert!(!base_written);
+        let linked = store.get_branch(&branch.id).unwrap().unwrap();
+        assert_eq!(linked.pr_number, Some(7));
+        assert_eq!(linked.base_branch, "origin/release");
+    }
+
+    /// `link_branch_pr` cannot run here, since it asks GitHub. Pin that it
+    /// links through the write that brings the base, and that the unprompted
+    /// paths, which adopt only a PR already on the branch's base, do not.
+    #[test]
+    fn only_link_anyway_writes_a_base() {
+        let source = include_str!("pr_detection.rs");
+        let body = |name: &str| {
+            let from = source
+                .find(&format!("pub(crate) async fn {name}("))
+                .unwrap_or_else(|| panic!("no {name}"));
+            &source[from..from + source[from..].find("\n}\n").expect("its end")]
+        };
+
+        let link = body("link_branch_pr_impl");
+        assert!(link.contains("link_pr_and_follow_its_base("), "{link}");
+        assert!(!link.contains("write_branch_pr("), "{link}");
+        for unprompted in ["detect_branch_pr_impl", "recover_branch_pr_impl"] {
+            let body = body(unprompted);
+            assert!(body.contains("write_branch_pr("), "{unprompted}");
+            assert!(!body.contains("update_branch_base"), "{unprompted}");
+            assert!(!body.contains("follow_its_base"), "{unprompted}");
+        }
     }
 
     fn pr(number: u64, state: &str, base_ref: &str, head_repo: Option<&str>) -> git::HeadBranchPr {

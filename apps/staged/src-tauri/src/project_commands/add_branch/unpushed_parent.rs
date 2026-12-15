@@ -8,11 +8,9 @@
 //! made at all. The parent is pushed first, and the add is refused until it
 //! is.
 
-use std::path::Path;
-
-use crate::git;
 use crate::stack::inputs::{listed_project_branches, parent_of_new_branch, NewBranch};
-use crate::store::{self, Store};
+use crate::stack::unpushed::parent_has_unpushed_commits;
+use crate::store::Store;
 
 /// Refuse `new` when the project branch it would be stacked on has commits
 /// that are not on origin, or is not on origin at all.
@@ -21,14 +19,9 @@ use crate::store::{self, Store};
 /// of the project, in the same GitHub repository, whose name on origin is
 /// the new branch's base. With no such branch there is nothing to ask.
 ///
-/// Not asked of a parent with no checkout here to push from (no worktree
-/// yet, or a workspace's), nor of one whose pull request is merged: its
-/// branch on origin may be gone, and pushing it again is not the remedy.
-/// Should that base not be on origin, the worktree setup says so.
-///
-/// Up to two bounded git reads in the parent's worktree, on top of what the
-/// resolver reads. They compare against the clone's remote-tracking ref and
-/// fetch nothing.
+/// Which parents are asked, and how, is
+/// [`parent_has_unpushed_commits`]. Should a base that is not asked about
+/// not be on origin, the worktree setup says so.
 pub(super) fn refuse_unpushed_parent(
     store: &Store,
     project_id: &str,
@@ -40,21 +33,13 @@ pub(super) fn refuse_unpushed_parent(
         return Ok(());
     };
     let (parent, worktree) = &branches[index];
-    if parent.branch_type == store::BranchType::Remote
-        || parent.pr_state.as_deref() == Some("MERGED")
-    {
-        return Ok(());
-    }
-    let Some(worktree) = worktree.as_deref().map(Path::new).filter(|w| w.exists()) else {
-        return Ok(());
-    };
-
-    let unpushed = git::has_unpushed_commits(worktree, &name_on_origin).map_err(|error| {
-        format!(
-            "Could not tell whether '{}' is pushed, so no branch was added on top of it: {error}",
-            parent.branch_name
-        )
-    })?;
+    let unpushed = parent_has_unpushed_commits(parent, worktree.as_deref(), &name_on_origin)
+        .map_err(|error| {
+            format!(
+                "Could not tell whether '{}' is pushed, so no branch was added on top of it: {error}",
+                parent.branch_name
+            )
+        })?;
     if unpushed {
         return Err(unpushed_parent_refusal(
             &parent.branch_name,

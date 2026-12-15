@@ -215,6 +215,33 @@ describe('ChangeBaseDialog from a merged parent', () => {
     expect(dialogText()).toContain('Then the branch is restacked');
   });
 
+  it('says why it opened when a pull request was asked for, above the field', async () => {
+    const reason =
+      'feat-a (PR #101) has been merged. This branch is still based on it. Retarget and restack it first, then create its pull request.';
+    await open({
+      mode: 'retarget-and-restack',
+      initialBase: 'origin/main',
+      reason,
+      onChangeBase: vi.fn(),
+      onRestack: vi.fn(),
+    });
+
+    const note = dialog()!.querySelector<HTMLElement>('[role="note"]')!;
+    expect(note.textContent?.trim()).toBe(reason);
+    expect(note.compareDocumentPosition(field()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('has no such line when opened from the chip or the menu', async () => {
+    await open({
+      mode: 'retarget-and-restack',
+      initialBase: 'origin/main',
+      onChangeBase: vi.fn(),
+      onRestack: vi.fn(),
+    });
+
+    expect(dialog()!.querySelector('[role="note"]')).toBeNull();
+  });
+
   it('retargets, then restacks, without a second question', async () => {
     const order: string[] = [];
     const onChangeBase = vi.fn(async (base: string) => {

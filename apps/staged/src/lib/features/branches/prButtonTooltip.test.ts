@@ -160,4 +160,53 @@ describe('buildPrButtonTitle', () => {
       ].join('\n')
     );
   });
+
+  // "Blocked by #N": a stacked pull request cannot land before its
+  // parent's. The line follows whatever the button says a click does.
+  describe('a stacked pull request whose parent is open', () => {
+    const blockedBy =
+      'Blocked by #101: this pull request targets feat-a, so its changes reach main only after PR #101 is merged.';
+
+    it('says what blocks it, under the status', () => {
+      expect(title({ actionTitle: 'View PR #123', blockedBy })).toBe(
+        [
+          'View PR #123',
+          blockedBy,
+          'Latest PR SHA: abcdef1',
+          'Last checked: 4m ago',
+          'Checks: succeeded',
+        ].join('\n')
+      );
+    });
+
+    it('says it while the button offers a push', () => {
+      expect(
+        title({ actionTitle: 'Push changes to remote', hasUnpushed: true, blockedBy }).split('\n')
+      ).toEqual([
+        'Push changes to remote',
+        blockedBy,
+        'Latest PR SHA: abcdef1',
+        'Local branch has newer commits than the PR',
+        'Last checked: 4m ago',
+      ]);
+    });
+
+    it('says it under "Needs restack" and while the status is cleared', () => {
+      expect(title({ actionTitle: 'Needs restack', blockedBy }).split('\n').slice(0, 2)).toEqual([
+        'Needs restack',
+        blockedBy,
+      ]);
+      expect(title({ statusCleared: true, blockedBy }).split('\n')[1]).toBe(blockedBy);
+    });
+
+    it('says nothing for a pull request that is not blocked', () => {
+      const lines = ['View PR #123', 'Latest PR SHA: abcdef1', 'Last checked: 4m ago'];
+      expect(title({ blockedBy: null }).split('\n').slice(0, 3)).toEqual(lines);
+      expect(title().split('\n').slice(0, 3)).toEqual(lines);
+    });
+
+    it('says nothing on a branch with no pull request', () => {
+      expect(title({ actionTitle: 'Create PR', prNumber: null, blockedBy })).toBe('Create PR');
+    });
+  });
 });

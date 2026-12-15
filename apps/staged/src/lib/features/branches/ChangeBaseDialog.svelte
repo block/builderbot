@@ -3,7 +3,8 @@
 
   Opened from "Change Base…" in the card's menu, it changes the base and then
   offers a restack. Opened from the "parent merged" chip, on the merged
-  parent's own base, it restacks as part of the same step. Either way the
+  parent's own base, it restacks as part of the same step, and "Create PR"
+  on such a branch opens it the same way, with the reason. Either way the
   app retargets an open pull request on GitHub before it writes the base, so
   a refusal is shown here with nothing changed (see changeBase.ts).
 -->
@@ -40,6 +41,9 @@
     onRestack?: () => void | Promise<void>;
     /** Why `onRestack` is left out, for the dialog opened to restack. */
     restackUnavailableReason?: string | null;
+    /** Why the dialog opened, when something other than a request to change
+     *  the base opened it (see `retargetBeforePrReason`). */
+    reason?: string | null;
   }
 
   let {
@@ -52,6 +56,7 @@
     onChangeBase,
     onRestack,
     restackUnavailableReason = null,
+    reason = null,
   }: Props = $props();
 
   const inputId = `change-base-${++inputCounter}`;
@@ -158,6 +163,9 @@
       </div>
     {:else}
       <form class="change-base-form" onsubmit={handleSubmit}>
+        {#if reason}
+          <p class="change-base-reason" role="note">{reason}</p>
+        {/if}
         <div class="change-base-field">
           <Label for={inputId}>New base for {branchName}</Label>
           <Input
@@ -215,12 +223,14 @@
   }
 
   .change-base-hint,
+  .change-base-reason,
   .change-base-done {
     margin: 0;
     font-size: 12px;
     color: var(--text-faint);
   }
 
+  .change-base-reason,
   .change-base-done {
     color: var(--text-primary);
     font-size: var(--size-sm);

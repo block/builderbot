@@ -4,7 +4,8 @@
  *
  * The dialog is opened two ways. "Change Base…" in the card's menu takes any
  * base and then offers a restack. The "parent merged" chip opens it on the
- * merged parent's own base and restacks as part of the same step.
+ * merged parent's own base and restacks as part of the same step. So does
+ * "Create PR" on such a branch, in place of creating the pull request.
  */
 
 import type { Branch } from '../../types';
@@ -84,4 +85,14 @@ export function changeBaseCopy(
         consequences,
       }
     : { title: 'Change Base', submit: 'Change Base', submitting: 'Changing...', consequences };
+}
+
+/**
+ * Why the dialog opened when a pull request was asked for: the branch is
+ * still based on a merged parent, and a pull request onto that goes
+ * nowhere. `parentMerged` is the "parent merged" chip's tooltip, which
+ * names the parent and its pull request.
+ */
+export function retargetBeforePrReason(parentMerged: string): string {
+  return `${parentMerged} Retarget and restack it first, then create its pull request.`;
 }

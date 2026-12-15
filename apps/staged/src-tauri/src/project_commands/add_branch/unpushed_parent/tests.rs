@@ -6,6 +6,7 @@ use std::cell::Cell;
 
 use super::super::{add_project_branch_with, AddProjectBranchRequest};
 use super::*;
+use crate::store;
 use crate::test_utils::stack_repos::{clone_of, commit};
 use crate::test_utils::{run_git_in, TempDir, TempGitRepo};
 

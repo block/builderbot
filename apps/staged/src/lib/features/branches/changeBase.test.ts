@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { changeBaseCopy, changeBaseRefusal, retargetedPrNumber } from './changeBase';
+import {
+  changeBaseCopy,
+  changeBaseRefusal,
+  retargetBeforePrReason,
+  retargetedPrNumber,
+} from './changeBase';
 
 describe('retargetedPrNumber', () => {
   it('is the pull request while it may be open', () => {
@@ -82,5 +87,15 @@ describe('changeBaseCopy', () => {
         'It cannot be restacked right now: Branch has a detached HEAD.',
       ],
     });
+  });
+});
+
+describe('retargetBeforePrReason', () => {
+  it('says why a pull request was not created, after what the chip says', () => {
+    expect(
+      retargetBeforePrReason('feat-a (PR #101) has been merged. This branch is still based on it.')
+    ).toBe(
+      'feat-a (PR #101) has been merged. This branch is still based on it. Retarget and restack it first, then create its pull request.'
+    );
   });
 });

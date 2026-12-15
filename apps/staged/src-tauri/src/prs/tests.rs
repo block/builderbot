@@ -10,7 +10,7 @@ use super::commit::{
     with_follow_up_force_push_locked, with_follow_up_force_push_or_fail_rebase_locked,
 };
 use super::context::BranchPipelineContext;
-use super::create_pr::build_create_pr_pipeline_steps;
+use super::create_pr::{build_create_pr_pipeline_steps, PrStack};
 use super::deferred::{
     cancel_deferred_push_for_branch, defer_branch_push_with, fire_deferred_push_with,
     DeferredPushResponse,
@@ -38,6 +38,7 @@ use crate::store::{
 
 mod commit;
 mod create_pr;
+mod create_pr_stack;
 mod deferred;
 mod git_pipeline;
 mod pr_status;

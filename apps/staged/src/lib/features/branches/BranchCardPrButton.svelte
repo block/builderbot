@@ -43,12 +43,21 @@
     createQueuedSessionCanceller,
     extractPrNumber,
     extractPrUrl,
+    formatBaseBranch,
     pushTargetBranchName,
     pushTargetRef,
     type CompletedPushOutcome,
   } from './branchCardHelpers';
   import { buildPrButtonTitle } from './prButtonTooltip';
   import { derivePrPushAction } from './prButtonGitState';
+  import {
+    prBlockedBy,
+    prOffersRestack,
+    prStatusActionTitle,
+    prStatusText as statusTextOf,
+    type PrStatusFields,
+  } from './prButtonStatus';
+  import type { RestackAction, StackParent } from './stackFlags';
   import BranchPushErrorDialog from './BranchPushErrorDialog.svelte';
   import {
     buildPrMenu,
@@ -89,6 +98,21 @@
      * do not count, matching the backend's idle check.
      */
     workInFlight?: boolean;
+    /** The project branch this one is stacked on, when the project's list
+     *  has it. While its pull request may be open, this branch's status
+     *  reads "Blocked by #N" beside it. */
+    stackParent?: StackParent | null;
+    /** The restack this branch's rebase is while it carries commits of its
+     *  parent (`restackAction`). A conflicting pull request then reads
+     *  "Needs restack". */
+    restack?: RestackAction | null;
+    /** Start the branch's rebase. With it, a click on "Needs restack"
+     *  restacks. Left out while the card cannot start one. */
+    onRestack?: () => void;
+    /** Set while the branch is still based on a merged parent that it can
+     *  be moved off: "Create PR" opens the retarget instead, since a pull
+     *  request onto a merged branch goes nowhere. */
+    onRetargetBeforeCreate?: () => void;
     onOpenSession?: (sessionId: string) => void;
   }
 
@@ -100,6 +124,10 @@
     timeline,
     showButton = true,
     workInFlight = false,
+    stackParent = null,
+    restack = null,
+    onRestack,
+    onRetargetBeforeCreate,
     onOpenSession,
   }: Props = $props();
 
@@ -427,27 +455,34 @@
   // PR status display
   // =========================================================================
 
-  function getPrStatusText(): string | null {
-    if (!branch.prNumber) return null;
+  // The status as the events and the branch prop last gave it. What it
+  // reads as is in prButtonStatus.ts.
+  let prStatus = $derived<PrStatusFields>({
+    prNumber: branch.prNumber,
+    state: prStatusState,
+    draft: prStatusDraft,
+    checks: prStatusChecks,
+    reviewDecision: prStatusReviewDecision,
+    mergeable: prStatusMergeable,
+  });
 
-    if (prStatusState === 'MERGED') return 'Merged';
-    if (prStatusState === 'CLOSED') return 'Closed';
-    if (prStatusDraft) return 'Draft';
+  let prStatusText = $derived(statusTextOf(prStatus, restack));
 
-    if (prStatusChecks === 'FAILURE') return 'Checks failing';
-    if (prStatusChecks === 'PENDING') return 'Checks pending';
+  // A stacked pull request cannot land before its parent's does.
+  let blockedBy = $derived(
+    prBlockedBy(branch, prStatusState, stackParent, formatBaseBranch(branch.baseBranch))
+  );
 
-    if (prStatusReviewDecision === 'CHANGES_REQUESTED') return 'Changes requested';
-    if (prStatusReviewDecision === 'APPROVED' && prStatusMergeable) return 'Approved';
-    if (prStatusReviewDecision === 'APPROVED') return 'Approved';
-
-    if (prStatusMergeable === false) return 'Has conflicts';
-    if (prStatusChecks === 'SUCCESS') return 'Open';
-
-    return null;
-  }
-
-  let prStatusText = $derived(getPrStatusText());
+  // "Needs restack": the click restacks, and the menu opens the PR.
+  let offersRestack = $derived(
+    prOffersRestack({
+      prState,
+      pushState,
+      pushAction,
+      statusText: prStatusText,
+      canRestack: !!restack && !!onRestack,
+    })
+  );
 
   function getPrStatusIndicator(): 'success' | 'warning' | 'error' | 'neutral' | 'pending' | null {
     if (prState === 'creating') return null;
@@ -486,14 +521,8 @@
         : 'Push changes to remote';
     }
     if (prState === 'created') {
-      if (prStatusState === 'MERGED') return 'Merged';
-      if (prStatusState === 'CLOSED') return 'Closed';
-      if (prStatusDraft) return 'Draft';
-      if (prStatusChecks === 'FAILURE') return 'Checks failing';
-      if (prStatusChecks === 'PENDING') return 'Checks pending';
-      if (prStatusReviewDecision === 'CHANGES_REQUESTED') return 'Changes requested';
-      if (prStatusMergeable === false) return 'Has conflicts';
-      return `View PR${branch.prNumber ? ` #${branch.prNumber}` : ''}`;
+      if (offersRestack && restack) return restack.title;
+      return prStatusActionTitle(prStatus, restack);
     }
     if (prState === 'error') return 'PR creation failed — click for details';
     if (prState === 'creating') return 'Creating PR… (click to view)';
@@ -519,6 +548,7 @@
       hasUnpushed: prState === 'created' && hasUnpushed && pushState === 'idle',
       failedChecks,
       statusCleared: prStatusCleared,
+      blockedBy: blockedBy?.title ?? null,
       nowMs: prButtonTitleNowMs,
     })
   );
@@ -529,6 +559,12 @@
 
   function handleCreatePr(draft = false) {
     if (prState === 'creating') return;
+    // Still based on a merged parent: the app would refuse the pull
+    // request, so offer what it would ask for.
+    if (onRetargetBeforeCreate) {
+      onRetargetBeforeCreate();
+      return;
+    }
 
     prStateStore.setPrCreating(branch.id, '__pending__');
 
@@ -939,7 +975,8 @@
         handlePush(wantsForcePush);
       }
     } else if (prState === 'created') {
-      openPr();
+      if (offersRestack) onRestack?.();
+      else openPr();
     } else if (prState === 'error') {
       showPrErrorDialog = true;
     } else if (prState === 'idle') {
@@ -1018,6 +1055,7 @@
       workInFlight,
       deferredPush: branch.deferredPush,
       deferPushPending,
+      offersRestack,
     })
   );
   let showPrMenu = $derived(prMenuEntries.length > 0);
@@ -1158,6 +1196,9 @@
             {prStatusText}
           {:else}
             View PR{#if branch.prNumber}&nbsp;#{branch.prNumber}{/if}
+          {/if}
+          {#if blockedBy}
+            <span class="pr-blocked-by">· {blockedBy.label}</span>
           {/if}
         {:else if prState === 'creating'}
           Creating PR…
@@ -1433,6 +1474,12 @@
 
   .pr-status-indicator.neutral {
     background-color: var(--text-faint, #64748b);
+  }
+
+  /* "Blocked by #N", after the status it qualifies. */
+  .pr-blocked-by {
+    color: var(--text-muted);
+    font-weight: 400;
   }
 
   .pr-status-stale {

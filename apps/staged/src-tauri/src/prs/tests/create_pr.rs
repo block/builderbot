@@ -12,6 +12,7 @@ fn create_pr_pipeline_fetches_base_and_uses_origin_merge_base_for_context() {
         "",
         "feature-branch-2",
         "feature-branch",
+        None,
     );
 
     assert_eq!(steps.len(), 6);
@@ -162,7 +163,7 @@ fn the_pull_request_describes_its_branch_from_a_clone_on_a_sibling_branch() {
     run_git_in(clone.path(), &["commit", "-m", "feature-a's work"]);
 
     let steps =
-        build_create_pr_pipeline_steps("pull request", "main", "", "feature-b", "feature-b");
+        build_create_pr_pipeline_steps("pull request", "main", "", "feature-b", "feature-b", None);
     for text in commands_and_prompts(&steps) {
         assert!(
             !text.contains("HEAD)") && !text.contains("..HEAD"),
@@ -214,8 +215,14 @@ fn a_clone_without_the_local_branch_stops_the_pull_request_before_any_agent() {
         &["for-each-ref", "--format=%(refname) %(objectname)"],
     );
 
-    let steps =
-        build_create_pr_pipeline_steps("pull request", "main", "", "feature-new", "feature-new");
+    let steps = build_create_pr_pipeline_steps(
+        "pull request",
+        "main",
+        "",
+        "feature-new",
+        "feature-new",
+        None,
+    );
     let hands_off = |step: &PipelineStep| match step {
         PipelineStep::Command { on_failure, .. } => {
             matches!(on_failure, FailureStrategy::HandoffToAi { .. })
@@ -273,6 +280,7 @@ fn create_pr_handoff_prompts_open_with_instructions_the_title_check_recognises()
             draft_flag,
             "feature-branch-2",
             "feature-branch",
+            None,
         );
         let templates: Vec<&str> = steps
             .iter()
@@ -292,5 +300,40 @@ fn create_pr_handoff_prompts_open_with_instructions_the_title_check_recognises()
         for template in templates {
             assert_title_check_recognises_instructions(template);
         }
+    }
+}
+
+/// The steps as the store keeps them, one fixture per kind of pull request.
+fn steps_json(steps: &[PipelineStep]) -> String {
+    format!("{}\n", serde_json::to_string_pretty(steps).unwrap())
+}
+
+/// A branch that is stacked on nothing gets the steps, and with them every
+/// prompt an agent could be handed, that it had before stacks, byte for
+/// byte. The fixtures were written from the tree before stacks reached this
+/// pipeline.
+#[test]
+fn a_root_branchs_steps_and_prompts_are_byte_identical_to_the_ones_before_stacks() {
+    for (fixture, pr_type, draft_flag) in [
+        (
+            include_str!("fixtures/root_create_pr_steps.json"),
+            "pull request",
+            "",
+        ),
+        (
+            include_str!("fixtures/root_create_draft_pr_steps.json"),
+            "draft pull request",
+            " --draft",
+        ),
+    ] {
+        let steps = build_create_pr_pipeline_steps(
+            pr_type,
+            "main",
+            draft_flag,
+            "feature-branch-2",
+            "feature-branch",
+            None,
+        );
+        assert_eq!(steps_json(&steps), fixture, "{pr_type}");
     }
 }

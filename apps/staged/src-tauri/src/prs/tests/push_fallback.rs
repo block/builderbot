@@ -236,7 +236,7 @@ fn verifying_push_commands() -> Vec<(&'static str, String)> {
         command_at(&steps, 0).1.to_string()
     };
     let create_pr =
-        build_create_pr_pipeline_steps("pull request", "main", "", "feature-x", "feature-x");
+        build_create_pr_pipeline_steps("pull request", "main", "", "feature-x", "feature-x", None);
     let (label, create_pr_push, _) = command_at(&create_pr, 4);
     assert_eq!(label, "Push to remote");
     vec![

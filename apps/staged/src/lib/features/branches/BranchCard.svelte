@@ -94,7 +94,7 @@
   import PushParentFirstDialog from './PushParentFirstDialog.svelte';
   import { NewBranchOnTop } from './newBranchOnTop.svelte';
   import { newBranchOnTopBlocker } from '../projects/addRepoBlocker';
-  import { retargetedPrNumber, type ChangeBaseMode } from './changeBase';
+  import { retargetBeforePrReason, retargetedPrNumber, type ChangeBaseMode } from './changeBase';
   import BranchCardActionsBar from './BranchCardActionsBar.svelte';
   import BranchCardPrButton from './BranchCardPrButton.svelte';
   import BranchImagePicker from './BranchImagePicker.svelte';
@@ -878,19 +878,38 @@
   );
 
   // "Change base": from the card's menu on any base, or from the "parent
-  // merged" chip on the parent's own base, which also restacks.
+  // merged" chip on the parent's own base, which also restacks. "Create PR"
+  // on a branch with that chip opens it the same way, and says why.
   let changeBaseOpen = $state(false);
   let changeBaseMode = $state<ChangeBaseMode>('change');
   let changeBaseInitial = $state<string | null>(null);
+  let changeBaseReason = $state<string | null>(null);
 
-  function openChangeBase(mode: ChangeBaseMode, initialBase: string | null = null) {
+  function openChangeBase(
+    mode: ChangeBaseMode,
+    initialBase: string | null = null,
+    reason: string | null = null
+  ) {
     changeBaseMode = mode;
     changeBaseInitial = initialBase;
+    changeBaseReason = reason;
     changeBaseOpen = true;
   }
 
   function handleStackChipAction(chip: StackChip) {
     if (chip.action) openChangeBase('retarget-and-restack', chip.action.base);
+  }
+
+  // The retarget a merged parent's chip offers, when it offers one. A pull
+  // request is not created onto a merged parent: the PR button opens this
+  // instead.
+  const parentMergedRetarget = $derived(
+    stackStateChips.find((chip) => chip.kind === 'parent-merged' && chip.action) ?? null
+  );
+
+  function retargetBeforePr(chip: StackChip) {
+    if (!chip.action) return;
+    openChangeBase('retarget-and-restack', chip.action.base, retargetBeforePrReason(chip.title));
   }
 
   let branchIdentityWarning = $derived(gitIdentityWarning(timeline?.gitState));
@@ -2364,6 +2383,12 @@
       {timeline}
       showButton={false}
       {workInFlight}
+      {stackParent}
+      {restack}
+      onRestack={restackUnavailableReason ? undefined : () => startBranchCommandPipeline('rebase')}
+      onRetargetBeforeCreate={parentMergedRetarget
+        ? () => retargetBeforePr(parentMergedRetarget)
+        : undefined}
       onOpenSession={(sid) => {
         sessionMgr.openSessionId = sid;
       }}
@@ -2711,6 +2736,7 @@
   branchName={branch.branchName}
   currentBase={branch.baseBranch}
   initialBase={changeBaseInitial}
+  reason={changeBaseReason}
   prNumber={retargetedPrNumber(branch)}
   onChangeBase={(baseBranch) => commands.changeBranchBase(branch.id, baseBranch)}
   onRestack={restackUnavailableReason ? undefined : () => startBranchCommandPipeline('rebase')}

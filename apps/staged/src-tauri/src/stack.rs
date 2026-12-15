@@ -31,6 +31,7 @@ pub(crate) mod git_flag_inputs;
 pub(crate) mod inputs;
 #[cfg(test)]
 mod tests;
+pub(crate) mod unpushed;
 
 /// A branch's place in its project's stacks. Derived on every read of the
 /// branch list and never stored.

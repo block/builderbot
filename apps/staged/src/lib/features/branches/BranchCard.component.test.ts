@@ -51,6 +51,15 @@ interface ChangeBaseDialogProps {
   onChangeBase?: (baseBranch: string) => unknown;
   onRestack?: () => void | Promise<void>;
   restackUnavailableReason?: string | null;
+  reason?: string | null;
+}
+
+/** The props the card hands its PR button, which is stubbed out. */
+interface PrButtonProps {
+  stackParent?: { prNumber: number | null; prState: string | null; baseBranch?: string } | null;
+  restack?: { title: string } | null;
+  onRestack?: () => void;
+  onRetargetBeforeCreate?: () => void;
 }
 
 /** The props the card hands its "more" menu, which is stubbed out. */
@@ -75,6 +84,7 @@ const {
   sessionModal,
   newSessionModal,
   changeBaseDialog,
+  prButton,
   pushFirstDialog,
   actionsBar,
   headerInfo,
@@ -92,6 +102,7 @@ const {
     sessionModal: { props: null as SessionModalProps | null },
     newSessionModal: { props: null as NewSessionModalProps | null },
     changeBaseDialog: { props: null as ChangeBaseDialogProps | null },
+    prButton: { props: null as PrButtonProps | null },
     pushFirstDialog: { props: null as PushFirstDialogProps | null },
     actionsBar: { props: null as ActionsBarProps | null },
     headerInfo: { real: false },
@@ -221,7 +232,13 @@ vi.mock('./PushParentFirstDialog.svelte', () => ({
     pushFirstDialog.props = props;
   },
 }));
-vi.mock('./BranchCardPrButton.svelte', () => import('../sessions/testStubs/EmptyStub.svelte'));
+// The PR button renders nothing and records the props the card gave it. The
+// button is covered by its own component tests.
+vi.mock('./BranchCardPrButton.svelte', () => ({
+  default: (_anchor: unknown, props: PrButtonProps) => {
+    prButton.props = props;
+  },
+}));
 vi.mock(
   './BranchImagePicker.svelte',
   () => import('../sessions/testStubs/BranchImagePickerStub.svelte')
@@ -384,6 +401,7 @@ afterEach(() => {
   sessionModal.props = null;
   newSessionModal.props = null;
   changeBaseDialog.props = null;
+  prButton.props = null;
   pushFirstDialog.props = null;
   actionsBar.props = null;
   headerInfo.real = false;
@@ -929,6 +947,51 @@ describe('BranchCard header repo label', () => {
           expect(cmd.rebaseBranch.mock.calls[0][0]).toBe('branch-1');
         });
 
+        it('opens the same retarget from "Create PR", and says why no pull request was made', () => {
+          stackedHeader(stackedOnApi, { stackParent: mergedParent });
+          expect(prButton.props!.stackParent).toEqual(mergedParent);
+          expect(changeBaseDialog.props!.open).toBe(false);
+
+          prButton.props!.onRetargetBeforeCreate!();
+          flushSync();
+
+          const dialog = changeBaseDialog.props!;
+          expect(dialog.open).toBe(true);
+          expect(dialog.mode).toBe('retarget-and-restack');
+          expect(dialog.initialBase).toBe('main');
+          expect(dialog.reason).toBe(
+            'feat-auth-api (PR #101) has been merged. This branch is still based on it. Retarget and restack it first, then create its pull request.'
+          );
+          // No pull request yet, so none is retargeted.
+          expect(dialog.prNumber).toBeNull();
+        });
+
+        it('gives the reason only when the dialog is opened for a pull request', () => {
+          const { meta } = stackedHeader(stackedOnApi, { stackParent: mergedParent });
+          prButton.props!.onRetargetBeforeCreate!();
+          flushSync();
+          expect(changeBaseDialog.props!.reason).not.toBeNull();
+          changeBaseDialog.props!.open = false;
+          flushSync();
+
+          mergedChip(meta).click();
+          flushSync();
+          expect(changeBaseDialog.props!.open).toBe(true);
+          expect(changeBaseDialog.props!.reason).toBeNull();
+
+          changeBaseDialog.props!.open = false;
+          flushSync();
+          actionsBar.props!.onChangeBase!();
+          flushSync();
+          expect(changeBaseDialog.props!.reason).toBeNull();
+        });
+
+        it('leaves "Create PR" to the app when there is no retarget to offer', () => {
+          // The parent's base is not known, so the chip has no action.
+          stackedHeader(stackedOnApi, { stackParent: { prNumber: 101, prState: 'MERGED' } });
+          expect(prButton.props!.onRetargetBeforeCreate).toBeUndefined();
+        });
+
         it('leaves the chip as text on a card whose worktree failed', () => {
           const { meta } = stackedHeader(withPr, {
             stackParent: mergedParent,
@@ -945,6 +1008,57 @@ describe('BranchCard header repo label', () => {
           });
 
           expect(mergedChip(meta).tagName).toBe('SPAN');
+        });
+      });
+
+      describe('the PR button', () => {
+        it('creates a pull request without a retarget while the parent is open', () => {
+          const parent = { prNumber: 101, prState: 'OPEN', baseBranch: 'origin/main' };
+          stackedHeader(stackedOnApi, { stackParent: parent });
+
+          expect(prButton.props!.stackParent).toEqual(parent);
+          expect(prButton.props!.onRetargetBeforeCreate).toBeUndefined();
+          expect(prButton.props!.restack).toBeNull();
+        });
+
+        it('is given the restack, and starts the rebase that restacks, once git says the branch carries its parent', async () => {
+          cmd.getBranchTimeline.mockResolvedValue(
+            timelineWithStackFlags({
+              needsRestack: false,
+              parentRewritten: false,
+              containsMergedParent: true,
+              parentCommits: {
+                tipSha: 'a'.repeat(40),
+                count: 3,
+                mergedPrNumber: 101,
+                mergedBranchName: 'feat-auth-api',
+              },
+            })
+          );
+          stackedHeader({
+            projectRepoId: repo.id,
+            branchName: 'feat-auth-ui',
+            baseBranch: 'origin/main',
+            prNumber: 102,
+            prState: 'OPEN',
+            stack: {
+              parentBranchId: null,
+              externalBase: null,
+              depth: 0,
+              position: 0,
+              cycle: false,
+            },
+          });
+
+          await vi.waitFor(() => {
+            flushSync();
+            expect(prButton.props!.restack?.title).toContain('Restack');
+          });
+          expect(cmd.rebaseBranch).not.toHaveBeenCalled();
+
+          prButton.props!.onRestack!();
+          await vi.waitFor(() => expect(cmd.rebaseBranch).toHaveBeenCalledTimes(1));
+          expect(cmd.rebaseBranch.mock.calls[0][0]).toBe('branch-1');
         });
       });
 

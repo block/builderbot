@@ -1,7 +1,10 @@
 //! MCP server for project sessions.
 //! Exposes the repo-session tools (`start_repo_session`, `wait_for_repo_session`,
-//! `wake_when_repo_sessions_end`, `cancel_repo_session`, `continue_repo_session`) and
-//! `add_project_repo` to the agent.
+//! `wake_when_repo_sessions_end`, `cancel_repo_session`, `continue_repo_session`),
+//! `add_project_repo` and `add_repo_branch` to the agent.
+//!
+//! A repository in the project is named by `repo` + `subpath`, and a branch
+//! of it by name ([`repo_target`]). A repo session runs on one branch.
 
 use std::sync::Arc;
 
@@ -18,24 +21,28 @@ use crate::mcp_progress::send_progress_keepalives;
 use crate::session_commands::{CommitMode, ContinueOutcome};
 use crate::session_runner::{SessionRegistry, TurnCancellation};
 use crate::store::{
-    AcpConfigSelection, Branch, MessageRole, ProjectRepo, Session, SessionMessage, SessionStatus,
-    Store,
+    AcpConfigSelection, MessageRole, Session, SessionMessage, SessionStatus, Store,
 };
 
+mod add_branch;
+mod branch_setup;
 pub(crate) mod cancel;
 mod commit_mode;
+mod repo_target;
 mod wait;
 mod wake;
 pub(crate) mod wakeup_target;
 
+use branch_setup::BranchSetup;
 use commit_mode::RepoSessionCommitMode;
+use repo_target::ResolvedRepoTarget;
 
 /// What outcome the caller expects from a `start_repo_session` call.
 #[derive(Debug, Clone, Copy, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum RepoSessionOutcome {
-    /// The session should produce a "detached" note in the repository — a note that
-    /// stands alone in the repo's visible timeline, not aggregated under a project note.
+    /// The session should produce a "detached" note on the branch — a note that
+    /// stands alone in the branch's visible timeline, not aggregated under a project note.
     /// A note stub is created and the agent is instructed to deliver the note by calling
     /// the `write_note` tool (its assistant text is not saved).
     NoteInRepo,
@@ -43,14 +50,14 @@ enum RepoSessionOutcome {
     /// is created and the agent is instructed to commit with a signed-off conventional
     /// commit message.
     Commit,
-    /// The session should run an AI code review of the changes on the repo's branch.
+    /// The session should run an AI code review of the changes on the branch.
     /// A review record is created and populated with a confidence title and inline
     /// comments when the session completes.
     CodeReview,
     /// The session should produce a note attached to this project session's parent
     /// project note. Behaves like `NoteInRepo` (a note stub bound to the spawned repo
     /// session) but the note is additionally linked to the parent via
-    /// `parent_project_note_id`, so it is hidden from the repo's visible timeline and
+    /// `parent_project_note_id`, so it is hidden from the branch's visible timeline and
     /// aggregated under the parent (referenced as `#note:<id>`).
     ChildNote,
 }
@@ -62,7 +69,7 @@ enum RepoSessionOutcome {
 /// post-completion hooks. The note is bound to the spawned repo session. When `parent_project_note_id`
 /// is `Some` (a `child_note` outcome with a parent project note in scope), the
 /// note is additionally attached to that parent so it is aggregated under it and
-/// excluded from the repo's visible timeline. When `None`, the note falls back to
+/// excluded from the branch's visible timeline. When `None`, the note falls back to
 /// a plain detached note — identical to a `note_in_repo` outcome — rather than
 /// erroring; this is the safe behavior when a `child_note` is requested without a
 /// parent in scope (e.g. a non-project session).
@@ -118,8 +125,13 @@ struct StartRepoSessionParams {
     /// Must match exactly the subpath used when the repo was added to the project.
     /// Use `null` / omit if the repo was added without a subpath (whole-repo).
     pub subpath: Option<String>,
+    /// Branch of the repository to run the session on, by its name in the project
+    /// (e.g. "fix-login"), as the project information lists it.
+    /// Omit it when the repository has one branch in the project: that branch is used.
+    /// A repository with several branches needs it: a call without it fails and lists the names.
+    pub branch: Option<String>,
     /// Instructions to give the agent, stating this session's one goal. Notes previously
-    /// created for this repo are available to the session, so you can refer to them by name
+    /// created on this branch are available to the session, so you can refer to them by name
     /// (e.g. "refer to the architecture overview note") or by hashtag reference such as
     /// `#note:<id>`, `#commit:<sha>`, or `#review:<id>`; that is how work following on from
     /// an earlier session gets its context, rather than by reusing that session.
@@ -132,29 +144,32 @@ struct StartRepoSessionParams {
     /// artifact (if any) is created in the database.
     ///
     /// - `"child_note"`: Prefer this for research/planning spawned by this project
-    ///   session, so the work attaches to this project note and stays out of the repo's
+    ///   session, so the work attaches to this project note and stays out of the branch's
     ///   visible timeline. The returned `artifact.id` is the child note's id; reference
     ///   it from the project note as `#note:<id>`. Useful for architecture overviews,
     ///   plans, research, and reviews delegated from a project session.
-    /// - `"note_in_repo"`: A "detached" note that stands alone in the repo's visible
-    ///   timeline. Use this only when the note should stand alone in the repo rather than
+    /// - `"note_in_repo"`: A "detached" note that stands alone in the branch's visible
+    ///   timeline. Use this only when the note should stand alone on the branch rather than
     ///   be aggregated under this project note.
     /// - `"commit"`: Use this to request code changes. Agent makes code changes and
     ///   creates a signed-off commit with a conventional commit message.
     /// - `"code_review"`: Use this to request an AI code review of the changes on the
-    ///   repo's branch. Produces a review with a confidence title and inline comments
+    ///   branch. Produces a review with a confidence title and inline comments
     ///   anchored to the diff.
     pub expected_outcome: RepoSessionOutcome,
-    /// How a `"commit"` session runs beside the repository's other sessions.
-    /// Omit it for the default, `"serial"`: commit sessions in one repository
+    /// How a `"commit"` session runs beside the branch's other sessions.
+    /// Omit it for the default, `"serial"`: commit sessions on one branch
     /// run one at a time, in the order started, each seeing the work before it.
     ///
     /// `"independent"` implements the change in a private worktree, in parallel
-    /// with the repository's other sessions, then lands its commits on the
+    /// with the branch's other sessions, then lands its commits on the
     /// branch in the order the sessions were started. Use it only for a change
-    /// that does not depend on other unfinished work in that repository and is
+    /// that does not depend on other unfinished work on that branch and is
     /// unlikely to touch the same files. A session that builds on another
     /// session's output should wait for that session or stay serial.
+    ///
+    /// Sessions on different branches of one repository need neither mode to
+    /// run side by side: each branch has its own worktree and its own queue.
     ///
     /// Only valid with `expected_outcome: "commit"`. Where it is not available
     /// (a remote workspace, or an agent that cannot land from a second
@@ -239,11 +254,6 @@ struct RepoSessionHandle {
     session_id: String,
     artifact_kind: RepoArtifactKind,
     artifact_id: String,
-}
-
-struct ResolvedRepoTarget {
-    repo: ProjectRepo,
-    branch: Branch,
 }
 
 /// The `start_line` / `end_line` pair reported for a review comment.
@@ -430,63 +440,16 @@ impl ProjectToolsHandler {
             .map(|()| true)
     }
 
+    /// The repo row and the branch a `start_repo_session` call names. See
+    /// [`repo_target::resolve_repo_target`] for the rules. Synchronous store
+    /// reads; run it through [`Self::blocking`].
     fn resolve_repo_target(
         &self,
         repo_slug: &str,
         subpath: Option<&str>,
+        branch: Option<&str>,
     ) -> Result<ResolvedRepoTarget, String> {
-        let repos = self
-            .store
-            .list_project_repos(&self.project_id)
-            .map_err(|e| format!("Error listing repos: {e}"))?;
-        let repo = repos
-            .iter()
-            .find(|r| r.github_repo == repo_slug && r.subpath.as_deref() == subpath)
-            .cloned()
-            .ok_or_else(|| {
-                let available = repos
-                    .iter()
-                    .map(|r| match r.subpath.as_deref() {
-                        Some(sp) => format!("{} (subpath: {sp})", r.github_repo),
-                        None => r.github_repo.clone(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!(
-                    "Repository '{}' with subpath {:?} not found in project. Available repos: {}",
-                    repo_slug, subpath, available
-                )
-            })?;
-
-        let branches = self
-            .store
-            .list_branches_for_project(&self.project_id)
-            .map_err(|e| format!("Error listing branches: {e}"))?;
-        let branch = branches
-            .into_iter()
-            .find(|b| b.project_repo_id.as_deref() == Some(repo.id.as_str()))
-            .ok_or_else(|| {
-                format!(
-                    "No branch found for repo '{}'. Ensure the repo has been fully set up via add_project_repo before starting a session.",
-                    repo.github_repo
-                )
-            })?;
-
-        if branch.workspace_name.is_none() {
-            let has_workdir = self
-                .store
-                .get_workdir_for_branch(&branch.id)
-                .map_err(|e| format!("Error looking up worktree: {e}"))?
-                .is_some();
-            if !has_workdir {
-                return Err(format!(
-                    "No worktree found for repo '{}'. Ensure the repo has been fully set up via add_project_repo before starting a session.",
-                    repo.github_repo
-                ));
-            }
-        }
-
-        Ok(ResolvedRepoTarget { repo, branch })
+        repo_target::resolve_repo_target(&self.store, &self.project_id, repo_slug, subpath, branch)
     }
 
     fn encode_repo_session_handle(
@@ -870,16 +833,17 @@ impl ProjectToolsHandler {
 #[tool_router]
 impl ProjectToolsHandler {
     #[tool(
-        description = "Enqueue an agent session in one of the project's repositories and return immediately with an opaque `repo_session_id`. Set `expected_outcome`: prefer `\"child_note\"` for research/planning spawned by this project session (the note attaches to this project note and stays out of the repo's visible timeline), use `\"note_in_repo\"` for a detached note that should stand alone in the repo, `\"commit\"` for code changes and a signed-off conventional commit, or `\"code_review\"` for an AI code review of the changes on the repo's branch. Each repo session is a single artifact — one note, one commit, or one review — with one goal and one outcome, not an ongoing worker: start a new session for every new piece of work, even in the same repo and even when it follows directly from an earlier session — a next step, a follow-up note, another commit, a review of a commit, or applying review feedback as a new commit. Earlier notes and artifacts are already in the branch history of new sessions in the same repo; point to them with hashtag references such as `#note:<id>`, `#commit:<sha>`, and `#review:<id>`, so an earlier session does not need to be reused for its context. Commit sessions in one repository run one at a time, in the order started; `commit_mode: \"independent\"` has a commit session implement in a private worktree in parallel with the others and then land its commits in start order, for a change that does not depend on other unfinished work in that repository and is unlikely to touch the same files. The `repo` + `subpath` combination must exactly match an entry already in the project."
+        description = "Enqueue an agent session on a branch of one of the project's repositories and return immediately with an opaque `repo_session_id`. Set `expected_outcome`: prefer `\"child_note\"` for research/planning spawned by this project session (the note attaches to this project note and stays out of the branch's visible timeline), use `\"note_in_repo\"` for a detached note that should stand alone on the branch, `\"commit\"` for code changes and a signed-off conventional commit, or `\"code_review\"` for an AI code review of the changes on the branch. Each repo session is a single artifact — one note, one commit, or one review — with one goal and one outcome, not an ongoing worker: start a new session for every new piece of work, even in the same repo and even when it follows directly from an earlier session — a next step, a follow-up note, another commit, a review of a commit, or applying review feedback as a new commit. Earlier notes and artifacts of a branch are already in the branch history of new sessions on the same branch; point to them with hashtag references such as `#note:<id>`, `#commit:<sha>`, and `#review:<id>`, so an earlier session does not need to be reused for its context. A session on another branch does not have that history, also when the two are branches of one repository: only project notes reach every branch, so anything else it needs goes in its instructions. Commit sessions on one branch run one at a time, in the order started; `commit_mode: \"independent\"` has a commit session implement in a private worktree in parallel with the others and then land its commits in start order, for a change that does not depend on other unfinished work on that branch and is unlikely to touch the same files. Branches of one repository each have their own worktree and queue, so sessions on different branches run side by side. The `repo` + `subpath` combination must exactly match an entry already in the project. A repository with one branch in the project needs no `branch`; one with several needs the name of the branch to work on, and a call without it fails with the list of names."
     )]
     async fn start_repo_session(
         &self,
         Parameters(p): Parameters<StartRepoSessionParams>,
     ) -> String {
         log::debug!(
-            "[project_mcp] start_repo_session called: repo={:?} subpath={:?} expected_outcome={:?} commit_mode={:?} provider={:?} instructions={:?}",
+            "[project_mcp] start_repo_session called: repo={:?} subpath={:?} branch={:?} expected_outcome={:?} commit_mode={:?} provider={:?} instructions={:?}",
             p.repo,
             p.subpath,
+            p.branch,
             p.expected_outcome,
             p.commit_mode,
             self.provider,
@@ -890,9 +854,11 @@ impl ProjectToolsHandler {
                 Ok(requested) => requested,
                 Err(e) => return e,
             };
-        let (repo, subpath) = (p.repo.clone(), p.subpath.clone());
+        let (repo, subpath, branch) = (p.repo.clone(), p.subpath.clone(), p.branch.clone());
         let target = match self
-            .blocking(move |handler| handler.resolve_repo_target(&repo, subpath.as_deref()))
+            .blocking(move |handler| {
+                handler.resolve_repo_target(&repo, subpath.as_deref(), branch.as_deref())
+            })
             .await
             .and_then(|target| target)
         {
@@ -1037,6 +1003,7 @@ impl ProjectToolsHandler {
             },
             "repo": target.repo.github_repo,
             "subpath": target.repo.subpath,
+            "branch": target.branch.branch_name,
             "branch_id": target.branch.id,
             "message": start_repo_session_next_step(&repo_session_id),
         });
@@ -1139,7 +1106,7 @@ impl ProjectToolsHandler {
     }
 
     #[tool(
-        description = "Send a follow-up message to a repo session started by `start_repo_session`, only to keep it on course toward the goal it already has: a correction mid-run, the answer to a question it raised, or a retry or fix of a failed, cancelled, or unsatisfactory result for that same outcome. Do not use it to hand the session new work: each repo session is one artifact with one goal, not an ongoing worker, so a next step, a follow-up note, another commit, a review of a commit, or applying review feedback as a new commit each needs a new `start_repo_session`, even in the same repo — earlier notes and artifacts are already in the branch history of new sessions in the same repo, where hashtag references can point to them. A running session receives the message within seconds without being stopped, so its work so far is kept; a completed, cancelled, failed, or paused session is resumed with the message as its next instruction. Do not resume a paused session that Staged held back because a tool call may have been running until the state of its work has been checked (see `wait_for_repo_session`). A session that has not started yet cannot take a message — wait for it to run, or cancel it and start a new one. An independent commit session that has implemented and has yet to land its commits is different: a message for it is kept and goes with the request to land, and if its landing was stopped or failed it goes back on the queue to land again. One whose commits have landed is not resumed where it stopped either: it starts again in the same conversation, in a new private worktree at the branch's current tip, and what it commits then is landed like the first time. It needs one of the branch's parallel slots for that, so the message is not delivered while the branch already has its limit of sessions working in parallel. When correcting or retrying the session's own goal and its work so far is still wanted, prefer this over cancelling and starting over. Returns the session's current state together with how the message was delivered, or why it was not. The activity's last user-message time is when the session's agent most recently received any user message — the original instructions included, not only this one — so to confirm this message landed, compare it with the time you made this call."
+        description = "Send a follow-up message to a repo session started by `start_repo_session`, only to keep it on course toward the goal it already has: a correction mid-run, the answer to a question it raised, or a retry or fix of a failed, cancelled, or unsatisfactory result for that same outcome. Do not use it to hand the session new work: each repo session is one artifact with one goal, not an ongoing worker, so a next step, a follow-up note, another commit, a review of a commit, or applying review feedback as a new commit each needs a new `start_repo_session`, even on the same branch — earlier notes and artifacts are already in the branch history of new sessions on the same branch, where hashtag references can point to them. A running session receives the message within seconds without being stopped, so its work so far is kept; a completed, cancelled, failed, or paused session is resumed with the message as its next instruction. Do not resume a paused session that Staged held back because a tool call may have been running until the state of its work has been checked (see `wait_for_repo_session`). A session that has not started yet cannot take a message — wait for it to run, or cancel it and start a new one. An independent commit session that has implemented and has yet to land its commits is different: a message for it is kept and goes with the request to land, and if its landing was stopped or failed it goes back on the queue to land again. One whose commits have landed is not resumed where it stopped either: it starts again in the same conversation, in a new private worktree at the branch's current tip, and what it commits then is landed like the first time. It needs one of the branch's parallel slots for that, so the message is not delivered while the branch already has its limit of sessions working in parallel. When correcting or retrying the session's own goal and its work so far is still wanted, prefer this over cancelling and starting over. Returns the session's current state together with how the message was delivered, or why it was not. The activity's last user-message time is when the session's agent most recently received any user message — the original instructions included, not only this one — so to confirm this message landed, compare it with the time you made this call."
     )]
     async fn continue_repo_session(
         &self,
@@ -1214,7 +1181,7 @@ impl ProjectToolsHandler {
     }
 
     #[tool(
-        description = "Add a GitHub repository to the current project. Use this when the task requires a repository that isn't yet in the project. Returns once the repository worktree is ready; any setup actions then run in the background."
+        description = "Add a GitHub repository to the current project. Use this when the task requires a repository that isn't yet in the project. A repository the project already has is refused: to work on another branch of it, use `add_repo_branch`. Returns once the repository worktree is ready; any setup actions then run in the background."
     )]
     async fn add_project_repo(&self, Parameters(p): Parameters<AddProjectRepoParams>) -> String {
         log::debug!(
@@ -1291,6 +1258,7 @@ impl ProjectToolsHandler {
         };
 
         let github_repo = effective_repo.clone();
+        let subpath = p.subpath.clone();
         // The add hands back the branch it wrote. The rest of this call acts
         // on that row: looking a branch up by the repo would find the repo's
         // oldest one, which is the new one only while a repo holds a single
@@ -1313,114 +1281,62 @@ impl ProjectToolsHandler {
         .await
         {
             Ok(added) => added.branch,
-            Err(e) => return format!("Error adding repo: {e}"),
+            Err(e) => {
+                // A repository the project already has is the refusal an
+                // agent can act on: what it wants is usually another branch
+                // of it, which is `add_repo_branch`'s to add.
+                let attached = github_repo.clone();
+                let hint = self
+                    .blocking(move |handler| {
+                        repo_target::attached_repo_hint(
+                            &handler.store,
+                            &handler.project_id,
+                            &attached,
+                            subpath.as_deref(),
+                        )
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                return add_repo_error(&e, hint.as_deref());
+            }
         };
 
-        // Notify the UI so the repo appears immediately
-        crate::web_server::emit_to_all(
-            &self.app_handle,
-            "project-setup-progress",
-            self.project_id.clone(),
-        );
-
-        // For local branches, set up the git worktree
-        if branch.workspace_name.is_none() {
-            log::debug!(
-                "[project_mcp] add_project_repo: setting up worktree for branch {}",
-                branch.branch_name
-            );
-            let branch_id = branch.id.clone();
-            let store = Arc::clone(&self.store);
-            let app_handle = self.app_handle.clone();
-            let worktree_result = tauri::async_runtime::spawn_blocking(move || {
-                // We need to run the worktree setup synchronously
-                // Reuse the core logic from branches::setup_worktree
-                crate::branches::setup_worktree_sync(&store, &branch_id, &app_handle)
-            })
-            .await;
-
-            match worktree_result {
-                Ok(Ok(path)) => {
-                    log::debug!("[project_mcp] add_project_repo: worktree ready at {}", path);
-                    // Notify UI that the worktree is ready so branch state updates
-                    crate::web_server::emit_to_all(
-                        &self.app_handle,
-                        "project-setup-progress",
-                        self.project_id.clone(),
-                    );
-                }
-                Ok(Err(e)) => {
-                    log::warn!(
-                        "[project_mcp] add_project_repo: worktree setup failed (continuing): {e}"
-                    );
-                    // Don't abort — return the repo even if worktree setup failed
-                    return format!(
-                        "Added repository {github_repo} to project (worktree setup failed: {e})"
-                    );
-                }
-                Err(e) => {
-                    log::warn!(
-                        "[project_mcp] add_project_repo: worktree task panicked (continuing): {e}"
-                    );
-                    return format!(
-                        "Added repository {github_repo} to project (worktree task error: {e})"
-                    );
-                }
+        match self.set_up_added_branch(&branch, "add_project_repo").await {
+            BranchSetup::WorktreeReady { runs_setup_actions } => {
+                worktree_ready_reply(&github_repo, runs_setup_actions)
             }
-
-            // Prerun waits out any in-flight action detection and then runs
-            // each setup action to completion — minutes, against an MCP
-            // client's request timeout. Nothing in the reply derives from it,
-            // so the whole tail is detached. Structurally this is now the
-            // Tauri `add_project_repo` command's spawned setup task.
-            let store = Arc::clone(&self.store);
-            let app_handle = self.app_handle.clone();
-            let project_id = self.project_id.clone();
-            let branch_id = branch.id.clone();
-            let executor = self.action_executor.clone();
-            let act_registry = self.action_registry.clone();
-            tauri::async_runtime::spawn(async move {
-                // Run detect_actions + prerun actions if we have an executor
-                if let (Some(executor), Some(act_registry)) = (executor, act_registry) {
-                    if let crate::branches::PrerunOutcome::Ran(_) =
-                        crate::branches::claim_and_run_prerun_actions(
-                            &store,
-                            &app_handle,
-                            &branch_id,
-                            &executor,
-                            &act_registry,
-                            None,
-                            "project_mcp add_project_repo",
-                        )
-                        .await
-                    {
-                        // Notify UI that prerun actions finished
-                        crate::web_server::emit_to_all(
-                            &app_handle,
-                            "project-setup-progress",
-                            project_id,
-                        );
-                    }
-                } else {
-                    log::debug!(
-                        "[project_mcp] add_project_repo: no action executor available, skipping prerun actions"
-                    );
-                }
-            });
-
-            // The reply is the agent's whole account of what just happened, so
-            // it only promises setup actions when the task above can actually
-            // run them. Whether the executor is there is known right here,
-            // synchronously — the task's other way out (losing the one-shot
-            // setup claim) isn't, but the branch was created moments ago by
-            // this call, so nothing else has had it to claim.
-            return worktree_ready_reply(
-                &github_repo,
-                self.action_executor.is_some() && self.action_registry.is_some(),
-            );
+            // Don't abort — return the repo even if worktree setup failed
+            BranchSetup::WorktreeFailed(cause) => {
+                format!("Added repository {github_repo} to project ({cause})")
+            }
+            BranchSetup::Remote => format!("Added repository {github_repo} to project"),
         }
+    }
 
-        format!("Added repository {github_repo} to project")
+    #[tool(description = add_branch::DESCRIPTION)]
+    async fn add_repo_branch(
+        &self,
+        Parameters(p): Parameters<add_branch::AddRepoBranchParams>,
+    ) -> String {
+        log::debug!(
+            "[project_mcp] add_repo_branch called: repo={:?} subpath={:?} branch_name={:?} base_branch={:?}",
+            p.repo,
+            p.subpath,
+            p.branch_name,
+            p.base_branch,
+        );
+        self.add_repo_branch_now(p).await
+    }
+}
+
+/// `add_project_repo`'s answer when the add was refused. `attached_hint` is
+/// [`repo_target::attached_repo_hint`]: what to do instead when the
+/// repository is in the project already.
+fn add_repo_error(error: &str, attached_hint: Option<&str>) -> String {
+    match attached_hint {
+        Some(hint) => format!("Error adding repo: {error} {hint}"),
+        None => format!("Error adding repo: {error}"),
     }
 }
 
@@ -1642,7 +1558,7 @@ mod tests {
         let children = store.list_child_notes(&parent.id).unwrap();
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].id, note.id);
-        // ...but excluded from the repo's visible timeline.
+        // ...but excluded from the branch's visible timeline.
         assert!(store.list_notes_for_branch(&branch.id).unwrap().is_empty());
         // Agent branch history still sees it, so `#note:<id>` citations resolve.
         let history = store.list_all_notes_for_branch(&branch.id).unwrap();
@@ -1921,12 +1837,15 @@ mod tests {
         assert!(start.contains("start a new session for every new piece of work"));
         assert!(start.contains("even in the same repo"));
         assert!(start.contains("applying review feedback as a new commit"));
-        // A child note stays out of the repo's visible timeline, so a repo
+        // A child note stays out of the branch's visible timeline, so a repo
         // session is not described as an artifact "on the timeline".
         assert!(!start.contains("artifact on the timeline"));
-        // Earlier work reaches a new session through the branch history of
-        // that repo only; a hashtag reference does not carry it elsewhere.
-        assert!(start.contains("already in the branch history of new sessions in the same repo"));
+        // Earlier work reaches a new session through the history of its
+        // branch only; a hashtag reference does not carry it elsewhere, not
+        // even to another branch of the same repository.
+        assert!(start.contains("already in the branch history of new sessions on the same branch"));
+        assert!(!start.contains("new sessions in the same repo"));
+        assert!(start.contains("A session on another branch does not have that history"));
         assert!(start.contains("point to them with hashtag references"));
         assert!(!start.contains("visible to the new session through hashtag references"));
         // A session that stopped to ask a question reports `completed`, so
@@ -1972,8 +1891,8 @@ mod tests {
             "instructions must state one goal: {instructions}"
         );
         assert!(
-            instructions.contains("created for this repo are available to the session"),
-            "instructions must scope earlier notes to the repo: {instructions}"
+            instructions.contains("created on this branch are available to the session"),
+            "instructions must scope earlier notes to the branch: {instructions}"
         );
         assert!(
             instructions.contains("rather than by reusing that session"),
@@ -2272,7 +2191,8 @@ mod tests {
         assert!(description.contains("Do not use it to hand the session new work"));
         assert!(description.contains("not an ongoing worker"));
         assert!(description.contains("needs a new `start_repo_session`"));
-        assert!(description.contains("in the branch history of new sessions in the same repo"));
+        assert!(description.contains("in the branch history of new sessions on the same branch"));
+        assert!(!description.contains("new sessions in the same repo"));
         assert!(!description.contains("visible to new sessions through hashtag references"));
         assert!(description.contains(
             "When correcting or retrying the session's own goal and its work so far is still wanted, prefer this over cancelling"

@@ -49,7 +49,9 @@ pub(crate) struct TargetSummary {
     /// `note`, `commit` or `review`.
     pub(crate) artifact_type: &'static str,
     /// The repo the session works in (`org/repo`, with its subpath when it
-    /// has one). `None` when the session or its branch is gone.
+    /// has one), and the branch when the project has several branches of
+    /// that repo: the repo alone does not say which one the session is on
+    /// then. `None` when the session or its branch is gone.
     pub(crate) repo: Option<String>,
     /// The state as the repo-session tools name it, or [`DELETED_STATE`].
     pub(crate) state: &'static str,
@@ -141,10 +143,23 @@ fn repo_label(store: &Store, session: &Session) -> Option<String> {
         .get_project_repo(branch.project_repo_id.as_deref()?)
         .ok()
         .flatten()?;
-    Some(match repo.subpath.as_deref().filter(|s| !s.is_empty()) {
+    // A branch read that fails leaves the label as it is for a repo with
+    // one branch: the line still names the session and its repo.
+    let has_siblings = store
+        .list_branches_for_project(&branch.project_id)
+        .is_ok_and(|branches| {
+            branches.iter().any(|other| {
+                other.id != branch.id && other.project_repo_id.as_deref() == Some(repo.id.as_str())
+            })
+        });
+    let mut label = match repo.subpath.as_deref().filter(|s| !s.is_empty()) {
         Some(subpath) => format!("{} ({subpath})", repo.github_repo),
         None => repo.github_repo,
-    })
+    };
+    if has_siblings {
+        label.push_str(&format!(", branch `{}`", branch.branch_name));
+    }
+    Some(label)
 }
 
 /// The reference to the artifact a target's handle names, when it has

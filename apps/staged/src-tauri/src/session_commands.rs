@@ -63,6 +63,9 @@ mod restart;
 mod schedule;
 pub(crate) mod stop_children;
 
+#[cfg(test)]
+mod branch_addressing_tests;
+
 pub use convert::start_queued_session_in_parallel_for_branch;
 #[cfg(test)]
 pub(crate) use independent::independent_mode_refusal;
@@ -5248,19 +5251,33 @@ one outcome. Do not use one repo session as an ongoing worker that you keep feed
 may steer a repo session or restart it with a message, but only toward that session's own goal. \
 Every new piece of work gets a new `start_repo_session`, even in the same repo and even when it \
 follows directly from an earlier session: a next step, a follow-up note, another commit, a review \
-of a commit, or applying review feedback as a new commit. Notes and other earlier artifacts are \
-already in the branch history of new repo sessions in the same repo; point to them with hashtag \
-references, so reusing a session is not needed for its context.";
+of a commit, or applying review feedback as a new commit. Notes and other earlier artifacts of a \
+branch are already in the branch history of new repo sessions on the same branch; point to them \
+with hashtag references, so reusing a session is not needed for its context. A session on \
+another branch does not have that history, also when the two are branches of one repository: \
+only project notes reach every branch, so say in its instructions what else it needs to know.";
 
-/// When a commit session may run beside the repository's other sessions.
+/// How a project session names a branch, for a project that holds several
+/// branches of one repository. Local prompt only: a remote project's
+/// repositories have one branch each, since a workspace has one checkout
+/// per repository.
+const PROJECT_SESSION_BRANCH_ADDRESSING_GUIDANCE: &str = "A repository in this project has one \
+or more branches, listed in the project information below. A repo session runs on one branch, \
+named by `repo`, `subpath` and `branch`. While a repository has one branch here, `branch` can be \
+left out. Once it has several, `start_repo_session` needs `branch` and fails with the list of \
+names without it. Each branch has its own worktree, its own history of notes, commits and \
+reviews, and its own session queue.";
+
+/// When a commit session may run beside the branch's other sessions.
 /// Local prompt only: a remote workspace has one checkout and no worktrees,
 /// so every session there is serial whatever the call asks for.
-const PROJECT_SESSION_INDEPENDENT_COMMIT_GUIDANCE: &str = "Commit sessions in one repository run \
+const PROJECT_SESSION_INDEPENDENT_COMMIT_GUIDANCE: &str = "Commit sessions on one branch run \
 one at a time, in the order they were started, each seeing the work of the ones before it. \
+Sessions on different branches run side by side, also when they are branches of one repository. \
 Passing `commit_mode: \"independent\"` to `start_repo_session` with \
 `expected_outcome=\"commit\"` lets a change be implemented in parallel, in a private worktree, \
 and then landed on the branch in start order. It suits a change that does not depend on other \
-unfinished work in that repository and is unlikely to touch the same files. A session that \
+unfinished work on that branch and is unlikely to touch the same files. A session that \
 builds on another session's output should wait for that session to finish, or stay serial. An \
 independent session is `queued` again after it has been `running`, while it waits its turn to \
 land; `wait_for_repo_session` reports its `phase`, and it is finished only when it is \
@@ -5321,7 +5338,8 @@ items in notes or repo-session instructions, use hashtag references in the form 
 for example #note:123, #commit:<sha>, and #review:456. When you start a repo-level session from a \
 note, reference the note (and the relevant section) and state the session's goal in your own short \
 and concise words — but do NOT repeat or paraphrase the note itself. The repo session will \
-automatically be told where to read all notes, so a reference is enough. For example: \
+automatically be told where to read the project notes and the notes of its own branch, so a \
+reference to one of those is enough. For example: \
 `Implement \"Step 5: unit tests\" from #note:123`. This restriction applies only when a note is \
 being referenced.";
 
@@ -5354,23 +5372,41 @@ This is a remote-workspace project. Use the project MCP tools to orchestrate wor
         "- start_repo_session: Use this to make changes or run tasks in one of the project's \
 repositories. It enqueues work and returns a `repo_session_id` immediately. For notes, prefer \
 `expected_outcome=\"child_note\"` so the note attaches to this project note and stays out of the \
-repo's visible timeline; use `expected_outcome=\"note_in_repo\"` (a detached note) only when the \
-note should stand alone in the repo. Use `expected_outcome=\"commit\"` for code changes/commits and \
-`expected_outcome=\"code_review\"` for an AI code review of the changes on a repo's branch; commit \
+branch's visible timeline; use `expected_outcome=\"note_in_repo\"` (a detached note) only when the \
+note should stand alone on the branch. Use `expected_outcome=\"commit\"` for code changes/commits and \
+`expected_outcome=\"code_review\"` for an AI code review of the changes on a branch; commit \
 sessions create signed-off conventional commits. For remote branches this subagent runs on the \
 remote workspace, where file access, notes, commits, and reviews must happen."
     } else {
         "- start_repo_session: Use this to make changes or run tasks in one of the project's \
 repositories. It enqueues work and returns a `repo_session_id` immediately. For notes, prefer \
 `expected_outcome=\"child_note\"` so the note attaches to this project note and stays out of the \
-repo's visible timeline; use `expected_outcome=\"note_in_repo\"` (a detached note) only when the \
-note should stand alone in the repo. Use `expected_outcome=\"commit\"` for code changes/commits and \
-`expected_outcome=\"code_review\"` for an AI code review of the changes on a repo's branch; commit \
+branch's visible timeline; use `expected_outcome=\"note_in_repo\"` (a detached note) only when the \
+note should stand alone on the branch. Use `expected_outcome=\"commit\"` for code changes/commits and \
+`expected_outcome=\"code_review\"` for an AI code review of the changes on a branch; commit \
 sessions create signed-off conventional commits. Do not ask for multiple outcomes (e.g. a note and \
 a commit) in a single start_repo_session request — choose one outcome per call. All reasoning \
 specific to a repo must be done within a repo session rather than in this project-wide context. \
 You MUST NOT write files directly — all file writes MUST go through start_repo_session with \
 expected_outcome=\"commit\"."
+    };
+
+    // A workspace has one checkout per repository, so a remote project is
+    // told the tool is not for it instead of being left to find out.
+    let add_repo_branch_desc = if is_remote {
+        "- add_repo_branch: Not available in this project. A remote workspace has one checkout \
+per repository, so a repository here keeps the one branch it was added with.\n"
+    } else {
+        "- add_repo_branch: Use this when work in a repository that is already in the project \
+belongs on another branch of it, for example a change that should be a separate pull request. \
+Pass the repo slug, its subpath if it has one, and the new branch's name. `add_project_repo` \
+refuses a repository the project already has.\n"
+    };
+
+    let branch_addressing_guidance = if is_remote {
+        String::new()
+    } else {
+        format!("{PROJECT_SESSION_BRANCH_ADDRESSING_GUIDANCE}\n\n")
     };
 
     let independent_commit_guidance = if is_remote {
@@ -5401,12 +5437,15 @@ actions taken.\n\n\
 {start_repo_session_desc}\n\
 {PROJECT_SESSION_REPO_SESSION_FOLLOW_UP_TOOLS}\n\n\
 {PROJECT_SESSION_REPO_SESSION_SCOPE_GUIDANCE}\n\n\
+{branch_addressing_guidance}\
 {independent_commit_guidance}\
 {PROJECT_SESSION_TIMELINE_REFERENCE_GUIDANCE}\n\n\
 {pikchr_guidance}\n\n{media_guidance}\n\n\
 - add_project_repo: Use this when the task requires a repository that isn't yet in the \
-project. Pass the GitHub repo slug to add it.\n\n\
-IMPORTANT: `add_project_repo` and `start_repo_session` are MCP tools, not shell commands. \
+project. Pass the GitHub repo slug to add it.\n\
+{add_repo_branch_desc}\n\
+IMPORTANT: `add_project_repo`, `add_repo_branch` and `start_repo_session` are MCP tools, not \
+shell commands. \
 Do not run `which`/`type` for these names and do not ask the user to add repos manually \
 unless the MCP tool call itself returns an error. If the tool call fails, report the exact \
 error and the next action needed.\
@@ -8491,12 +8530,38 @@ pub(crate) fn build_project_context(
         project_name
     };
 
+    // The project's other branches of this branch's repository. Each is a
+    // separate line of work with a worktree and a history of its own, which
+    // a session on this branch does not see unless it is told.
+    let sibling_branch_names = sibling_branch_names(store, branch);
+
     let mut lines = vec![format!("You are working in project \"{project_name}\".")];
 
     if let Some(current_repo_label) = current_repo_label {
-        lines.push(format!(
-            "This branch is attached to repository `{current_repo_label}`."
-        ));
+        if sibling_branch_names.is_empty() {
+            lines.push(format!(
+                "This branch is attached to repository `{current_repo_label}`."
+            ));
+        } else {
+            lines.push(format!(
+                "This branch, `{}`, is attached to repository `{current_repo_label}`.",
+                branch.branch_name
+            ));
+            lines.push(
+                "The project has other branches of this repository, each with its own worktree \
+                 and its own history of notes, commits and reviews, which is not part of this \
+                 branch's history:"
+                    .to_string(),
+            );
+            for name in &sibling_branch_names {
+                lines.push(format!("- `{name}`"));
+            }
+            lines.push(
+                "Work on this branch only. Leave the other branches and their worktrees as \
+                 they are unless the user explicitly asks otherwise."
+                    .to_string(),
+            );
+        }
     } else {
         lines.push(
             "This branch is attached to a repository in this project (repo metadata unavailable)."
@@ -8520,10 +8585,35 @@ pub(crate) fn build_project_context(
     lines.join("\n")
 }
 
+/// The names of the project's other branches on `branch`'s repo row, oldest
+/// first. Empty for a branch with no repo row, and for the only branch on
+/// one, which is every branch of a project that holds one branch per
+/// repository.
+fn sibling_branch_names(store: &Store, branch: &store::Branch) -> Vec<String> {
+    let Some(repo_id) = branch.project_repo_id.as_deref() else {
+        return Vec::new();
+    };
+    // Listed oldest first.
+    match store.list_branches_for_project(&branch.project_id) {
+        Ok(branches) => branches
+            .into_iter()
+            .filter(|other| {
+                other.id != branch.id && other.project_repo_id.as_deref() == Some(repo_id)
+            })
+            .map(|other| other.branch_name)
+            .collect(),
+        Err(e) => {
+            log::warn!("Failed to list sibling branches for prompt context: {e}");
+            Vec::new()
+        }
+    }
+}
+
 /// Build the context block for a project-level session.
 ///
-/// Includes: project name, all attached repos (with reasons and per-repo
-/// branch timelines), and existing project notes.
+/// Includes: project name, all attached repos (with reasons, the names of
+/// the branches of a repo that has several, and per-repo branch timelines),
+/// and existing project notes.
 ///
 /// A project session runs on this machine even when its branches live on Blox
 /// workspaces, so every note, review and image it points at is written to a
@@ -8540,6 +8630,11 @@ pub(crate) fn build_project_session_context(
     };
 
     let mut lines = vec![format!("You are working in project \"{project_name}\".")];
+
+    // Oldest first, which is the order a repo's branches are named in below.
+    let all_branches = store
+        .list_branches_for_project(&project.id)
+        .unwrap_or_default();
 
     // List all repos
     let repos = store.list_project_repos(&project.id).unwrap_or_default();
@@ -8563,15 +8658,25 @@ pub(crate) fn build_project_session_context(
                 .map(|r| format!(" — {r}"))
                 .unwrap_or_default();
             lines.push(format!("- `{label}`{primary_tag}{reason_tag}"));
+            // A repo with one branch is named by `repo` + `subpath` alone,
+            // so its line stays as it was. With several, the names are what
+            // `start_repo_session` takes as `branch`.
+            let branch_names: Vec<_> = all_branches
+                .iter()
+                .filter(|b| b.project_repo_id.as_deref() == Some(&repo.id))
+                .map(|b| format!("`{}`", b.branch_name))
+                .collect();
+            if branch_names.len() > 1 {
+                lines.push(format!(
+                    "  - Branches (name one as `branch` in `start_repo_session`): {}",
+                    branch_names.join(", ")
+                ));
+            }
         }
     }
 
     // Per-repo branch timelines — gives the project-level agent the same
     // awareness of branch activity that branch-level agents receive.
-    let all_branches = store
-        .list_branches_for_project(&project.id)
-        .unwrap_or_default();
-
     for repo in &repos {
         let repo_branches: Vec<_> = all_branches
             .iter()
@@ -15341,9 +15446,13 @@ mod tests {
         assert!(prompt.contains("#commit:<sha>"));
         assert!(prompt.contains("#review:456"));
         assert!(prompt.contains("do NOT repeat or paraphrase the note itself"));
-        assert!(
-            prompt.contains("The repo session will automatically be told where to read all notes")
-        );
+        // A session is told about project notes and its own branch's notes,
+        // not about a note on another branch, which a repo can now have.
+        assert!(prompt.contains(
+            "The repo session will automatically be told where to read the project notes and \
+             the notes of its own branch, so a reference to one of those is enough"
+        ));
+        assert!(!prompt.contains("told where to read all notes"));
         assert!(prompt.contains("state the session's goal in your own short and concise words"));
         assert!(prompt.contains("reference the note (and the relevant section)"));
         assert!(prompt.contains("This restriction applies only when a note is being referenced"));
@@ -15398,7 +15507,7 @@ mod tests {
         assert!(scope.contains("Every new piece of work gets a new `start_repo_session`"));
         assert!(scope.contains("applying review feedback as a new commit"));
         assert!(scope.contains(
-            "already in the branch history of new repo sessions in the same repo; point to them with hashtag references"
+            "already in the branch history of new repo sessions on the same branch; point to them with hashtag references"
         ));
 
         let tools = PROJECT_SESSION_REPO_SESSION_FOLLOW_UP_TOOLS;
@@ -15727,7 +15836,7 @@ mod tests {
             "`expected_outcome=\"commit\"`",
             "in parallel, in a private worktree",
             "landed on the branch in start order",
-            "does not depend on other unfinished work in that repository",
+            "does not depend on other unfinished work on that branch",
             "unlikely to touch the same files",
             "should wait for that session to finish, or stay serial",
             "`queued` again after it has been `running`",
@@ -15745,9 +15854,12 @@ mod tests {
             TEST_NOTE_DRAFT_PATH,
         );
         assert!(local.contains(guidance));
-        // Its own paragraph, between the scope and the reference guidance.
+        // Its own paragraph, between the scope and the reference guidance,
+        // after the one that says how a branch is named: the mode is about
+        // the sessions of one branch.
         assert!(local.contains(&format!(
-            "{PROJECT_SESSION_REPO_SESSION_SCOPE_GUIDANCE}\n\n{guidance}\n\n\
+            "{PROJECT_SESSION_REPO_SESSION_SCOPE_GUIDANCE}\n\n\
+             {PROJECT_SESSION_BRANCH_ADDRESSING_GUIDANCE}\n\n{guidance}\n\n\
              {PROJECT_SESSION_TIMELINE_REFERENCE_GUIDANCE}"
         )));
 

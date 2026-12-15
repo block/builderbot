@@ -4,8 +4,8 @@
 //! session (see `control_server::session_grant_applies`), so its first
 //! prompt carries the same paragraph a repo session's does
 //! ([`stagedctl_session_guidance`](super::stagedctl_session_guidance)). It
-//! also has MCP tools that overlap the CLI: `start_repo_session` and
-//! `add_project_repo`. The tools do more for it than the CLI's equivalents
+//! also has MCP tools that overlap the CLI: `start_repo_session`,
+//! `add_project_repo` and `add_repo_branch`. The tools do more for it than the CLI's equivalents
 //! would. A repo session started through them is one the project session
 //! can wait on, continue and cancel, and a `child_note` it writes attaches
 //! to the project note. So the prompt says which to reach for.
@@ -19,8 +19,8 @@
 /// the MCP tools do not cover, a further project session included.
 const PROJECT_SESSION_STAGEDCTL_GUIDANCE: &str = "In this project session the MCP tools above \
 remain the way to work in this project's repositories: use `start_repo_session` and its \
-follow-up tools for repo work and `add_project_repo` to add a repository, not their stagedctl \
-equivalents. A session started through stagedctl has no `repo_session_id` for those tools, and \
+follow-up tools for repo work, `add_project_repo` to add a repository and `add_repo_branch` to \
+add a branch to one, not their stagedctl equivalents. A session started through stagedctl has no `repo_session_id` for those tools, and \
 a note it writes is not attached to this project note. Use stagedctl for what the MCP tools do \
 not cover.";
 

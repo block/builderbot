@@ -13,7 +13,9 @@ mod rename;
 mod repo_spec;
 mod setup;
 
-pub(crate) use add_branch::{add_project_branch_and_setup, AddProjectBranchRequest};
+pub(crate) use add_branch::{
+    add_project_branch_and_setup, add_project_branch_impl, AddProjectBranchRequest,
+};
 pub(crate) use add_repo::{
     add_project_repo_and_setup, add_project_repo_impl, AddProjectRepoRequest,
 };

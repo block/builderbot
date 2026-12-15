@@ -90,6 +90,29 @@ pub(crate) fn add_project_branch_and_setup(
     Ok(branches::to_branch_with_workdir(branch, None))
 }
 
+/// The store write for adding a branch to a repository the project already
+/// has, without the background setup.
+///
+/// For the project session's `add_repo_branch` tool, which runs the setup
+/// inline so that it can tell the agent whether the branch is ready for a
+/// session. Every other caller goes through
+/// [`add_project_branch_and_setup`].
+///
+/// Blocking, like that function: call it on the blocking pool.
+pub(crate) fn add_project_branch_impl(
+    store: &Store,
+    project_id: &str,
+    request: AddProjectBranchRequest,
+) -> Result<store::Branch, String> {
+    add_project_branch_with(
+        store,
+        project_id,
+        request,
+        &git::resolve_default_branch,
+        |_| {},
+    )
+}
+
 /// [`add_project_branch_and_setup`] with its two steps outside the store
 /// passed in, so the rules can be tested without `gh` or an app handle.
 ///

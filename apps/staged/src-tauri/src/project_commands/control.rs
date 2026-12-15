@@ -123,6 +123,10 @@ pub(crate) async fn control_add_repo_request(
 
 /// Check a control caller's add-branch request and fill it in. See
 /// [`add_branch_request`] for the rules.
+///
+/// The project session's `add_repo_branch` tool resolves its request here
+/// too: an agent's call is typed like a control caller's, with no form to
+/// have checked it.
 pub(crate) async fn control_add_branch_request(
     store: Arc<Store>,
     project_id: String,

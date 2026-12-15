@@ -1291,7 +1291,11 @@ impl ProjectToolsHandler {
         };
 
         let github_repo = effective_repo.clone();
-        let repo = match crate::project_commands::add_project_repo_impl(
+        // The add hands back the branch it wrote. The rest of this call acts
+        // on that row: looking a branch up by the repo would find the repo's
+        // oldest one, which is the new one only while a repo holds a single
+        // branch.
+        let branch = match crate::project_commands::add_project_repo_impl(
             Arc::clone(&self.store),
             self.project_id.clone(),
             effective_repo,
@@ -1308,7 +1312,7 @@ impl ProjectToolsHandler {
         )
         .await
         {
-            Ok(added) => added.repo,
+            Ok(added) => added.branch,
             Err(e) => return format!("Error adding repo: {e}"),
         };
 
@@ -1318,30 +1322,6 @@ impl ProjectToolsHandler {
             "project-setup-progress",
             self.project_id.clone(),
         );
-
-        // Find the branch that was just created for this repo
-        let branches = self
-            .blocking(|handler| handler.store.list_branches_for_project(&handler.project_id))
-            .await;
-        let branch = match branches {
-            Ok(Ok(branches)) => branches
-                .into_iter()
-                .find(|b| b.project_repo_id.as_deref() == Some(repo.id.as_str())),
-            Ok(Err(e)) => return format!("Error listing branches after adding repo: {e}"),
-            Err(e) => return e,
-        };
-
-        let branch = match branch {
-            Some(b) => b,
-            None => {
-                // Repo was added but no branch found — return partial success
-                log::warn!(
-                    "[project_mcp] add_project_repo: no branch found for repo {} after creation",
-                    github_repo
-                );
-                return format!("Added repository {github_repo} to project (no branch found)");
-            }
-        };
 
         // For local branches, set up the git worktree
         if branch.workspace_name.is_none() {

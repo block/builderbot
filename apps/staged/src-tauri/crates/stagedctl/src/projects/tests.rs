@@ -1053,6 +1053,68 @@ fn add_repo_with_a_pull_request_names_the_note() {
     );
 }
 
+/// A branch that joined the repo between the add and its re-read, listed
+/// ahead of the one the add made: the note is still the one for the pull
+/// request of the branch the add made, which is the repo's oldest. Both
+/// branches are listed.
+#[test]
+fn the_note_is_that_of_the_branch_the_add_made() {
+    let added = repo_row("r1", "acme/widgets", None, "fix-login", true);
+    let mut made = local_branch("b1", "r1", "fix-login");
+    made["prNumber"] = json!(42);
+    made["createdAt"] = json!(10);
+    let mut later = local_branch("b2", "r1", "fix-logout");
+    later["prNumber"] = json!(99);
+    later["createdAt"] = json!(20);
+    let repo = RepoRequest::from_flags("acme/widgets", None, Some(42), None, false).unwrap();
+    let script = AddScript {
+        projects: json!([project_row("p1", "Fix login", "local")]),
+        before: json!([]),
+        added: added.clone(),
+        after: json!([added]),
+        branches: json!([later, made]),
+        notes: Some(json!([
+            { "id": "n99", "title": "PR #99: Fix logout", "createdAt": 9 },
+            { "id": "n42", "title": "PR #42: Fix login", "createdAt": 3 },
+        ])),
+    };
+    let (out, _) = script.run("Fix login", &repo, None);
+    let out = out.unwrap();
+    assert_eq!(
+        out.human,
+        "repo acme/widgets added to project \"Fix login\"  (primary)\n\
+         \x20 branch fix-logout  base:origin/main  PR #99\n\
+         \x20 branch fix-login  base:origin/main  PR #42\n\
+         \x20 note: #project-note:n42  PR #42: Fix login\n\
+         \x20 setup: worktree and setup actions are running in the background\n\
+         next: stagedctl project get p1"
+    );
+    assert_eq!(
+        out.json["note"],
+        json!({ "id": "n42", "title": "PR #42: Fix login" })
+    );
+    assert_eq!(out.json["branches"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn the_branch_made_with_a_repo_is_its_oldest() {
+    let rows = |value: Value| -> Vec<BranchRow> { serde_json::from_value(value).unwrap() };
+    let mut newer = local_branch("b2", "r1", "two");
+    newer["createdAt"] = json!(20);
+    let mut older = local_branch("b1", "r1", "one");
+    older["createdAt"] = json!(10);
+    let listed = rows(json!([newer, older]));
+    assert_eq!(created_with_repo(&listed).unwrap().id, "b1");
+
+    // Rows without a creation time keep the listed order.
+    let undated = rows(json!([
+        local_branch("b1", "r1", "one"),
+        local_branch("b2", "r1", "two"),
+    ]));
+    assert_eq!(created_with_repo(&undated).unwrap().id, "b1");
+    assert!(created_with_repo(&[]).is_none());
+}
+
 #[test]
 fn an_add_that_landed_is_reported_when_the_re_read_fails() {
     let added = repo_row(

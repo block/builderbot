@@ -76,7 +76,9 @@ fn created_by(store: &Store, project_id: &str) -> Option<String> {
     store.get_project(project_id).unwrap().unwrap().created_by
 }
 
-/// A local project the user made, holding `acme/widgets` on `branch`.
+/// A local project the user made, holding `acme/widgets` on `branch`: the
+/// repo row and its branch row, as an add writes them. The branch row is
+/// what says a branch is in the project.
 fn project_with_widgets(store: &Store, branch: &str, subpath: Option<&str>) -> String {
     let project = store::Project::named("alpha");
     store.create_project(&project).unwrap();
@@ -87,6 +89,11 @@ fn project_with_widgets(store: &Store, branch: &str, subpath: Option<&str>) -> S
         subpath.map(str::to_string),
     );
     store.create_project_repo(&repo).unwrap();
+    store
+        .create_branch(
+            &store::Branch::new(&project.id, branch, "origin/main").with_project_repo(&repo.id),
+        )
+        .unwrap();
     project.id
 }
 
@@ -776,10 +783,16 @@ fn two_adds_of_one_branch_that_both_passed_the_early_check_cannot_both_be_writte
     );
     let repos = store.list_project_repos(&project_id).unwrap();
     assert_eq!(repos.len(), 2, "the project's own repo and the first add");
+    let branches: Vec<String> = store
+        .list_branches_for_project(&project_id)
+        .unwrap()
+        .into_iter()
+        .map(|branch| branch.branch_name)
+        .collect();
     assert_eq!(
-        store.list_branches_for_project(&project_id).unwrap().len(),
-        1,
-        "only the first add wrote a branch"
+        branches,
+        ["main-work", "fix-login"],
+        "the project's own branch, and only the first add wrote one"
     );
 }
 

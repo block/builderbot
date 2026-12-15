@@ -14,6 +14,10 @@ use crate::{blox, branches, git};
 /// A repo just added to a project.
 pub(crate) struct AddedProjectRepo {
     pub repo: store::ProjectRepo,
+    /// The branch written with the repo. What follows the add (the setup,
+    /// the MCP tool's reply) acts on this row, and never looks a branch up
+    /// by the repo, which can hold several.
+    pub branch: store::Branch,
     /// Whether the repo's branch provisions the project's Blox workspace: the
     /// first repo of a remote project created without one.
     pub provisions_workspace: bool,
@@ -103,7 +107,7 @@ pub(crate) async fn add_project_repo_and_setup(
         app_handle,
         store,
         project_id,
-        added.repo.id.clone(),
+        added.branch.id.clone(),
         added.provisions_workspace,
         "add_project_repo",
     );
@@ -312,6 +316,7 @@ pub(crate) async fn add_project_repo_impl(
     drop(provisioning_claim);
     Ok(AddedProjectRepo {
         repo,
+        branch,
         provisions_workspace,
     })
 }
@@ -443,6 +448,47 @@ mod tests {
         );
         assert_eq!(branch.pr_number, Some(12));
         assert_eq!(branch.head_repo.as_deref(), Some("forker/widgets"));
+    }
+
+    /// The add hands back the branch row it wrote, so the setup and the MCP
+    /// tool act on that branch by id. A second attachment of the repository
+    /// in the project gets its own.
+    #[test]
+    fn an_add_reports_the_branch_it_wrote() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let project = store::Project::named("Two attachments");
+        store.create_project(&project).unwrap();
+        let add = |branch: &str, subpath: Option<&str>| {
+            tauri::async_runtime::block_on(add_project_repo_impl(
+                Arc::clone(&store),
+                project.id.clone(),
+                "acme/widgets".to_string(),
+                Some(branch.to_string()),
+                subpath.map(str::to_string),
+                None,
+                None,
+                None,
+                Some("main".to_string()),
+                None,
+                false,
+            ))
+            .unwrap()
+        };
+
+        let first = add("fix-login", None);
+        let second = add("fix-docs", Some("docs"));
+
+        for (added, name) in [(&first, "fix-login"), (&second, "fix-docs")] {
+            assert_eq!(added.branch.branch_name, name);
+            assert_eq!(
+                added.branch.project_repo_id.as_deref(),
+                Some(added.repo.id.as_str())
+            );
+            let stored = store.get_branch(&added.branch.id).unwrap().unwrap();
+            assert_eq!(stored.branch_name, name);
+            assert_eq!(stored.base_branch, "origin/main");
+        }
+        assert_ne!(first.branch.id, second.branch.id);
     }
 
     /// A remote project created without a repo has no workspace, so its first

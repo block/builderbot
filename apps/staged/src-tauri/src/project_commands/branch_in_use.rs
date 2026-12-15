@@ -1,10 +1,11 @@
 //! Refusing a branch the same repository already has in a project.
 //!
-//! Two attachments of one repository share a clone, and a branch can be
-//! checked out in it once. The shared add-repo body avoids the clash for a
-//! name it infers, by adding a suffix. A name the caller gave, or a pull
-//! request's branch, is used as it is, and the second checkout would fail in
-//! the background setup, where only the log says so.
+//! Every branch of one repository in a project shares a clone, whichever
+//! attachment (repo row) it is on, and a branch can be checked out in the
+//! clone once. The shared add-repo body avoids the clash for a name it
+//! infers, by adding a suffix. A name the caller gave, or a pull request's
+//! branch, is used as it is, and the second checkout would fail in the
+//! background setup, where only the log says so.
 //!
 //! The refusal is a control caller's: a desktop form shows the user the
 //! project while they pick a branch. It runs twice. Once ahead of the GitHub
@@ -53,7 +54,9 @@ fn lock(adding: &Mutex<()>) -> MutexGuard<'_, ()> {
 
 /// Refuse a branch the same repository already has in the project.
 ///
-/// The branch is taken when an attachment of the repository:
+/// The branch is taken when a branch the project has for the repository,
+/// on any of its attachments and whether or not it is the attachment's
+/// first:
 ///
 /// - is stored under the same branch name, or
 /// - is for the same pull request, or
@@ -180,32 +183,35 @@ fn judge(
         .list_branches_for_project(project_id)
         .map_err(|e| e.to_string())?;
 
+    // Every branch on every attachment of the repository is judged. An
+    // attachment can hold several branches, and each one is a checkout in
+    // the shared clone.
     let mut unsettled = Vec::new();
-    let taken = attached.iter().find(|repo| {
-        if repo.branch_name == ask.branch {
-            return true;
-        }
-        let Some(row) = branches
+    let taken = attached.iter().find_map(|repo| {
+        branches
             .iter()
-            .find(|branch| branch.project_repo_id.as_deref() == Some(repo.id.as_str()))
-        else {
-            return false;
-        };
-        if ask.pr_number.is_some() && row.pr_number == ask.pr_number {
-            return true;
-        }
-        if !is_deduplicated_name_of(&repo.branch_name, ask.branch) {
-            return false;
-        }
-        match tracks(row) {
-            Some(tracked) => tracked.as_deref() == Some(ask.branch),
-            None => {
-                unsettled.push(row.clone());
-                false
-            }
-        }
+            .filter(|row| row.project_repo_id.as_deref() == Some(repo.id.as_str()))
+            .find(|row| {
+                if row.branch_name == ask.branch {
+                    return true;
+                }
+                if ask.pr_number.is_some() && row.pr_number == ask.pr_number {
+                    return true;
+                }
+                if !is_deduplicated_name_of(&row.branch_name, ask.branch) {
+                    return false;
+                }
+                match tracks(row) {
+                    Some(tracked) => tracked.as_deref() == Some(ask.branch),
+                    None => {
+                        unsettled.push((*row).clone());
+                        false
+                    }
+                }
+            })
+            .map(|row| (repo, row))
     });
-    let Some(taken) = taken else {
+    let Some((repo, row)) = taken else {
         return Ok(if unsettled.is_empty() {
             Verdict::Free
         } else {
@@ -213,14 +219,14 @@ fn judge(
         });
     };
 
-    let place = match taken.subpath.as_deref() {
+    let place = match repo.subpath.as_deref() {
         Some(subpath) => format!("at subpath '{subpath}'"),
         None => "at the repository root".to_string(),
     };
-    let checked_out_as = if taken.branch_name == ask.branch {
+    let checked_out_as = if row.branch_name == ask.branch {
         String::new()
     } else {
-        format!(", checked out as '{}'", taken.branch_name)
+        format!(", checked out as '{}'", row.branch_name)
     };
     Ok(Verdict::Taken(format!(
         "Branch '{}' of '{}' is already attached to this project {place}{checked_out_as}. \
@@ -284,6 +290,30 @@ mod tests {
         project.id
     }
 
+    /// A later branch on the project's one `acme/widgets` attachment, beside
+    /// the branch [`project_with`] made. The attachment keeps the first
+    /// branch's name, as it does in the app.
+    fn second_branch(
+        store: &Store,
+        project_id: &str,
+        branch: &str,
+        pr_number: Option<u64>,
+    ) -> store::Branch {
+        let repo = store.list_project_repos(project_id).unwrap().remove(0);
+        let first = store
+            .list_branches_for_project(project_id)
+            .unwrap()
+            .remove(0);
+        let mut row =
+            store::Branch::new(project_id, branch, "origin/main").with_project_repo(&repo.id);
+        row.created_at = first.created_at + 1;
+        if let Some(pr) = pr_number {
+            row = row.with_pr(pr);
+        }
+        store.create_branch(&row).unwrap();
+        row
+    }
+
     fn ask<'a>(github_repo: &'a str, branch: &'a str, pr_number: Option<u64>) -> BranchAsk<'a> {
         BranchAsk {
             github_repo,
@@ -325,6 +355,180 @@ mod tests {
             &no_checkout,
         )
         .unwrap();
+    }
+
+    /// An attachment with two branches: the second one's name is taken too.
+    /// The rule used to read the attachment's own name and its first branch,
+    /// so a later branch was free to attach again.
+    #[test]
+    fn a_later_branch_on_an_attachment_is_taken_by_its_name() {
+        let store = Store::in_memory().unwrap();
+        let project_id = project_with(&store, "feature-a", Some("services/auth"), None);
+        second_branch(&store, &project_id, "feature-b", None);
+        let never = |_: &Store, _: &store::Branch| -> Option<String> {
+            panic!("the store settles a name, so no checkout is asked")
+        };
+
+        for taken in ["feature-a", "feature-b"] {
+            let err = ensure_branch_is_free_with(
+                &store,
+                &project_id,
+                &ask("acme/widgets", taken, None),
+                &never,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "Branch '{taken}' of 'acme/widgets' is already attached to this project \
+                     at subpath 'services/auth'. A branch can be checked out once per \
+                     project, so give a different branch name."
+                )
+            );
+        }
+        ensure_branch_is_free_with(
+            &store,
+            &project_id,
+            &ask("acme/widgets", "feature-c", None),
+            &never,
+        )
+        .unwrap();
+    }
+
+    /// The pull request of a later branch on an attachment is taken, under
+    /// whatever name it is asked for. The refusal names the branch that has
+    /// it, not the attachment's first.
+    #[test]
+    fn a_later_branch_on_an_attachment_is_taken_by_its_pull_request() {
+        let store = Store::in_memory().unwrap();
+        let project_id = project_with(&store, "feature-a", None, Some(41));
+        second_branch(&store, &project_id, "feature-b", Some(42));
+        let adding = Mutex::new(());
+        let never = |_: &Store, _: &store::Branch| -> Option<String> {
+            panic!("the store settles a pull request, so no checkout is asked")
+        };
+
+        let err = ensure_branch_is_free_with(
+            &store,
+            &project_id,
+            &ask("acme/widgets", "renamed-head", Some(42)),
+            &never,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("Branch 'renamed-head' of 'acme/widgets' is already attached")
+                && err.contains("at the repository root, checked out as 'feature-b'"),
+            "{err}"
+        );
+        // The claim an add writes under reads the same rule.
+        let claimed = claim_free_branch_with(
+            &adding,
+            &store,
+            &project_id,
+            &ask("acme/widgets", "renamed-head", Some(42)),
+            &never,
+        )
+        .map(drop)
+        .unwrap_err();
+        assert_eq!(claimed, err);
+        assert!(adding.try_lock().is_ok());
+
+        // A pull request neither branch has is free.
+        ensure_branch_is_free_with(
+            &store,
+            &project_id,
+            &ask("acme/widgets", "other", Some(43)),
+            &never,
+        )
+        .unwrap();
+    }
+
+    /// A later branch on an attachment that the worktree code renamed is
+    /// known by what its checkout tracks. Only that branch's checkout is
+    /// asked: its sibling's name is not one the worktree code could have
+    /// made from the name asked for.
+    #[test]
+    fn a_later_renamed_branch_on_an_attachment_is_taken_when_its_checkout_tracks_the_name() {
+        let store = Store::in_memory().unwrap();
+        let project_id = project_with(&store, "feature-a", None, None);
+        let renamed = second_branch(&store, &project_id, "fix-login-2", None);
+        let adding = Mutex::new(());
+        let asked = std::cell::Cell::new(0);
+        let tracks = |name: &'static str| {
+            let (asked, renamed_id) = (&asked, renamed.id.clone());
+            move |_: &Store, row: &store::Branch| {
+                asked.set(asked.get() + 1);
+                assert_eq!(row.id, renamed_id, "only the renamed branch is asked");
+                Some(name.to_string())
+            }
+        };
+
+        let err = ensure_branch_is_free_with(
+            &store,
+            &project_id,
+            &ask("acme/widgets", "fix-login", None),
+            &tracks("fix-login"),
+        )
+        .unwrap_err();
+        assert!(err.contains("checked out as 'fix-login-2'"), "{err}");
+        assert_eq!(asked.get(), 1);
+
+        // The claim asks the same checkout, once, and refuses.
+        asked.set(0);
+        let claimed = claim_free_branch_with(
+            &adding,
+            &store,
+            &project_id,
+            &ask("acme/widgets", "fix-login", None),
+            &tracks("fix-login"),
+        )
+        .map(drop)
+        .unwrap_err();
+        assert_eq!(claimed, err);
+        assert_eq!(asked.get(), 1);
+
+        // A branch really called `fix-login-2` leaves `fix-login` free.
+        asked.set(0);
+        ensure_branch_is_free_with(
+            &store,
+            &project_id,
+            &ask("acme/widgets", "fix-login", None),
+            &tracks("fix-login-2"),
+        )
+        .unwrap();
+        assert_eq!(asked.get(), 1);
+    }
+
+    /// An attachment's own `branch_name` is not a branch: it is the name the
+    /// attachment was created with, and says nothing once that branch is
+    /// renamed or gone. Only branch rows are judged.
+    #[test]
+    fn an_attachments_own_name_does_not_take_a_branch() {
+        let store = Store::in_memory().unwrap();
+        let project_id = project_with(&store, "feature-a", None, None);
+        let first = store
+            .list_branches_for_project(&project_id)
+            .unwrap()
+            .remove(0);
+        second_branch(&store, &project_id, "feature-b", None);
+        store.delete_branch(&first.id).unwrap();
+        let repo = store.list_project_repos(&project_id).unwrap().remove(0);
+        assert_eq!(repo.branch_name, "feature-a");
+
+        ensure_branch_is_free_with(
+            &store,
+            &project_id,
+            &ask("acme/widgets", "feature-a", None),
+            &no_checkout,
+        )
+        .unwrap();
+        ensure_branch_is_free_with(
+            &store,
+            &project_id,
+            &ask("acme/widgets", "feature-b", None),
+            &no_checkout,
+        )
+        .unwrap_err();
     }
 
     /// A pull request's branch that the worktree code renamed is still that

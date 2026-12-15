@@ -65,6 +65,9 @@ pub(crate) struct CreatedProject {
 /// The repo a project was created with, and the one branch tracked for it.
 #[derive(Debug)]
 pub(crate) struct InitialRepo {
+    /// The repo row. The setup that follows needs only the branch, so
+    /// outside the tests nothing reads this.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub repo: store::ProjectRepo,
     pub branch: store::Branch,
 }
@@ -115,7 +118,7 @@ fn start_project_setup(app_handle: tauri::AppHandle, store: Arc<Store>, created:
             app_handle,
             store,
             project.id.clone(),
-            initial.repo.id.clone(),
+            initial.branch.id.clone(),
             provisions_workspace,
             "create_project",
         );

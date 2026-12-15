@@ -618,6 +618,9 @@ pub(crate) struct BranchRow {
     pub(crate) worktree_path: Option<String>,
     #[serde(default)]
     pub(crate) workspace_name: Option<String>,
+    /// When the branch was created (milliseconds since epoch).
+    #[serde(default)]
+    pub(crate) created_at: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -292,8 +292,10 @@ impl Setup {
     }
 }
 
-/// One repo of a project as it stands after a write: its row, its branches,
-/// the pull request note if one was saved, and what setup was started.
+/// One repo of a project as it stands after a write that attached it: its
+/// row, its branches, and for the branch the write made with it (see
+/// [`created_with_repo`]) the pull request note if one was saved and what
+/// setup was started.
 #[derive(Debug, Clone)]
 pub(crate) struct RepoState {
     repo: RepoRow,
@@ -320,9 +322,18 @@ fn find_pr_note(
         .max_by_key(|note| note.created_at))
 }
 
+/// The branch the app wrote together with a repo's row: the oldest branch on
+/// it. A repo can hold several branches, and the app chooses the order it
+/// lists them in, so this is not the first one listed. Branches created at
+/// the same instant keep the listed order.
+fn created_with_repo(branches: &[BranchRow]) -> Option<&BranchRow> {
+    branches.iter().min_by_key(|branch| branch.created_at)
+}
+
 /// Read a project's repos and branches, and for each repo `wanted` accepts,
-/// its state. The note is looked up only for a branch that carries a pull
-/// request.
+/// its state. Every caller reads repos its own write just attached, so the
+/// note and the setup are those of the branch that write made with the repo.
+/// The note is looked up only when that branch carries a pull request.
 fn read_repo_states(
     invoke: &mut impl FnMut(&str, Value) -> Result<Value, CtlError>,
     project_id: &str,
@@ -346,11 +357,12 @@ fn read_repo_states(
             .filter(|b| b.project_repo_id.as_deref() == Some(repo.id.as_str()))
             .cloned()
             .collect();
-        let note = match branches.iter().find_map(|b| b.pr_number) {
+        let created = created_with_repo(&branches);
+        let note = match created.and_then(|b| b.pr_number) {
             Some(number) => find_pr_note(invoke, project_id, number)?,
             None => None,
         };
-        let setup = branches.first().map(|b| Setup::of(b, &all_branches));
+        let setup = created.map(|b| Setup::of(b, &all_branches));
         states.push(RepoState {
             repo: repo.clone(),
             repo_raw: repos_raw.get(i).cloned().unwrap_or(Value::Null),

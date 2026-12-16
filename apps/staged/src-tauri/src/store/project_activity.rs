@@ -156,8 +156,8 @@ pub(super) mod tests {
     use crate::store::note_session_index_tests::scans;
     use crate::store::session_status_sql_tests::query_plan;
     use crate::store::{
-        now_timestamp, BranchMove, RepoPlacement, SessionWakeup, SpentWakeup, WakeupArtifactKind,
-        WakeupMode, WakeupTarget,
+        now_timestamp, BranchMove, RepoPlacement, SessionWakeup, WakeupArtifactKind, WakeupMode,
+        WakeupTarget,
     };
 
     pub(in crate::store) struct Fixture {
@@ -417,12 +417,10 @@ pub(super) mod tests {
             .store
             .transition_to_running_for_wakeup(&parent.id, None, armed_at, |_| true)
             .unwrap());
-        assert_eq!(
-            f.store
-                .spend_session_wakeup_armed_at(&parent.id, armed_at)
-                .unwrap(),
-            SpentWakeup::Removed
-        );
+        assert!(f
+            .store
+            .spend_session_wakeup_armed_at(&parent.id, armed_at)
+            .unwrap());
         assert_eq!(activity(&f.store), BTreeMap::new(), "woken, and running");
 
         // The turn it was woken for ends with nothing left to wait on.

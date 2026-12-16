@@ -15,9 +15,7 @@ use super::project_activity::tests::{
     activity, arm_wakeup, assert_finished_since, branch_session, child_session, complete, end,
     finished_at, fixture, project_session, set_finished_at, Fixture,
 };
-use super::{
-    now_timestamp, SessionWakeup, SpentWakeup, WakeupArtifactKind, WakeupMode, WakeupTarget,
-};
+use super::{now_timestamp, SessionWakeup, WakeupArtifactKind, WakeupMode, WakeupTarget};
 
 /// A project session that ended its turn waiting on a repo session it
 /// started, which has since ended, and the time its wake-up was armed.
@@ -49,8 +47,9 @@ fn wake(f: &Fixture, parent: &Session, armed_at: i64) {
     assert_eq!(armed.map(|wakeup| wakeup.created_at), Some(armed_at));
 }
 
-/// The delivery's removal of the wake-up it acted on.
-fn spend(f: &Fixture, parent: &Session, armed_at: i64) -> SpentWakeup {
+/// The delivery's removal of the wake-up it acted on, and whether it
+/// removed it.
+fn spend(f: &Fixture, parent: &Session, armed_at: i64) -> bool {
     f.store
         .spend_session_wakeup_armed_at(&parent.id, armed_at)
         .unwrap()
@@ -92,7 +91,7 @@ fn a_woken_turn_that_ends_before_the_delivery_removes_the_wake_up_counts() {
     set_updated_at(&f, &parent, 5_000);
 
     let raises = f.store.session_status_signal().raises();
-    assert_eq!(spend(&f, &parent, armed_at), SpentWakeup::Removed);
+    assert!(spend(&f, &parent, armed_at));
 
     assert_eq!(f.store.get_session_wakeup(&parent.id).unwrap(), None);
     assert!(f.store.session_status_signal().raises() > raises);
@@ -105,7 +104,7 @@ fn a_woken_turn_that_ends_before_the_delivery_removes_the_wake_up_counts() {
 
     // Once: there is nothing left to remove, and nothing more is recorded.
     set_finished_at(&f, &parent, 100);
-    assert_eq!(spend(&f, &parent, armed_at), SpentWakeup::NotArmed);
+    assert!(!spend(&f, &parent, armed_at));
     assert_eq!(finished_at(&f, &parent), Some(100));
 }
 
@@ -119,7 +118,7 @@ fn a_wake_up_removed_while_the_woken_turn_runs_leaves_its_end_to_the_trigger() {
     wake(&f, &parent, armed_at);
     set_finished_at(&f, &parent, 100);
 
-    assert_eq!(spend(&f, &parent, armed_at), SpentWakeup::Removed);
+    assert!(spend(&f, &parent, armed_at));
     assert_eq!(f.store.get_session_wakeup(&parent.id).unwrap(), None);
     assert_eq!(finished_at(&f, &parent), Some(100), "still running");
 
@@ -158,7 +157,7 @@ fn a_woken_turn_that_arms_another_wake_up_is_waiting_again() {
     complete(&f, &parent);
     assert_eq!(finished_at(&f, &parent), None);
 
-    assert_eq!(spend(&f, &parent, armed_at), SpentWakeup::NotArmed);
+    assert!(!spend(&f, &parent, armed_at));
 
     assert_eq!(
         f.store.get_session_wakeup(&parent.id).unwrap(),
@@ -182,15 +181,18 @@ fn a_woken_turn_that_fails_is_recorded_by_the_failure_and_not_the_removal() {
     set_finished_at(&f, &parent, 100);
     set_updated_at(&f, &parent, 5_000);
 
-    assert_eq!(spend(&f, &parent, armed_at), SpentWakeup::Removed);
+    assert!(spend(&f, &parent, armed_at));
     assert_eq!(f.store.get_session_wakeup(&parent.id).unwrap(), None);
     assert_eq!(finished_at(&f, &parent), Some(100));
 }
 
-/// A woken turn the user stops has its wake-up removed by the runner when
-/// the run ends, which records nothing. The delivery's removal then finds
-/// nothing, and records nothing: a stop is not a finish, whether the turn
-/// was recorded `cancelled` or, for a Stop that landed late, `completed`.
+/// A woken turn the user stops, with the runner's removal of its wake-up
+/// coming before the delivery's. The runner's records nothing, and the
+/// delivery's then finds nothing to remove and records nothing, whether the
+/// turn was recorded `cancelled` or, for a Stop that landed late,
+/// `completed`. In the other order a late Stop's `completed` turn is
+/// recorded like any other that ended before the removal
+/// (`a_woken_turn_that_ends_before_the_delivery_removes_the_wake_up_counts`).
 #[test]
 fn a_woken_turn_the_user_stops_is_not_recorded_by_the_removal() {
     for (status, reason) in [
@@ -207,51 +209,8 @@ fn a_woken_turn_the_user_stops_is_not_recorded_by_the_removal() {
             .delete_session_wakeup_armed_at(&parent.id, armed_at)
             .unwrap());
 
-        assert_eq!(
-            spend(&f, &parent, armed_at),
-            SpentWakeup::NotArmed,
-            "{status:?}"
-        );
+        assert!(!spend(&f, &parent, armed_at), "{status:?}");
         assert_eq!(finished_at(&f, &parent), None, "{status:?}");
-    }
-}
-
-/// An app quit that ends the session between the claim and the removal
-/// leaves the wake-up armed: the quit may have landed before the turn
-/// began, with the wake-up's message never sent. Whoever restarts the
-/// session, the wake-up is delivered after that turn, and the turn it then
-/// starts is the one recorded as the finish.
-#[test]
-fn a_wake_up_is_left_armed_for_a_session_an_app_quit_ended() {
-    for status in [SessionStatus::Cancelled, SessionStatus::Error] {
-        let f = fixture();
-        let (parent, armed_at) = waiting_on_an_ended_child(&f);
-        wake(&f, &parent, armed_at);
-        end(&f, &parent, status.clone(), CompletionReason::AppQuit);
-
-        let raises = f.store.session_status_signal().raises();
-        assert_eq!(
-            spend(&f, &parent, armed_at),
-            SpentWakeup::LeftForQuit,
-            "{status:?}"
-        );
-        assert_eq!(f.store.session_status_signal().raises(), raises);
-        let armed = f.store.get_session_wakeup(&parent.id).unwrap();
-        assert_eq!(armed.map(|wakeup| wakeup.created_at), Some(armed_at));
-        assert_eq!(finished_at(&f, &parent), None, "{status:?}");
-
-        // The session is restarted, and that turn ends: still waiting on a
-        // wake-up that has yet to be delivered.
-        assert!(f.store.transition_to_running(&parent.id).unwrap());
-        complete(&f, &parent);
-        assert_eq!(finished_at(&f, &parent), None, "{status:?}");
-
-        // It is delivered again, and this time the turn starts and ends.
-        wake(&f, &parent, armed_at);
-        assert_eq!(spend(&f, &parent, armed_at), SpentWakeup::Removed);
-        let before = now_timestamp();
-        complete(&f, &parent);
-        assert_finished_since(&f, &parent, before, "finished after the second delivery");
     }
 }
 
@@ -295,7 +254,7 @@ fn a_restarted_independent_session_woken_by_a_delivery_is_recorded_the_same_way(
     assert_eq!(finished_at(&f, &session), None, "read as a wait");
     set_updated_at(&f, &session, 5_000);
 
-    assert_eq!(spend(&f, &session, armed_at), SpentWakeup::Removed);
+    assert!(spend(&f, &session, armed_at));
     assert_eq!(finished_at(&f, &session), Some(5_000));
     assert_eq!(
         activity(&f.store),

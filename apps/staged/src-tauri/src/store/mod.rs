@@ -147,8 +147,7 @@ pub use session_titles::{
     title_echoes_input,
 };
 pub use session_wakeups::{
-    SessionWakeup, SpentWakeup, WakeupArming, WakeupArtifactKind, WakeupMode, WakeupSnapshot,
-    WakeupTarget,
+    SessionWakeup, WakeupArming, WakeupArtifactKind, WakeupMode, WakeupSnapshot, WakeupTarget,
 };
 pub use tag_import::{
     parse_legacy_status_options, LegacyImportOutcome, LegacyStatusOption, LegacyStatusOptions,

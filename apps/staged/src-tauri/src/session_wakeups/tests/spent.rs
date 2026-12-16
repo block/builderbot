@@ -10,9 +10,9 @@ use std::cell::Cell;
 
 use super::super::arm::{arm, ArmOutcome};
 use super::super::deliver::{deliver, Delivery};
-use super::super::pass::{run_pass, settle_ended_run, EndedRun, PassEnv, PassReport};
+use super::super::pass::{settle_ended_run, EndedRun, PassReport};
 use super::pass::{as_decided, run_parent_turn};
-use super::{end, fixture, Fixture, Resumes, GUIDANCE};
+use super::{end, fixture, Fixture, Resumes};
 use crate::launch_resume::AnswerGate;
 use crate::session_commands::ClaimedResume;
 use crate::store::{
@@ -207,12 +207,14 @@ async fn a_resume_that_fails_takes_the_wake_up_with_it() {
     assert_eq!(f.finished_at(&f.parent.id), Some(100));
 }
 
-/// The user stops the woken turn before the delivery has made its removal
-/// (case 5). The runner takes the wake-up away when the run ends, as it
-/// does for any stopped run, and the delivery then finds nothing to remove
-/// and records nothing: a stop is not a finish, whether the turn was
+/// The user stops the woken turn, and the runner's removal of the wake-up
+/// comes before the delivery's (case 5). The runner takes the wake-up away
+/// when the run ends, as it does for any stopped run, and the delivery then
+/// finds nothing to remove and records nothing, whether the turn was
 /// recorded `cancelled` or, for a Stop that landed once its work was done,
-/// `completed`.
+/// `completed`. In the other order that `completed` turn is recorded as a
+/// finish, as in cases 1 and 2: the row cannot tell it from a turn nobody
+/// stopped.
 #[tokio::test]
 async fn a_woken_turn_the_user_stops_is_not_recorded_as_finished() {
     for (status, reason) in [
@@ -313,94 +315,4 @@ async fn a_crash_between_the_claim_and_the_launch_leaves_the_wake_up_armed() {
     f.complete(&f.parent.id);
     let finished_at = f.finished_at(&f.parent.id).expect("finished");
     assert!(finished_at >= before);
-}
-
-/// The app quits between the claim and the launch, with the process still
-/// there to finish the delivery (case 6). A pass delivers nothing once the
-/// app is quitting, but the quit can begin after that was asked. The launch
-/// is then refused: the row is ended as the quit ends one and the resume
-/// returns as if the turn had started
-/// (`SessionStartOutcome::RefusedShuttingDown`). The message was never
-/// sent, so the wake-up stays armed and the pass does not count the session
-/// as woken.
-#[tokio::test]
-async fn a_quit_between_the_claim_and_the_launch_leaves_the_wake_up_armed() {
-    let (f, wakeup, _session) = due();
-
-    let left_armed = Cell::new(None);
-    let report = run_pass(
-        &f.store,
-        &f.registry,
-        PassEnv {
-            now: store::now_timestamp(),
-            check_ins_from: 0,
-            gate: AnswerGate::all_answered,
-            note_guidance: |_: &Session| GUIDANCE.to_string(),
-            // Not quitting when the pass asks; quitting by the launch.
-            quitting: || false,
-            left_armed: |armed| left_armed.set(Some(armed)),
-        },
-        |claim: ClaimedResume, _message| {
-            end(
-                &f.store,
-                &claim.session.id,
-                SessionStatus::Cancelled,
-                CompletionReason::AppQuit,
-            );
-            std::future::ready(Ok(()))
-        },
-    )
-    .await;
-
-    assert_eq!(report, PassReport::default());
-    assert_eq!(left_armed.get(), Some(1));
-    assert_eq!(f.armed().as_ref(), Some(&wakeup));
-    assert_eq!(f.finished_at(&f.parent.id), None);
-
-    // At the next launch the wake-up waits for the session's next turn, and
-    // is delivered after it.
-    let resumes = Resumes::default();
-    assert_eq!(f.pass(&resumes).await, PassReport::default());
-    run_parent_turn(&f, SessionStatus::Completed, CompletionReason::TurnComplete);
-    assert_eq!(f.finished_at(&f.parent.id), None);
-    let report = f.pass(&resumes).await;
-    assert_eq!(report.delivered, vec![f.parent.id.clone()]);
-    assert_eq!(f.armed(), None);
-}
-
-/// A turn that did start, and that the quit cut off before the delivery had
-/// removed its wake-up, keeps the wake-up the same way: the row cannot say
-/// how far the turn got. The session is woken again after the turn that
-/// restarts it, which is the price of never losing a wake-up.
-#[tokio::test]
-async fn a_woken_turn_the_quit_cuts_off_keeps_its_wake_up() {
-    let (f, wakeup, session) = due();
-
-    let delivery = deliver(
-        &f.store,
-        &f.registry,
-        &wakeup,
-        session,
-        "wake up".to_string(),
-        as_decided,
-        |claim: ClaimedResume, _message| {
-            end(
-                &f.store,
-                &claim.session.id,
-                SessionStatus::Cancelled,
-                CompletionReason::AppQuit,
-            );
-            // The quit is not a Stop, and the runner keeps the wake-up.
-            assert_eq!(
-                settle_ended_run(&f.store, &claim.session.id, false),
-                EndedRun::Armed
-            );
-            std::future::ready(Ok(()))
-        },
-    )
-    .await;
-
-    assert!(matches!(delivery, Delivery::Deferred(_)), "{delivery:?}");
-    assert_eq!(f.armed().as_ref(), Some(&wakeup));
-    assert_eq!(f.finished_at(&f.parent.id), None);
 }

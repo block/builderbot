@@ -18,7 +18,7 @@
 //!   and claims the session in one transaction, so the service's decision is
 //!   asked for once more on the rows the claim is made on, and nothing lands
 //!   between that answer and the claim. The claim leaves the row armed: a
-//!   wake-up is never lost to a claim whose resume does not start.
+//!   wake-up is not lost when the process dies before the resume starts.
 //!
 //! A session's wake-up also decides whether the end of its turn is a finish
 //! (`sessions.finished_at`, migration 0060): a turn that ends `completed`
@@ -29,8 +29,7 @@
 //!   removes it once the resume it claimed the session for has been
 //!   launched. The turn the session was woken for can end before that
 //!   removal runs, and is then read as one that ends waiting, so the removal
-//!   records the finish of a session it finds `completed`. A session it
-//!   finds ended by an app quit keeps the row instead.
+//!   records the finish of a session it finds `completed`.
 //! - **Given up on** ([`Store::give_up_session_wakeup_armed_at`]): the
 //!   service removes it with no turn to follow, and the session's last turn
 //!   becomes its finish.
@@ -50,7 +49,7 @@ use serde::{Deserialize, Serialize};
 
 use super::deferred_log::store_log;
 use super::id_lists::{distinct, placeholders, IDS_PER_STATEMENT};
-use super::models::{CompletionReason, QueuedSessionMessageStatus, Session, SessionStatus};
+use super::models::{QueuedSessionMessageStatus, Session};
 use super::sessions::RESUME_CLAIM_UPDATE;
 use super::{now_timestamp, Store, StoreError};
 
@@ -363,8 +362,8 @@ impl Store {
     /// The claim does not remove the wake-up. It stays armed until the
     /// delivery removes it, after the resume has been launched
     /// ([`Self::spend_session_wakeup_armed_at`]), so a claim whose resume
-    /// never starts, because the app quit or this process died in between,
-    /// leaves a wake-up that is delivered after the session's next turn.
+    /// never starts, because this process died in between, leaves a wake-up
+    /// that is delivered after the session's next turn.
     /// See `session_wakeups::deliver`.
     ///
     /// A delivery decides from a snapshot and claims afterwards, with other
@@ -473,10 +472,10 @@ impl Store {
 
     /// The delivery's removal of the wake-up it acted on, the one armed at
     /// `created_at`, made once the resume it claimed the session for has
-    /// been launched or has failed.
+    /// been launched or has failed. Returns whether it was removed.
     ///
     /// The row is armed from the claim until this runs, which is what has a
-    /// wake-up delivered again when its resume never started. It also means
+    /// wake-up delivered again when the process dies before then. It also means
     /// that the woken turn runs with the wake-up that started it still
     /// armed, and this removal is background store work that can wait a long
     /// time on a loaded machine. A turn that ends `completed` in that time is
@@ -499,15 +498,15 @@ impl Store {
     /// - The turn, or the resume itself, failed: the arming is removed. The
     ///   trigger stamped the failure, wake-up or not, and only a `completed`
     ///   session is stamped here.
-    /// - The user stopped the turn: the runner removed the wake-up when the
-    ///   run ended (`session_wakeups::run_ended`), so there is nothing to
-    ///   remove and nothing is recorded. A stop is not a finish.
-    /// - An app quit ended the session (`cancelled` or `error` with reason
-    ///   `app_quit`): the arming is left armed. The quit may have landed
-    ///   before the turn began, in which case the wake-up's message was
-    ///   never sent, and a wake-up waits through a quit in any case
-    ///   (`session_wakeups::evaluate::waiting_session_state`): it is
-    ///   delivered after the session's next turn.
+    /// - The user stopped the turn: the runner removes the wake-up when a
+    ///   stopped run ends (`session_wakeups::run_ended`), which records
+    ///   nothing, before this removal or after it. A turn stopped mid-work
+    ///   is `cancelled` and is not recorded in either order. A Stop that
+    ///   landed once the turn's work was done leaves the row `completed`,
+    ///   and there the order decides: after the runner's removal there is
+    ///   nothing to remove and nothing is recorded; before it, the turn is
+    ///   recorded as a finish, by one of the first two cases. The row
+    ///   cannot tell that turn from one nobody stopped.
     ///
     /// And if it never runs, because the process died first, the row is
     /// still armed and the wake-up is delivered again.
@@ -515,41 +514,25 @@ impl Store {
         &self,
         session_id: &str,
         created_at: i64,
-    ) -> Result<SpentWakeup, StoreError> {
+    ) -> Result<bool, StoreError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // The session's row, if this arming is still armed for it.
-        let session: Option<(String, Option<String>)> = tx
-            .query_row(
-                "SELECT s.status, s.completion_reason
-                 FROM session_wakeups w JOIN sessions s ON s.id = w.session_id
-                 WHERE w.session_id = ?1 AND w.created_at = ?2",
-                params![session_id, created_at],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let Some((status, reason)) = session else {
-            return Ok(SpentWakeup::NotArmed);
-        };
-        let quit_ended = reason.as_deref() == Some(CompletionReason::AppQuit.as_str())
-            && (status == SessionStatus::Cancelled.as_str()
-                || status == SessionStatus::Error.as_str());
-        if quit_ended {
-            return Ok(SpentWakeup::LeftForQuit);
-        }
-        tx.execute(
+        let rows = tx.execute(
             "DELETE FROM session_wakeups WHERE session_id = ?1 AND created_at = ?2",
             params![session_id, created_at],
         )?;
-        if status == SessionStatus::Completed.as_str() {
+        if rows > 0 {
             tx.execute(
-                "UPDATE sessions SET finished_at = updated_at WHERE id = ?1",
+                "UPDATE sessions SET finished_at = updated_at
+                 WHERE id = ?1 AND status = 'completed'",
                 params![session_id],
             )?;
         }
         tx.commit()?;
-        self.status_signal.raise();
-        Ok(SpentWakeup::Removed)
+        if rows > 0 {
+            self.status_signal.raise();
+        }
+        Ok(rows > 0)
     }
 
     /// [`Self::delete_session_wakeup_armed_at`] for a wake-up the service
@@ -593,21 +576,6 @@ impl Store {
         }
         Ok(rows > 0)
     }
-}
-
-/// What [`Store::spend_session_wakeup_armed_at`] did with the wake-up a
-/// delivery acted on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SpentWakeup {
-    /// The arming was removed. If the session was `completed`, the end of
-    /// its turn was recorded as its finish.
-    Removed,
-    /// There was nothing to remove: the arming went some other way (the run
-    /// was stopped, the wait was called off, the session was deleted), or
-    /// the session has armed another since, which is kept.
-    NotArmed,
-    /// The arming was left armed, because an app quit ended the session.
-    LeftForQuit,
 }
 
 fn get_wakeup(conn: &Connection, session_id: &str) -> Result<Option<SessionWakeup>, StoreError> {

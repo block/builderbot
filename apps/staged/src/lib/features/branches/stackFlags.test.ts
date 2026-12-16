@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { BranchStack, BranchStackGitState, StackParentCommits } from '../../types';
-import { MERGES_LINEARISED, restackAction, stackChips, stackStaleNotice } from './stackFlags';
+import {
+  MERGES_LINEARISED,
+  restackAction,
+  stackChips,
+  stackStaleNotice,
+  stackUnshownNotice,
+  unshownSquashBlock,
+} from './stackFlags';
 
 const root: BranchStack = {
   parentBranchId: null,
@@ -31,6 +38,17 @@ const rewrittenCommits: StackParentCommits = {
   mergedPrNumber: null,
   mergedBranchName: null,
 };
+
+/** A squash-merged parent's two commits, on a base that touched their lines
+ *  again: git shows neither that the base has their changes nor that it
+ *  lacks them. */
+const unshownCommits: StackParentCommits = {
+  tipSha: 'c'.repeat(40),
+  count: 2,
+  mergedPrNumber: 101,
+  mergedBranchName: 'feat-auth-api',
+};
+const unshown: BranchStackGitState = { ...clear, unshownMergedParent: unshownCommits };
 
 const openParent = { prNumber: 101, prState: 'OPEN' };
 
@@ -118,6 +136,65 @@ describe('stackChips', () => {
         title: 'This branch still has 3 commits from feat-auth-api, which was merged as PR #101.',
       },
     ]);
+  });
+
+  it('does not leave a branch looking clean when git shows nothing about a merged head', () => {
+    const chips = stackChips({ stack: root }, null, unshown, 'main');
+
+    expect(chips).toEqual([
+      {
+        kind: 'contains-merged',
+        label: 'contains merged #101',
+        title:
+          'This branch still has 2 commits from feat-auth-api, which was merged as PR #101. Git could not show whether main already has their changes, so a rebase keeps them. Rebase this branch before squashing it.',
+      },
+    ]);
+    // Nothing stays behind, so nothing here says "restack".
+    expect(chips[0].title).not.toMatch(/restack/i);
+  });
+
+  it('stands in for a merged branch with no name on that chip', () => {
+    const [chip] = stackChips(
+      { stack: root },
+      null,
+      { ...clear, unshownMergedParent: { ...unshownCommits, count: 1, mergedBranchName: null } },
+      'main'
+    );
+
+    expect(chip.title).toMatch(
+      /^This branch still has 1 commit from a branch which was merged as PR #101\. Git could not show/
+    );
+  });
+
+  it('puts that chip before "behind parent", and a shown flag before it', () => {
+    expect(
+      labels({ stack: stacked }, openParent, { ...unshown, needsRestack: true }, 'feat-b')
+    ).toEqual(['contains merged #101']);
+
+    const shown = stackChips(
+      { stack: root },
+      null,
+      { ...unshown, containsMergedParent: true, parentCommits: { ...mergedCommits, count: 5 } },
+      'main'
+    );
+    expect(shown).toHaveLength(1);
+    expect(shown[0].title).toBe(
+      'This branch still has 5 commits from feat-auth-api, which was merged as PR #101.'
+    );
+  });
+
+  it('gives no chip for a head git shows nothing about that has no commits or no number', () => {
+    for (const commits of [
+      { ...unshownCommits, count: 0 },
+      { ...unshownCommits, mergedPrNumber: null },
+    ]) {
+      expect(
+        stackChips({ stack: root }, null, { ...clear, unshownMergedParent: commits }, 'main')
+      ).toEqual([]);
+    }
+    expect(
+      stackChips({ stack: root }, null, { ...clear, unshownMergedParent: null }, 'main')
+    ).toEqual([]);
   });
 
   it('puts the merged parent before a rewritten one', () => {
@@ -255,6 +332,68 @@ describe('stackStaleNotice', () => {
       source: 'feat-auth-api',
       tail: ', which was rewritten. Restack to remove them.',
     });
+  });
+});
+
+describe('stackUnshownNotice', () => {
+  it('is null for a branch with no such commits', () => {
+    expect(stackUnshownNotice(null, 'main')).toBeNull();
+    expect(stackUnshownNotice(undefined, 'main')).toBeNull();
+    expect(stackUnshownNotice({ ...unshownCommits, count: 0 }, 'main')).toBeNull();
+    expect(stackUnshownNotice({ ...unshownCommits, mergedPrNumber: null }, 'main')).toBeNull();
+  });
+
+  it('says what git could not show and what a rebase does, and not to restack', () => {
+    const notice = stackUnshownNotice(unshownCommits, 'main');
+
+    expect(notice).toEqual({
+      lead: 'Includes 2 commits from',
+      source: 'feat-auth-api',
+      tail: ' (merged as #101). Git could not show whether main already has their changes, so a rebase keeps them and may stop on one that conflicts. Where it stops, a commit whose change main already has can be skipped. Rebase before squashing.',
+    });
+    expect(notice?.tail).not.toMatch(/restack/i);
+  });
+
+  it('stands in for a merged branch with no name, and counts one commit', () => {
+    const notice = stackUnshownNotice(
+      { ...unshownCommits, count: 1, mergedBranchName: null },
+      'main'
+    );
+
+    expect(notice?.lead).toBe('Includes 1 commit from');
+    expect(notice?.source).toBe('a merged branch');
+  });
+});
+
+describe('unshownSquashBlock', () => {
+  it('is null for a branch git has an answer about', () => {
+    expect(unshownSquashBlock(null, 'main')).toBeNull();
+    expect(unshownSquashBlock(undefined, 'main')).toBeNull();
+    expect(unshownSquashBlock(clear, 'main')).toBeNull();
+    expect(unshownSquashBlock({ ...clear, needsRestack: true }, 'feat-auth-api')).toBeNull();
+    expect(
+      unshownSquashBlock(
+        { ...clear, containsMergedParent: true, parentCommits: mergedCommits },
+        'main'
+      )
+    ).toBeNull();
+  });
+
+  it('holds the squash for a rebase, and leaves the rebase a plain one', () => {
+    expect(unshownSquashBlock(unshown, 'main')).toBe(
+      'Rebase first. This branch has 2 commits from feat-auth-api (merged as #101), and git could not show whether main already has their changes. A squash would fold them into its one commit.'
+    );
+    // The controls go on saying "Rebase": a restack leaves nothing behind.
+    expect(restackAction(unshown, 'main')).toBeNull();
+  });
+
+  it('stands in for a merged branch with no name', () => {
+    expect(
+      unshownSquashBlock(
+        { ...clear, unshownMergedParent: { ...unshownCommits, mergedBranchName: null } },
+        'main'
+      )
+    ).toContain('from a branch (merged as #101)');
   });
 });
 

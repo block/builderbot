@@ -111,7 +111,8 @@ fn a_restack_is_the_rebase_command_replaying_from_the_old_tip() {
 
     let statements = restack_statements(inputs.query());
     // The lookup, then the head kept, then the heads whose commits are
-    // kept, then the report that names the old tip.
+    // kept, those the base lacks and those that showed nothing, then the
+    // report that names the old tip.
     let lookup = find_old_tip_statements(inputs.query());
     assert_eq!(statements[..lookup.len()], lookup[..]);
     assert_eq!(
@@ -120,6 +121,7 @@ fn a_restack_is_the_rebase_command_replaying_from_the_old_tip() {
             FIND_REPLAY_FROM.to_string(),
             keep_old_head_statement(),
             REPORT_KEPT_HEADS.to_string(),
+            REPORT_UNSHOWN_HEADS.to_string(),
             REPORT_OLD_TIP.to_string()
         ]
     );
@@ -160,19 +162,20 @@ fn the_old_tip_lookup_asks_what_the_query_asks() {
         "{only_merged}"
     );
     assert!(!only_merged.contains("nope"));
-    // A head is taken for the old tip only inside the test that the base
-    // has its change, and that test is the merge of the head into the base
-    // compared with the base's own tree.
+    // A head is taken for the old tip only where the merge of the head
+    // into the base came out clean and gave the base's own tree. A clean
+    // merge that gave another tree keeps the head, and a merge that did
+    // not come out clean puts it with the heads that showed nothing.
     assert!(
         only_merged.contains(&format!(
-            "if [ \"$n\" -gt \"$carried\" ]; then if {CHANGE_IS_ON_BASE}; then old_tip=$merged_head; carried=$n; else kept_heads=\"$kept_heads $merged_head\"; fi; fi"
+            "if [ \"$n\" -gt \"$carried\" ]; then {CLASSIFY_MERGED_HEAD}; fi"
         )),
         "{only_merged}"
     );
     assert_eq!(only_merged.matches("old_tip=$merged_head").count(), 1);
     assert_eq!(
-        CHANGE_IS_ON_BASE,
-        "[ -n \"$onto_tree\" ] && [ \"$(git merge-tree --write-tree --no-messages \"$onto\" \"$merged_head\" 2>/dev/null)\" = \"$onto_tree\" ]"
+        CLASSIFY_MERGED_HEAD,
+        "if [ -n \"$onto_tree\" ] && merged_tree=$(git merge-tree --write-tree --no-messages \"$onto\" \"$merged_head\" 2>/dev/null); then if [ \"$merged_tree\" = \"$onto_tree\" ]; then old_tip=$merged_head; carried=$n; else kept_heads=\"$kept_heads $merged_head\"; fi; else unshown_heads=\"$unshown_heads $merged_head\"; if [ \"$n\" -gt \"$unshown\" ]; then unshown_tip=$merged_head; unshown=$n; fi; fi"
     );
     assert!(only_merged.contains(
         "onto_tree=$(git rev-parse --verify --quiet \"$onto^{tree}\" 2>/dev/null) || onto_tree=''"
@@ -194,7 +197,14 @@ fn the_old_tip_lookup_asks_what_the_query_asks() {
     unusable.head_sha = "main".to_string();
     assert_eq!(
         find_old_tip_statements(merged_only(vec![unusable]).query()),
-        ["old_tip=''", "carried=0", "kept_heads=''"]
+        [
+            "old_tip=''",
+            "carried=0",
+            "kept_heads=''",
+            "unshown_heads=''",
+            "unshown_tip=''",
+            "unshown=0"
+        ]
     );
 }
 
@@ -630,6 +640,25 @@ fn the_by_hand_note_names_where_the_old_tip_is_found() {
         "{only_merged}"
     );
 
+    // A head whose merge conflicts shows nothing: the agent keeps its
+    // commits, and skips one the base turns out to have.
+    assert!(
+        only_merged.ends_with(
+            " If there is none, rebase as usual. A merged pull request head that is an ancestor of HEAD and has commits `origin/main` lacks, and for which that `git merge-tree` exits with a status other than 0 (the merge conflicts), shows nothing either way: `origin/main` may already have the changes of its commits, or may not. Such a head is not the parent's last commit: keep its commits and let the rebase replay them. If the rebase stops on one of them and settling it leaves nothing to commit, `origin/main` already has that change, so skip the commit with `git rebase --skip`."
+        ),
+        "{only_merged}"
+    );
+    // With no merged head to look for there is nothing to say of one.
+    assert!(only_stacked.ends_with(" If there is none, rebase as usual."));
+    let squash_of_merged = squash_by_hand_note("origin/main", heads.query());
+    assert!(
+        squash_of_merged.ends_with(
+            " shows nothing either way: `origin/main` may already have the changes of its commits, or may not. If there is no parent's last commit and there is such a head, do not squash either: change nothing and report \"Rebase first\" to the user, with the head and the reason. The branch has to be rebased before it can be squashed, and that rebase replays the commits up to the head and stops on the ones that have to be settled."
+        ),
+        "{squash_of_merged}"
+    );
+    assert!(!squash_by_hand_note("origin/parent", stacked().query()).contains("Rebase first"));
+
     let both = StackFlagsInputs {
         stacked: true,
         merged_parents: vec![merged(2, 'a')],
@@ -648,5 +677,6 @@ fn the_by_hand_note_names_where_the_old_tip_is_found() {
     );
     assert!(squash.contains("do not squash"));
     assert!(squash.contains("report \"Restack first\""));
+    assert!(squash.contains("report \"Rebase first\""));
     assert!(!squash.contains("git rebase"));
 }

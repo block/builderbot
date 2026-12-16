@@ -89,7 +89,13 @@
   } from './branchCardHelpers';
   import BranchCardHeaderInfo from './BranchCardHeaderInfo.svelte';
   import StackStaleBanner from './StackStaleBanner.svelte';
-  import { restackAction, stackChips, type StackChip, type StackParent } from './stackFlags';
+  import {
+    restackAction,
+    stackChips,
+    unshownSquashBlock,
+    type StackChip,
+    type StackParent,
+  } from './stackFlags';
   import ChangeBaseDialog from './ChangeBaseDialog.svelte';
   import RestackChildrenDialog from './RestackChildrenDialog.svelte';
   import PushParentFirstDialog from './PushParentFirstDialog.svelte';
@@ -888,6 +894,13 @@
   // checkout, so this only decides what the controls say.
   const restack = $derived(
     restackAction(timeline?.gitState?.stack, formatBaseBranch(branch.baseBranch))
+  );
+
+  // Set while the branch has a merged pull request's commits and git could
+  // not show whether its base has their changes. Rebase stays a rebase, and
+  // Squash waits for it. The squash's own guard refuses in the checkout too.
+  const squashHeldReason = $derived(
+    unshownSquashBlock(timeline?.gitState?.stack, formatBaseBranch(branch.baseBranch))
   );
 
   // "Change base": from the card's menu on any base, or from the "parent
@@ -2407,6 +2420,7 @@
           rebaseSquashDisabled={!!branchCommandDisabledReason}
           {rebaseAlreadyInFlight}
           {restack}
+          squashBlockedReason={squashHeldReason}
           onRestackChildren={stackedBranchCount > 0 ? () => openRestackChildren() : undefined}
           {commitCount}
         />
@@ -2454,6 +2468,7 @@
       {:else if timeline || isSettingUp}
         <StackStaleBanner
           commits={timeline?.gitState?.stack?.parentCommits}
+          unshown={timeline?.gitState?.stack?.unshownMergedParent}
           baseBranch={formatBaseBranch(branch.baseBranch)}
         />
         {#if shouldMountInterior}

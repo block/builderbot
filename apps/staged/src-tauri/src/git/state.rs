@@ -1019,7 +1019,7 @@ fn local_cache_key(repo: &Path, query: &BranchGitStateQuery<'_>) -> String {
 /// it runs every read.
 ///
 /// The stack flags ask whether merging a merged pull request's head into
-/// the base changes anything (`stack_flags::heads_whose_change_the_base_has`),
+/// the base changes anything (`stack_flags::merged_heads_by_what_the_base_shows`),
 /// and read a merge with conflicts as "that cannot be shown". The runners
 /// below take a failure they do not recognise for one the captured shell
 /// env might fix: the foreground build would run the merge again behind
@@ -1249,12 +1249,15 @@ const BATCH_GIT_STATE_SCRIPT: &str = concat!(
     // the base has since been rewritten away from it. STACK_MERGED is a
     // merged head that is on the branch with commits the base lacks, and
     // whose change the base already has: merging it into the base gives
-    // the base's own tree (`stack_flags::heads_whose_change_the_base_has`).
-    // A merge with conflicts prints more than a tree, and a git with no
-    // `merge-tree --write-tree` prints none, so neither is reported. Each
-    // is followed by the number of its commits the base does not have; the
-    // Rust side drops a zero. The heads in ${11} are commit ids, so the
-    // unquoted expansion only splits.
+    // the base's own tree (`stack_flags::merged_heads_by_what_the_base_shows`).
+    // STACK_UNSHOWN is such a head of which that could not be shown either
+    // way: the merge exits with a status other than 0, which is a merge
+    // with conflicts or a git with no `merge-tree --write-tree`, or the
+    // base has no tree to compare with. A clean merge that gives another
+    // tree is neither line: the base lacks the change. Each is followed by
+    // the number of its commits the base does not have; the Rust side
+    // drops a zero. The heads in ${11} are commit ids, so the unquoted
+    // expansion only splits.
     "if [ \"${10}\" = 'stacked' ] && [ -n \"$mb\" ]; then\n",
     "  fp=$(git merge-base --fork-point \"$5\" \"$head_sha\" 2>/dev/null || true)\n",
     "  if [ -n \"$fp\" ] && [ \"$fp\" != \"$mb\" ]; then\n",
@@ -1266,8 +1269,14 @@ const BATCH_GIT_STATE_SCRIPT: &str = concat!(
     "  for merged_head in ${11}; do\n",
     "    if git merge-base --is-ancestor \"$merged_head\" \"$head_sha\" 2>/dev/null; then\n",
     "      merged_count=$(git rev-list --count \"$5\"..\"$merged_head\" 2>/dev/null || echo 0)\n",
-    "      if [ \"$merged_count\" -gt 0 ] && [ -n \"$base_tree\" ] && [ \"$(git merge-tree --write-tree --no-messages \"$base_sha\" \"$merged_head\" 2>/dev/null)\" = \"$base_tree\" ]; then\n",
-    "        printf 'STACK_MERGED=%s %s\\n' \"$merged_head\" \"$merged_count\"\n",
+    "      if [ \"$merged_count\" -gt 0 ]; then\n",
+    "        if [ -n \"$base_tree\" ] && merged_tree=$(git merge-tree --write-tree --no-messages \"$base_sha\" \"$merged_head\" 2>/dev/null); then\n",
+    "          if [ \"$merged_tree\" = \"$base_tree\" ]; then\n",
+    "            printf 'STACK_MERGED=%s %s\\n' \"$merged_head\" \"$merged_count\"\n",
+    "          fi\n",
+    "        else\n",
+    "          printf 'STACK_UNSHOWN=%s %s\\n' \"$merged_head\" \"$merged_count\"\n",
+    "        fi\n",
     "      fi\n",
     "    fi\n",
     "  done\n",

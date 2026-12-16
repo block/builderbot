@@ -50,17 +50,51 @@
 //! So the rows only name candidates, and git decides. A restack leaves the
 //! commits up to a merged head behind only when the base already has
 //! their change: merging the head into the base changes nothing
-//! ([`CHANGE_IS_ON_BASE`]). That holds for a parent that was squash-merged
-//! or rebase-merged into the base, and for whatever was merged into that
-//! parent before. It does not hold for a head whose commits the base
-//! never got, in part or in whole, and it cannot be shown when the merge
-//! conflicts or this git cannot make it. In all of those the commits are
-//! kept and replayed with the branch's own. Keeping a commit the base has
-//! shows up as a conflict or as a commit that comes out empty; leaving
-//! behind one it lacks loses work.
+//! ([`CLASSIFY_MERGED_HEAD`]). That holds for a parent that was
+//! squash-merged or rebase-merged into the base, and for whatever was
+//! merged into that parent before.
 //!
-//! The squash guard and the card's flag (`stack_flags`) make the same
-//! check, so the three agree about a branch.
+//! The merge has three answers, and only the first leaves anything behind:
+//!
+//! - It is clean and gives the base's own tree: the base has the change.
+//!   The head can be the old tip.
+//! - It is clean and gives another tree: the base lacks some of the
+//!   change. That is a head whose commits the base never got, in part or
+//!   in whole. The commits are the branch's to keep.
+//! - It is not clean: it conflicts, or this git cannot make it. Nothing is
+//!   shown either way. This is the common end of a squash-merged parent
+//!   whose lines the base has since touched again, and a line added right
+//!   after one of the parent's is enough: a changelog, a lockfile, a list
+//!   of migrations.
+//!
+//! In the last two the commits are kept and replayed with the branch's
+//! own. Keeping a commit the base has shows up as a conflict or as a
+//! commit that comes out empty; leaving behind one it lacks loses work.
+//!
+//! "Not shown" is not "the base lacks it", and only the restack may treat
+//! the two alike, since it changes nothing by keeping a commit. A squash
+//! would fold commits that may be the parent's into the branch's one
+//! commit, so the guard refuses a branch with such a head as it refuses
+//! one with an old tip, in other words: the advice is to rebase, which
+//! replays those commits and stops where one of them has to be settled,
+//! and not to restack, which leaves nothing of them behind. The card says
+//! so too (`StackGitState::unshown_merged_parent`). The restack's own line
+//! for such a head says that nothing was shown, and not that the base
+//! lacks the change.
+//!
+//! What the first answer shows is that the merge changes nothing, which
+//! is the base having the change in every case but one. A head that
+//! merged the base in after the base took its parent's change, and before
+//! the base reverted that change, still merges into the base without
+//! changing it, since the revert is the newer side. Its commits stay
+//! behind although the base no longer has what they change. That is also
+//! what merging the branch would do.
+//!
+//! The squash guard and the card's flags (`stack_flags`) make the same
+//! merge and read it the same way, so the three agree about a branch: an
+//! old tip is a restack, a refused squash and "contains merged" on the
+//! card; a head that shows nothing, with no old tip, is a plain rebase
+//! that says so, a refused squash and the card's notice.
 //!
 //! The replay starts after the old tip, and leaves out what the base
 //! already has, as a rebase always does (see [`FIND_REPLAY_FROM`] for the
@@ -91,9 +125,17 @@ use super::rebase::{
 };
 use super::stack_flags::{is_commit_id, StackFlagsQuery, MAX_MERGED_PARENTS};
 
-/// How the squash guard's refusal starts. The pipeline step's output is all
-/// the user is shown of it.
+/// How the squash guard's refusal starts for a branch that carries commits
+/// of its parent which a restack leaves behind. The pipeline step's output
+/// is all the user is shown of it.
 pub const RESTACK_FIRST: &str = "Restack first";
+
+/// How the squash guard's refusal starts for a branch with a merged pull
+/// request's commits of which git could not show whether the base has
+/// their change. A restack leaves none of them behind, so the advice is
+/// not [`RESTACK_FIRST`]: the branch's rebase replays them and stops where
+/// one has to be settled.
+pub const REBASE_FIRST: &str = "Rebase first";
 
 /// Where a restack that leaves commits behind keeps the branch as it was:
 /// this, then the branch's name. The ref is in the clone the restack ran
@@ -121,23 +163,36 @@ fn merged_heads(query: StackFlagsQuery<'_>) -> Vec<&str> {
     heads.into_iter().map(|(_, sha)| sha).collect()
 }
 
-/// The test that the base (`$onto`) already has the change the commits up
-/// to `$merged_head` make: merging the head into the base gives the base's
-/// own tree, which is in `$onto_tree`.
+/// What merging `$merged_head` into the base (`$onto`) says about the `$n`
+/// commits up to it, with the base's tree in `$onto_tree`. One of three:
+///
+/// - The merge is clean and gives the base's own tree: the base already
+///   has their change. The head is the old tip, `$old_tip`.
+/// - The merge is clean and gives another tree: the base lacks some of the
+///   change. The head goes to `$kept_heads`.
+/// - Anything else shows nothing either way, and the head goes to
+///   `$unshown_heads`: the merge conflicts, this git cannot make it, or
+///   the base has no tree to compare with. The one that brings the most
+///   commits is left in `$unshown_tip`, with their number in `$unshown`.
 ///
 /// `git merge-tree --write-tree` makes the merge in the object database
 /// and touches neither the index nor the work tree. A clean merge prints
-/// the tree alone. A merge with conflicts prints the tree and then the
-/// conflicted paths, and exits 1; a git older than 2.38 has no
-/// `--write-tree`. Neither output equals a tree id, so both read as "not
-/// shown", like a base that has no tree to compare with.
+/// the tree alone and exits 0. A merge with conflicts prints the tree and
+/// then the conflicted paths, and exits 1; a git older than 2.38 has no
+/// `--write-tree` and fails. So the exit status tells a merge that came out
+/// clean from one that did not, and only then is the tree compared.
 ///
-/// The same merge is the card's check
-/// (`stack_flags::heads_whose_change_the_base_has`) and the batched state
-/// script's.
-const CHANGE_IS_ON_BASE: &str = concat!(
-    "[ -n \"$onto_tree\" ] && ",
-    "[ \"$(git merge-tree --write-tree --no-messages \"$onto\" \"$merged_head\" 2>/dev/null)\" = \"$onto_tree\" ]"
+/// The same merge, read the same way, is the card's
+/// (`stack_flags::merged_heads_by_what_the_base_shows`) and the batched
+/// state script's.
+const CLASSIFY_MERGED_HEAD: &str = concat!(
+    "if [ -n \"$onto_tree\" ] && ",
+    "merged_tree=$(git merge-tree --write-tree --no-messages \"$onto\" \"$merged_head\" 2>/dev/null); then ",
+    "if [ \"$merged_tree\" = \"$onto_tree\" ]; then old_tip=$merged_head; carried=$n; ",
+    "else kept_heads=\"$kept_heads $merged_head\"; fi; ",
+    "else unshown_heads=\"$unshown_heads $merged_head\"; ",
+    "if [ \"$n\" -gt \"$unshown\" ]; then unshown_tip=$merged_head; unshown=$n; fi; ",
+    "fi"
 );
 
 /// Complete `sh` commands that leave the parent's last commit on the branch
@@ -146,10 +201,18 @@ const CHANGE_IS_ON_BASE: &str = concat!(
 /// is compared with, and change nothing.
 ///
 /// A merged head is the old tip only when `$onto` already has the change
-/// of the commits up to it ([`CHANGE_IS_ON_BASE`]). The heads that are on
-/// the branch with commits `$onto` lacks and fail that test are left in
-/// `$kept_heads`, each after a space: their commits are the branch's to
-/// keep.
+/// of the commits up to it ([`CLASSIFY_MERGED_HEAD`]). The other heads
+/// that are on the branch with commits `$onto` lacks are left, each after
+/// a space, in `$kept_heads` when `$onto` lacks some of their change and
+/// in `$unshown_heads` when nothing could be shown. Their commits are
+/// replayed. `$unshown_tip` and `$unshown` are what the squash guard
+/// refuses for when there is no old tip.
+///
+/// A head is asked about only when it brings more commits than the old
+/// tip found so far. So with no old tip every head on the branch was
+/// asked about, and `$unshown_tip` is the first, in pull request order, of
+/// the heads that bring the most commits and show nothing: the head the
+/// card names (`stack_flags::stack_git_state`).
 ///
 /// Every read that can fail is given a fallback, so the statements never
 /// fail the command they are part of. A head the clone does not have, a
@@ -160,6 +223,9 @@ fn find_old_tip_statements(query: StackFlagsQuery<'_>) -> Vec<String> {
         "old_tip=''".to_string(),
         "carried=0".to_string(),
         "kept_heads=''".to_string(),
+        "unshown_heads=''".to_string(),
+        "unshown_tip=''".to_string(),
+        "unshown=0".to_string(),
     ];
     let heads = merged_heads(query);
     if !heads.is_empty() {
@@ -172,15 +238,12 @@ fn find_old_tip_statements(query: StackFlagsQuery<'_>) -> Vec<String> {
                 "for merged_head in {heads}; do ",
                 "if git merge-base --is-ancestor \"$merged_head\" HEAD 2>/dev/null; then ",
                 "n=$(git rev-list --count \"$onto..$merged_head\" 2>/dev/null) || n=0; ",
-                "if [ \"$n\" -gt \"$carried\" ]; then ",
-                "if {change_is_on_base}; then old_tip=$merged_head; carried=$n; ",
-                "else kept_heads=\"$kept_heads $merged_head\"; fi; ",
-                "fi; ",
+                "if [ \"$n\" -gt \"$carried\" ]; then {classify}; fi; ",
                 "fi; ",
                 "done"
             ),
             heads = heads.join(" "),
-            change_is_on_base = CHANGE_IS_ON_BASE,
+            classify = CLASSIFY_MERGED_HEAD,
         ));
     }
     if query.stacked {
@@ -282,10 +345,17 @@ const REPORT_OLD_TIP: &str = concat!(
 
 /// What a restack prints for each merged head it did not take for the old
 /// tip because the base lacks some of the change up to it (`$kept_heads`):
-/// the commits are replayed, so a conflict in one of them, or one that
-/// comes out empty, has its reason on screen. A head under the old tip is
-/// passed over: its commits stay behind with the old tip's, whose change
-/// as a whole the base has.
+/// the merge of the two was clean and changed the base. The commits are
+/// replayed, so one that conflicts or comes out empty has its reason on
+/// screen.
+///
+/// A head at or under the old tip is passed over. Its commits stay behind
+/// with the old tip's and are in the list [`REPORT_OLD_TIP`] prints. When
+/// the old tip is a merged head, the base has the change of all of them
+/// as a whole. When it is the fork point, nothing was checked of the base:
+/// they are under a tip the parent was once at and is no longer, which is
+/// all a fork point says of any commit it leaves behind (see the module
+/// doc), and the branch as it was is kept at the ref.
 const REPORT_KEPT_HEADS: &str = concat!(
     "for kept_head in $kept_heads; do ",
     "if [ -z \"$old_tip\" ] || ! git merge-base --is-ancestor \"$kept_head\" \"$old_tip\" 2>/dev/null; then ",
@@ -293,6 +363,30 @@ const REPORT_KEPT_HEADS: &str = concat!(
     "but %s does not have all of the changes up to it. ",
     "Its commits are kept and replayed with the rest of this branch.\\n' ",
     "\"$(git rev-parse --short \"$kept_head\" 2>/dev/null || printf '%s' \"$kept_head\")\" \"$onto\"; ",
+    "fi; ",
+    "done"
+);
+
+/// What a restack prints for each merged head that showed nothing
+/// (`$unshown_heads`): the merge of the head and the base did not come out
+/// clean, so the base may have the change of its commits, or part of it,
+/// or none. The line does not say the base lacks it. The commits are
+/// replayed, and the line says what a stop on one of them means: the
+/// rebase is handed to an agent with this output, and a commit the base
+/// already has is to be skipped there, not applied a second time.
+///
+/// A head at or under the old tip is passed over, as for
+/// [`REPORT_KEPT_HEADS`].
+const REPORT_UNSHOWN_HEADS: &str = concat!(
+    "for unshown_head in $unshown_heads; do ",
+    "if [ -z \"$old_tip\" ] || ! git merge-base --is-ancestor \"$unshown_head\" \"$old_tip\" 2>/dev/null; then ",
+    "printf 'Restack: %s is the head of a merged pull request and is on this branch. ",
+    "Git could not show whether %s already has the changes up to it: ",
+    "a merge of the two does not come out clean. ",
+    "Its commits are kept and replayed with the rest of this branch. ",
+    "If the rebase stops on one of them and settling it leaves nothing to commit, ",
+    "%s already has that change: skip the commit with git rebase --skip.\\n' ",
+    "\"$(git rev-parse --short \"$unshown_head\" 2>/dev/null || printf '%s' \"$unshown_head\")\" \"$onto\" \"$onto\"; ",
     "fi; ",
     "done"
 );
@@ -305,6 +399,7 @@ fn restack_statements(query: StackFlagsQuery<'_>) -> Vec<String> {
     statements.push(FIND_REPLAY_FROM.to_string());
     statements.push(keep_old_head_statement());
     statements.push(REPORT_KEPT_HEADS.to_string());
+    statements.push(REPORT_UNSHOWN_HEADS.to_string());
     statements.push(REPORT_OLD_TIP.to_string());
     statements
 }
@@ -329,10 +424,23 @@ pub fn restack_command(onto_ref: &str, query: StackFlagsQuery<'_>) -> String {
     restack_preserving_merge_edits_command(onto_ref, &restack_statements(query))
 }
 
-/// The shell command that refuses, with exit status 1 and a message that
-/// starts with [`RESTACK_FIRST`], when the current branch carries commits
-/// of its parent that `base_ref` does not have. A squash of such a branch
-/// would fold them into its commit.
+/// The shell command that refuses a squash, with exit status 1, for a
+/// branch whose one commit would take in commits that are not shown to be
+/// its own. There are two refusals:
+///
+/// - [`RESTACK_FIRST`]: the branch carries commits of its parent that
+///   `base_ref` already has the change of, or that the parent dropped (an
+///   old tip). A rebase of the branch leaves them behind.
+/// - [`REBASE_FIRST`]: there is no old tip, and the branch has a merged
+///   pull request's head with commits `base_ref` lacks for which the merge
+///   of the two showed nothing (see [`CLASSIFY_MERGED_HEAD`]). The base may
+///   have their change already, and a squash would then fold it into the
+///   branch's commit a second time. A rebase replays those commits and
+///   stops on the ones that have to be settled, so the refusal says that
+///   and not "restack".
+///
+/// A head whose merge is clean and changes the base is neither: the base
+/// lacks its change, and the commits are the branch's own to squash.
 ///
 /// It judges against `base_ref` as the clone has it, so it is for after a
 /// fetch of the base. Before one, a parent that was merged with a merge
@@ -340,8 +448,8 @@ pub fn restack_command(onto_ref: &str, query: StackFlagsQuery<'_>) -> String {
 /// the fetched one has them.
 ///
 /// `None` for a `query` that asks nothing: such a branch gets no guard. The
-/// command changes nothing and exits 0 whenever it finds no old tip, so the
-/// refusal is its only failure.
+/// command changes nothing and exits 0 whenever it finds neither, so the
+/// refusals are its only failures.
 pub fn carried_parent_guard_command(base_ref: &str, query: StackFlagsQuery<'_>) -> Option<String> {
     if !query.asks_git() {
         return None;
@@ -359,6 +467,25 @@ pub fn carried_parent_guard_command(base_ref: &str, query: StackFlagsQuery<'_>) 
             "fi"
         ),
         restack_first = RESTACK_FIRST
+    ));
+    statements.push(format!(
+        concat!(
+            "if [ -n \"$unshown_tip\" ]; then ",
+            "printf '{rebase_first}: %s commit(s) up to %s on this branch are from a merged pull request, ",
+            "and git could not show whether %s already has their changes: ",
+            "a merge of the two does not come out clean. ",
+            "A squash would fold them into the one commit it makes, so nothing was squashed. ",
+            "Rebase this branch, then squash. ",
+            "The rebase keeps those commits and replays them onto %s, ",
+            "and stops on each one that conflicts with it. ",
+            "Where it stops, a commit whose change %s already has can be skipped (git rebase --skip), ",
+            "and one it lacks stays on this branch.\\n' ",
+            "\"$unshown\" \"$(git rev-parse --short \"$unshown_tip\" 2>/dev/null || printf '%s' \"$unshown_tip\")\" ",
+            "\"$onto\" \"$onto\" \"$onto\"; ",
+            "exit 1; ",
+            "fi"
+        ),
+        rebase_first = REBASE_FIRST
     ));
     statements.push("printf 'No commits of a parent on this branch.\\n'".to_string());
     Some(statements.join("; "))
@@ -387,6 +514,18 @@ fn old_tip_places(onto_ref: &str, query: StackFlagsQuery<'_>) -> Option<String> 
     (!places.is_empty()).then(|| places.join("; or "))
 }
 
+/// What an agent is told about a merged head that shows nothing, after
+/// the places an old tip is found in. Empty for a `query` with no merged
+/// head to look for. It starts with a space, to follow a sentence.
+fn unshown_head_note(onto_ref: &str, query: StackFlagsQuery<'_>, then: &str) -> String {
+    if merged_heads(query).is_empty() {
+        return String::new();
+    }
+    format!(
+        " A merged pull request head that is an ancestor of HEAD and has commits `{onto_ref}` lacks, and for which that `git merge-tree` exits with a status other than 0 (the merge conflicts), shows nothing either way: `{onto_ref}` may already have the changes of its commits, or may not. {then}"
+    )
+}
+
 /// A paragraph for an agent that has to do the rebase by hand (the fetch
 /// failed, so the restack command never ran): how to find the old tip and
 /// what to run with it. Empty for a `query` that asks nothing. It starts
@@ -395,8 +534,15 @@ pub fn restack_by_hand_note(onto_ref: &str, query: StackFlagsQuery<'_>) -> Strin
     let Some(places) = old_tip_places(onto_ref, query) else {
         return String::new();
     };
+    let unshown = unshown_head_note(
+        onto_ref,
+        query,
+        &format!(
+            "Such a head is not the parent's last commit: keep its commits and let the rebase replay them. If the rebase stops on one of them and settling it leaves nothing to commit, `{onto_ref}` already has that change, so skip the commit with `git rebase --skip`."
+        ),
+    );
     format!(
-        " This branch may carry commits that belong to the branch it was stacked on, because that branch was rewritten or squash-merged. A plain rebase would replay them. Before you rebase, look for the parent's last commit on this branch: {places}. With several candidates, take the one with the most commits `{onto_ref}` lacks. If there is one, first keep the branch as it is, since the commits up to that one will be on no branch afterwards: `git update-ref {PRE_RESTACK_REF_PREFIX}<this branch's name> HEAD`. Then replay only the commits after it: `git rebase --signoff --onto {onto_ref} <that commit>`. In your report, list the commits that were left behind (`git log --oneline {onto_ref}..<that commit>`) and say that `git reset --hard <the branch's head from before the rebase>` puts the branch back with them. If there is none, rebase as usual."
+        " This branch may carry commits that belong to the branch it was stacked on, because that branch was rewritten or squash-merged. A plain rebase would replay them. Before you rebase, look for the parent's last commit on this branch: {places}. With several candidates, take the one with the most commits `{onto_ref}` lacks. If there is one, first keep the branch as it is, since the commits up to that one will be on no branch afterwards: `git update-ref {PRE_RESTACK_REF_PREFIX}<this branch's name> HEAD`. Then replay only the commits after it: `git rebase --signoff --onto {onto_ref} <that commit>`. In your report, list the commits that were left behind (`git log --oneline {onto_ref}..<that commit>`) and say that `git reset --hard <the branch's head from before the rebase>` puts the branch back with them. If there is none, rebase as usual.{unshown}"
     )
 }
 
@@ -410,8 +556,15 @@ pub fn squash_by_hand_note(base_ref: &str, query: StackFlagsQuery<'_>) -> String
     let Some(places) = old_tip_places(base_ref, query) else {
         return String::new();
     };
+    let unshown = unshown_head_note(
+        base_ref,
+        query,
+        &format!(
+            "If there is no parent's last commit and there is such a head, do not squash either: change nothing and report \"{REBASE_FIRST}\" to the user, with the head and the reason. The branch has to be rebased before it can be squashed, and that rebase replays the commits up to the head and stops on the ones that have to be settled."
+        ),
+    );
     format!(
-        " This branch may carry commits that belong to the branch it was stacked on, because that branch was rewritten or squash-merged. A squash would fold them into this branch's commit. Once the fetch works and before you reset, look for the parent's last commit on this branch: {places}. If there is one, do not squash: change nothing and report \"{RESTACK_FIRST}\" to the user, who has to rebase the branch before it can be squashed."
+        " This branch may carry commits that belong to the branch it was stacked on, because that branch was rewritten or squash-merged. A squash would fold them into this branch's commit. Once the fetch works and before you reset, look for the parent's last commit on this branch: {places}. If there is one, do not squash: change nothing and report \"{RESTACK_FIRST}\" to the user, who has to rebase the branch before it can be squashed.{unshown}"
     )
 }
 

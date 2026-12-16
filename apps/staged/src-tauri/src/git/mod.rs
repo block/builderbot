@@ -85,7 +85,7 @@ pub use refs::{
 };
 pub use restack::{
     carried_parent_guard_command, restack_by_hand_note, restack_command, squash_by_hand_note,
-    RESTACK_FIRST,
+    REBASE_FIRST, RESTACK_FIRST,
 };
 pub use stack_flags::{
     MergedParentHead, ParentCommits, StackFlagsInputs, StackFlagsQuery, StackGitState,

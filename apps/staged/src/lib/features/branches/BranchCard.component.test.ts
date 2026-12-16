@@ -71,6 +71,8 @@ interface ActionsBarProps {
   onRebaseBranch?: () => void;
   onNewBranchOnTop?: () => void;
   newBranchOnTopBlocker?: string | null;
+  restack?: { title: string; squashBlockedReason: string } | null;
+  squashBlockedReason?: string | null;
 }
 
 /** The props the card hands its header, when the header is stubbed out. */
@@ -1259,6 +1261,66 @@ describe('BranchCard header repo label', () => {
         expect(banner(card)?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
           'Includes 3 commits from feat-auth-api (merged as #101). Restack to remove them.'
         );
+      });
+
+      // A squash-merged parent whose lines the base touched again: git
+      // shows neither that the base has the parent's change nor that it
+      // lacks it. The card must not look clean, and must not say "Restack".
+      it('says what git could not show about a merged parent, and holds the squash for a rebase', async () => {
+        cmd.getBranchTimeline.mockResolvedValue(
+          timelineWithStackFlags({
+            needsRestack: false,
+            parentRewritten: false,
+            containsMergedParent: false,
+            parentCommits: null,
+            unshownMergedParent: {
+              tipSha: 'c'.repeat(40),
+              count: 2,
+              mergedPrNumber: 101,
+              mergedBranchName: 'feat-auth-api',
+            },
+          })
+        );
+        const { card, meta } = stackedHeader({
+          projectRepoId: repo.id,
+          branchName: 'feat-auth-ui',
+          baseBranch: 'origin/main',
+          stack: { parentBranchId: null, externalBase: null, depth: 0, position: 0, cycle: false },
+        });
+
+        await vi.waitFor(() => {
+          flushSync();
+          expect(chips(meta)).toEqual([{ kind: 'contains-merged', label: 'contains merged #101' }]);
+        });
+        expect(
+          meta().querySelector<HTMLElement>('[data-stack-chip="contains-merged"]')!.title
+        ).toBe(
+          'This branch still has 2 commits from feat-auth-api, which was merged as PR #101. Git could not show whether main already has their changes, so a rebase keeps them. Rebase this branch before squashing it.'
+        );
+        expect(banner(card)?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+          'Includes 2 commits from feat-auth-api (merged as #101). Git could not show whether main already has their changes, so a rebase keeps them and may stop on one that conflicts. Where it stops, a commit whose change main already has can be skipped. Rebase before squashing.'
+        );
+        // The rebase is a plain one, and the squash waits for it.
+        expect(actionsBar.props!.restack).toBeNull();
+        expect(actionsBar.props!.squashBlockedReason).toBe(
+          'Rebase first. This branch has 2 commits from feat-auth-api (merged as #101), and git could not show whether main already has their changes. A squash would fold them into its one commit.'
+        );
+      });
+
+      it('holds no squash for a branch git has an answer about', async () => {
+        cmd.getBranchTimeline.mockResolvedValue(
+          timelineWithStackFlags({
+            needsRestack: false,
+            parentRewritten: false,
+            containsMergedParent: false,
+            parentCommits: null,
+          })
+        );
+        stackedHeader(stackedOnApi, { stackParent: { prNumber: 101, prState: 'OPEN' } });
+        await timelineShown();
+
+        expect(actionsBar.props!.restack).toBeNull();
+        expect(actionsBar.props!.squashBlockedReason).toBeNull();
       });
 
       it('says the parent was rewritten, with the notice naming the base', async () => {

@@ -178,6 +178,7 @@ fn an_amended_and_force_pushed_parent_is_rewritten() {
                 merged_pr_number: None,
                 merged_branch_name: None,
             }),
+            unshown_merged_parent: None,
         }
     );
     assert!(found.carries_parent_commits());
@@ -230,6 +231,7 @@ fn a_squash_merged_parent_is_contained_by_its_retargeted_child() {
                 merged_pr_number: Some(101),
                 merged_branch_name: Some("parent".to_string()),
             }),
+            unshown_merged_parent: None,
         }
     );
     assert!(found.carries_parent_commits());
@@ -316,12 +318,33 @@ fn a_merged_head_whose_change_the_base_lacks_is_not_contained() {
     assert!(found.contains_merged_parent);
 }
 
+/// A branch that carries nothing a flag is set for, and has `head` with
+/// `count` commits of which git could not show whether the base has their
+/// change.
+fn shows_nothing_about(head: &MergedParentHead, count: u32) -> StackGitState {
+    StackGitState {
+        unshown_merged_parent: Some(ParentCommits {
+            tip_sha: head.head_sha.clone(),
+            count,
+            merged_pr_number: Some(head.pr_number),
+            merged_branch_name: Some(head.branch_name.clone()),
+        }),
+        ..StackGitState::default()
+    }
+}
+
 /// The parent's first commit, an earlier head of its pull request, against
 /// the squash of both: the two write one line differently, so the merge
-/// conflicts and shows nothing. No flag, in the per-command build (where
-/// `git merge-tree` exits with status 1) and in the script.
+/// conflicts and shows nothing. No flag, since a restack would leave
+/// nothing behind, and the head is reported as one that shows nothing, in
+/// the per-command build (where `git merge-tree` exits with status 1) and
+/// in the script.
+///
+/// With the pull request's last head named too, that one is a parent's and
+/// the branch carries its two commits. The earlier head is under it, and
+/// is not reported beside a flag.
 #[test]
-fn a_merged_head_whose_merge_with_the_base_conflicts_is_not_contained() {
+fn a_merged_head_whose_merge_with_the_base_conflicts_shows_nothing() {
     let stack = Stack::with_two_parent_commits();
     stack.parent_is_squash_merged();
     let earlier = MergedParentHead {
@@ -330,26 +353,60 @@ fn a_merged_head_whose_merge_with_the_base_conflicts_is_not_contained() {
         head_sha: stack.clone(&["rev-parse", &format!("{}~1", stack.parent_tip)]),
     };
 
-    assert_eq!(
-        flags_from_every_build(
-            stack.clone.path(),
-            "main",
-            &not_stacked(vec![earlier.clone()])
-        ),
-        StackGitState::default()
+    let found = flags_from_every_build(
+        stack.clone.path(),
+        "main",
+        &not_stacked(vec![earlier.clone()]),
     );
+    assert_eq!(found, shows_nothing_about(&earlier, 1));
+    assert!(!found.carries_parent_commits());
 
     let found = flags_from_every_build(
         stack.clone.path(),
         "main",
         &not_stacked(vec![earlier, stack.merged_parent()]),
     );
+    assert!(found.contains_merged_parent);
     assert_eq!(
         found
             .parent_commits
-            .map(|commits| (commits.tip_sha, commits.count)),
+            .as_ref()
+            .map(|commits| (commits.tip_sha.clone(), commits.count)),
         Some((stack.parent_tip.clone(), 2))
     );
+    assert_eq!(found.unshown_merged_parent, None);
+}
+
+/// The review's case. The parent appends a line to a list and is
+/// squash-merged; another change then appends its own line right after
+/// it. `main` has all of the parent's change, but merging the parent's
+/// head into it conflicts, since both added lines at the one place. That
+/// shows nothing. The card must not look clean: the branch has two commits
+/// that a squash would fold in, and the squash guard refuses it. They are
+/// reported as showing nothing, not as carried, since a restack leaves
+/// none of them behind.
+#[test]
+fn a_line_added_right_after_the_parents_shows_nothing_and_is_reported() {
+    let stack = Stack::with_a_parent_that_appends_to_a_list();
+    stack.another_change_appends_after_the_parents_line();
+    // `main` has every line of the parent's change.
+    assert_eq!(
+        stack.clone(&["show", "origin/main:base.txt"]),
+        "base\nfrom parent\nfrom another"
+    );
+    assert_eq!(stack.clone(&["show", "origin/main:parent.txt"]), "parent 1");
+    let parent = stack.merged_parent();
+
+    let found = flags_from_every_build(
+        stack.clone.path(),
+        "main",
+        &not_stacked(vec![parent.clone()]),
+    );
+
+    assert_eq!(found, shows_nothing_about(&parent, 2));
+    assert!(!found.carries_parent_commits());
+    assert!(!found.contains_merged_parent);
+    assert_eq!(found.parent_commits, None);
 }
 
 /// `main` moved on after the parent landed, in another file. Merging the
@@ -377,25 +434,63 @@ fn a_base_that_moved_on_elsewhere_still_contains_the_merged_parent() {
     );
 }
 
-/// The limit of the test, pinned: `main` changed the parent's own lines
-/// again, so the merge conflicts and cannot show that `main` has them.
-/// Nothing is flagged, as nothing would be left behind.
+/// `main` changed the parent's own line again after it took the parent's
+/// change, so the merge conflicts and cannot show that `main` has it. No
+/// flag, as nothing would be left behind, and the parent's two commits are
+/// reported as showing nothing.
 #[test]
-fn a_base_that_changed_the_parents_lines_again_does_not_contain_it() {
+fn a_base_that_changed_the_parents_lines_again_shows_nothing_and_is_reported() {
     let stack = Stack::with_two_parent_commits();
-    stack.squash_merge_parent_on_origin();
-    commit(stack.author.path(), "parent.txt", "parent 3, on main");
-    stack.author(&["push", "origin", "main"]);
-    stack.fetch();
+    stack.the_base_edits_the_parents_line_again();
+    let parent = stack.merged_parent();
 
-    assert_eq!(
-        flags_from_every_build(
-            stack.clone.path(),
-            "main",
-            &not_stacked(vec![stack.merged_parent()])
-        ),
-        StackGitState::default()
+    let found = flags_from_every_build(
+        stack.clone.path(),
+        "main",
+        &not_stacked(vec![parent.clone()]),
     );
+
+    assert_eq!(found, shows_nothing_about(&parent, 2));
+    assert!(!found.carries_parent_commits());
+}
+
+/// A head that shows nothing is reported only while the branch carries
+/// nothing a flag is set for. Here the parent was amended and
+/// force-pushed, so the branch carries the commit the parent dropped, and
+/// a merged head on the branch conflicts with the base. The branch is
+/// "parent rewritten", which is what its restack and its squash guard go
+/// by.
+#[test]
+fn a_head_that_shows_nothing_is_not_reported_beside_a_rewritten_parent() {
+    let stack = Stack::new();
+    let amended = stack.parent_is_amended();
+    assert_ne!(amended, stack.parent_tip);
+    // The old tip of the parent, named as a merged head: against the
+    // amended parent it writes `parent.txt` differently.
+    let inputs = StackFlagsInputs {
+        stacked: true,
+        merged_parents: vec![stack.merged_parent()],
+    };
+
+    let found = flags_from_every_build(stack.clone.path(), "parent", &inputs);
+
+    assert!(found.parent_rewritten);
+    assert_eq!(
+        found
+            .parent_commits
+            .as_ref()
+            .map(|commits| (commits.tip_sha.clone(), commits.merged_pr_number)),
+        Some((stack.parent_tip.clone(), None))
+    );
+    assert_eq!(found.unshown_merged_parent, None);
+
+    // Without the rewrite to go by, the same head is the one reported.
+    let found = flags_from_every_build(
+        stack.clone.path(),
+        "parent",
+        &not_stacked(vec![stack.merged_parent()]),
+    );
+    assert_eq!(found, shows_nothing_about(&stack.merged_parent(), 1));
 }
 
 /// `main` took the parent's change and reverted it, so it does not have the
@@ -681,7 +776,13 @@ fn a_bounded_build_settles_when_a_merged_heads_merge_conflicts() {
     )
     .expect("a merge with conflicts is an answer");
 
-    assert_eq!(build.state.stack, StackGitState::default());
+    // The answer is that nothing was shown, which is what the build that
+    // reads the merge's exit status as an error says too.
+    assert_eq!(
+        build.state.stack,
+        shows_nothing_about(&inputs.merged_parents[0], 1)
+    );
+    assert_eq!(build.state.stack, flags(repo, "main", &inputs));
 }
 
 /// The flags are on the wire under `stack`, in camel case.
@@ -703,6 +804,34 @@ fn the_flags_serialise_under_stack() {
                 "count": 1,
                 "mergedPrNumber": null,
                 "mergedBranchName": null,
+            },
+        })
+    );
+}
+
+/// A head that shows nothing is on the wire as `unshownMergedParent`, and
+/// the field is left off for a branch that has none: the test above pins
+/// that shape.
+#[test]
+fn a_head_that_shows_nothing_serialises_under_stack() {
+    let stack = Stack::with_two_parent_commits();
+    stack.the_base_edits_the_parents_line_again();
+    let inputs = not_stacked(vec![stack.merged_parent()]);
+
+    let (state, _) = state_and_calls(stack.clone.path(), "main", &inputs);
+
+    assert_eq!(
+        serde_json::to_value(&state).unwrap()["stack"],
+        serde_json::json!({
+            "needsRestack": false,
+            "parentRewritten": false,
+            "containsMergedParent": false,
+            "parentCommits": null,
+            "unshownMergedParent": {
+                "tipSha": stack.parent_tip,
+                "count": 2,
+                "mergedPrNumber": 101,
+                "mergedBranchName": "parent",
             },
         })
     );
@@ -733,6 +862,9 @@ fn the_merged_parent_with_the_most_commits_names_the_carried_commits() {
         rewritten: None,
         // In `base`, so not carried; then two that are.
         merged: vec![(sha('c'), 0), (sha('a'), 1), (sha('B'), 3)],
+        // Not reported beside a head that is carried, however many commits
+        // it brings.
+        unshown: vec![(sha('c'), 9)],
     };
 
     let state = stack_git_state(query, true, carried);
@@ -748,6 +880,60 @@ fn the_merged_parent_with_the_most_commits_names_the_carried_commits() {
             merged_branch_name: Some("branch-102".to_string()),
         })
     );
+    assert_eq!(state.unshown_merged_parent, None);
+}
+
+/// Of several heads that show nothing, the one that brings the most
+/// commits is reported, and the lowest pull request number on a tie: the
+/// head the squash guard names. A head the build was not asked about, or
+/// one that brings no commit, is not one.
+#[test]
+fn the_head_that_shows_nothing_with_the_most_commits_is_reported() {
+    let parents = [merged(103, 'c'), merged(101, 'a'), merged(102, 'b')];
+    let query = StackFlagsQuery {
+        stacked: false,
+        merged_parents: &parents,
+    };
+    let unshown = |unshown| CarriedTips {
+        rewritten: None,
+        merged: Vec::new(),
+        unshown,
+    };
+    let reported = |carried| {
+        stack_git_state(query, false, carried)
+            .unshown_merged_parent
+            .map(|commits| (commits.merged_pr_number, commits.count))
+    };
+
+    assert_eq!(
+        reported(unshown(vec![(sha('a'), 1), (sha('C'), 3), (sha('b'), 2)])),
+        Some((Some(103), 3))
+    );
+    assert_eq!(
+        reported(unshown(vec![(sha('c'), 2), (sha('b'), 2), (sha('a'), 1)])),
+        Some((Some(102), 2))
+    );
+    assert_eq!(reported(unshown(vec![(sha('e'), 4), (sha('a'), 0)])), None);
+
+    let state = stack_git_state(query, false, unshown(vec![(sha('a'), 1)]));
+    assert!(!state.carries_parent_commits());
+    assert_eq!(state.parent_commits, None);
+
+    // A rewritten parent's commits are carried, so nothing is reported
+    // beside them.
+    let beside_a_rewrite = CarriedTips {
+        rewritten: Some((sha('f'), 1)),
+        merged: Vec::new(),
+        unshown: vec![(sha('a'), 5)],
+    };
+    let stacked_query = StackFlagsQuery {
+        stacked: true,
+        merged_parents: &parents,
+    };
+    assert_eq!(
+        stack_git_state(stacked_query, true, beside_a_rewrite).unshown_merged_parent,
+        None
+    );
 }
 
 /// A head the build was not asked about, or one that brings no commit, sets
@@ -762,6 +948,7 @@ fn an_unasked_or_empty_merged_head_sets_no_flag() {
     let carried = CarriedTips {
         rewritten: Some((sha('f'), 0)),
         merged: vec![(sha('e'), 4), (sha('a'), 0)],
+        unshown: Vec::new(),
     };
 
     assert_eq!(
@@ -782,6 +969,7 @@ fn rewritten_and_merged_commits_report_the_larger_set() {
     let carried = |rewritten_count, merged_count| CarriedTips {
         rewritten: Some((sha('f'), rewritten_count)),
         merged: vec![(sha('a'), merged_count)],
+        unshown: Vec::new(),
     };
 
     let larger_rewrite = stack_git_state(query, true, carried(3, 1));
@@ -802,6 +990,8 @@ fn the_scripts_stack_lines_are_parsed() {
     assert!(carried.parse_script_line(&format!("STACK_MERGED={} 1", sha('a'))));
     assert!(carried.parse_script_line(&format!("STACK_MERGED={} 0", sha('b'))));
     assert!(carried.parse_script_line("STACK_MERGED=garbled"));
+    assert!(carried.parse_script_line(&format!("STACK_UNSHOWN={} 4", sha('c'))));
+    assert!(carried.parse_script_line("STACK_UNSHOWN=garbled"));
     assert!(!carried.parse_script_line("BASE_SHA=abc"));
 
     assert_eq!(
@@ -809,6 +999,7 @@ fn the_scripts_stack_lines_are_parsed() {
         CarriedTips {
             rewritten: Some((sha('f'), 2)),
             merged: vec![(sha('a'), 1), (sha('b'), 0)],
+            unshown: vec![(sha('c'), 4)],
         }
     );
 }

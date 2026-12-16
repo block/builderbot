@@ -4,6 +4,14 @@
  * what its Rebase and Squash controls become while it carries commits of
  * its parent.
  *
+ * A branch can also have the commits of a merged pull request that git
+ * cannot place: merging that pull request's head into the base does not come
+ * out clean, so git shows neither that the base has their changes nor that
+ * it lacks them (`BranchStackGitState.unshownMergedParent`). Nothing is left
+ * behind for such a branch, so its controls go on saying "Rebase". Its chip
+ * and its notice say what is not known, and its Squash is held until a
+ * rebase has settled it (`unshownSquashBlock`).
+ *
  * Two sources feed them. `Branch.stack` is the branch's place in the
  * project's stacks, from the branches' bases. `BranchGitState.stack` is what
  * git says about it, which arrives with the timeline and is absent until
@@ -54,10 +62,28 @@ function commitCount(count: number): string {
   return `${count} commit${count === 1 ? '' : 's'}`;
 }
 
+/** The merged pull request's commits git shows nothing about, if any. */
+function unshownCommits(
+  gitStack: BranchStackGitState | null | undefined
+): StackParentCommits | null {
+  const commits = gitStack?.unshownMergedParent;
+  return commits && commits.count > 0 && commits.mergedPrNumber != null ? commits : null;
+}
+
+/** "feat-a (merged as #101)", or the stand-in for a branch with no name. */
+function mergedSource(commits: StackParentCommits): string {
+  return `${commits.mergedBranchName ?? 'a branch'} (merged as #${commits.mergedPrNumber})`;
+}
+
 /**
  * The one chip git's flags give a branch. A branch that carries a merged
  * parent's commits or a rewritten parent's old ones is also behind its
  * parent, so the more specific flag is the one shown.
+ *
+ * A branch with a merged pull request's commits git shows nothing about
+ * gets the "contains merged #N" chip too: it has those commits, which is
+ * all the label says. Its tooltip says what is not known and that a rebase
+ * keeps them.
  *
  * A parent that only gained commits is "behind parent" and not "needs
  * restack": that branch's rebase is a plain one, and its controls say
@@ -86,6 +112,15 @@ function gitChip(
       kind: 'parent-rewritten',
       label: 'parent rewritten',
       title: `${baseName} was rewritten after this branch was started on it.${carried}`,
+    };
+  }
+  const unshown = unshownCommits(gitStack);
+  if (unshown) {
+    const from = unshown.mergedBranchName ? `${unshown.mergedBranchName}, ` : 'a branch ';
+    return {
+      kind: 'contains-merged',
+      label: `contains merged #${unshown.mergedPrNumber}`,
+      title: `This branch still has ${commitCount(unshown.count)} from ${from}which was merged as PR #${unshown.mergedPrNumber}. Git could not show whether ${baseName} already has their changes, so a rebase keeps them. Rebase this branch before squashing it.`,
     };
   }
   if (gitStack.needsRestack) {
@@ -190,6 +225,26 @@ export function stackStaleNotice(
   };
 }
 
+/**
+ * The notice for a merged pull request's commits git shows nothing about, or
+ * null when the branch has none. `baseName` is the branch's base as its
+ * capsule shows it.
+ *
+ * It does not say "Restack": a restack leaves none of these commits behind.
+ * The rebase replays them, and stops on one that conflicts with the base.
+ */
+export function stackUnshownNotice(
+  commits: StackParentCommits | null | undefined,
+  baseName: string
+): StackStaleNotice | null {
+  if (!commits || commits.count <= 0 || commits.mergedPrNumber == null) return null;
+  return {
+    lead: `Includes ${commitCount(commits.count)} from`,
+    source: commits.mergedBranchName ?? 'a merged branch',
+    tail: ` (merged as #${commits.mergedPrNumber}). Git could not show whether ${baseName} already has their changes, so a rebase keeps them and may stop on one that conflicts. Where it stops, a commit whose change ${baseName} already has can be skipped. Rebase before squashing.`,
+  };
+}
+
 /** What a rebase does to the merge commits of a branch, for a tooltip. */
 export const MERGES_LINEARISED =
   'Merge commits are linearised: pure automatic merges are dropped, and hand edits made inside a merge are kept as their own commit.';
@@ -233,4 +288,25 @@ export function restackAction(
     title: `Restack onto ${baseName}: rebase this branch's own commits and leave behind ${carried} it has from ${whose}. ${MERGES_LINEARISED}`,
     squashBlockedReason: `Restack first. This branch has ${carried.replace(/^the /, '')} from ${whose}, and a squash would fold them into its one commit.`,
   };
+}
+
+/**
+ * Why a branch whose rebase is a plain one cannot be squashed yet, or null:
+ * it has the commits of a merged pull request, and git could not show
+ * whether its base already has their changes. A squash would fold them into
+ * the branch's one commit. The advice is to rebase, not to restack: the
+ * rebase keeps those commits, and whoever settles its conflicts decides
+ * which of them the base already has.
+ *
+ * Like `restackAction`, this is read off the git state the card last loaded.
+ * The squash looks again in the checkout and refuses there with the same
+ * advice.
+ */
+export function unshownSquashBlock(
+  gitStack: BranchStackGitState | null | undefined,
+  baseName: string
+): string | null {
+  const commits = unshownCommits(gitStack);
+  if (!commits) return null;
+  return `Rebase first. This branch has ${commitCount(commits.count)} from ${mergedSource(commits)}, and git could not show whether ${baseName} already has their changes. A squash would fold them into its one commit.`;
 }

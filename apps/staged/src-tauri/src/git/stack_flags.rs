@@ -25,14 +25,24 @@
 //!   is the caller's to say (`stack::git_flag_inputs`), from the store's
 //!   rows. Whether a head found on the branch is a parent's is git's:
 //!   merging it into the base must change nothing
-//!   ([`heads_whose_change_the_base_has`]). A head whose commits the base
-//!   lacks in part, such as a pull request that was merged into a branch
-//!   after that branch had itself been squash-merged, is not flagged. That
-//!   is the test a restack makes before it leaves commits behind
-//!   (`restack`), so the flag says what the restack would do.
+//!   ([`merged_heads_by_what_the_base_shows`]). A head whose commits the
+//!   base lacks in part, such as a pull request that was merged into a
+//!   branch after that branch had itself been squash-merged, is not
+//!   flagged. That is the test a restack makes before it leaves commits
+//!   behind (`restack`), so the flag says what the restack would do.
 //!
 //! With either of the last two set, the branch's diff, commit list and
 //! review range include the parent's commits; [`ParentCommits`] says which.
+//!
+//! That merge can also show nothing: it conflicts, or git cannot make it.
+//! The base may then have the change of the head's commits, or not. Such a
+//! head is no flag, since a restack leaves nothing of it behind, and it is
+//! not a clean branch either: a squash would fold commits that may be the
+//! parent's into the branch's one commit, and the squash guard refuses it
+//! (`restack::REBASE_FIRST`). It is reported on its own, as
+//! [`StackGitState::unshown_merged_parent`], when the branch carries
+//! nothing a flag is set for. That is when the guard's refusal is about
+//! it.
 //!
 //! Every read here but one answers with exit status 0. `git merge-base
 //! --fork-point` and `--is-ancestor` say "no" with status 1, which the state
@@ -88,6 +98,18 @@ pub struct StackGitState {
     /// The parent's commits the branch carries. Set when `parent_rewritten`
     /// or `contains_merged_parent` is.
     pub parent_commits: Option<ParentCommits>,
+    /// Commits up to the head of a merged pull request of another project
+    /// branch, which the branch has and its base's history lacks, when git
+    /// could not show whether the base already has their change: merging
+    /// the head into the base does not come out clean. They may be a
+    /// parent's commits whose lines the base has since changed again, or
+    /// commits the base never got.
+    ///
+    /// Set only while no flag is: a restack leaves none of these commits
+    /// behind, the branch's rebase replays them, and its squash is refused
+    /// until then. Left off the wire when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unshown_merged_parent: Option<ParentCommits>,
 }
 
 impl StackGitState {
@@ -99,7 +121,9 @@ impl StackGitState {
 }
 
 /// Commits in a branch's range (`origin/<base>..HEAD`) that belong to a
-/// parent: the ones reachable from `tip_sha` and not from the base.
+/// parent: the ones reachable from `tip_sha` and not from the base. As
+/// [`StackGitState::unshown_merged_parent`], commits that may belong to
+/// one.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ParentCommits {
@@ -188,6 +212,10 @@ pub(super) struct CarriedTips {
     /// already has, as it was asked about, and how many of its commits the
     /// base does not have.
     pub merged: Vec<(String, u32)>,
+    /// Each merged head that is on the branch, with commits the base does
+    /// not have, of which git could not show whether the base has their
+    /// change, and how many those commits are.
+    pub unshown: Vec<(String, u32)>,
 }
 
 impl CarriedTips {
@@ -205,6 +233,9 @@ impl CarriedTips {
             true
         } else if let Some(value) = line.strip_prefix("STACK_MERGED=") {
             self.merged.extend(tip_and_count(value));
+            true
+        } else if let Some(value) = line.strip_prefix("STACK_UNSHOWN=") {
+            self.unshown.extend(tip_and_count(value));
             true
         } else {
             false
@@ -244,9 +275,11 @@ where
         }
         _ => None,
     };
+    let heads = merged_heads_on_branch(run_git, query.merged_parents, base_ref, base_sha);
     CarriedTips {
         rewritten,
-        merged: merged_heads_on_branch(run_git, query.merged_parents, base_ref, base_sha),
+        merged: heads.on_base,
+        unshown: heads.unshown,
     }
 }
 
@@ -320,9 +353,22 @@ where
     (count > 0).then(|| (fork_point.to_string(), count))
 }
 
+/// The merged heads on a branch with commits its base does not have, by
+/// what merging each into the base shows. A head whose merge is clean and
+/// changes the base is in neither list: the base lacks its change, and its
+/// commits are the branch's own.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MergedHeadsOnBranch {
+    /// The base already has the change of the commits up to the head.
+    on_base: Vec<(String, u32)>,
+    /// Nothing was shown either way.
+    unshown: Vec<(String, u32)>,
+}
+
 /// The merged heads that are among the branch's own commits
-/// (`<base_ref>..HEAD`) and whose change the base already has, each with
-/// the number of commits it brings that the base does not have.
+/// (`<base_ref>..HEAD`), each with the number of commits it brings that
+/// the base does not have, by what git shows of their change
+/// ([`merged_heads_by_what_the_base_shows`]).
 ///
 /// A head in that range is an ancestor of HEAD and not of the base. A head
 /// the clone does not have is never named to git.
@@ -331,7 +377,7 @@ fn merged_heads_on_branch<F>(
     parents: &[MergedParentHead],
     base_ref: &str,
     base_sha: &str,
-) -> Vec<(String, u32)>
+) -> MergedHeadsOnBranch
 where
     F: Fn(&[&str]) -> Result<String, String>,
 {
@@ -342,11 +388,11 @@ where
         .take(MAX_MERGED_PARENTS)
         .collect();
     if candidates.is_empty() {
-        return Vec::new();
+        return MergedHeadsOnBranch::default();
     }
     let range = format!("{base_ref}..HEAD");
     let Ok(own) = run_git(&["rev-list", OWN_COMMITS_SEARCHED, range.as_str()]) else {
-        return Vec::new();
+        return MergedHeadsOnBranch::default();
     };
     let own: HashSet<&str> = own.lines().map(str::trim).collect();
     let on_branch: Vec<(String, u32)> = candidates
@@ -358,11 +404,19 @@ where
         })
         .filter(|(_, count)| *count > 0)
         .collect();
-    heads_whose_change_the_base_has(run_git, on_branch, base_sha)
+    merged_heads_by_what_the_base_shows(run_git, on_branch, base_sha)
 }
 
-/// Of the merged heads on the branch, the ones the base already has the
-/// change of: merging the head into the base gives the base's own tree.
+/// The merged heads on the branch, sorted by what merging each into the
+/// base shows of the change its commits make. There are three answers:
+///
+/// - The merge is clean and gives the base's own tree: the base already
+///   has the change (`on_base`).
+/// - The merge is clean and gives another tree: the base lacks some of the
+///   change. The head is dropped. Its commits are the branch's own.
+/// - Anything else shows nothing either way (`unshown`): the merge
+///   conflicts, git cannot make it, or the base has no tree to compare
+///   with.
 ///
 /// Where a pull request's commits ended up is not in the store's rows. A
 /// head they name can be on the branch with commits the base never got:
@@ -372,22 +426,30 @@ where
 /// then offers would leave them on no branch. So a head is a parent's only
 /// when git shows that the base has what its commits change.
 ///
+/// A head that shows nothing is not a parent's by that rule, and is not
+/// the branch's own by it either. A squash-merged parent ends there as
+/// soon as the base touches its lines again, and a line added right after
+/// one of the parent's is enough. So it is kept apart, for the card to say
+/// and the squash guard to refuse.
+///
 /// `git merge-tree --write-tree` makes the merge in the object database. A
 /// clean merge prints the tree alone. A merge with conflicts prints the
 /// tree and then the conflicted paths, and exits 1; a git older than 2.38
-/// has no `--write-tree` and fails. Both read as "not shown", and so does
-/// a base whose tree cannot be read: the head is not flagged. This is the
-/// test of `restack::CHANGE_IS_ON_BASE` and of the batched script.
-fn heads_whose_change_the_base_has<F>(
+/// has no `--write-tree` and fails. A runner hands a conflict over as an
+/// error or, through `state::merge_tree_answer`, as that longer output.
+/// Either way an answer that is not one line is no clean merge. This is
+/// the test of `restack::CLASSIFY_MERGED_HEAD` and of the batched script.
+fn merged_heads_by_what_the_base_shows<F>(
     run_git: &F,
     heads: Vec<(String, u32)>,
     base_sha: &str,
-) -> Vec<(String, u32)>
+) -> MergedHeadsOnBranch
 where
     F: Fn(&[&str]) -> Result<String, String>,
 {
+    let mut sorted = MergedHeadsOnBranch::default();
     if heads.is_empty() {
-        return heads;
+        return sorted;
     }
     let base_tree_rev = format!("{base_sha}^{{tree}}");
     let Some(base_tree) = run_git(&["rev-parse", "--verify", "--quiet", &base_tree_rev])
@@ -395,21 +457,29 @@ where
         .map(|tree| tree.trim().to_string())
         .filter(|tree| !tree.is_empty())
     else {
-        return Vec::new();
+        sorted.unshown = heads;
+        return sorted;
     };
-    heads
-        .into_iter()
-        .filter(|(head, _)| {
-            run_git(&[
-                "merge-tree",
-                "--write-tree",
-                "--no-messages",
-                base_sha,
-                head,
-            ])
-            .is_ok_and(|merged| merged.trim() == base_tree)
-        })
-        .collect()
+    for (head, count) in heads {
+        let merged = run_git(&[
+            "merge-tree",
+            "--write-tree",
+            "--no-messages",
+            base_sha,
+            &head,
+        ]);
+        let clean_tree = merged
+            .as_deref()
+            .ok()
+            .map(str::trim)
+            .filter(|tree| !tree.is_empty() && !tree.contains(char::is_whitespace));
+        match clean_tree {
+            Some(tree) if tree == base_tree => sorted.on_base.push((head, count)),
+            Some(_) => {}
+            None => sorted.unshown.push((head, count)),
+        }
+    }
+    sorted
 }
 
 /// The flags, from what git found. `base_moved` is whether the base has
@@ -420,33 +490,45 @@ where
 /// other: both tips are on the branch, above its fork from the base. A tie
 /// goes to the merged parent, which has a pull request to name. Of several
 /// merged parents the one that brings the most commits is the topmost.
+///
+/// A head that showed nothing is reported only when the branch carries
+/// neither: the one that brings the most commits, then the lowest pull
+/// request number. That is when the squash guard's refusal is about it,
+/// and the head the guard names (`restack::find_old_tip_statements`).
 pub(super) fn stack_git_state(
     query: StackFlagsQuery<'_>,
     base_moved: bool,
     carried: CarriedTips,
 ) -> StackGitState {
     let rewritten = carried.rewritten.filter(|(_, count)| *count > 0);
-    let merged = carried
-        .merged
-        .iter()
-        .filter(|(_, count)| *count > 0)
-        .filter_map(|(sha, count)| {
-            query
-                .merged_parents
-                .iter()
-                .find(|parent| parent.head_sha.eq_ignore_ascii_case(sha))
-                .map(|parent| (parent, *count))
-        })
-        // The most commits; then the lowest pull request number, so the
-        // answer does not depend on the order the heads were given in.
-        .max_by_key(|(parent, count)| (*count, std::cmp::Reverse(parent.pr_number)));
-
-    let merged_commits = merged.map(|(parent, count)| ParentCommits {
+    // The most commits; then the lowest pull request number, so the answer
+    // does not depend on the order the heads were given in.
+    let topmost = |heads: &[(String, u32)]| {
+        heads
+            .iter()
+            .filter(|(_, count)| *count > 0)
+            .filter_map(|(sha, count)| {
+                query
+                    .merged_parents
+                    .iter()
+                    .find(|parent| parent.head_sha.eq_ignore_ascii_case(sha))
+                    .map(|parent| (parent, *count))
+            })
+            .max_by_key(|(parent, count)| (*count, std::cmp::Reverse(parent.pr_number)))
+    };
+    let commits_of = |(parent, count): (&MergedParentHead, u32)| ParentCommits {
         tip_sha: parent.head_sha.to_ascii_lowercase(),
         count,
         merged_pr_number: Some(parent.pr_number),
         merged_branch_name: Some(parent.branch_name.clone()),
-    });
+    };
+    let merged = topmost(&carried.merged);
+    let merged_commits = merged.map(commits_of);
+    let unshown_merged_parent = if rewritten.is_none() && merged.is_none() {
+        topmost(&carried.unshown).map(commits_of)
+    } else {
+        None
+    };
     let rewritten_commits = rewritten.as_ref().map(|(tip, count)| ParentCommits {
         tip_sha: tip.clone(),
         count: *count,
@@ -463,6 +545,7 @@ pub(super) fn stack_git_state(
         parent_rewritten: rewritten.is_some(),
         contains_merged_parent: merged.is_some(),
         parent_commits,
+        unshown_merged_parent,
     }
 }
 

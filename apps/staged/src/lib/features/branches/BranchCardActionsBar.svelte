@@ -76,6 +76,9 @@
     /** Set while the branch carries commits of its parent: its rebase is a
      *  restack, and it cannot be squashed until then (see `restackAction`). */
     restack?: RestackAction | null;
+    /** Why the branch cannot be squashed yet although its rebase is a plain
+     *  one (see `unshownSquashBlock`). Squash is disabled with it. */
+    squashBlockedReason?: string | null;
     /** Open "Restack Children…": restack and force-push the branches
      *  stacked on this one. The menu item is left out when this is, which
      *  is when nothing is stacked on the branch. */
@@ -104,6 +107,7 @@
     rebaseSquashDisabled = false,
     rebaseAlreadyInFlight = false,
     restack = null,
+    squashBlockedReason = null,
     onRestackChildren,
     commitCount = 0,
   }: Props = $props();
@@ -384,8 +388,8 @@
       {/if}
       {#if commitCount >= 2}
         <DropdownMenu.Item
-          disabled={rebaseSquashDisabled || !!restack}
-          title={restack?.squashBlockedReason}
+          disabled={rebaseSquashDisabled || !!restack || !!squashBlockedReason}
+          title={restack?.squashBlockedReason ?? squashBlockedReason ?? undefined}
           onSelect={() => onSquashCommits?.()}
         >
           <GitBranch size={14} /> Squash Commits

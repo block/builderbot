@@ -205,6 +205,44 @@ describe('BranchCardActionsBar menu', () => {
       expect(onSquashCommits).not.toHaveBeenCalled();
     });
 
+    // A merged pull request's commits that git could not place: the rebase
+    // is a plain one, and the squash waits for it.
+    it('holds the squash for a rebase when git shows nothing about a merged head', () => {
+      const onSquashCommits = vi.fn();
+      const onRebaseBranch = vi.fn();
+      mountBar({
+        onDelete: vi.fn(),
+        onSquashCommits,
+        onRebaseBranch,
+        squashBlockedReason: 'Rebase first. Why.',
+        commitCount: 3,
+      });
+
+      const squash = item('Squash Commits')!;
+      expect(squash.disabled).toBe(true);
+      expect(squash.title).toBe('Rebase first. Why.');
+      squash.click();
+      expect(onSquashCommits).not.toHaveBeenCalled();
+
+      expect(item('Restack Branch')).toBeUndefined();
+      const rebase = item('Rebase Branch')!;
+      expect(rebase.disabled).toBe(false);
+      expect(rebase.title).toMatch(/^Rebase onto the base branch\. Merge commits/);
+      rebase.click();
+      expect(onRebaseBranch).toHaveBeenCalledTimes(1);
+    });
+
+    it("says the restack's reason when the branch has both", () => {
+      mountBar({
+        onDelete: vi.fn(),
+        restack,
+        squashBlockedReason: 'Rebase first. Why.',
+        commitCount: 3,
+      });
+
+      expect(item('Squash Commits')!.title).toBe(restack.squashBlockedReason);
+    });
+
     it('leaves both as they were for any other branch', () => {
       const onSquashCommits = vi.fn();
       mountBar({ onDelete: vi.fn(), onSquashCommits, commitCount: 3 });

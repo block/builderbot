@@ -573,6 +573,15 @@ export interface BranchStackGitState {
   containsMergedParent: boolean;
   /** Set when `parentRewritten` or `containsMergedParent` is. */
   parentCommits: StackParentCommits | null;
+  /**
+   * The head of a merged pull request that is on the branch with commits its
+   * base lacks, where git could not show whether the base already has their
+   * changes: merging the head into the base does not come out clean. Those
+   * commits may be the merged parent's or the branch's own, so no flag above
+   * is set for them. A rebase keeps and replays them, and a squash is refused
+   * until then. Set only while `parentCommits` is null, and absent otherwise.
+   */
+  unshownMergedParent?: StackParentCommits | null;
 }
 
 /** A parent's commits in a branch's diff and commit list. */

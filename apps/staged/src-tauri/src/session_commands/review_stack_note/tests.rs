@@ -16,6 +16,7 @@ fn merged_parent_commits() -> git::StackGitState {
             merged_pr_number: Some(101),
             merged_branch_name: Some("feat-a".to_string()),
         }),
+        unshown_merged_parent: None,
     }
 }
 
@@ -85,6 +86,7 @@ fn a_rewritten_parent_is_named_by_its_ref() {
             merged_pr_number: None,
             merged_branch_name: None,
         }),
+        unshown_merged_parent: None,
     };
     let note = review_stack_note(&stack, "feat-a").unwrap();
 

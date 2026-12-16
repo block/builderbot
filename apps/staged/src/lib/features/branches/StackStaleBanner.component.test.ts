@@ -15,10 +15,14 @@ const merged: StackParentCommits = {
 
 let component: ReturnType<typeof mount> | null = null;
 
-function render(commits: StackParentCommits | null | undefined, baseBranch = 'main') {
+function render(
+  commits: StackParentCommits | null | undefined,
+  baseBranch = 'main',
+  unshown: StackParentCommits | null | undefined = undefined
+) {
   const target = document.createElement('div');
   document.body.appendChild(target);
-  const props = reactiveProps({ commits, baseBranch });
+  const props = reactiveProps({ commits, baseBranch, unshown });
   component = mount(StackStaleBanner, { target, props });
   flushSync();
   const banner = () => target.querySelector<HTMLElement>('.stack-stale-banner');
@@ -65,6 +69,47 @@ describe('StackStaleBanner', () => {
       'Includes 1 commit from an earlier version of feat-auth-api, which was rewritten.'
     );
     expect(banner()!.querySelector('code')?.textContent).toBe('feat-auth-api');
+  });
+
+  // A merged parent's commits on a base that touched their lines again:
+  // git shows neither that the base has their changes nor that it lacks them.
+  describe('for commits git shows nothing about', () => {
+    const unshown: StackParentCommits = { ...merged, count: 2 };
+
+    it('says what could not be shown and what a rebase does, without "Restack"', () => {
+      const { banner, text } = render(null, 'main', unshown);
+
+      expect(text()).toBe(
+        'Includes 2 commits from feat-auth-api (merged as #101). Git could not show whether main already has their changes, so a rebase keeps them and may stop on one that conflicts. Where it stops, a commit whose change main already has can be skipped. Rebase before squashing.'
+      );
+      expect(text()).not.toMatch(/restack/i);
+      expect(banner()!.querySelector('code')?.textContent).toBe('feat-auth-api');
+    });
+
+    it('does not style the stand-in for an unnamed merged branch as a branch name', () => {
+      const { banner, text } = render(null, 'main', { ...unshown, mergedBranchName: null });
+
+      expect(text()).toContain('Includes 2 commits from a merged branch (merged as #101).');
+      expect(banner()!.querySelector('code')).toBeNull();
+    });
+
+    it("gives way to a parent's commits that stay behind", () => {
+      const { text } = render(merged, 'main', unshown);
+
+      expect(text()).toBe(
+        'Includes 3 commits from feat-auth-api (merged as #101). Restack to remove them.'
+      );
+    });
+
+    it('goes away once a rebase has settled it', () => {
+      const { props, banner } = render(null, 'main', unshown);
+      expect(banner()).not.toBeNull();
+
+      props.unshown = null;
+      flushSync();
+
+      expect(banner()).toBeNull();
+    });
   });
 
   it('goes away once the branch is restacked', () => {

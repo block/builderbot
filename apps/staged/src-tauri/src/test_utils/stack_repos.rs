@@ -48,6 +48,17 @@ pub fn commit(repo: &Path, file: &str, message: &str) -> String {
     run_git_in(repo, &["rev-parse", "HEAD"])
 }
 
+/// Append `line` to `file` in `repo` and commit it. Returns the commit.
+pub fn append(repo: &Path, file: &str, line: &str, message: &str) -> String {
+    let path = repo.join(file);
+    let mut content = fs::read_to_string(&path).unwrap();
+    content.push_str(line);
+    content.push('\n');
+    fs::write(path, content).unwrap();
+    run_git_in(repo, &["commit", "-a", "-m", message]);
+    run_git_in(repo, &["rev-parse", "HEAD"])
+}
+
 impl Stack {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
@@ -94,6 +105,46 @@ impl Stack {
         stack.fetch();
         stack.clone(&["rebase", "origin/parent"]);
         stack
+    }
+
+    /// [`Self::new`] with a second commit on the parent, under the child,
+    /// that appends a line to `base.txt`, the file `main` has had from its
+    /// first commit: an entry in a changelog, a lockfile or a list of
+    /// migrations. `parent_tip` is that second commit.
+    pub fn with_a_parent_that_appends_to_a_list() -> Self {
+        let mut stack = Self::new();
+        stack.parent_tip = append(stack.author.path(), "base.txt", "from parent", "parent 2");
+        stack.author(&["push", "origin", "parent"]);
+        stack.fetch();
+        stack.clone(&["rebase", "origin/parent"]);
+        stack
+    }
+
+    /// After [`Self::with_a_parent_that_appends_to_a_list`]: the parent is
+    /// squash-merged into `main`, and another change then appends its own
+    /// line to the list, right after the parent's. `main` has all of the
+    /// parent's change, and merging the parent's head into it conflicts
+    /// all the same, since both added lines at the one place.
+    pub fn another_change_appends_after_the_parents_line(&self) {
+        self.squash_merge_parent_on_origin();
+        append(
+            self.author.path(),
+            "base.txt",
+            "from another",
+            "another (#103)",
+        );
+        self.author(&["push", "origin", "main"]);
+        self.fetch();
+    }
+
+    /// After [`Self::with_two_parent_commits`]: the parent is squash-merged
+    /// into `main`, and `main` then changes the parent's own line again.
+    /// Merging the parent's head into it conflicts.
+    pub fn the_base_edits_the_parents_line_again(&self) {
+        self.squash_merge_parent_on_origin();
+        commit(self.author.path(), "parent.txt", "parent 3, on main");
+        self.author(&["push", "origin", "main"]);
+        self.fetch();
     }
 
     pub fn author(&self, args: &[&str]) -> String {

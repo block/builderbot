@@ -3,22 +3,32 @@
   list include commits that are its parent's: a parent that was squash-merged
   before this branch was restacked, or one that was rewritten under it (see
   `stackStaleNotice` in stackFlags.ts).
+
+  With none of those, it says that the branch has a merged pull request's
+  commits git could not place: whether the base already has their changes
+  could not be shown (`stackUnshownNotice`).
 -->
 <script lang="ts">
   import Layers from '@lucide/svelte/icons/layers';
-  import { stackStaleNotice } from './stackFlags';
+  import { stackStaleNotice, stackUnshownNotice } from './stackFlags';
   import type { StackParentCommits } from '../../types';
 
   interface Props {
     commits: StackParentCommits | null | undefined;
+    /** A merged pull request's commits on the branch that git shows nothing
+     *  about (`BranchStackGitState.unshownMergedParent`). Read only while
+     *  `commits` gives no notice. */
+    unshown?: StackParentCommits | null;
     /** The branch's base, as its capsule shows it. */
     baseBranch: string;
   }
 
-  let { commits, baseBranch }: Props = $props();
+  let { commits, unshown = null, baseBranch }: Props = $props();
 
-  const notice = $derived(stackStaleNotice(commits, baseBranch));
-  const named = $derived(commits?.mergedPrNumber == null || commits.mergedBranchName != null);
+  const stale = $derived(stackStaleNotice(commits, baseBranch));
+  const notice = $derived(stale ?? stackUnshownNotice(unshown, baseBranch));
+  const about = $derived(stale ? commits : unshown);
+  const named = $derived(about?.mergedPrNumber == null || about.mergedBranchName != null);
 </script>
 
 {#if notice}

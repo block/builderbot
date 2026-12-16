@@ -49,11 +49,17 @@
 //! list. It only bounds what git is asked about. A head on it counts as a
 //! parent's when it is on the branch and git shows that the branch's base
 //! already has the change of the commits up to it
-//! (`git::restack::CHANGE_IS_ON_BASE` for the restack and the squash guard,
-//! `git::stack_flags` for the card). A head the list wrongly names is then
-//! kept, and a head it wrongly leaves out is kept too: the first costs one
-//! merge in the object database, the second a conflict or a duplicate in a
-//! rebase. Neither loses a commit.
+//! (`git::restack::CLASSIFY_MERGED_HEAD` for the restack and the squash
+//! guard, `git::stack_flags` for the card). A head the list wrongly names
+//! is then kept, and a head it wrongly leaves out is kept too: the first
+//! costs one merge in the object database, the second a conflict or a
+//! duplicate in a rebase. Neither loses a commit.
+//!
+//! One thing can follow from a head on this list that git shows nothing
+//! about, because merging it into the base conflicts: the squash is
+//! refused until the branch is rebased, and the card says why. A head the
+//! list wrongly names can end there too. It costs a rebase before the
+//! squash, and no commit.
 //!
 //! [`ProjectStackFlags`] reads both once for a project. A branch whose
 //! project has no other branch of its repository asks git for nothing.

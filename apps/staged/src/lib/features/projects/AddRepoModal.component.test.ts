@@ -79,6 +79,56 @@ function chips(): HTMLButtonElement[] {
   return [...document.querySelectorAll<HTMLButtonElement>('.recent-chip')];
 }
 
+/** The chip of the repo named `name`, wherever it is listed. */
+function chipOf(name: string): HTMLButtonElement {
+  const found = chips().find((chip) => chip.textContent?.includes(name));
+  if (!found) throw new Error(`no chip for ${name}`);
+  return found;
+}
+
+/** The chips in order, as `name` or `name (in project)`. */
+function chipList(): string[] {
+  return chips().map((chip) => {
+    const name = chip.querySelector('.chip-name')!.textContent!.replace(/\s+/g, '');
+    return chip.hasAttribute('data-in-project') ? `${name} (in project)` : name;
+  });
+}
+
+function searchField(): HTMLInputElement {
+  return dialog().querySelector<HTMLInputElement>('input[role="combobox"]')!;
+}
+
+/** ⌘1–⌘9. The form takes it from the window, the open dropdown from its field. */
+async function pressCommandDigit(digit: number, target: EventTarget = window) {
+  target.dispatchEvent(
+    new KeyboardEvent('keydown', {
+      key: String(digit),
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    })
+  );
+  flushSync();
+  await settle();
+}
+
+function selectedRepoName(): string | null {
+  return dialog().querySelector('.repo-name')?.textContent ?? null;
+}
+
+/** The search field's dropdown, opened, as `name` or `name (in project)`. */
+async function dropdownList(): Promise<string[]> {
+  searchField().dispatchEvent(new FocusEvent('focus'));
+  flushSync();
+  await settle();
+  return [...document.querySelectorAll<HTMLElement>('[role="listbox"] .repo-item')].map((item) => {
+    const name = item.querySelector('.repo-name')!.textContent!.replace(/\s+/g, '');
+    const marked = item.querySelector('.in-project-tag')?.textContent === 'in project';
+    expect(item.hasAttribute('data-in-project')).toBe(marked);
+    return marked ? `${name} (in project)` : name;
+  });
+}
+
 function addButton(): HTMLButtonElement {
   const found = [...form().querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Add');
   if (!found) throw new Error('no Add button');
@@ -316,7 +366,7 @@ describe('AddRepoModal', () => {
 
     async function pickWidgets(extra: Partial<ComponentProps<typeof AddRepoModal>> = {}) {
       const props = await open({ ...project, ...extra });
-      chips()[0].click();
+      chipOf('widgets').click();
       flushSync();
       await settle();
       return props;
@@ -325,12 +375,147 @@ describe('AddRepoModal', () => {
     it('still offers the repo, and reads as Add Repository until it is picked', async () => {
       await open(project);
 
-      expect(chips().map((chip) => chip.textContent)).toEqual([
-        expect.stringContaining('widgets'),
-        expect.stringContaining('gadgets'),
-      ]);
+      expect(chips().map((chip) => chip.textContent)).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining('widgets'),
+          expect.stringContaining('gadgets'),
+        ])
+      );
       expect(title()).toBe('Add Repository');
       expect(hint()).toBeNull();
+    });
+
+    // While an attached repo could not be picked it was left out of the
+    // chips and the dropdown, so ⌘1–⌘9 counted the repos the project lacks.
+    // Listed in its place by recency, it took a number from one of those.
+    describe('among the recent repos', () => {
+      const sprockets: RecentRepo = {
+        id: 'r3',
+        githubRepo: 'acme/sprockets',
+        subpath: null,
+        lastUsedAt: 0,
+      };
+
+      beforeEach(() => {
+        // widgets, which the project has, is the most recent.
+        commands.listRecentRepos.mockResolvedValue([...recents, sprockets]);
+      });
+
+      it('is listed after the repos the project lacks, and marked as in the project', async () => {
+        await open(project, { chipCount: 3 });
+
+        expect(chipList()).toEqual([
+          'acme/gadgets/packages/app',
+          'acme/sprockets',
+          'acme/widgets (in project)',
+        ]);
+        expect(chipOf('widgets').querySelector('.chip-in-project')?.textContent).toBe('in project');
+        expect(chipOf('widgets').title).toBe(
+          'Already in this project. Picking it adds another branch of it.'
+        );
+        expect(chipOf('gadgets').title).toBe('');
+        expect(chipOf('gadgets').querySelector('.chip-in-project')).toBeNull();
+      });
+
+      const userRepos = [
+        {
+          name: 'cogs',
+          nameWithOwner: 'acme/cogs',
+          description: null,
+          isPrivate: true,
+          updatedAt: '2026-01-01T00:00:00Z',
+        },
+        {
+          name: 'widgets',
+          nameWithOwner: 'acme/widgets',
+          description: null,
+          isPrivate: false,
+          updatedAt: '2026-01-01T00:00:00Z',
+        },
+      ];
+
+      it("lists it last in the search dropdown, after the user's repos, and marks it", async () => {
+        commands.listUserRepos.mockResolvedValue(userRepos);
+        await open(project, { chipCount: 3 });
+
+        expect(await dropdownList()).toEqual([
+          // The recent repos the project lacks, which ⌘1–⌘9 count first.
+          'acme/gadgets/packages/app',
+          'acme/sprockets',
+          // The user's repos, in the order GitHub gave them, as before. One
+          // the project has was never left out here, and is now marked.
+          'acme/cogs',
+          'acme/widgets (in project)',
+          // The project's own recent repo, after everything that had a number.
+          'acme/widgets (in project)',
+        ]);
+      });
+
+      it.each([
+        [1, 'acme/gadgets'],
+        [2, 'acme/sprockets'],
+        // The chips count the project's own repo third. The dropdown is open
+        // and has the key, so its third item is picked and not the chip's.
+        [3, 'acme/cogs'],
+        [4, 'acme/widgets'],
+        [5, 'acme/widgets'],
+      ])(
+        'picks with ⌘%i in the open dropdown the repo it picked there before: %s',
+        async (digit, repo) => {
+          commands.listUserRepos.mockResolvedValue(userRepos);
+          await open(project, { chipCount: 3 });
+          await dropdownList();
+
+          await pressCommandDigit(digit, searchField());
+
+          expect(selectedRepoName()).toBe(repo);
+        }
+      );
+
+      it.each([
+        [1, 'acme/gadgets', 'Add Repository'],
+        [2, 'acme/sprockets', 'Add Repository'],
+        [3, 'acme/widgets', 'Add Branch'],
+      ])(
+        'picks with ⌘%i the repo it picked while attached repos were left out: %s',
+        async (digit, repo, titled) => {
+          await open(project, { chipCount: 3 });
+
+          await pressCommandDigit(digit);
+
+          expect(selectedRepoName()).toBe(repo);
+          await vi.waitFor(() => expect(title()).toBe(titled));
+        }
+      );
+
+      it('picks the same repos with ⌘1 and ⌘2 as a remote project, which leaves it out', async () => {
+        await open({ ...project, canAddBranch: false }, { chipCount: 2 });
+        expect(chipList()).toEqual(['acme/gadgets/packages/app', 'acme/sprockets']);
+
+        await pressCommandDigit(2);
+
+        expect(selectedRepoName()).toBe('acme/sprockets');
+      });
+
+      it('marks nothing and keeps the order in a project that has none of them', async () => {
+        await open({ attachedRepos: [], branches: [] }, { chipCount: 3 });
+
+        expect(chipList()).toEqual(['acme/widgets', 'acme/gadgets/packages/app', 'acme/sprockets']);
+      });
+
+      it('goes by the repo and the subpath, not the repository alone', async () => {
+        // The project has gadgets at its root. The recent one is under a
+        // subpath, which is another repo to the project.
+        const gadgetsRoot: ProjectRepo = {
+          ...widgets,
+          id: 'row-gadgets',
+          githubRepo: 'Acme/Gadgets',
+          isPrimary: false,
+        };
+        await open({ attachedRepos: [gadgetsRoot], branches: [] }, { chipCount: 3 });
+
+        expect(chipList()).toEqual(['acme/widgets', 'acme/gadgets/packages/app', 'acme/sprockets']);
+      });
     });
 
     it('switches to adding a branch, and needs one named', async () => {

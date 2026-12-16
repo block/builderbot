@@ -29,6 +29,7 @@
   import BranchPicker, { type BranchSelection } from './BranchPicker.svelte';
   import type { RepoSelection } from '../../shared/githubUrl';
   import { viewport } from '../../shared/viewport.svelte';
+  import { projectReposLast, repoAddressKey } from './repoBranches';
   import { Label } from '$lib/components/ui/label';
   import { Input } from '$lib/components/ui/input';
   import { Button } from '$lib/components/ui/button';
@@ -48,6 +49,9 @@
     // Config
     disabled?: boolean;
     excludeRepos?: Set<string>;
+    /** The repos the caller's project already has, as `repoAddressKey`s.
+     *  They are listed after the others and marked "in project". */
+    inProjectRepos?: ReadonlySet<string>;
     autofocus?: boolean;
     /** The caller needs a branch or pull request, so the field is marked
      *  "Required" in place of "Optional". The caller enforces it. */
@@ -74,6 +78,7 @@
     defaultBranch = $bindable(null),
     disabled = false,
     excludeRepos,
+    inProjectRepos,
     autofocus = false,
     branchRequired = false,
     onBranchSelected,
@@ -206,11 +211,20 @@
     };
   });
 
+  // The chips, in the order ⌘1–⌘9 count them: the project's own repos go
+  // last, so the numbers pick the repos they did while those were left out.
   let filteredRecentRepos = $derived(
-    excludeRepos
-      ? recentRepos.filter((r) => !excludeRepos.has(`${r.githubRepo}\x00${r.subpath ?? ''}`))
-      : recentRepos
+    projectReposLast(
+      excludeRepos
+        ? recentRepos.filter((r) => !excludeRepos.has(`${r.githubRepo}\x00${r.subpath ?? ''}`))
+        : recentRepos,
+      inProjectRepos
+    )
   );
+
+  function inProject(r: RecentRepo): boolean {
+    return !!inProjectRepos?.has(repoAddressKey(r.githubRepo, r.subpath));
+  }
 
   const dark = $derived(darkMode.value);
 
@@ -247,6 +261,10 @@
   function handleKeydown(e: KeyboardEvent) {
     // ⌘1-⌘9: select a recent repo
     if (e.metaKey && e.key >= '1' && e.key <= '9') {
+      // The open search dropdown has taken the key for one of its own items,
+      // which it numbers past the chips. The chips now go on past the repos
+      // the project lacks, so the same number can be another repo here.
+      if (e.defaultPrevented) return;
       const idx = parseInt(e.key) - 1;
       if (idx < filteredRecentRepos.length) {
         e.preventDefault();
@@ -324,16 +342,27 @@
           </Button>
         </div>
       {:else}
-        <RepoSearchInput onSelect={handleRepoSelected} {disabled} {excludeRepos} {autofocus} />
+        <RepoSearchInput
+          onSelect={handleRepoSelected}
+          {disabled}
+          {excludeRepos}
+          {inProjectRepos}
+          {autofocus}
+        />
       {/if}
 
       {#if !selectedRepo && filteredRecentRepos.length > 0}
         <div class="recent-repos" out:slide={{ duration: SLIDE_DURATION }}>
           {#each filteredRecentRepos.slice(0, 5) as recent, i}
             {@const hue = repoHue(recent)}
+            {@const attached = inProject(recent)}
             <button
               type="button"
               class="recent-chip"
+              data-in-project={attached ? '' : undefined}
+              title={attached
+                ? 'Already in this project. Picking it adds another branch of it.'
+                : undefined}
               style="--chip-bg: {badge.badgeBg(hue, dark)}; --chip-bg-hover: {badge.badgeBgHover(
                 hue,
                 dark
@@ -353,10 +382,17 @@
                   subpath: recent.subpath ?? undefined,
                 })}
             >
-              <Plus size={13} />
+              {#if attached}
+                <GitBranch size={13} />
+              {:else}
+                <Plus size={13} />
+              {/if}
               <span class="chip-name">
                 <RepoLabel githubRepo={recent.githubRepo} subpath={recent.subpath} />
               </span>
+              {#if attached}
+                <span class="chip-in-project">in project</span>
+              {/if}
               {#if viewport.showShortcutHints}
                 <span class="recent-chip-shortcut">
                   <Command size={9} />
@@ -599,6 +635,21 @@
 
   .chip-name :global(.repo-label-emphasis) {
     color: inherit;
+  }
+
+  /* A repo the project already has: picking it adds a branch. */
+  .chip-in-project {
+    flex-shrink: 0;
+    margin-left: 2px;
+    padding: 1px 5px;
+    border-radius: 3px;
+    background: var(--chip-shortcut-bg);
+    color: inherit;
+    opacity: 0.75;
+    font-size: 10px;
+    font-weight: 500;
+    line-height: 1.3;
+    white-space: nowrap;
   }
 
   .recent-chip-shortcut {

@@ -4,7 +4,10 @@ import {
   attachedRepoFor,
   branchNamesOnRepo,
   branchNamesPhrase,
+  inProjectRepoKeys,
   normalizeSubpath,
+  projectReposLast,
+  repoAddressKey,
   reposWithSeveralBranches,
 } from './repoBranches';
 
@@ -44,6 +47,69 @@ describe('attachedRepoFor', () => {
   it('finds nothing for a repository the project lacks', () => {
     expect(attachedRepoFor(repos, 'acme/sprockets', null)).toBeNull();
     expect(attachedRepoFor([], 'acme/widgets', null)).toBeNull();
+  });
+});
+
+describe('projectReposLast', () => {
+  const recent = (githubRepo: string, subpath: string | null = null) => ({ githubRepo, subpath });
+  const recents = [
+    recent('acme/widgets'),
+    recent('acme/sprockets'),
+    recent('Acme/Widgets', '/packages/app/'),
+    recent('acme/gadgets'),
+    recent('acme/widgets', 'packages/other'),
+  ];
+
+  it('lists the repos the project has after the ones it lacks, each group in order', () => {
+    // The project has widgets at its root and under packages/app.
+    const ordered = projectReposLast(recents, inProjectRepoKeys([widgets, widgetsApp]));
+
+    expect(ordered).toEqual([
+      recent('acme/sprockets'),
+      recent('acme/gadgets'),
+      recent('acme/widgets', 'packages/other'),
+      recent('acme/widgets'),
+      recent('Acme/Widgets', '/packages/app/'),
+    ]);
+  });
+
+  // ⌘1–⌘9 count down this list. While an attached repo was left out of it,
+  // the numbers went to the repos the project lacks. They still do.
+  it('starts with the list an attached repo was left out of', () => {
+    const inProject = inProjectRepoKeys([widgets, widgetsApp]);
+    const leftOut = recents.filter(
+      (repo) => !inProject.has(repoAddressKey(repo.githubRepo, repo.subpath))
+    );
+
+    const ordered = projectReposLast(recents, inProject);
+
+    expect(leftOut).toHaveLength(3);
+    expect(ordered.slice(0, leftOut.length)).toEqual(leftOut);
+    expect(ordered).toHaveLength(recents.length);
+  });
+
+  it('leaves the order alone for a project that has none of them, or none at all', () => {
+    expect(projectReposLast(recents, inProjectRepoKeys([gadgets]))).toEqual([
+      ...recents.filter((repo) => repo.githubRepo !== 'acme/gadgets'),
+      recent('acme/gadgets'),
+    ]);
+    expect(projectReposLast(recents, new Set())).toEqual(recents);
+    expect(projectReposLast(recents, undefined)).toEqual(recents);
+    expect(
+      projectReposLast(recents, inProjectRepoKeys([{ githubRepo: 'x/y', subpath: null }]))
+    ).toEqual(recents);
+  });
+
+  it('keys a repo as the project view finds its row: no case, subpath normalised', () => {
+    expect(repoAddressKey('Acme/Widgets', ' /packages/app/ ')).toBe(
+      repoAddressKey('acme/widgets', 'packages/app')
+    );
+    expect(repoAddressKey('acme/widgets', null)).toBe(repoAddressKey('acme/widgets', ''));
+    expect(repoAddressKey('acme/widgets', 'a')).not.toBe(repoAddressKey('acme/widgets', null));
+    for (const repo of repos) {
+      const key = repoAddressKey(repo.githubRepo, repo.subpath);
+      expect(inProjectRepoKeys(repos).has(key)).toBe(true);
+    }
   });
 });
 

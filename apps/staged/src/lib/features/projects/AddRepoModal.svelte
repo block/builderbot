@@ -8,9 +8,11 @@
   one it has switches the form to adding a branch: the title and the button
   say so, the form names the branches the repository has here, and a branch
   or pull request is required, since the name inferred from the project's
-  went to the repository's first branch. A remote project's workspace has
-  one checkout per repository, so there an attached repo is left out of the
-  picker and refused, as before.
+  went to the repository's first branch. The picker lists the project's
+  repos after the ones it lacks and marks them "in project", so its ⌘1–⌘9
+  still pick the repos they did while attached repos were left out. A remote
+  project's workspace has one checkout per repository, so there an attached
+  repo is left out of the picker and refused, as before.
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
@@ -26,6 +28,7 @@
     attachedRepoFor,
     branchNamesOnRepo,
     branchNamesPhrase,
+    inProjectRepoKeys,
     normalizeSubpath,
   } from './repoBranches';
 
@@ -114,6 +117,10 @@
       ? undefined
       : new Set(attachedRepos.map((repo) => `${repo.githubRepo}\x00${repo.subpath ?? ''}`))
   );
+
+  // A project that can take one lists its repos after the ones it lacks,
+  // marked as in the project: picking one adds a branch.
+  const inProjectRepos = $derived(canAddBranch ? inProjectRepoKeys(attachedRepos) : undefined);
 
   /** The repo the form opens on, until the form is there to take it. */
   let preselect = $state<RepoSelection | null>(null);
@@ -261,6 +268,7 @@
         bind:defaultBranch
         bind:api={repoConfigApi}
         {excludeRepos}
+        {inProjectRepos}
         branchRequired={addingBranch}
         autofocus
       />

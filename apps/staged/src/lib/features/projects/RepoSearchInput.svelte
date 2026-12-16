@@ -34,6 +34,7 @@
   import { repoBadgeStore } from '../../stores/repoBadges.svelte';
   import { darkMode } from '../../stores/isDark.svelte';
   import * as badge from '../../shared/badgeColors';
+  import { repoAddressKey } from './repoBranches';
 
   export type { RepoSelection };
 
@@ -41,10 +42,19 @@
     onSelect: (selection: RepoSelection) => void;
     disabled?: boolean;
     excludeRepos?: Set<string>;
+    /** The repos the caller's project already has, as `repoAddressKey`s.
+     *  Each is marked, and the recent ones are listed last. */
+    inProjectRepos?: ReadonlySet<string>;
     autofocus?: boolean;
   }
 
-  let { onSelect, disabled = false, excludeRepos = new Set(), autofocus = false }: Props = $props();
+  let {
+    onSelect,
+    disabled = false,
+    excludeRepos = new Set(),
+    inProjectRepos,
+    autofocus = false,
+  }: Props = $props();
 
   let recentRepos = $state<RecentRepo[]>([]);
   let repos = $state<GitHubRepo[]>([]);
@@ -187,16 +197,31 @@
     return q ? base.filter((r) => matchesRepoSearch(r.githubRepo, r.subpath, q)) : base;
   });
 
+  function inProject(githubRepo: string, subpath: string | null | undefined): boolean {
+    return !!inProjectRepos?.has(repoAddressKey(githubRepo, subpath));
+  }
+
+  // ⌘1–⌘9 count the dropdown's items from the top: the recent repos, then
+  // the user's. While a repo the project has could not be picked, the recent
+  // ones were left out. Listed now, they go at the very end, after the user's
+  // repos, so every number picks the repo it did.
+  const recentsToAttach = $derived(
+    filteredRecentRepos.filter((r) => !inProject(r.githubRepo, r.subpath))
+  );
+  const recentsInProject = $derived(
+    filteredRecentRepos.filter((r) => inProject(r.githubRepo, r.subpath))
+  );
+
   // ARIA combobox: the field keeps the focus and the dropdown is a listbox of
   // options that take none, so the field names the highlighted option through
   // aria-activedescendant. Options are numbered in DOM order (recent repos
-  // first), the order selectedIndex counts in. The reference is dropped
+  // first, the project's own recent repos last), the order selectedIndex
+  // counts in. The reference is dropped
   // whenever the dropdown is closed or nothing is highlighted.
   const listboxId = `${uid}-listbox`;
   const repoItemsShown = $derived(!loading && !error && !isSearching);
-  const optionCount = $derived(
-    filteredRecentRepos.length + (repoItemsShown ? displayItems.length : 0)
-  );
+  const shownRepoCount = $derived(repoItemsShown ? displayItems.length : 0);
+  const optionCount = $derived(filteredRecentRepos.length + shownRepoCount);
   const activeOptionId = $derived(
     activeDescendantId(listboxId, { open: dropdownOpen, count: optionCount, selectedIndex })
   );
@@ -361,6 +386,51 @@
 
 <svelte:window onclick={handleClickOutside} />
 
+{#snippet recentItem(recent: RecentRepo, i: number, attached: boolean)}
+  {@const hue = recentHue(recent)}
+  <button
+    type="button"
+    id={listboxOptionId(listboxId, i)}
+    role="option"
+    aria-selected={i === selectedIndex}
+    data-in-project={attached ? '' : undefined}
+    class="repo-item recent"
+    class:selected={i === selectedIndex}
+    tabindex="-1"
+    onmousemove={() => (selectedIndex = i)}
+    style="--recent-bg: {badge.badgeBg(hue, dark)}; --recent-bg-hover: {badge.badgeBgHover(
+      hue,
+      dark
+    )}; --recent-fg: {badge.badgeFg(hue, dark)}; --recent-border: {badge.badgeBorder(hue, dark)};"
+    onclick={() =>
+      handleSelect({
+        nameWithOwner: recent.githubRepo,
+        subpath: recent.subpath ?? undefined,
+      })}
+  >
+    <div class="repo-icon recent-icon">
+      <Clock size={14} />
+    </div>
+    <div class="repo-info">
+      <span class="repo-name">
+        <RepoLabel githubRepo={recent.githubRepo} subpath={recent.subpath} />
+      </span>
+    </div>
+    {#if attached}
+      <span class="in-project-tag">in project</span>
+    {/if}
+    {#if viewport.showShortcutHints && i < 9}
+      <span class="keyboard-shortcut">
+        <Command size={10} />
+        {i + 1}
+      </span>
+    {/if}
+    <div class="repo-action">
+      <Plus size={14} />
+    </div>
+  </button>
+{/snippet}
+
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   class="repo-search-wrapper"
@@ -419,51 +489,9 @@
       onmousedown={(e) => e.preventDefault()}
       onmouseleave={() => (selectedIndex = -1)}
     >
-      {#if filteredRecentRepos.length > 0}
-        {#each filteredRecentRepos as recent, i}
-          {@const hue = recentHue(recent)}
-          <button
-            type="button"
-            id={listboxOptionId(listboxId, i)}
-            role="option"
-            aria-selected={i === selectedIndex}
-            class="repo-item recent"
-            class:selected={i === selectedIndex}
-            tabindex="-1"
-            onmousemove={() => (selectedIndex = i)}
-            style="--recent-bg: {badge.badgeBg(hue, dark)}; --recent-bg-hover: {badge.badgeBgHover(
-              hue,
-              dark
-            )}; --recent-fg: {badge.badgeFg(hue, dark)}; --recent-border: {badge.badgeBorder(
-              hue,
-              dark
-            )};"
-            onclick={() =>
-              handleSelect({
-                nameWithOwner: recent.githubRepo,
-                subpath: recent.subpath ?? undefined,
-              })}
-          >
-            <div class="repo-icon recent-icon">
-              <Clock size={14} />
-            </div>
-            <div class="repo-info">
-              <span class="repo-name">
-                <RepoLabel githubRepo={recent.githubRepo} subpath={recent.subpath} />
-              </span>
-            </div>
-            {#if viewport.showShortcutHints && i < 9}
-              <span class="keyboard-shortcut">
-                <Command size={10} />
-                {i + 1}
-              </span>
-            {/if}
-            <div class="repo-action">
-              <Plus size={14} />
-            </div>
-          </button>
-        {/each}
-      {/if}
+      {#each recentsToAttach as recent, i}
+        {@render recentItem(recent, i, false)}
+      {/each}
 
       {#if loading}
         <div class="loading-state">
@@ -492,12 +520,14 @@
         {#each displayItems as item, i}
           {#if item.type === 'repo'}
             {@const repo = item.data as GitHubRepo}
-            {@const itemIndex = filteredRecentRepos.length + i}
+            {@const itemIndex = recentsToAttach.length + i}
+            {@const attached = inProject(repo.nameWithOwner, null)}
             <button
               type="button"
               id={listboxOptionId(listboxId, itemIndex)}
               role="option"
               aria-selected={itemIndex === selectedIndex}
+              data-in-project={attached ? '' : undefined}
               class="repo-item"
               class:selected={itemIndex === selectedIndex}
               tabindex="-1"
@@ -517,6 +547,9 @@
                   <span class="repo-description">{repo.description}</span>
                 {/if}
               </div>
+              {#if attached}
+                <span class="in-project-tag">in project</span>
+              {/if}
               <div class="repo-action">
                 <Plus size={14} />
               </div>
@@ -524,6 +557,12 @@
           {/if}
         {/each}
       {/if}
+
+      <!-- The project's own recent repos, after everything ⌘1–⌘9 counted
+           before they were listed. -->
+      {#each recentsInProject as recent, i}
+        {@render recentItem(recent, recentsToAttach.length + shownRepoCount + i, true)}
+      {/each}
     </div>
   {/if}
 </div>
@@ -706,6 +745,18 @@
     font-size: var(--size-xs);
     flex-shrink: 0;
     line-height: 1;
+  }
+
+  /* A repo the project already has: picking it adds a branch. */
+  .in-project-tag {
+    flex-shrink: 0;
+    padding: 2px 5px;
+    border-radius: 4px;
+    background: var(--bg-primary);
+    color: var(--text-muted);
+    font-size: var(--size-xs);
+    line-height: 1;
+    white-space: nowrap;
   }
 
   .repo-action {

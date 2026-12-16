@@ -41,6 +41,38 @@ export function attachedRepoFor<R extends RepoAddress>(
   );
 }
 
+/**
+ * What a repo + subpath goes by in a set of the project's repos: the name
+ * without case and the subpath normalised, as `attachedRepoFor` compares
+ * them.
+ */
+export function repoAddressKey(githubRepo: string, subpath: string | null | undefined): string {
+  return `${githubRepo.toLowerCase()}\x00${normalizeSubpath(subpath)}`;
+}
+
+/** The keys of the repos a project has, for the repo picker to mark. */
+export function inProjectRepoKeys(repos: readonly RepoAddress[]): Set<string> {
+  return new Set(repos.map((repo) => repoAddressKey(repo.githubRepo, repo.subpath)));
+}
+
+/**
+ * `repos` with the ones the project has after the ones it lacks, each group
+ * in the order it came in.
+ *
+ * The repo picker numbers its recent repos for ⌘1–⌘9. While an attached
+ * repo could not be picked it was left out, so the numbers went to the
+ * repos the project lacks. Now that picking one adds a branch it is listed,
+ * and listed last, so those numbers still pick the repos they did.
+ */
+export function projectReposLast<R extends RepoAddress>(
+  repos: readonly R[],
+  inProject: ReadonlySet<string> | null | undefined
+): R[] {
+  if (!inProject || inProject.size === 0) return [...repos];
+  const has = (repo: R) => inProject.has(repoAddressKey(repo.githubRepo, repo.subpath));
+  return [...repos.filter((repo) => !has(repo)), ...repos.filter(has)];
+}
+
 /** The names of the branches on `repoId`, oldest first. */
 export function branchNamesOnRepo(repoId: string, branches: readonly BranchRow[]): string[] {
   return branches

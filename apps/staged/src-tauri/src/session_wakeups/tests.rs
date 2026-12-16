@@ -165,6 +165,27 @@ impl Fixture {
         self.store.get_session(session_id).unwrap().unwrap().status
     }
 
+    /// When the session last finished (`sessions.finished_at`), if it has.
+    fn finished_at(&self, session_id: &str) -> Option<i64> {
+        self.store.session_finished_at(session_id)
+    }
+
+    /// Put the session's last finish at `at`. The fixture's parent finished
+    /// a turn before it armed anything, so it has one; `None` makes it a
+    /// session that has only ever ended a turn to wait, and a fixed time far
+    /// below the clock shows a later finish as a changed value.
+    fn set_finished_at(&self, session_id: &str, at: Option<i64>) {
+        let rows = self
+            .store
+            .hold_connection()
+            .execute(
+                "UPDATE sessions SET finished_at = ?1 WHERE id = ?2",
+                rusqlite::params![at, session_id],
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
     /// A pass now, with every launch offer answered and the app not
     /// quitting.
     async fn pass(&self, resumes: &Resumes) -> PassReport {

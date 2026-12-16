@@ -15,13 +15,18 @@
  * lands a project's last update is its creation time, and the list settles
  * into place when it does.
  *
- * Freshness comes from two feeds. A session ending as `completed` or `error`
- * (`session-status-changed`) marks the map stale: those are the two statuses
- * a finish is recorded on, so a session starting, pausing or being stopped
- * asks for nothing. And so does anything on the store change feed that can
- * add or remove a finished session under a project: a branch moving or
- * going (`branch-changed`, `project-changed`), and a note, review or commit
- * deleted, which takes its session with it (`notes-changed`,
+ * Freshness comes from three feeds. A session ending as `completed` or
+ * `error` (`session-status-changed`) marks the map stale: those are the two
+ * statuses a finish is recorded on, so a session starting, pausing or being
+ * stopped asks for nothing. A session's wake-up going away
+ * (`session-wakeup-changed`, no longer armed) does too: a session that ended
+ * its turn to wait and cannot be woken finishes when the backend gives up on
+ * its wake-up, which is no status change. The event does not say why the
+ * wake-up went, so a delivery and a "Stop waiting" also ask for a read,
+ * which finds nothing moved. And so does anything on the store change feed
+ * that can add or remove a finished session under a project: a branch moving
+ * or going (`branch-changed`, `project-changed`), and a note, review or
+ * commit deleted, which takes its session with it (`notes-changed`,
  * `review-changed`; commit writes publish `branch-changed`). The map also
  * goes stale on anything that may have lost such an event: a listener going
  * live after the first read started, a web-socket (re)connect, and the
@@ -51,7 +56,12 @@
 
 import { getProjectActivity } from '../../commands';
 import { listenToEvent, type UnlistenFn } from '../../transport';
-import type { ProjectActivity, SessionStatus, SessionStatusPayload } from '../../types';
+import type {
+  ProjectActivity,
+  SessionStatus,
+  SessionStatusPayload,
+  SessionWakeupPayload,
+} from '../../types';
 import { sortUsesActivity } from './projectSort';
 import { projectSortPrefs } from './projectSortPrefs.svelte';
 
@@ -65,6 +75,9 @@ export const MAX_RETRY_DELAY_MS = 60_000;
 
 /** The event a session's status change is announced on. */
 const SESSION_STATUS_EVENT = 'session-status-changed';
+
+/** The event a change to a session's wake-up is announced on. */
+const SESSION_WAKEUP_EVENT = 'session-wakeup-changed';
 
 /**
  * The statuses a session finishes on. The backend records a finish only on a
@@ -175,6 +188,17 @@ export class ProjectActivityStore {
         SESSION_STATUS_EVENT,
         (payload) => {
           if (FINISHED_STATUSES.has(payload.status)) this.markStale();
+        },
+        { onEstablished: recovered }
+      )
+    );
+    // A wake-up the backend gives up on finishes its session with no status
+    // change to announce it. Arming one never finishes anything.
+    this.unlisteners.push(
+      listenToEvent<SessionWakeupPayload>(
+        SESSION_WAKEUP_EVENT,
+        (payload) => {
+          if (!payload.armed) this.markStale();
         },
         { onEstablished: recovered }
       )

@@ -17,7 +17,22 @@
 //! - [`Store::transition_to_running_for_wakeup`] reads that snapshot again
 //!   and claims the session in one transaction, so the service's decision is
 //!   asked for once more on the rows the claim is made on, and nothing lands
-//!   between that answer and the claim.
+//!   between that answer and the claim. The same transaction removes the
+//!   row: a wake-up is spent by the claim that acts on it.
+//!
+//! A session's wake-up also decides whether the end of its turn is a finish
+//! (`sessions.finished_at`, migration 0060): a turn that ends `completed`
+//! with a row here is the session waiting. So how a row goes away matters to
+//! that column, and the three ways are kept apart:
+//!
+//! - **Delivered**: the claim removes it, and the turn the session is woken
+//!   for ends like any other.
+//! - **Given up on** ([`Store::give_up_session_wakeup_armed_at`]): the
+//!   service removes it with no turn to follow, and the session's last turn
+//!   becomes its finish.
+//! - **Called off** ([`Store::delete_session_wakeup`],
+//!   [`Store::delete_session_wakeup_armed_at`]): the user stopped the wait or
+//!   the run, or the session cleared it mid-turn. Nothing is recorded.
 //!
 //! Arming, replacing and clearing a row raise the store's session status
 //! signal (see [`super::session_signal`]): they change what the service has
@@ -341,6 +356,20 @@ impl Store {
     /// as it is now that it is still to be delivered. Returns whether the
     /// row was claimed.
     ///
+    /// A claim that is made removes the wake-up in the same transaction, so
+    /// the session is never `running` its woken turn with the wake-up that
+    /// started it still armed. Left for the delivery to remove afterwards,
+    /// the row was there for as long as that delete waited its turn in the
+    /// background lane, and a woken turn that ended first was read as a
+    /// turn that ends waiting: `sessions.finished_at` was not stamped
+    /// (migration 0060), and nothing stamped it later. A pass in that window
+    /// also found an idle session with a due wake-up and delivered it a
+    /// second time.
+    ///
+    /// What that gives up is the wake-up of a session whose claim is made
+    /// and whose resume never starts, because this process died in between.
+    /// See `session_wakeups::deliver`.
+    ///
     /// A delivery decides from a snapshot and claims afterwards, with other
     /// work in between that can wait a long time on a loaded machine. The
     /// plain claim takes any row that is not running, so what happened in
@@ -399,12 +428,23 @@ impl Store {
                 armed_at
             ],
         )?;
+        if rows > 0 {
+            // Spent: the claim is what acts on it.
+            tx.execute(
+                "DELETE FROM session_wakeups WHERE session_id = ?1 AND created_at = ?2",
+                params![id, armed_at],
+            )?;
+        }
         tx.commit()?;
         Ok(self.mark_session_status_written(id, rows))
     }
 
     /// Remove the session's armed wake-up, whichever arming it is. Returns
     /// whether there was one.
+    ///
+    /// The wait is called off: by the user ("Stop waiting"), or by the
+    /// session itself asking mid-turn to wait on nothing. The turn that
+    /// armed it is not recorded as the session's finish.
     pub fn delete_session_wakeup(&self, session_id: &str) -> Result<bool, StoreError> {
         let conn = self.conn.lock().unwrap();
         let rows = conn.execute(
@@ -421,8 +461,10 @@ impl Store {
     /// caller read, the one armed at `created_at`. Returns whether it was
     /// removed.
     ///
-    /// The service's delete after it has delivered a wake-up, or given up on
-    /// one. A session that was woken by another Staged process in the
+    /// The service's delete of a wake-up it read, when the removal is not to
+    /// count as the session finishing: the user stopped the run that has just
+    /// ended, or a delivery is making sure that the arming it acted on is
+    /// gone. A session that was woken by another Staged process in the
     /// meantime and has armed a new wake-up keeps that one.
     pub fn delete_session_wakeup_armed_at(
         &self,
@@ -434,6 +476,48 @@ impl Store {
             "DELETE FROM session_wakeups WHERE session_id = ?1 AND created_at = ?2",
             params![session_id, created_at],
         )?;
+        if rows > 0 {
+            self.status_signal.raise();
+        }
+        Ok(rows > 0)
+    }
+
+    /// [`Self::delete_session_wakeup_armed_at`] for a wake-up the service
+    /// gives up on: it removes the arming with no turn to follow, because
+    /// the session cannot be resumed or the row names nothing to wait on.
+    /// Returns whether it was removed.
+    ///
+    /// The turn that armed it was then the session's last, and nothing else
+    /// will say so: the trigger that stamps `sessions.finished_at`
+    /// (migration 0060) runs on a status write, and none is coming. So a
+    /// session this leaves `completed` is given the time of the removal as
+    /// its finish, in the same transaction. That is when it stopped waiting,
+    /// which is when it became finished; the row keeps no record of when the
+    /// turn itself ended.
+    ///
+    /// Only a `completed` session is stamped. One that failed was stamped by
+    /// the trigger when it did, one that is running will be when its turn
+    /// ends with no wake-up armed, and a stopped one is not finished. The
+    /// session has no other wake-up to be waiting on: `session_id` is the
+    /// table's primary key.
+    pub fn give_up_session_wakeup_armed_at(
+        &self,
+        session_id: &str,
+        created_at: i64,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows = tx.execute(
+            "DELETE FROM session_wakeups WHERE session_id = ?1 AND created_at = ?2",
+            params![session_id, created_at],
+        )?;
+        if rows > 0 {
+            tx.execute(
+                "UPDATE sessions SET finished_at = ?2 WHERE id = ?1 AND status = 'completed'",
+                params![session_id, now_timestamp()],
+            )?;
+        }
+        tx.commit()?;
         if rows > 0 {
             self.status_signal.raise();
         }

@@ -18,7 +18,8 @@
 --   - `completed`, unless the session has an armed wake-up. A session that
 --     ends its turn with a wake-up armed is waiting on the sessions it
 --     started (`session_wakeups`, migration 0055), not finished. It finishes
---     at the end of the turn it is woken for.
+--     at the end of the turn it is woken for, or when the wake-up service
+--     gives up on waking it (see the trigger).
 --   - `error`, unless the reason is `detached` or `app_quit`. `detached` is
 --     the dead-owner sweep's claim on a remote session it is still
 --     collecting, which settles to `completed` or a real failure later.
@@ -34,6 +35,14 @@
 -- process and in any other Staged process on the same file. A trigger is one
 -- statement of the rule that none of them can miss. It stamps the row's own
 -- `updated_at`, which every status writer sets to now in the same statement.
+-- One finish is not a status write, and the store stamps that one itself: a
+-- wake-up given up on (see the trigger).
+--
+-- The rule is written out four times below, since SQLite has nowhere to name
+-- it once: twice in the backfill, and for the new and the old row in the
+-- trigger. The tests in store/session_finished_tests.rs hold all four to
+-- one table of every status and reason, and do not compile when either
+-- gains a variant.
 --
 -- The column is not on the `Session` model: only the project activity read
 -- uses it.
@@ -115,11 +124,29 @@ CREATE INDEX idx_sessions_finished
 -- reason is corrected, say) does not move the time. `changes()` does not
 -- count a trigger's writes, so the status writers still see one row changed.
 --
--- There is no trigger on `session_wakeups`. Delivering a wake-up claims the
--- session as `running`, and the turn that follows ends through here. A
--- wake-up removed any other way (the user's "Stop waiting", say) leaves the
--- turn that armed it unstamped: the session stopped to wait and the wait was
--- called off, which is a stop and not a finish.
+-- There is no trigger on `session_wakeups`, because how a wake-up goes away
+-- decides what its going means, and the row cannot say. There are three
+-- ways (store/session_wakeups.rs):
+--
+--   - It is delivered. The claim that makes the session `running` removes
+--     the wake-up in the same transaction, and the turn that follows ends
+--     through here. The removal has to be part of the claim: while it was a
+--     separate, later delete, a woken turn that ended before the delete ran
+--     ended with its own spent wake-up still in the table, was taken here
+--     for a turn that ends waiting, and was never stamped.
+--   - The wake-up service gives up on it with no turn to follow: the session
+--     cannot be resumed, or the wake-up names nothing to wait on. The turn
+--     that armed it was the session's last, and no status write is coming to
+--     say so. The store stamps `finished_at` with the time of the removal,
+--     in the removal's transaction, if the session is `completed`
+--     (`Store::give_up_session_wakeup_armed_at`).
+--   - The user calls it off: "Stop waiting", or a Stop of the run that armed
+--     it. The turn stays unstamped. The session stopped to wait and the wait
+--     was called off, which is a stop and not a finish, as `cancelled` is
+--     not.
+--
+-- A session can also replace or clear its own wake-up mid-turn, while it is
+-- `running`; that turn's end comes through here like any other.
 CREATE TRIGGER trg_stamp_session_finished_at
 AFTER UPDATE OF status, completion_reason ON sessions
 WHEN ((NEW.status = 'completed'

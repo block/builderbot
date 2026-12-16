@@ -6,7 +6,9 @@
 //! real end, success or failure. Sorting stays in the frontend, which already
 //! holds each project's creation time and uses it for a project with no
 //! finished session. The frontend loads this lazily, only while a sort uses
-//! it, and refetches when a session finishes and on the store change feed.
+//! it, and refetches when a session finishes, when a session's wake-up goes
+//! away (the wake-up service giving up on one finishes its session with no
+//! status change) and on the store change feed.
 
 use std::sync::{Arc, Mutex};
 

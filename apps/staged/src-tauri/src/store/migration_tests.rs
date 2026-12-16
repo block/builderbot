@@ -3,11 +3,11 @@ use uuid::Uuid;
 
 use super::{check_db_compatibility, migrations, remove_db_files, DbCompatibility, Store};
 
-fn temp_db_path(name: &str) -> std::path::PathBuf {
+pub(super) fn temp_db_path(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("staged-store-{name}-{}.db", Uuid::new_v4()))
 }
 
-fn cleanup_db(path: &std::path::Path) {
+pub(super) fn cleanup_db(path: &std::path::Path) {
     remove_db_files(path).unwrap();
 }
 

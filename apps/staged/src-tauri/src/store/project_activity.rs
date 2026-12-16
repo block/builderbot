@@ -8,10 +8,20 @@
 //! What counts:
 //!
 //! - **Top-level sessions only.** A session another session spawned
-//!   (`parent_session_id` set: a repo session a project session started, a
-//!   Pikchr diagram sub-session) never moves its project. Every other
-//!   session does: a commit, note or review session, a project session, and
-//!   a pr, push or pull pipeline.
+//!   (`parent_session_id` set: a repo session a project session started)
+//!   never moves its project. Every other session that belongs to a project
+//!   does: a commit, note or review session, a project session, and a pr,
+//!   push or pull pipeline.
+//! - **Sessions the read can place in a project.** There are two ways to a
+//!   project, a branch (`sessions.branch_id`) and a project note
+//!   (`project_notes.session_id`), and a session with neither is not
+//!   counted whatever it is. That, and not a parent, is what leaves the
+//!   Pikchr diagram sub-sessions out: they have no branch and write no
+//!   project note. The newer ones record the session that asked for the
+//!   diagram as their parent, but the older ones have no
+//!   `parent_session_id` at all and read as top-level. So a Pikchr session
+//!   that was given a `branch_id` would start to count, for those older
+//!   rows at least.
 //! - **A real end, success or failure.** That is what `sessions.finished_at`
 //!   records (migration 0060, which states the rule and stamps the column
 //!   from a trigger): the session became `completed` with no wake-up armed,
@@ -20,6 +30,12 @@
 //!   waiting on the sessions it started; a pause on a provider limit or a
 //!   lost network; a `disconnected` remote turn; an app quit; or a session
 //!   the user stopped (`cancelled`).
+//! - **A wait that the wake-up service gives up on.** A session that ended
+//!   its turn to wait and cannot be woken (it cannot be resumed, or its
+//!   wake-up names nothing to wait on) has had its last turn. It counts
+//!   from the moment the wake-up is removed
+//!   (`Store::give_up_session_wakeup_armed_at`). A wait the user calls off
+//!   ("Stop waiting") does not count, as a session the user stops does not.
 //!
 //! A Stop that lands after the turn's work is done is recorded as
 //! `completed` (see `session_wakeups::evaluate::waiting_session_state`), and
@@ -106,7 +122,23 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests {
+impl Store {
+    /// The session's `finished_at`, which is not on the `Session` model.
+    pub(crate) fn session_finished_at(&self, session_id: &str) -> Option<i64> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT finished_at FROM sessions WHERE id = ?1",
+                rusqlite::params![session_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
 
@@ -123,17 +155,17 @@ mod tests {
         WakeupTarget,
     };
 
-    struct Fixture {
-        store: Store,
-        project: Project,
+    pub(in crate::store) struct Fixture {
+        pub(in crate::store) store: Store,
+        pub(in crate::store) project: Project,
         other: Project,
         repo: ProjectRepo,
-        branch: Branch,
+        pub(in crate::store) branch: Branch,
     }
 
     /// A project with one branch on its own repo row, plus an empty second
     /// project to move things into. In memory, like every store test.
-    fn fixture() -> Fixture {
+    pub(in crate::store) fn fixture() -> Fixture {
         let store = Store::in_memory().unwrap();
         let project = Project::named("checkout").with_primary_repo("acme/widgets");
         let other = Project::named("billing");
@@ -153,7 +185,7 @@ mod tests {
     }
 
     /// A running top-level session on the fixture's branch.
-    fn branch_session(f: &Fixture) -> Session {
+    pub(in crate::store) fn branch_session(f: &Fixture) -> Session {
         let session = Session::new_running("work", Path::new("/tmp")).with_branch(&f.branch.id);
         f.store.create_session(&session).unwrap();
         session
@@ -161,7 +193,7 @@ mod tests {
 
     /// A running session on the fixture's branch that `parent` spawned, as
     /// `start_repo_session` creates one.
-    fn child_session(f: &Fixture, parent: &Session) -> Session {
+    pub(in crate::store) fn child_session(f: &Fixture, parent: &Session) -> Session {
         let session = Session::new_running("repo work", Path::new("/tmp"))
             .with_branch(&f.branch.id)
             .with_parent_session(&parent.id);
@@ -171,7 +203,7 @@ mod tests {
 
     /// A running top-level project session: no branch, and the project note
     /// it writes is what ties it to the project.
-    fn project_session(f: &Fixture) -> Session {
+    pub(in crate::store) fn project_session(f: &Fixture) -> Session {
         let session = Session::new_running("plan", Path::new("/tmp"));
         f.store.create_session(&session).unwrap();
         let note = ProjectNote::new(&f.project.id, "", "").with_session(&session.id);
@@ -180,7 +212,12 @@ mod tests {
     }
 
     /// End a running session's turn the way the runner does.
-    fn end(f: &Fixture, session: &Session, status: SessionStatus, reason: CompletionReason) {
+    pub(in crate::store) fn end(
+        f: &Fixture,
+        session: &Session,
+        status: SessionStatus,
+        reason: CompletionReason,
+    ) {
         let ended = f
             .store
             .transition_from_running(&session.id, status, Some("why"), Some(&reason))
@@ -188,7 +225,7 @@ mod tests {
         assert!(ended, "the session was running");
     }
 
-    fn complete(f: &Fixture, session: &Session) {
+    pub(in crate::store) fn complete(f: &Fixture, session: &Session) {
         end(
             f,
             session,
@@ -203,7 +240,7 @@ mod tests {
 
     /// Arm a wake-up for `session` on `target`, as its
     /// `wake_when_repo_sessions_end` call does mid-turn.
-    fn arm_wakeup(f: &Fixture, session: &Session, target: &Session) {
+    pub(in crate::store) fn arm_wakeup(f: &Fixture, session: &Session, target: &Session) {
         let wakeup = SessionWakeup {
             session_id: session.id.clone(),
             mode: WakeupMode::All,
@@ -222,23 +259,13 @@ mod tests {
         assert!(arming.armed);
     }
 
-    /// The session's `finished_at`, which is not on the `Session` model.
-    fn finished_at(f: &Fixture, session: &Session) -> Option<i64> {
-        f.store
-            .conn
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT finished_at FROM sessions WHERE id = ?1",
-                params![session.id],
-                |row| row.get(0),
-            )
-            .unwrap()
+    pub(in crate::store) fn finished_at(f: &Fixture, session: &Session) -> Option<i64> {
+        f.store.session_finished_at(&session.id)
     }
 
     /// Put the session's finish at a fixed time, far below the wall clock,
     /// so a later finish shows up as a changed value.
-    fn set_finished_at(f: &Fixture, session: &Session, at: i64) {
+    pub(in crate::store) fn set_finished_at(f: &Fixture, session: &Session, at: i64) {
         let rows = f
             .store
             .conn
@@ -260,7 +287,7 @@ mod tests {
         session
     }
 
-    fn activity(store: &Store) -> BTreeMap<String, i64> {
+    pub(in crate::store) fn activity(store: &Store) -> BTreeMap<String, i64> {
         let rows = store.list_project_activity().unwrap();
         let count = rows.len();
         let map: BTreeMap<String, i64> = rows
@@ -272,13 +299,18 @@ mod tests {
     }
 
     /// The whole result, when only the fixture's first project has activity.
-    fn only(f: &Fixture, at: i64) -> BTreeMap<String, i64> {
+    pub(in crate::store) fn only(f: &Fixture, at: i64) -> BTreeMap<String, i64> {
         BTreeMap::from([(f.project.id.clone(), at)])
     }
 
     /// Checks the project's activity is the time the session's row says its
     /// status was last written, and that this is no earlier than `before`.
-    fn assert_finished_since(f: &Fixture, session: &Session, before: i64, what: &str) {
+    pub(in crate::store) fn assert_finished_since(
+        f: &Fixture,
+        session: &Session,
+        before: i64,
+        what: &str,
+    ) {
         let row = f.store.get_session(&session.id).unwrap().unwrap();
         assert!(row.updated_at >= before, "{what}");
         assert_eq!(finished_at(f, session), Some(row.updated_at), "{what}");
@@ -367,7 +399,7 @@ mod tests {
         assert_eq!(activity(&f.store), BTreeMap::new());
 
         // The child ends, and the wake-up is delivered: the parent is
-        // claimed as running, then its wake-up row is removed.
+        // claimed as running, which spends the wake-up.
         complete(&f, &child);
         let armed_at = f
             .store
@@ -380,9 +412,6 @@ mod tests {
             .store
             .transition_to_running_for_wakeup(&parent.id, None, armed_at, |_| true)
             .unwrap());
-        f.store
-            .delete_session_wakeup_armed_at(&parent.id, armed_at)
-            .unwrap();
         assert_eq!(activity(&f.store), BTreeMap::new(), "woken, and running");
 
         // The turn it was woken for ends with nothing left to wait on.

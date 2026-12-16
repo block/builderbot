@@ -527,7 +527,6 @@ async fn a_session_that_cannot_be_resumed_loses_its_wake_up() {
     // No agent conversation to load: nothing a later attempt could resume.
     let unresumable = Session::new_running("No conversation", std::path::Path::new("/tmp"));
     f.store.create_session(&unresumable).unwrap();
-    f.complete(&unresumable.id);
     let (child, target) = f.child_of(&unresumable.id, WakeupArtifactKind::Note);
     arm(
         &f.store,
@@ -541,15 +540,51 @@ async fn a_session_that_cannot_be_resumed_loses_its_wake_up() {
         store::now_timestamp(),
     )
     .unwrap();
+    // It ends its turn to wait, which is not a finish.
+    f.complete(&unresumable.id);
+    assert_eq!(f.finished_at(&unresumable.id), None);
     f.complete(&child.id);
     let resumes = Resumes::default();
 
+    let before = store::now_timestamp();
     let report = f.pass(&resumes).await;
     assert_eq!(report.dropped, vec![unresumable.id.clone()]);
     assert!(report.delivered.is_empty());
     assert!(resumes.sessions().is_empty());
     assert_eq!(f.store.get_session_wakeup(&unresumable.id).unwrap(), None);
     assert_eq!(f.status(&unresumable.id), SessionStatus::Completed);
+    // Nothing will wake it, so that turn was its last: it finished when the
+    // wake-up was given up on.
+    let finished_at = f.finished_at(&unresumable.id).expect("finished");
+    assert!(finished_at >= before);
+}
+
+/// A wake-up whose targets this build cannot read names nothing to wait on,
+/// and is dropped. Its session ended its turn to wait and will not be woken:
+/// that turn was its last, and the drop records it as finished.
+#[tokio::test]
+async fn a_wake_up_that_names_nothing_is_dropped_and_its_session_has_finished() {
+    let f = fixture();
+    let (_child, target) = f.note_child();
+    f.arm(WakeupMode::All, &[&target]);
+    f.set_finished_at(&f.parent.id, None);
+    f.store
+        .hold_connection()
+        .execute(
+            "UPDATE session_wakeups SET targets = 'not a list' WHERE session_id = ?1",
+            rusqlite::params![f.parent.id],
+        )
+        .unwrap();
+    let resumes = Resumes::default();
+
+    let before = store::now_timestamp();
+    assert_eq!(f.pass(&resumes).await, dropped_for(&f));
+
+    assert_eq!(f.armed(), None);
+    assert!(resumes.sessions().is_empty());
+    assert_eq!(f.status(&f.parent.id), SessionStatus::Completed);
+    let finished_at = f.finished_at(&f.parent.id).expect("finished");
+    assert!(finished_at >= before);
 }
 
 /// One row this build cannot decode is one session that is not woken. It
@@ -995,8 +1030,57 @@ async fn a_resume_that_fails_takes_the_wake_up_with_it() {
     assert_eq!(f.status(&f.parent.id), SessionStatus::Error);
 }
 
-/// The woken turn can arm a new wake-up before the delivery has removed the
-/// old row. The removal is by arming, so the new one survives.
+/// The woken turn can end before the delivery has come back from launching
+/// it. The delivery used to remove the wake-up only then, so that turn ended
+/// with the wake-up it was woken by still armed: it read as a turn that ends
+/// waiting, and the session was never recorded as finished. The claim
+/// removes it now, so there is nothing of it left while the turn runs.
+#[tokio::test]
+async fn a_woken_turn_that_ends_before_the_delivery_is_done_has_finished() {
+    let f = fixture();
+    let (child, target) = f.note_child();
+    let wakeup = f.arm(WakeupMode::All, &[&target]);
+    f.set_finished_at(&f.parent.id, None);
+    f.complete(&child.id);
+    let session = f.store.get_session(&f.parent.id).unwrap().unwrap();
+
+    let before = store::now_timestamp();
+    let store = f.store.clone();
+    let delivery = deliver(
+        &f.store,
+        &f.registry,
+        &wakeup,
+        session,
+        "wake up".to_string(),
+        as_decided,
+        |claim: ClaimedResume, _message| async move {
+            // The whole turn, inside the launch: it ends before the
+            // delivery gets to anything it does after the resume.
+            assert_eq!(store.get_session_wakeup(&claim.session.id).unwrap(), None);
+            end(
+                &store,
+                &claim.session.id,
+                SessionStatus::Completed,
+                CompletionReason::TurnComplete,
+            );
+            assert!(store.session_finished_at(&claim.session.id).is_some());
+            Ok(())
+        },
+    )
+    .await;
+
+    assert_eq!(delivery, Delivery::Delivered);
+    assert_eq!(f.armed(), None);
+    let finished_at = f.finished_at(&f.parent.id).expect("finished");
+    assert!(finished_at >= before);
+    // And nothing is left for a pass to deliver a second time.
+    let resumes = Resumes::default();
+    assert_eq!(f.pass(&resumes).await, PassReport::default());
+    assert!(resumes.sessions().is_empty());
+}
+
+/// The woken turn can arm a new wake-up before the delivery has made its
+/// own removal. That removal is by arming, so the new one survives.
 #[tokio::test]
 async fn a_wake_up_armed_by_the_woken_turn_survives_the_delivery() {
     let f = fixture();

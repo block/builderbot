@@ -10,8 +10,8 @@
 //! - [`evaluate`] decides, from rows alone, what an armed wake-up should do
 //!   now: wait, fire, or be dropped.
 //! - [`message`] builds the prompt a woken session gets.
-//! - [`deliver`](mod@deliver) resumes the session with that prompt and
-//!   removes the row.
+//! - [`deliver`](mod@deliver) claims the session, which removes the row,
+//!   and resumes it with that prompt.
 //! - [`pass`] puts the three together for every armed row, and [`spawn`]
 //!   runs a pass whenever something may have changed.
 //! - [`arm`](mod@arm) is how a wake-up comes to exist and stops existing on

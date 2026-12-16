@@ -131,9 +131,10 @@ describe('ProjectActivityStore loading', () => {
       'project-changed',
       'review-changed',
       'session-status-changed',
+      'session-wakeup-changed',
     ]);
     store.stop();
-    expect(unlistened).toHaveLength(5);
+    expect(unlistened).toHaveLength(6);
   });
 
   it.each([['completed'], ['error']] as const)(
@@ -171,6 +172,32 @@ describe('ProjectActivityStore loading', () => {
       expect(getProjectActivity).toHaveBeenCalledTimes(1);
     }
   );
+
+  it('a wake-up going away refetches: its session may have finished with no status change', async () => {
+    const store = await loadedStore();
+    const { REFETCH_DELAY_MS } = await import('./projectActivity.svelte');
+
+    getProjectActivity.mockResolvedValue([row('p1', 99)]);
+    emit('session-wakeup-changed', { sessionId: 's1', armed: false });
+    await vi.advanceTimersByTimeAsync(REFETCH_DELAY_MS);
+    expect(getProjectActivity).toHaveBeenCalledTimes(2);
+    expect(store.activity?.get('p1')).toBe(99);
+  });
+
+  it('a wake-up being armed is not a finish, and refetches nothing', async () => {
+    const store = await loadedStore();
+    const { REFETCH_DELAY_MS } = await import('./projectActivity.svelte');
+
+    getProjectActivity.mockResolvedValue([row('p1', 99)]);
+    emit('session-wakeup-changed', { sessionId: 's1', armed: true });
+    await vi.advanceTimersByTimeAsync(REFETCH_DELAY_MS * 2);
+    expect(getProjectActivity).toHaveBeenCalledTimes(1);
+    expect(store.activity?.get('p1')).toBe(10);
+
+    store.ensureLoaded();
+    await flush();
+    expect(getProjectActivity).toHaveBeenCalledTimes(1);
+  });
 
   it('a session finishing as its note lands refetches once', async () => {
     await loadedStore();
@@ -301,7 +328,7 @@ describe('ProjectActivityStore loading', () => {
   it('a listener going live after the first read started marks it stale', async () => {
     await loadedStore();
     const { REFETCH_DELAY_MS } = await import('./projectActivity.svelte');
-    expect(established).toHaveLength(5);
+    expect(established).toHaveLength(6);
 
     // Tauri registers asynchronously: a write between the read and the
     // listener going live reached neither. Every listener's establishment

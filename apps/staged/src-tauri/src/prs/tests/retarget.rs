@@ -6,6 +6,8 @@ use super::super::retarget::{change_branch_base_with, PullRequestHost};
 use super::*;
 use crate::test_utils::TempGitRepo;
 
+mod unpushed;
+
 const REPO: &str = "owner/widgets";
 
 /// One retarget the fake was asked for, with the base the store had for the

@@ -12,6 +12,11 @@
 //! This used to live in the frontend completion handlers, where every
 //! connected client raced to perform the same writes; frontends are now
 //! idempotent renderers of these events.
+//!
+//! A session that moved its branch on origin also has the branches stacked
+//! on that branch read again ([`refresh_branches_stacked_on`]): they are
+//! compared against where it is on origin, and nothing else tells their
+//! cards that it moved.
 
 use std::sync::Arc;
 
@@ -139,6 +144,8 @@ pub fn run_completion_side_effects(
         }
     }
 
+    let moved_on_origin = moved_branch_on_origin(&effect).then(|| branch_id.clone());
+
     match effect {
         CompletionEffect::PrCreated { pr_url, pr_number } => {
             // Persist first so any refresh triggered by the event finds the
@@ -200,6 +207,46 @@ pub fn run_completion_side_effects(
             );
         }
     }
+
+    // After the session's own events, so a client hears the outcome first.
+    if let Some(branch_id) = moved_on_origin {
+        refresh_branches_stacked_on(store, branch_id);
+    }
+}
+
+/// Whether the session that ended with `effect` pushed its branch, so that
+/// the branch may now be somewhere else on origin.
+///
+/// Every pipeline that pushes ends here: Push and Force Push, the force
+/// push queued behind a rebase or a restack, the ones "Restack children"
+/// queues for each branch, and Create PR, which pushes before it opens the
+/// pull request. A Create PR session that named no pull request counts
+/// too: its push comes first and may have gone through. A push origin
+/// rejected moved nothing.
+///
+/// A session that did not complete has no effect at all and is not asked
+/// about. A push step that fails leaves origin as it was; one an agent was
+/// handed and then gave up on is not known to have pushed.
+fn moved_branch_on_origin(effect: &CompletionEffect) -> bool {
+    match effect {
+        CompletionEffect::PrCreated { .. } | CompletionEffect::PrUrlMissing => true,
+        CompletionEffect::PushCompleted { outcome } => *outcome == PushOutcome::Succeeded,
+    }
+}
+
+/// Have the cards of the branches stacked on `branch_id` read again, now
+/// that Staged has moved it on origin
+/// ([`announce_branches_stacked_on`](crate::stack::moved_on_origin::announce_branches_stacked_on)).
+///
+/// On the blocking pool: the caller is whichever thread won the session's
+/// terminal write, which can be a runtime worker, and reading a project's
+/// stacks can run `git config`. Nothing waits on it; the terminal status
+/// event goes out without it.
+fn refresh_branches_stacked_on(store: &Arc<Store>, branch_id: String) {
+    let store = Arc::clone(store);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::stack::moved_on_origin::announce_branches_stacked_on(&store, &branch_id);
+    });
 }
 
 /// Decide what outcome, if any, a session that just reached a terminal state
@@ -752,3 +799,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod stacked_refresh_tests;

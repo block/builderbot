@@ -1349,6 +1349,53 @@ describe('BranchCard header repo label', () => {
           'Includes 1 commit from an earlier version of feat-auth-api, which was rewritten.'
         );
       });
+
+      // A push of the parent writes nothing of this branch's, so the app
+      // announces the branches stacked on the pushed one as changed. A client
+      // answers `branch-changed` with `invalidateBranchTimeline`, and that is
+      // all this card hears of the push. The real one is called here: the
+      // mocked module's is a spy.
+      it('reads again and shows the chip when it is announced after a push of its parent', async () => {
+        const upToDate = {
+          needsRestack: false,
+          parentRewritten: false,
+          containsMergedParent: false,
+          parentCommits: null,
+        };
+        cmd.getBranchTimeline.mockResolvedValue(timelineWithStackFlags(upToDate));
+        const { meta } = stackedHeader(stackedOnApi, {
+          stackParent: { prNumber: 101, prState: 'OPEN' },
+        });
+        await vi.waitFor(() => expect(cmd.getBranchTimeline).toHaveResolvedTimes(1));
+        flushSync();
+        expect(chips(meta)).toEqual([]);
+
+        cmd.getBranchTimeline.mockResolvedValue(
+          timelineWithStackFlags({ ...upToDate, needsRestack: true })
+        );
+        const { invalidateBranchTimeline } =
+          await vi.importActual<typeof import('../../commands')>('../../commands');
+        invalidateBranchTimeline('branch-1');
+
+        await vi.waitFor(() => {
+          flushSync();
+          expect(chips(meta)).toEqual([{ kind: 'behind-parent', label: 'behind parent' }]);
+        });
+        expect(cmd.getBranchTimeline).toHaveBeenLastCalledWith('branch-1', { force: true });
+      });
+
+      it('does not read again when another branch is announced', async () => {
+        cmd.getBranchTimeline.mockResolvedValue(timelineWithStackFlags(undefined));
+        stackedHeader(stackedOnApi, { stackParent: { prNumber: 101, prState: 'OPEN' } });
+        await vi.waitFor(() => expect(cmd.getBranchTimeline).toHaveResolvedTimes(1));
+
+        const { invalidateBranchTimeline } =
+          await vi.importActual<typeof import('../../commands')>('../../commands');
+        invalidateBranchTimeline('some-other-branch');
+        await Promise.resolve();
+
+        expect(cmd.getBranchTimeline).toHaveBeenCalledTimes(1);
+      });
     });
 
     describe('when the branch is behind its parent', () => {

@@ -156,6 +156,36 @@ pub(crate) fn base_would_loop(
     Ok(links.get(branch_id).is_some_and(|link| link.cycle))
 }
 
+/// The branch `branch_id` would be stacked on with `base` as its base: its
+/// index in `branches`, which is every branch of the project, and its name
+/// on origin. `None` when that base names no branch of the project the
+/// resolver takes for a parent, which is the case for a branch outside the
+/// project and for the trunk.
+///
+/// The project is resolved as it would be with that base, like
+/// [`base_would_loop`], so the answer is the parent the branch list shows
+/// once the base is written.
+pub(crate) fn parent_with_base(
+    store: &Store,
+    project_id: &str,
+    branches: &[ListedBranch],
+    branch_id: &str,
+    base: &str,
+) -> Result<Option<(usize, String)>, String> {
+    let inputs = stack_branches(store, project_id, branches, Some((branch_id, base)))?;
+    let links = resolve_stack(&inputs, &DefaultBranches::default());
+    let Some(parent_id) = links
+        .get(branch_id)
+        .and_then(|link| link.parent_branch_id.as_deref())
+    else {
+        return Ok(None);
+    };
+    Ok(branches
+        .iter()
+        .position(|(branch, _)| branch.id == parent_id)
+        .map(|index| (index, inputs[index].origin_name.clone())))
+}
+
 /// A branch that is not in the project yet, as the stack resolver would
 /// read it once it is.
 pub(crate) struct NewBranch<'a> {

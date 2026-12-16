@@ -9,6 +9,7 @@ pub mod default_branch_checkout;
 pub mod stack_chain;
 pub mod stack_project;
 pub mod stack_repos;
+pub mod stack_worktrees;
 
 /// A temporary git repository for use in tests.
 ///

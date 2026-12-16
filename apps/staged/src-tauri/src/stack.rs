@@ -36,6 +36,7 @@ mod default_branch;
 pub(crate) mod describe;
 pub(crate) mod git_flag_inputs;
 pub(crate) mod inputs;
+pub(crate) mod moved_on_origin;
 #[cfg(test)]
 mod tests;
 pub(crate) mod unpushed;

@@ -36,7 +36,13 @@ impl Default for StackProject {
 
 impl StackProject {
     pub fn new() -> Self {
-        let store = Arc::new(Store::in_memory().unwrap());
+        Self::with_store(Store::in_memory().unwrap())
+    }
+
+    /// [`Self::new`] in `store`, for a test that gives the store a change
+    /// feed first.
+    pub fn with_store(store: Store) -> Self {
+        let store = Arc::new(store);
         let mut project = Project::new(REPO);
         project.name = "Widgets".to_string();
         store.create_project(&project).unwrap();

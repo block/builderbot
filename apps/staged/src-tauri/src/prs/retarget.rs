@@ -10,7 +10,9 @@
 //! The order is the point:
 //!
 //! 1. The new base is checked: a name git would take, not the base the
-//!    branch has, and not the branch itself or a branch stacked on it.
+//!    branch has, not the branch itself or a branch stacked on it, and not
+//!    a branch of the project that origin does not have in full
+//!    ([`refuse_unpushed_parent`]).
 //! 2. A stale upstream is dropped ([`drop_upstream_on_base`]). It is a
 //!    tracking entry Staged never read, and it would turn into a push target
 //!    the moment the base changes, so it goes while the base is still the
@@ -35,7 +37,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::git;
-use crate::stack::inputs::{base_would_loop, listed_project_branches};
+use crate::stack::inputs::{
+    base_would_loop, listed_project_branches, parent_with_base, ListedBranch,
+};
+use crate::stack::unpushed::parent_has_unpushed_commits;
 use crate::store::{self, Store};
 
 use super::context::resolve_branch_repo_and_subpath;
@@ -78,8 +83,12 @@ fn checked_base_name(base_branch: &str) -> Result<&str, String> {
 /// stacked on what. That covers a branch known by another name on origin, a
 /// branch under another subpath of the repository, and a fork-headed branch,
 /// which is never a parent.
-fn refuse_own_stack(store: &Store, branch: &store::Branch, base: &str) -> Result<(), String> {
-    let listed = listed_project_branches(store, &branch.project_id)?;
+fn refuse_own_stack(
+    store: &Store,
+    branch: &store::Branch,
+    listed: &[ListedBranch],
+    base: &str,
+) -> Result<(), String> {
     let Some((own, worktree)) = listed.iter().find(|(listed, _)| listed.id == branch.id) else {
         return Ok(());
     };
@@ -88,10 +97,58 @@ fn refuse_own_stack(store: &Store, branch: &store::Branch, base: &str) -> Result
             "'{base}' is this branch. A branch cannot be based on itself."
         ));
     }
-    if base_would_loop(store, &branch.project_id, &listed, &branch.id, base)? {
+    if base_would_loop(store, &branch.project_id, listed, &branch.id, base)? {
         return Err(format!(
             "'{base}' is stacked on this branch, so this branch cannot be based on it. \
              Change that branch's base first."
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a base that is a branch of the project with commits origin lacks,
+/// or one that is not on origin at all.
+///
+/// A branch's base is a branch on origin: its commits, its diff and its
+/// rebase are all read against `origin/<base>`. Based on a project branch
+/// that was never pushed, the branch has nothing to be read against and its
+/// card fails to load. Based on one that is ahead of origin, it is compared
+/// against less than the parent it is shown on. "New Branch on Top" refuses
+/// both (`project_commands::add_branch::unpushed_parent`) and so does a
+/// stacked pull request; this is the same rule
+/// ([`parent_has_unpushed_commits`]) for the same parent, the one the stack
+/// resolver gives the branch with the new base.
+///
+/// A base that names no branch of the project is not asked about. Whether
+/// origin has such a branch is not something the clone can say: it fetches
+/// the branches it is asked for, so a name it has no ref for may be a branch
+/// nobody fetched yet. Telling the two apart takes a round trip to origin,
+/// which "Change base" makes only for a pull request, where GitHub refuses
+/// a base it does not have.
+fn refuse_unpushed_parent(
+    store: &Store,
+    branch: &store::Branch,
+    listed: &[ListedBranch],
+    base: &str,
+) -> Result<(), String> {
+    let Some((index, name_on_origin)) =
+        parent_with_base(store, &branch.project_id, listed, &branch.id, base)?
+    else {
+        return Ok(());
+    };
+    let (parent, worktree) = &listed[index];
+    let unpushed = parent_has_unpushed_commits(parent, worktree.as_deref(), &name_on_origin)
+        .map_err(|error| {
+            format!(
+                "Could not tell whether '{}' is pushed, so the base was not changed: {error}",
+                parent.branch_name
+            )
+        })?;
+    if unpushed {
+        return Err(format!(
+            "Push '{}' first: it has commits that are not on origin, and a branch based on \
+             it is compared against origin/{name_on_origin}. The base was not changed.",
+            parent.branch_name
         ));
     }
     Ok(())
@@ -145,8 +202,9 @@ pub(super) fn drop_upstream_on_base(
 /// `origin/`), retargeting its open pull request first. Returns the base as
 /// stored, an `origin/` ref. See the module docs for the order.
 ///
-/// Blocking: store reads, up to three `git config` calls, and one `gh` call
-/// when the branch has an open pull request.
+/// Blocking: store reads, up to three `git config` calls, up to two bounded
+/// git reads in the worktree of a project branch the base names, and one
+/// `gh` call when the branch has an open pull request.
 pub(crate) fn change_branch_base_with(
     store: &Arc<Store>,
     host: &dyn PullRequestHost,
@@ -161,7 +219,9 @@ pub(crate) fn change_branch_base_with(
     if base == git::branch_name_without_origin(branch.base_branch.trim()) {
         return Err(format!("This branch is already based on '{base}'."));
     }
-    refuse_own_stack(store, &branch, base)?;
+    let listed = listed_project_branches(store, &branch.project_id)?;
+    refuse_own_stack(store, &branch, &listed, base)?;
+    refuse_unpushed_parent(store, &branch, &listed, base)?;
 
     // Resolved before anything is changed, so a branch whose repository
     // cannot be found is refused whole.

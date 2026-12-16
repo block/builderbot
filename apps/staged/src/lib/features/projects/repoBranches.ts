@@ -148,12 +148,14 @@ export interface StackOn {
  *
  * A pull request keeps the base GitHub has for it: the app follows that
  * base while the pull request is open, so any other would be overwritten on
- * the next poll.
+ * the next poll. `onTop` says whether the base is still the parent, which
+ * is what the form's title goes by: a pull request that targets another
+ * branch is added as a plain branch.
  */
 export function stackOnBase(
   stackOn: StackOn,
   pr: { number: number; baseRef: string } | null | undefined
-): { base: string; hint: string } {
+): { base: string; hint: string; onTop: boolean } {
   const parent =
     stackOn.branchName === stackOn.base
       ? `'${stackOn.branchName}'`
@@ -162,17 +164,20 @@ export function stackOnBase(
     return {
       base: pr.baseRef,
       hint: `Pull request #${pr.number} targets ${pr.baseRef}, so it is added on ${pr.baseRef} and not on top of ${parent}.`,
+      onTop: false,
     };
   }
   if (pr) {
     return {
       base: stackOn.base,
       hint: `Pull request #${pr.number} targets ${stackOn.base}, so it is stacked on ${parent}.`,
+      onTop: true,
     };
   }
   return {
     base: stackOn.base,
     hint: `Stacked on ${parent}: the branch starts from origin/${stackOn.base}, in its own worktree, and its diff and pull request are read against it.`,
+    onTop: true,
   };
 }
 

@@ -32,13 +32,22 @@ export interface PrStatusFields {
  */
 export const NEEDS_RESTACK = 'Needs restack';
 
+/** The pull request conflicts with its base and its branch has a restack. */
+function conflictNeedsRestack(pr: PrStatusFields, restack: RestackAction | null): boolean {
+  return pr.mergeable === false && restack !== null;
+}
+
 /**
  * The status word the button shows for a pull request, or null when it has
  * none to show (the button then reads "View PR #N").
  *
  * `restack` is the restack the branch's rebase is while it carries commits
- * of its parent (`restackAction`), or null. It only changes what a conflict
- * is called.
+ * of its parent (`restackAction`), or null. It changes what a conflict is
+ * called, and puts that conflict ahead of "Approved": an approved pull
+ * request that cannot merge until its branch is restacked says so, as its
+ * tooltip does, and a click then restacks (`prOffersRestack`). Without a
+ * restack an approved pull request that conflicts reads "Approved", as it
+ * did before stacks.
  */
 export function prStatusText(pr: PrStatusFields, restack: RestackAction | null): string | null {
   if (!pr.prNumber) return null;
@@ -51,9 +60,10 @@ export function prStatusText(pr: PrStatusFields, restack: RestackAction | null):
   if (pr.checks === 'PENDING') return 'Checks pending';
 
   if (pr.reviewDecision === 'CHANGES_REQUESTED') return 'Changes requested';
+  if (conflictNeedsRestack(pr, restack)) return NEEDS_RESTACK;
   if (pr.reviewDecision === 'APPROVED') return 'Approved';
 
-  if (pr.mergeable === false) return restack ? NEEDS_RESTACK : 'Has conflicts';
+  if (pr.mergeable === false) return 'Has conflicts';
   if (pr.checks === 'SUCCESS') return 'Open';
 
   return null;
@@ -71,7 +81,8 @@ export function prStatusActionTitle(pr: PrStatusFields, restack: RestackAction |
   if (pr.checks === 'FAILURE') return 'Checks failing';
   if (pr.checks === 'PENDING') return 'Checks pending';
   if (pr.reviewDecision === 'CHANGES_REQUESTED') return 'Changes requested';
-  if (pr.mergeable === false) return restack ? NEEDS_RESTACK : 'Has conflicts';
+  if (conflictNeedsRestack(pr, restack)) return NEEDS_RESTACK;
+  if (pr.mergeable === false) return 'Has conflicts';
   return `View PR${pr.prNumber ? ` #${pr.prNumber}` : ''}`;
 }
 

@@ -339,6 +339,99 @@ describe('New Branch on Top for a branch with commits origin lacks', () => {
     await vi.waitFor(() => expect(dialog()).toBeNull());
   });
 
+  // "Check Again" went through the menu's check, which shows nothing: the
+  // dialog closed for it and a second one opened on the offer, or the form
+  // took its place.
+  describe('Check Again', () => {
+    /** A dialog on a failed push, with the app's next answer held back. */
+    async function failedWithCheckHeld() {
+      const harness = mountFlow();
+      harness.hasUnpushedCommits.mockResolvedValue(true);
+      await request(harness);
+      await press('Push and Continue');
+      await harness.setPush('error', 'no network');
+      expect(shownStep()).toBe('failed');
+
+      let answer!: (unpushed: boolean) => void;
+      let fail!: (error: Error) => void;
+      harness.hasUnpushedCommits.mockReturnValue(
+        new Promise<boolean>((resolve, reject) => {
+          answer = resolve;
+          fail = reject;
+        })
+      );
+      const shown = dialog();
+      await press('Check Again');
+      return { harness, shown, answer, fail };
+    }
+
+    it('keeps the dialog open with a spinner while the app is asked', async () => {
+      const { harness, shown } = await failedWithCheckHeld();
+
+      expect(harness.flow.step.step).toBe('rechecking');
+      expect(dialog()).toBe(shown);
+      expect(shownStep()).toBe('rechecking');
+      expect(dialog()!.querySelector('[role="status"]')!.textContent?.trim()).toBe(
+        "Checking whether 'feat-a' is pushed…"
+      );
+      expect(
+        dialog()!.querySelector('[role="status"] svg, [role="status"] .spinner')
+      ).not.toBeNull();
+      expect(button('Check Again')).toBeUndefined();
+      expect(harness.hasUnpushedCommits).toHaveBeenCalledTimes(2);
+      expect(harness.open).not.toHaveBeenCalled();
+    });
+
+    it('goes to the offer in the same dialog when commits are still unpushed', async () => {
+      const { harness, shown, answer } = await failedWithCheckHeld();
+
+      answer(true);
+      await settle();
+
+      expect(dialog()).toBe(shown);
+      expect(shownStep()).toBe('offer');
+      expect(button('Push and Continue')).toBeDefined();
+      expect(harness.open).not.toHaveBeenCalled();
+    });
+
+    it('hands over to the form once nothing is left unpushed', async () => {
+      const { harness, answer } = await failedWithCheckHeld();
+
+      answer(false);
+      await settle();
+
+      expect(harness.open).toHaveBeenCalledExactlyOnceWith('feat-a');
+      await vi.waitFor(() => expect(dialog()).toBeNull());
+    });
+
+    it('shows a check that failed in the dialog, and can be tried again', async () => {
+      const { harness, shown, fail } = await failedWithCheckHeld();
+
+      fail(new Error('git timed out'));
+      await settle();
+
+      expect(dialog()).toBe(shown);
+      expect(shownStep()).toBe('failed');
+      expect(dialog()!.querySelector('[role="alert"]')!.textContent).toBe(
+        "Could not check whether 'feat-a' is pushed: git timed out"
+      );
+      // In the dialog, not in a toast over it.
+      expect(harness.onError).not.toHaveBeenCalled();
+      expect(button('Check Again')).toBeDefined();
+    });
+
+    it('opens nothing when the dialog is closed while the app is asked', async () => {
+      const { harness, answer } = await failedWithCheckHeld();
+
+      await press('Close');
+      answer(false);
+      await settle();
+
+      expect(dialog()).toBeNull();
+      expect(harness.open).not.toHaveBeenCalled();
+    });
+  });
+
   it('opens nothing when the dialog is closed while the push runs', async () => {
     const harness = mountFlow();
     harness.hasUnpushedCommits.mockResolvedValue(true);

@@ -17,7 +17,8 @@
   A card's "New Branch on Top…" opens it on the card's repository with the
   card's branch as the base (`stackOn`). The form has no base field: the
   base is said in a line under it and sent with the branch. A pull request
-  picked there keeps the base GitHub has for it.
+  picked there keeps the base GitHub has for it, and the dialog is titled
+  "Add Branch" when that is another branch.
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
@@ -97,7 +98,9 @@
   );
   /** The form adds a branch to `attachedRepo`, not a repository. */
   const addingBranch = $derived(canAddBranch && attachedRepo !== null);
-  /** The parent the branch goes on top of, with the base that gives it. */
+  /** The base a branch added to the parent's repo row gets, with the line
+   *  that says it. Its `onTop` is false for a pull request that targets
+   *  another branch: that one is added on its own base, as a plain branch. */
   const onTop = $derived(
     stackOn && addingBranch && attachedRepo?.id === stackOn.projectRepoId
       ? stackOnBase(stackOn, matchedPr)
@@ -276,7 +279,7 @@
   <Dialog.Content class="sm:max-w-[460px] gap-3.5 mobile:grid-rows-[auto_minmax(0,1fr)]">
     <Dialog.Header>
       <Dialog.Title>
-        {onTop ? 'New Branch on Top' : addingBranch ? 'Add Branch' : 'Add Repository'}
+        {onTop?.onTop ? 'New Branch on Top' : addingBranch ? 'Add Branch' : 'Add Repository'}
       </Dialog.Title>
     </Dialog.Header>
 

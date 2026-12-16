@@ -52,7 +52,7 @@ describe('stackChips', () => {
     expect(stackChips({ stack: stacked }, openParent, null, 'feat-auth-api')).toEqual([]);
   });
 
-  it('says "needs restack" when the parent has commits the branch lacks', () => {
+  it('says "behind parent" when the parent has commits the branch lacks', () => {
     const chips = stackChips(
       { stack: stacked },
       openParent,
@@ -62,14 +62,29 @@ describe('stackChips', () => {
 
     expect(chips).toEqual([
       {
-        kind: 'needs-restack',
-        label: 'needs restack',
-        title: 'feat-auth-api has commits this branch is not based on.',
+        kind: 'behind-parent',
+        label: 'behind parent',
+        title:
+          'feat-auth-api has commits this branch is not based on. Rebase this branch to take them in.',
       },
     ]);
   });
 
-  it('says "parent rewritten" in place of "needs restack", with what the branch still has', () => {
+  // The chip sits beside the card's rebase controls. For a parent that only
+  // gained commits those say "Rebase" (`restackAction` is null), Squash is
+  // on and a conflict reads "Has conflicts", so a chip that said "needs
+  // restack" named an action the card does not have.
+  it('does not word a restack on a branch whose controls say Rebase', () => {
+    const behind = { ...clear, needsRestack: true };
+
+    expect(restackAction(behind, 'feat-auth-api')).toBeNull();
+    const [chip] = stackChips({ stack: stacked }, openParent, behind, 'feat-auth-api');
+    expect(chip.kind).toBe('behind-parent');
+    expect(`${chip.label} ${chip.title}`).not.toMatch(/restack/i);
+    expect(chip.title).toContain('Rebase');
+  });
+
+  it('says "parent rewritten" in place of "behind parent", with what the branch still has', () => {
     const chips = stackChips(
       { stack: stacked },
       openParent,
@@ -180,7 +195,7 @@ describe('stackChips', () => {
     expect(chips.map((chip) => [chip.kind, !!chip.action])).toEqual([
       ['cycle', false],
       ['parent-merged', true],
-      ['needs-restack', false],
+      ['behind-parent', false],
     ]);
   });
 
@@ -202,7 +217,7 @@ describe('stackChips', () => {
         { ...clear, needsRestack: true },
         'feat-b'
       )
-    ).toEqual(['cycle', 'parent merged', 'needs restack']);
+    ).toEqual(['cycle', 'parent merged', 'behind parent']);
   });
 });
 

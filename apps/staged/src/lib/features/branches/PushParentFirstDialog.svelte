@@ -6,6 +6,10 @@
   the branch is pushed first. The dialog says why, offers the push, waits for
   it, and then hands over to the add-branch form. Driven by a NewBranchOnTop,
   which holds the steps; this watches the card's push for it.
+
+  "Check Again", after a push that failed, asks the app with the dialog
+  open: closing it for the check would be an exit, a focus-trap release and
+  a scroll-lock toggle, followed by a second entry onto the offer.
 -->
 <script lang="ts">
   import * as Dialog from '$lib/components/ui/dialog';
@@ -23,7 +27,7 @@
   let { flow, branchName, pushState }: Props = $props();
 
   const step = $derived(flow.step);
-  const open = $derived(step.step === 'offer' || step.step === 'pushing' || step.step === 'failed');
+  const open = $derived(flow.showsDialog);
 
   // The push the user asked for settles in the push state store, which the
   // session listener updates. Each change is the flow's to read.
@@ -78,7 +82,18 @@
         <p class="push-first-hint">No branch was added.</p>
         <Dialog.Footer>
           <Button type="button" variant="outline" onclick={() => flow.cancel()}>Close</Button>
-          <Button type="button" onclick={() => void flow.request()}>Check Again</Button>
+          <Button type="button" onclick={() => void flow.checkAgain()}>Check Again</Button>
+        </Dialog.Footer>
+      </div>
+    {:else if step.step === 'rechecking'}
+      <div class="push-first" data-push-first-step="rechecking">
+        <p class="push-first-reason push-first-progress" role="status">
+          <Spinner size={14} />
+          <span>Checking whether '{branchName}' is pushed…</span>
+        </p>
+        <p class="push-first-hint">The new branch form opens if nothing is left unpushed.</p>
+        <Dialog.Footer>
+          <Button type="button" variant="outline" onclick={() => flow.cancel()}>Close</Button>
         </Dialog.Footer>
       </div>
     {/if}

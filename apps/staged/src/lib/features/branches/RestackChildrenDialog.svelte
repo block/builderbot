@@ -6,7 +6,8 @@
   force push" on a branch that has branches stacked on it. It reads the plan
   when it opens, which queues nothing, and shows the branches in the order
   their restacks run with the ones that are left out and why. Nothing is
-  queued until it is confirmed (see restackChildren.ts).
+  queued until it is confirmed (see restackChildren.ts). A plan that leaves
+  every branch out has nothing to confirm: it lists them and can be closed.
 -->
 <script lang="ts">
   import * as Dialog from '$lib/components/ui/dialog';
@@ -16,6 +17,7 @@
   import {
     restackChildrenCopy,
     restackLeftOutHeading,
+    restackNothingCopy,
     restackQueuedSummary,
     restackStepLabel,
   } from './restackChildren';
@@ -50,6 +52,7 @@
   // this opening's.
   let opening = 0;
 
+  // Null for a plan with no steps, which is shown as its own state.
   const copy = $derived(plan ? restackChildrenCopy(plan, afterRewrite) : null);
 
   $effect(() => {
@@ -83,7 +86,7 @@
   }
 
   async function confirm() {
-    if (queueing || !plan) return;
+    if (queueing || !plan || plan.steps.length === 0) return;
     queueing = true;
     error = null;
     try {
@@ -171,6 +174,25 @@
               {copy.submit}
             {/if}
           </Button>
+        </Dialog.Footer>
+      </div>
+    {:else if plan}
+      {@const nothing = restackNothingCopy(plan)}
+      <div class="restack-children" data-restack-children-step="nothing">
+        <p class="restack-lead">{nothing.lead}</p>
+        {#if plan.leftOut.length > 0}
+          <ul class="restack-list left-out">
+            {#each plan.leftOut as left (left.branchId)}
+              <li>
+                <span class="branch-name">{left.branchName}</span>
+                <span class="restack-reason">{left.reason}</span>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+        <p class="restack-hint">{nothing.note}</p>
+        <Dialog.Footer>
+          <Button type="button" variant="outline" onclick={requestClose}>Close</Button>
         </Dialog.Footer>
       </div>
     {:else}

@@ -46,12 +46,47 @@ describe('prStatusText', () => {
       'Changes requested',
     ],
     ['approved', { reviewDecision: 'APPROVED', mergeable: true }, 'Approved'],
-    ['approved, conflicting', { reviewDecision: 'APPROVED', mergeable: false }, 'Approved'],
     ['checks passed', { checks: 'SUCCESS', mergeable: true }, 'Open'],
     ['nothing reported', {}, null],
   ])('%s reads the same with and without a restack', (_name, fields, expected) => {
     expect(prStatusText(pr(fields), null)).toBe(expected);
     expect(prStatusText(pr(fields), restack)).toBe(expected);
+  });
+
+  it('reads "Approved" for an approved pull request that conflicts, with nothing to restack', () => {
+    expect(prStatusText(pr({ reviewDecision: 'APPROVED', mergeable: false }), null)).toBe(
+      'Approved'
+    );
+  });
+
+  // The label read "Approved" while the tooltip's first line read "Needs
+  // restack" and the click opened the pull request.
+  it('puts a needed restack ahead of "Approved", as the tooltip does', () => {
+    const approved = pr({ reviewDecision: 'APPROVED', mergeable: false });
+
+    expect(prStatusText(approved, restack)).toBe(NEEDS_RESTACK);
+    expect(prStatusActionTitle(approved, restack)).toBe(NEEDS_RESTACK);
+    expect(
+      prOffersRestack({
+        prState: 'created',
+        pushState: 'idle',
+        pushAction: 'none',
+        statusText: prStatusText(approved, restack),
+        canRestack: true,
+      })
+    ).toBe(true);
+  });
+
+  it('keeps the statuses ahead of a conflict ahead of a needed restack', () => {
+    for (const fields of [
+      { checks: 'FAILURE' },
+      { checks: 'PENDING' },
+      { reviewDecision: 'CHANGES_REQUESTED' },
+    ]) {
+      const blocked = pr({ ...fields, mergeable: false });
+      expect(prStatusText(blocked, restack)).not.toBe(NEEDS_RESTACK);
+      expect(prStatusActionTitle(blocked, restack)).toBe(prStatusText(blocked, restack));
+    }
   });
 
   it('calls a conflict "Has conflicts" on a branch with nothing to restack', () => {
@@ -89,6 +124,17 @@ describe('prStatusActionTitle', () => {
   it('names a conflict by its cause', () => {
     expect(prStatusActionTitle(pr({ mergeable: false }), null)).toBe('Has conflicts');
     expect(prStatusActionTitle(pr({ mergeable: false }), restack)).toBe('Needs restack');
+  });
+
+  it('says what the label says about a conflict, whatever the review decided', () => {
+    for (const reviewDecision of [null, 'APPROVED', 'CHANGES_REQUESTED']) {
+      const conflicting = pr({ reviewDecision, mergeable: false });
+      const label = prStatusText(conflicting, restack);
+      // "Needs restack" is never on one and not the other.
+      expect(prStatusActionTitle(conflicting, restack) === NEEDS_RESTACK).toBe(
+        label === NEEDS_RESTACK
+      );
+    }
   });
 });
 

@@ -228,6 +228,51 @@ describe('"Needs restack"', () => {
     expect(cmd.openUrl).toHaveBeenCalledWith('https://example.test/pr/102');
   });
 
+  // An approved pull request read "Approved" over a tooltip that began
+  // "Needs restack", and the click opened the pull request.
+  it('says so on an approved pull request too: label, tooltip and click agree', async () => {
+    const onRestack = vi.fn();
+    mountButton({
+      branch: withPr({
+        baseBranch: 'origin/main',
+        prMergeable: false,
+        prReviewDecision: 'APPROVED',
+      }),
+      restack,
+      onRestack,
+    });
+
+    expect(label()).toBe('Needs restack');
+    expect(tooltip()[0]).toBe(restack.title);
+    expect(menuLabels()).toEqual(['View PR #102', 'Copy PR URL']);
+
+    button().click();
+    await settle();
+
+    expect(onRestack).toHaveBeenCalledOnce();
+    expect(cmd.openUrl).not.toHaveBeenCalled();
+  });
+
+  it('leaves an approved pull request that conflicts as "Approved" with nothing to restack', async () => {
+    const onRestack = vi.fn();
+    mountButton({
+      branch: withPr({
+        baseBranch: 'origin/main',
+        prMergeable: false,
+        prReviewDecision: 'APPROVED',
+      }),
+      onRestack,
+    });
+
+    expect(label()).toBe('Approved');
+
+    button().click();
+    await settle();
+
+    expect(onRestack).not.toHaveBeenCalled();
+    expect(cmd.openUrl).toHaveBeenCalledOnce();
+  });
+
   it('opens the pull request while the card cannot start a rebase', async () => {
     mountButton({ branch: retargeted(), restack });
 

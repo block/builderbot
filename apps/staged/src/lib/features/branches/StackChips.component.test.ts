@@ -17,9 +17,9 @@ const merged: StackChip = {
       'feat-a (PR #5) has been merged. This branch is still based on it. Retarget this branch to main and restack it.',
   },
 };
-const needsRestack: StackChip = {
-  kind: 'needs-restack',
-  label: 'needs restack',
+const behindParent: StackChip = {
+  kind: 'behind-parent',
+  label: 'behind parent',
   title: 'feat-a has commits this branch is not based on.',
 };
 
@@ -47,7 +47,7 @@ afterEach(() => {
 describe('StackChips', () => {
   it('makes a chip with an action a button that says what the click does', () => {
     const onAction = vi.fn();
-    mountChips({ chips: [merged, needsRestack], onAction });
+    mountChips({ chips: [merged, behindParent], onAction });
 
     const button = chip('parent-merged');
     expect(button.tagName).toBe('BUTTON');
@@ -64,12 +64,12 @@ describe('StackChips', () => {
   });
 
   it('leaves a chip with no action as text', () => {
-    mountChips({ chips: [merged, needsRestack], onAction: vi.fn() });
+    mountChips({ chips: [merged, behindParent], onAction: vi.fn() });
 
-    const plain = chip('needs-restack');
+    const plain = chip('behind-parent');
     expect(plain.tagName).toBe('SPAN');
-    expect(plain.textContent).toBe('needs restack');
-    expect(plain.title).toBe(needsRestack.title);
+    expect(plain.textContent).toBe('behind parent');
+    expect(plain.title).toBe(behindParent.title);
   });
 
   it('leaves every chip as text where the card has nothing to call', () => {

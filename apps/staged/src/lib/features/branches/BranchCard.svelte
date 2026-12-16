@@ -2769,32 +2769,44 @@
   />
 {/if}
 
-<ChangeBaseDialog
-  bind:open={changeBaseOpen}
-  mode={changeBaseMode}
-  branchName={branch.branchName}
-  currentBase={branch.baseBranch}
-  initialBase={changeBaseInitial}
-  reason={changeBaseReason}
-  prNumber={retargetedPrNumber(branch)}
-  onChangeBase={(baseBranch) => commands.changeBranchBase(branch.id, baseBranch)}
-  onRestack={restackUnavailableReason ? undefined : () => startBranchCommandPipeline('rebase')}
-  {restackUnavailableReason}
-/>
+<!-- Mounted only while open, like the dialogs after them: a card that never
+     opens one, which is every card of a project with one branch per
+     repository, pays for no dialog root. Each resets itself on the rising
+     edge of `open`, which a mount that is already open is. -->
+{#if changeBaseOpen}
+  <ChangeBaseDialog
+    bind:open={changeBaseOpen}
+    mode={changeBaseMode}
+    branchName={branch.branchName}
+    currentBase={branch.baseBranch}
+    initialBase={changeBaseInitial}
+    reason={changeBaseReason}
+    prNumber={retargetedPrNumber(branch)}
+    onChangeBase={(baseBranch) => commands.changeBranchBase(branch.id, baseBranch)}
+    onRestack={restackUnavailableReason ? undefined : () => startBranchCommandPipeline('rebase')}
+    {restackUnavailableReason}
+  />
+{/if}
 
-<RestackChildrenDialog
-  bind:open={restackChildrenOpen}
-  branchName={branch.branchName}
-  afterRewrite={restackChildrenAfterRewrite}
-  onPlan={() => commands.planRestackChildren(branch.id)}
-  onRestack={queueRestackOfChildren}
-/>
+{#if restackChildrenOpen}
+  <RestackChildrenDialog
+    bind:open={restackChildrenOpen}
+    branchName={branch.branchName}
+    afterRewrite={restackChildrenAfterRewrite}
+    onPlan={() => commands.planRestackChildren(branch.id)}
+    onRestack={queueRestackOfChildren}
+  />
+{/if}
 
-<PushParentFirstDialog
-  flow={newBranchOnTop}
-  branchName={branch.branchName}
-  pushState={storePushState}
-/>
+<!-- There from the offer to the end of the push it starts: the dialog is
+     what watches that push for the flow. -->
+{#if newBranchOnTop.showsDialog}
+  <PushParentFirstDialog
+    flow={newBranchOnTop}
+    branchName={branch.branchName}
+    pushState={storePushState}
+  />
+{/if}
 
 {#if showForcePushDialog}
   <AlertDialog.Root bind:open={showForcePushDialog}>

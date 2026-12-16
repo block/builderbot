@@ -41,15 +41,17 @@ export interface RestackChildrenCopy {
 }
 
 /**
- * The dialog's wording for a plan. `afterRewrite` is set when the dialog
- * was opened by "Rebase and force push" on the branch and not from the
- * menu: the intro then says why it is offered.
+ * The dialog's wording for a plan, or null for a plan with no steps, which
+ * has nothing to confirm (see `restackNothingCopy`). `afterRewrite` is set
+ * when the dialog was opened by "Rebase and force push" on the branch and
+ * not from the menu: the intro then says why it is offered.
  */
 export function restackChildrenCopy(
   plan: Pick<RestackChildrenPlan, 'branchName' | 'waitsForPush' | 'steps'>,
   afterRewrite = false
-): RestackChildrenCopy {
+): RestackChildrenCopy | null {
   const count = plan.steps.length;
+  if (count === 0) return null;
   const one = count === 1;
   const name = plan.branchName;
   const stacked = one
@@ -84,6 +86,30 @@ export function restackChildrenCopy(
     submit: `Restack and Force Push ${branches(count)}`,
     submitting: 'Queueing…',
   };
+}
+
+export interface RestackNothingCopy {
+  /** Over the list of the branches that are left out, with their reasons. */
+  lead: string;
+  /** Under it. */
+  note: string;
+}
+
+/**
+ * The dialog's wording for a plan with no steps: every branch stacked on
+ * the branch is left out, so there is nothing to queue and nothing to
+ * confirm. The app answers such a plan and refuses only the request to
+ * queue it.
+ */
+export function restackNothingCopy(
+  plan: Pick<RestackChildrenPlan, 'branchName' | 'leftOut'>
+): RestackNothingCopy {
+  const count = plan.leftOut.length;
+  const name = plan.branchName;
+  let lead = `No branch stacked on '${name}' can be restacked.`;
+  if (count === 1) lead = `The branch stacked on '${name}' cannot be restacked:`;
+  else if (count > 1) lead = `None of the ${count} branches stacked on '${name}' can be restacked:`;
+  return { lead, note: 'Nothing was queued.' };
 }
 
 /** A step's line in the list: the branch and what it is rebased onto. */

@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   LEFT_BEHIND_RECOVERY,
-  restackChildrenCopy,
+  restackChildrenCopy as copyOrNull,
   restackLeftOutHeading,
+  restackNothingCopy,
   restackQueuedSummary,
   restackStepLabel,
 } from './restackChildren';
@@ -19,6 +20,13 @@ function step(branchName: string, onto: string, depth = 1): RestackStep {
 }
 
 const chain = [step('feat-b', 'feat-a'), step('feat-c', 'feat-b', 2)];
+
+/** The wording of a plan that has steps. */
+function restackChildrenCopy(...args: Parameters<typeof copyOrNull>) {
+  const copy = copyOrNull(...args);
+  if (!copy) throw new Error('no confirmation for this plan');
+  return copy;
+}
 
 describe('restackChildrenCopy', () => {
   it('asks before anything is queued, and says the branches are force-pushed', () => {
@@ -77,6 +85,45 @@ describe('restackChildrenCopy', () => {
     );
     expect(one.intro).toBe(
       "1 branch is stacked on 'feat-a'. Rebasing 'feat-a' rewrites commits it carries, so it needs a restack once 'feat-a' is pushed. Restack and force-push it too?"
+    );
+  });
+});
+
+describe('a plan with no steps', () => {
+  const left = (branchName: string, reason: string): RestackLeftOut => ({
+    branchId: `id-${branchName}`,
+    branchName,
+    reason,
+  });
+
+  it('has no confirmation to word', () => {
+    // It read "0 branches are stacked on 'feat-a'. Restack and force-push
+    // them, from the bottom up?" over "Restack and Force Push 0 branches".
+    expect(copyOrNull({ branchName: 'feat-a', waitsForPush: false, steps: [] })).toBeNull();
+    expect(copyOrNull({ branchName: 'feat-a', waitsForPush: true, steps: [] }, true)).toBeNull();
+  });
+
+  it('says the branches stacked on the branch cannot be restacked', () => {
+    expect(
+      restackNothingCopy({
+        branchName: 'feat-a',
+        leftOut: [left('feat-b', 'Its pull request is merged.')],
+      })
+    ).toEqual({
+      lead: "The branch stacked on 'feat-a' cannot be restacked:",
+      note: 'Nothing was queued.',
+    });
+    expect(
+      restackNothingCopy({
+        branchName: 'feat-a',
+        leftOut: [
+          left('feat-b', 'It has no worktree to restack in.'),
+          left('feat-c', "It is stacked on 'feat-b', which is left out."),
+        ],
+      }).lead
+    ).toBe("None of the 2 branches stacked on 'feat-a' can be restacked:");
+    expect(restackNothingCopy({ branchName: 'feat-a', leftOut: [] }).lead).toBe(
+      "No branch stacked on 'feat-a' can be restacked."
     );
   });
 });

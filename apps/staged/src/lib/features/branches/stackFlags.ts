@@ -13,7 +13,7 @@
 import type { Branch, BranchStackGitState, StackParentCommits } from '../../types';
 
 export type StackChipKind =
-  'cycle' | 'parent-merged' | 'contains-merged' | 'parent-rewritten' | 'needs-restack';
+  'cycle' | 'parent-merged' | 'contains-merged' | 'parent-rewritten' | 'behind-parent';
 
 export interface StackChip {
   kind: StackChipKind;
@@ -56,8 +56,13 @@ function commitCount(count: number): string {
 
 /**
  * The one chip git's flags give a branch. A branch that carries a merged
- * parent's commits or a rewritten parent's old ones also needs a restack, so
- * the more specific flag is the one shown.
+ * parent's commits or a rewritten parent's old ones is also behind its
+ * parent, so the more specific flag is the one shown.
+ *
+ * A parent that only gained commits is "behind parent" and not "needs
+ * restack": that branch's rebase is a plain one, and its controls say
+ * "Rebase". "Restack" is said only where `restackAction` makes the controls
+ * say it, for a branch that carries commits of its parent.
  */
 function gitChip(
   gitStack: BranchStackGitState | null | undefined,
@@ -85,9 +90,9 @@ function gitChip(
   }
   if (gitStack.needsRestack) {
     return {
-      kind: 'needs-restack',
-      label: 'needs restack',
-      title: `${baseName} has commits this branch is not based on.`,
+      kind: 'behind-parent',
+      label: 'behind parent',
+      title: `${baseName} has commits this branch is not based on. Rebase this branch to take them in.`,
     };
   }
   return null;
@@ -100,7 +105,7 @@ function gitChip(
  *   project's branches.
  * - "parent merged": the project branch this one is stacked on has a merged
  *   pull request, and this branch is still based on it.
- * - one of "contains merged #N", "parent rewritten" and "needs restack",
+ * - one of "contains merged #N", "parent rewritten" and "behind parent",
  *   from git.
  *
  * `parent` is the project branch `branch.stack.parentBranchId` names, when

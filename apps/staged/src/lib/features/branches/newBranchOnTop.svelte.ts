@@ -16,11 +16,14 @@ import { unpushedParentBlocker, type UnpushedParentBlocker } from '../projects/a
 import { pushTargetBranchName } from './branchCardHelpers';
 
 /** Where the request stands. Anything but `idle` and `checking` is shown in
- *  PushParentFirstDialog. */
+ *  PushParentFirstDialog (`NewBranchOnTop.showsDialog`). */
 export type OnTopStep =
   | { step: 'idle' }
-  /** Asking the app whether the branch has commits origin lacks. */
+  /** Asking the app whether the branch has commits origin lacks, for the
+   *  menu item. Nothing is shown. */
   | { step: 'checking' }
+  /** Asking again from the dialog ("Check Again"), which stays open. */
+  | { step: 'rechecking' }
   /** It has. The reason, and whether a push is on offer. */
   | { step: 'offer'; blocker: UnpushedParentBlocker }
   /** The push the user asked for is queued or running, or its result is
@@ -67,10 +70,21 @@ export class NewBranchOnTop {
     return this._step;
   }
 
+  /**
+   * Whether PushParentFirstDialog has something to show. The card mounts
+   * the dialog only then. It is true through `pushing`, so the dialog is
+   * there to watch the push, and through `rechecking`, so "Check Again"
+   * does not close the dialog and open it again.
+   */
+  get showsDialog(): boolean {
+    const step = this._step.step;
+    return step !== 'idle' && step !== 'checking';
+  }
+
   /** The menu item was chosen: open the form, or say why the branch has to
    *  be pushed first. */
   async request(): Promise<void> {
-    if (this._step.step === 'checking' || this._step.step === 'pushing') return;
+    if (this.showsDialog || this._step.step === 'checking') return;
     const generation = ++this.generation;
     this._step = { step: 'checking' };
     let unpushed: boolean;
@@ -83,6 +97,32 @@ export class NewBranchOnTop {
       return;
     }
     if (generation !== this.generation) return;
+    this.checked(unpushed);
+  }
+
+  /**
+   * "Check Again", after a push that did not leave the branch on origin.
+   * The dialog stays open while the app is asked: it shows the check, and
+   * then the offer, the failure or, with nothing left unpushed, the form.
+   */
+  async checkAgain(): Promise<void> {
+    if (this._step.step !== 'failed') return;
+    const generation = ++this.generation;
+    this._step = { step: 'rechecking' };
+    let unpushed: boolean;
+    try {
+      unpushed = await this.deps.hasUnpushedCommits(this.deps.branch().id);
+    } catch (e) {
+      if (generation !== this.generation) return;
+      this._step = { step: 'failed', reason: this.checkFailedReason(e) };
+      return;
+    }
+    if (generation !== this.generation) return;
+    this.checked(unpushed);
+  }
+
+  /** The app answered: open the form, or offer the push. */
+  private checked(unpushed: boolean): void {
     if (!unpushed) {
       this.continueToForm();
       return;
@@ -91,6 +131,12 @@ export class NewBranchOnTop {
       step: 'offer',
       blocker: unpushedParentBlocker(this.deps.branch(), this.deps.gitState()),
     };
+  }
+
+  private checkFailedReason(e: unknown): string {
+    return `Could not check whether '${this.deps.branch().branchName}' is pushed: ${
+      e instanceof Error ? e.message : String(e)
+    }`;
   }
 
   /** "Push and Continue": push the branch, then open the form when the push
@@ -139,10 +185,7 @@ export class NewBranchOnTop {
       unpushed = await this.deps.hasUnpushedCommits(this.deps.branch().id);
     } catch (e) {
       if (generation === this.generation) {
-        this._step = {
-          step: 'failed',
-          reason: `Could not check whether ${name} is pushed: ${e instanceof Error ? e.message : String(e)}`,
-        };
+        this._step = { step: 'failed', reason: this.checkFailedReason(e) };
       }
       return;
     } finally {

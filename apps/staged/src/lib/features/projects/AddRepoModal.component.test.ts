@@ -775,7 +775,9 @@ describe('AddRepoModal', () => {
             "Pull request #9 targets main, so it is added on main and not on top of 'feature-a'."
           )
         );
-        expect(title()).toBe('New Branch on Top');
+        // The title follows the base the branch gets. It read "New Branch
+        // on Top" over a line that said the branch is not on top.
+        expect(title()).toBe('Add Branch');
         await vi.waitFor(() => expect(submitButton().disabled).toBe(false));
         submitButton().click();
 
@@ -785,6 +787,29 @@ describe('AddRepoModal', () => {
           prNumber: 9,
           defaultBranch: 'main',
         });
+      });
+
+      it('is still titled New Branch on Top for a pull request that targets the parent', async () => {
+        commands.getPrForRepo.mockResolvedValue({
+          number: 9,
+          title: 'Sprockets',
+          body: '',
+          author: 'someone',
+          baseRef: 'feature-a',
+          headRef: 'feature-c',
+          headRepo: 'acme/widgets',
+          draft: false,
+          updatedAt: '2026-01-01T00:00:00Z',
+        });
+        await open(
+          { ...onFeatureA, initialRepo: { nameWithOwner: 'acme/widgets', prNumber: 9 } },
+          { chipCount: 0 }
+        );
+
+        await vi.waitFor(() =>
+          expect(hint()).toBe("Pull request #9 targets feature-a, so it is stacked on 'feature-a'.")
+        );
+        expect(title()).toBe('New Branch on Top');
       });
 
       it('drops the base when the form leaves the repo row the parent is on', async () => {

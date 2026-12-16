@@ -187,6 +187,7 @@ describe('stackOnBase', () => {
     expect(stackOnBase(onFeatureA, null)).toEqual({
       base: 'feature-a',
       hint: "Stacked on 'feature-a': the branch starts from origin/feature-a, in its own worktree, and its diff and pull request are read against it.",
+      onTop: true,
     });
   });
 
@@ -204,6 +205,8 @@ describe('stackOnBase', () => {
     expect(stackOnBase(onFeatureA, { number: 9, baseRef: 'main' })).toEqual({
       base: 'main',
       hint: "Pull request #9 targets main, so it is added on main and not on top of 'feature-a'.",
+      // Not on top of the parent, so the form is not titled as if it were.
+      onTop: false,
     });
   });
 
@@ -211,6 +214,7 @@ describe('stackOnBase', () => {
     expect(stackOnBase(onFeatureA, { number: 9, baseRef: 'feature-a' })).toEqual({
       base: 'feature-a',
       hint: "Pull request #9 targets feature-a, so it is stacked on 'feature-a'.",
+      onTop: true,
     });
   });
 });

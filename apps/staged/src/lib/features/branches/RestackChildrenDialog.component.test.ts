@@ -215,6 +215,62 @@ describe('RestackChildrenDialog', () => {
     expect(listed('ul.left-out li')).toHaveLength(2);
   });
 
+  // The app answers a plan that leaves every stacked branch out, and refuses
+  // only the request to queue it. Drawn as a plan, that read "0 branches are
+  // stacked on 'feat-a'" over an enabled "Restack and Force Push 0 branches".
+  it('shows a plan that leaves every branch out as one with nothing to confirm', async () => {
+    const leftOut = [
+      {
+        branchId: 'b',
+        branchName: 'feat-b',
+        reason: 'Its pull request is merged, so it is not rebased or pushed again.',
+      },
+      {
+        branchId: 'c',
+        branchName: 'feat-c',
+        reason: "It is stacked on 'feat-b', which is left out.",
+      },
+    ];
+    const props = await open({ onPlan: vi.fn(async () => ({ ...plan, steps: [], leftOut })) });
+
+    expect(step()).toBe('nothing');
+    expect(dialogText()).toContain('Restack Children');
+    expect(dialogText()).toContain("None of the 2 branches stacked on 'feat-a' can be restacked:");
+    expect(listed('ul.left-out li')).toEqual([
+      'feat-b Its pull request is merged, so it is not rebased or pushed again.',
+      "feat-c It is stacked on 'feat-b', which is left out.",
+    ]);
+    expect(dialogText()).toContain('Nothing was queued.');
+    expect(dialogText()).not.toContain('0 branches');
+    expect(dialogText()).not.toContain('Restack and Force Push');
+    expect(dialogText()).not.toContain('Restack and force-push');
+    expect([...dialog()!.querySelectorAll('button')].map((b) => b.textContent?.trim())).toEqual(
+      expect.arrayContaining(['Close'])
+    );
+    expect(
+      [...dialog()!.querySelectorAll('button')].some((b) => b.textContent?.trim() === 'Not Now')
+    ).toBe(false);
+
+    await click('Close');
+    expect(props.open).toBe(false);
+    expect(props.onRestack).not.toHaveBeenCalled();
+  });
+
+  it('says the one branch that is left out cannot be restacked', async () => {
+    await open({
+      afterRewrite: true,
+      onPlan: vi.fn(async () => ({
+        ...plan,
+        steps: [],
+        leftOut: [{ branchId: 'b', branchName: 'feat-b', reason: 'It has no worktree.' }],
+      })),
+    });
+
+    expect(step()).toBe('nothing');
+    expect(dialogText()).toContain("The branch stacked on 'feat-a' cannot be restacked:");
+    expect(listed('ul.left-out li')).toEqual(['feat-b It has no worktree.']);
+  });
+
   it('says the restacks wait for a push of the branch that is on its way', async () => {
     await open({ onPlan: vi.fn(async () => ({ ...plan, waitsForPush: true })) });
 

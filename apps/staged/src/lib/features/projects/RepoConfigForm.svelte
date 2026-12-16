@@ -30,6 +30,7 @@
   import type { RepoSelection } from '../../shared/githubUrl';
   import { viewport } from '../../shared/viewport.svelte';
   import { projectReposLast, repoAddressKey } from './repoBranches';
+  import { repoShortcutTaken } from './repoPickerShortcut';
   import { Label } from '$lib/components/ui/label';
   import { Input } from '$lib/components/ui/input';
   import { Button } from '$lib/components/ui/button';
@@ -211,8 +212,8 @@
     };
   });
 
-  // The chips, in the order ⌘1–⌘9 count them: the project's own repos go
-  // last, so the numbers pick the repos they did while those were left out.
+  // The chips. The repos the project lacks come first, and those are the
+  // ones ⌘1–⌘9 count: see `shortcutRepos`.
   let filteredRecentRepos = $derived(
     projectReposLast(
       excludeRepos
@@ -225,6 +226,14 @@
   function inProject(r: RecentRepo): boolean {
     return !!inProjectRepos?.has(repoAddressKey(r.githubRepo, r.subpath));
   }
+
+  // The repos ⌘1–⌘9 pick here: the ones the project lacks, which the search
+  // dropdown also lists first, so a number is the same repo in both. The
+  // project's own repos have no number as chips. The dropdown lists them
+  // after the user's repos, so a number that counted them here would pick
+  // another repo there, and the dropdown is open whenever the field has
+  // the focus.
+  let shortcutRepos = $derived(filteredRecentRepos.filter((r) => !inProject(r)));
 
   const dark = $derived(darkMode.value);
 
@@ -261,14 +270,14 @@
   function handleKeydown(e: KeyboardEvent) {
     // ⌘1-⌘9: select a recent repo
     if (e.metaKey && e.key >= '1' && e.key <= '9') {
-      // The open search dropdown has taken the key for one of its own items,
-      // which it numbers past the chips. The chips now go on past the repos
-      // the project lacks, so the same number can be another repo here.
-      if (e.defaultPrevented) return;
+      // The open search dropdown has picked one of its own items for the
+      // key. It numbers the user's repos after the recent ones, so a number
+      // past the chips is a repo there and nothing here.
+      if (repoShortcutTaken(e)) return;
       const idx = parseInt(e.key) - 1;
-      if (idx < filteredRecentRepos.length) {
+      if (idx < shortcutRepos.length) {
         e.preventDefault();
-        const recent = filteredRecentRepos[idx];
+        const recent = shortcutRepos[idx];
         handleRepoSelected({
           nameWithOwner: recent.githubRepo,
           subpath: recent.subpath ?? undefined,
@@ -393,7 +402,7 @@
               {#if attached}
                 <span class="chip-in-project">in project</span>
               {/if}
-              {#if viewport.showShortcutHints}
+              {#if viewport.showShortcutHints && !attached}
                 <span class="recent-chip-shortcut">
                   <Command size={9} />
                   {i + 1}

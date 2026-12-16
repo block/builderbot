@@ -77,6 +77,27 @@ pub struct BranchMove {
 }
 
 impl Store {
+    /// Whether the repo row `repo_id` holds a branch besides `branch_id`.
+    ///
+    /// Counted by the row, not by the project: a branch of another project
+    /// that points at the row is on it. That is how
+    /// [`Store::move_branch_to_project`] counts before it carries or clones
+    /// the row, so a move planned on this answer is refused only when the
+    /// row's branches change in between.
+    pub fn repo_row_has_another_branch(
+        &self,
+        repo_id: &str,
+        branch_id: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.read_conn();
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM branches WHERE project_repo_id = ?1 AND id != ?2)",
+            params![repo_id, branch_id],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+    }
+
     /// Move a branch into another project, rewriting every `project_id` that
     /// points at the old one and detaching the branch's child notes from their
     /// project notes, which stay behind.
@@ -895,6 +916,40 @@ mod tests {
                 .project_id,
             f.target.id
         );
+    }
+
+    /// What a move's plan asks: whether a row holds a branch besides the one
+    /// moved. The row is what counts, as in the guards above, so a branch of
+    /// another project that points at it shares it.
+    #[test]
+    fn a_row_is_shared_with_any_other_branch_on_it_whatever_its_project() {
+        let f = fixture();
+        let shared = |branch: &Branch| {
+            f.store
+                .repo_row_has_another_branch(&f.repo.id, &branch.id)
+                .unwrap()
+        };
+        assert!(!shared(&f.branch), "alone on its row");
+
+        // A branch of the target project on the source's row.
+        let stray = Branch::new(&f.target.id, "stray", "origin/main").with_project_repo(&f.repo.id);
+        f.store.create_branch(&stray).unwrap();
+        assert!(shared(&f.branch));
+        assert!(shared(&stray));
+
+        // A branch on another row, or on none, is not on this one.
+        let other_row = ProjectRepo::new(&f.source.id, "acme/gadgets", None);
+        f.store
+            .create_project_repo(&other_row, "elsewhere")
+            .unwrap();
+        f.store.delete_branch(&stray.id).unwrap();
+        let elsewhere =
+            Branch::new(&f.source.id, "elsewhere", "origin/main").with_project_repo(&other_row.id);
+        f.store.create_branch(&elsewhere).unwrap();
+        f.store
+            .create_branch(&Branch::new(&f.source.id, "legacy", "origin/main"))
+            .unwrap();
+        assert!(!shared(&f.branch));
     }
 
     /// A branch with no repo row has no row to leave empty, so the clone

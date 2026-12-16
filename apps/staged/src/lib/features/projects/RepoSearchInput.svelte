@@ -24,6 +24,7 @@
   import { parseGitHubUrl, type RepoSelection } from '../../shared/githubUrl';
   import { matchesRepoSearch } from '../../shared/repoSearch';
   import { matchesAllTerms, queryTerms } from '../../shared/textSearch';
+  import { takeRepoShortcut } from './repoPickerShortcut';
   import { viewport } from '../../shared/viewport.svelte';
   import { autofocusOnOpen } from '../../shared/focusAfterDialogEnter';
   import { portal } from '../../shared/portal';
@@ -364,6 +365,9 @@
       const items = dropdownItems();
       if (idx < items.length) {
         e.preventDefault();
+        // The form numbers its chips for the same keys and hears this
+        // keydown after the dropdown does.
+        takeRepoShortcut(e);
         items[idx].click();
       }
     } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {

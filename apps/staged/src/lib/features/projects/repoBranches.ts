@@ -62,7 +62,9 @@ export function inProjectRepoKeys(repos: readonly RepoAddress[]): Set<string> {
  * The repo picker numbers its recent repos for ⌘1–⌘9. While an attached
  * repo could not be picked it was left out, so the numbers went to the
  * repos the project lacks. Now that picking one adds a branch it is listed,
- * and listed last, so those numbers still pick the repos they did.
+ * and listed last, so those numbers still pick the repos they did. As a
+ * chip it has no number of its own: the search dropdown lists it after the
+ * user's repos, where the number it would have here is another repo.
  */
 export function projectReposLast<R extends RepoAddress>(
   repos: readonly R[],

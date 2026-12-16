@@ -86,6 +86,13 @@ function chipOf(name: string): HTMLButtonElement {
   return found;
 }
 
+/** The ⌘ number each chip shows, in order: null for a chip with none. */
+function chipShortcuts(): (string | null)[] {
+  return chips().map(
+    (chip) => chip.querySelector('.recent-chip-shortcut')?.textContent?.trim() ?? null
+  );
+}
+
 /** The chips in order, as `name` or `name (in project)`. */
 function chipList(): string[] {
   return chips().map((chip) => {
@@ -417,6 +424,22 @@ describe('AddRepoModal', () => {
         expect(chipOf('gadgets').querySelector('.chip-in-project')).toBeNull();
       });
 
+      // The dropdown lists the project's own recent repo after the user's
+      // repos, so the number it would have as the third chip is another
+      // repo there. A chip shows a number only for the repo that number
+      // picks in the dropdown too.
+      it('shows a ⌘ number on the chips of the repos the project lacks, and none on its own', async () => {
+        await open(project, { chipCount: 3 });
+
+        expect(chipShortcuts()).toEqual(['1', '2', null]);
+      });
+
+      it('numbers every chip in a project that has none of the recent repos', async () => {
+        await open({ attachedRepos: [], branches: [] }, { chipCount: 3 });
+
+        expect(chipShortcuts()).toEqual(['1', '2', '3']);
+      });
+
       const userRepos = [
         {
           name: 'cogs',
@@ -454,8 +477,8 @@ describe('AddRepoModal', () => {
       it.each([
         [1, 'acme/gadgets'],
         [2, 'acme/sprockets'],
-        // The chips count the project's own repo third. The dropdown is open
-        // and has the key, so its third item is picked and not the chip's.
+        // The third chip is the project's own repo, which has no number as
+        // a chip. The third item here is the first of the user's repos.
         [3, 'acme/cogs'],
         [4, 'acme/widgets'],
         [5, 'acme/widgets'],
@@ -473,20 +496,73 @@ describe('AddRepoModal', () => {
       );
 
       it.each([
-        [1, 'acme/gadgets', 'Add Repository'],
-        [2, 'acme/sprockets', 'Add Repository'],
-        [3, 'acme/widgets', 'Add Branch'],
+        [1, 'acme/gadgets'],
+        [2, 'acme/sprockets'],
       ])(
         'picks with ⌘%i the repo it picked while attached repos were left out: %s',
-        async (digit, repo, titled) => {
+        async (digit, repo) => {
           await open(project, { chipCount: 3 });
 
           await pressCommandDigit(digit);
 
           expect(selectedRepoName()).toBe(repo);
-          await vi.waitFor(() => expect(title()).toBe(titled));
+          await vi.waitFor(() => expect(title()).toBe('Add Repository'));
         }
       );
+
+      // With the dropdown closed the chips have the key. The third chip is
+      // the project's own repo: it shows no number, and ⌘3 is `acme/cogs`
+      // in the dropdown, so it picks nothing here.
+      it("picks nothing with the number the project's own chip would have had", async () => {
+        await open(project, { chipCount: 3 });
+
+        await pressCommandDigit(3);
+
+        expect(selectedRepoName()).toBeNull();
+        expect(chipList()).toHaveLength(3);
+      });
+
+      it('still adds a branch of it on a click on its chip', async () => {
+        await open(project, { chipCount: 3 });
+
+        chipOf('widgets').click();
+        flushSync();
+        await settle();
+
+        expect(selectedRepoName()).toBe('acme/widgets');
+        await vi.waitFor(() => expect(title()).toBe('Add Branch'));
+      });
+
+      // The chips leave alone a key the dropdown picked an item for, and
+      // only that: a key some other handler prevented is still theirs.
+      it('picks the chip for a key that a handler other than the dropdown prevented', async () => {
+        await open(project, { chipCount: 3 });
+        const prevent = (event: Event) => event.preventDefault();
+        document.addEventListener('keydown', prevent);
+        try {
+          await pressCommandDigit(2, document.body);
+        } finally {
+          document.removeEventListener('keydown', prevent);
+        }
+
+        expect(selectedRepoName()).toBe('acme/sprockets');
+      });
+
+      // With a search typed, the dropdown's first item is not the first
+      // chip. The dropdown picks for the key and the chips leave it.
+      it('leaves to the dropdown a key it picked an item for', async () => {
+        await open(project, { chipCount: 3 });
+        await dropdownList();
+        const field = searchField();
+        field.value = 'sprock';
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+        flushSync();
+        await settle();
+
+        await pressCommandDigit(1, field);
+
+        expect(selectedRepoName()).toBe('acme/sprockets');
+      });
 
       it('picks the same repos with ⌘1 and ⌘2 as a remote project, which leaves it out', async () => {
         await open({ ...project, canAddBranch: false }, { chipCount: 2 });

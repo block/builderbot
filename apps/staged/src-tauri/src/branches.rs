@@ -2800,16 +2800,16 @@ fn plan_branch_move(
     }
 
     // A `project_repos` row can be shared by several branches, so it only
-    // travels when this branch is the last one on it.
+    // travels when this branch is the last one on it. "On it" is counted by
+    // the row, as the store's guard counts when the move is written, and
+    // not among the source project's branches: a branch of another project
+    // that points at the row shares it too. Counted by project, such a row
+    // was planned as carried and refused by the guard on every attempt.
     let placement = match &source_repo {
         Some(repo) => {
             let shared = store
-                .list_branches_for_project(&source_project.id)
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .any(|b| {
-                    b.id != branch.id && b.project_repo_id.as_deref() == Some(repo.id.as_str())
-                });
+                .repo_row_has_another_branch(&repo.id, &branch.id)
+                .map_err(|e| e.to_string())?;
             if shared {
                 let mut clone = store::ProjectRepo::new(
                     target_project_id,
@@ -4408,6 +4408,52 @@ mod tests {
                 assert_eq!(repo.project_id, f.target.id);
             }
             other => panic!("expected a cloned repo row, got {other:?}"),
+        }
+    }
+
+    /// A branch can be left pointing at another project's repo row: by the
+    /// window between an add's read of the row and its write, or by a build
+    /// from before the move guarded its placement. The store's guard counts
+    /// every branch on the row. The plan counted the source project's
+    /// branches only, so for either branch on such a row it chose to carry
+    /// the row, and the guard refused the move every time it was made. The
+    /// plan counts as the guard does, and each branch moves with a clone.
+    #[test]
+    fn plan_move_clones_a_repo_row_a_branch_of_another_project_points_at() {
+        // Each branch in turn: the row's own project's, and the stray one.
+        for move_the_stray in [false, true] {
+            let f = move_fixture();
+            let elsewhere = store::Project::named("elsewhere");
+            f.store.create_project(&elsewhere).unwrap();
+            let stray = store::Branch::new(&elsewhere.id, "stray", "origin/main")
+                .with_project_repo(&f.repo.id);
+            f.store.create_branch(&stray).unwrap();
+            let (moved, stays) = if move_the_stray {
+                (&stray, &f.branch)
+            } else {
+                (&f.branch, &stray)
+            };
+
+            let plan = plan_branch_move(&f.store, &moved.id, &f.target.id).unwrap();
+
+            let clone = match &plan.mv.repo {
+                store::RepoPlacement::Clone(repo) => repo.clone(),
+                other => panic!("expected a cloned repo row, got {other:?}"),
+            };
+            assert_eq!(clone.github_repo, "acme/widgets");
+            assert_eq!(clone.project_id, f.target.id);
+
+            // The move the plan describes is one the store takes.
+            f.store.move_branch_to_project(&plan.mv).unwrap();
+            let landed = f.store.get_branch(&moved.id).unwrap().unwrap();
+            assert_eq!(landed.project_id, f.target.id);
+            assert_eq!(landed.project_repo_id.as_deref(), Some(clone.id.as_str()));
+            // The row stays where it was, with the other branch on it.
+            let row = f.store.get_project_repo(&f.repo.id).unwrap().unwrap();
+            assert_eq!(row.project_id, f.source.id);
+            let other = f.store.get_branch(&stays.id).unwrap().unwrap();
+            assert_eq!(other.project_id, stays.project_id);
+            assert_eq!(other.project_repo_id.as_deref(), Some(f.repo.id.as_str()));
         }
     }
 

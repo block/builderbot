@@ -130,14 +130,14 @@ CREATE INDEX idx_sessions_finished
 -- ways (store/session_wakeups.rs):
 --
 --   - It is delivered. The session is claimed `running` with the wake-up
---     still armed, so that a claim whose resume never starts is delivered
---     again, and the delivery removes the row once the resume is launched.
---     Usually the turn is still running then, and ends through here with
---     the row gone. But a woken turn that ends before that removal runs
---     ends with its own wake-up still in the table and is taken here for a
---     turn that ends waiting. So the removal stamps it: in the removal's
---     transaction, a session that is `completed` gets `finished_at` set to
---     its `updated_at`, the time that turn ended
+--     still armed, so that the wake-up is delivered again if the process
+--     dies before the resume starts, and the delivery removes the row once
+--     the resume is launched. Usually the turn is still running then, and
+--     ends through here with the row gone. But a woken turn that ends
+--     before that removal runs ends with its own wake-up still in the table
+--     and is taken here for a turn that ends waiting. So the removal stamps
+--     it: in the removal's transaction, a session that is `completed` gets
+--     `finished_at` set to its `updated_at`, the time that turn ended
 --     (`Store::spend_session_wakeup_armed_at`).
 --   - The wake-up service gives up on it with no turn to follow: the session
 --     cannot be resumed, or the wake-up names nothing to wait on. The turn

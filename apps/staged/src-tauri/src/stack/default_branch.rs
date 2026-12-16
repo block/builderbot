@@ -9,18 +9,35 @@
 //! reads as a branch the project does not have, which is said to the user
 //! and to agents as "stacked on".
 //!
-//! So a stored default branch is only where to look. The answer is the
-//! `origin/HEAD` of a local checkout of the repository
-//! (`git::origin_head_branch`): what origin reported as its default branch
-//! when the clone was made, which no fallback writes. The checkout is a
-//! worktree of one of the project's branches. Every worktree of a clone has
-//! the clone's refs, and the branch list has those paths already.
+//! So a stored default branch is only where to look. It is known once a
+//! local checkout of the repository agrees with it, by the checkout's
+//! `origin/HEAD` (`git::origin_head_branch`): what origin reported as its
+//! default branch when the clone was made, which no fallback writes. The
+//! checkout is a worktree of one of the project's branches. Every worktree
+//! of a clone has the clone's refs, and the branch list has those paths
+//! already.
 //!
-//! - The checkout's answer is the default branch, whatever is stored.
+//! Neither value is the default branch on its own, since either can be
+//! the one that is wrong:
+//!
+//! - the stored one can be the fallback, as above;
+//! - `origin/HEAD` is written when the clone is made and nothing here
+//!   refreshes it. A default branch renamed or changed on GitHub since is
+//!   the old one there, while the stored value can be the one origin
+//!   reports now (`git remote show origin`, or GitHub).
+//!
+//! So:
+//!
+//! - When the two agree, that is the default branch.
+//! - When they differ, the default branch is not known. Taking the
+//!   checkout's would make the repository's real default branch an outside
+//!   parent wherever `origin/HEAD` is stale, and taking the stored one
+//!   would do the same wherever it is the fallback.
 //! - With no local checkout of the repository in the project (a remote
 //!   project, or worktrees that are still being made), or a checkout with
-//!   no `origin/HEAD`, the default branch is not known. No base is then
-//!   reported as an outside parent.
+//!   no `origin/HEAD`, the default branch is not known either.
+//!
+//! While it is not known, no base is reported as an outside parent.
 //!
 //! The read is one `git rev-parse` per repository, and it is made only when
 //! the resolver would use the answer: see [`reads_default_branch`]. A
@@ -35,8 +52,9 @@ use super::{bare, repo_key, DefaultBranches, StackBranch};
 use crate::git;
 use crate::store;
 
-/// The default branch of each repository in `inputs` that a local checkout
-/// confirms, for the repositories where the resolver would read it.
+/// The default branch of each repository in `inputs` whose stored default
+/// branch a local checkout agrees with, for the repositories where the
+/// resolver would read it.
 /// `inputs` starts with one entry per branch of `branches`, in their order.
 /// `stored` is the default branches on the repositories' badges.
 pub(super) fn confirmed_default_branches(
@@ -58,15 +76,14 @@ pub(super) fn confirmed_default_branches(
         }
         asked.insert(repo_key(repo));
         match checkout_default_branch(repo, inputs, branches) {
-            Some(default_branch) => {
-                if default_branch != stored_default {
-                    log::debug!(
-                        "{repo}: a checkout has {default_branch} as the default branch, \
-                         and {stored_default} is stored; going by the checkout"
-                    );
-                }
+            Some(default_branch) if default_branch == stored_default => {
                 confirmed.insert(repo, &default_branch);
             }
+            // One of the two is wrong, and nothing here says which.
+            Some(default_branch) => log::debug!(
+                "{repo}: a checkout has {default_branch} as the default branch, and \
+                 {stored_default} is stored; reporting no outside base"
+            ),
             None => log::debug!(
                 "{repo}: no local checkout confirms the default branch {stored_default}; \
                  reporting no outside base"

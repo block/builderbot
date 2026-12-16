@@ -10,18 +10,30 @@
 //!   reads nothing more than it did.
 //! - **Merged parents.** The pull request heads of the project's other
 //!   branches in the same repository whose pull request is merged and went
-//!   into the branch this one is based on: the merged branch's stored base
-//!   is this branch's base. That is a parent that was squash-merged or
-//!   rebase-merged, after which this branch was retargeted onto the
-//!   parent's base. A pull request that was merged anywhere else is not a
-//!   parent's. In particular one that was merged into this branch's own
-//!   line, directly or through branches the project may not have, has its
-//!   head here by design: those commits are this branch's. A branch the
-//!   links say is stacked on this one is left out as well, whatever its
-//!   base. And a branch that is its own base has no merged parents at all:
-//!   it is the repository's default branch attached as a branch, or
-//!   another trunk, and a pull request with its base was merged into it.
-//!   The links do not say that, since such a branch is nobody's parent.
+//!   into the branch this one is based on. That is a parent that was
+//!   squash-merged or rebase-merged, after which this branch was retargeted
+//!   onto the parent's base. A pull request went into this branch's base
+//!   in one of two ways:
+//!   - directly: the merged branch's stored base is this branch's base;
+//!   - by way of the branches it was stacked on: its stored base is a
+//!     project branch whose own pull request is merged, and that one's
+//!     base is this branch's base, or is again such a branch. With `main`
+//!     <- `p` <- `q` <- `c`, `q` merged into `p` and `p` then merged into
+//!     `main`, `c` ends up on `main` with the commits of both, and only
+//!     `q`'s head is in its history: `p`'s is the commit `q`'s merge made.
+//!
+//!   The way stops at a branch the project does not have and at a branch
+//!   whose pull request is not merged: what was merged into that branch
+//!   has not reached its base. A pull request that was merged anywhere
+//!   else is not a parent's. In particular one that was merged into this
+//!   branch's own line, directly or through branches the project may not
+//!   have, has its head here by design: those commits are this branch's.
+//!   A branch the links say is stacked on this one is left out as well,
+//!   whatever its base. And a branch that is its own base has no merged
+//!   parents at all: it is the repository's default branch attached as a
+//!   branch, or another trunk, and a pull request with its base was merged
+//!   into it. The links do not say that, since such a branch is nobody's
+//!   parent.
 //!
 //! [`ProjectStackFlags`] reads both once for a project. A branch whose
 //! project has no other branch of its repository asks git for nothing.
@@ -45,6 +57,10 @@ pub(crate) struct ProjectStackFlags {
     /// The repository and the base, as a bare name, of each branch that
     /// has a repository, by branch id.
     places: HashMap<String, BranchPlace>,
+    /// The branches whose pull request is merged, by id, with a known head
+    /// or without.
+    merged_ids: HashSet<String>,
+    /// The merged branches whose head is known, newest first.
     merged: Vec<MergedBranch>,
 }
 
@@ -58,8 +74,6 @@ struct BranchPlace {
 struct MergedBranch {
     branch_id: String,
     repo: String,
-    /// The branch its pull request was merged into, as a bare name.
-    base: String,
     created_at: i64,
     head: MergedParentHead,
 }
@@ -83,17 +97,20 @@ impl ProjectStackFlags {
         let github_repos = branch_github_repos(store, project_id, &branches)?;
 
         let mut places = HashMap::new();
+        let mut merged_ids = HashSet::new();
         let mut merged = Vec::new();
         for ((branch, _), github_repo) in branches.iter().zip(github_repos) {
             let Some(repo) = github_repo.as_deref().map(repo_key) else {
                 continue;
             };
             let base = git::branch_name_without_origin(&branch.base_branch).to_string();
+            if pr_is_merged(branch) {
+                merged_ids.insert(branch.id.clone());
+            }
             if let Some(head) = merged_head(branch) {
                 merged.push(MergedBranch {
                     branch_id: branch.id.clone(),
                     repo: repo.clone(),
-                    base: base.clone(),
                     created_at: branch.created_at,
                     head,
                 });
@@ -108,6 +125,7 @@ impl ProjectStackFlags {
             links,
             own_base,
             places,
+            merged_ids,
             merged,
         })
     }
@@ -127,9 +145,10 @@ impl ProjectStackFlags {
                 .merged
                 .iter()
                 .filter(|merged| merged.branch_id != branch_id && merged.repo == place.repo)
-                // Merged into the branch this one is based on. The cap
-                // counts only these.
-                .filter(|merged| merged.base == place.base)
+                // Merged into the branch this one is based on, directly or
+                // by way of the branches it was stacked on. The cap counts
+                // only these.
+                .filter(|merged| self.went_into(&merged.branch_id, &place.base))
                 // Not a branch stacked on this one, whose pull request
                 // went into this branch whatever base it has now.
                 .filter(|merged| !self.is_stacked_on(&merged.branch_id, branch_id))
@@ -142,6 +161,36 @@ impl ProjectStackFlags {
             stacked,
             merged_parents,
         }
+    }
+
+    /// Whether the merged pull request of `merged_id` went into the branch
+    /// named `base`: its branch's stored base is `base`, or is a project
+    /// branch whose own pull request is merged and went into `base` the
+    /// same way.
+    ///
+    /// The project branch a base names is the parent the links give, so it
+    /// is in the same repository and matched by its name on origin. The
+    /// walk ends at a branch with no parent in the project and at a parent
+    /// whose pull request is not merged. The links have no loops, and the
+    /// walk is bounded all the same.
+    fn went_into(&self, merged_id: &str, base: &str) -> bool {
+        let mut at = merged_id;
+        for _ in 0..=self.links.len() {
+            match self.places.get(at) {
+                Some(place) if place.base == base => return true,
+                Some(_) => {}
+                None => return false,
+            }
+            match self
+                .links
+                .get(at)
+                .and_then(|link| link.parent_branch_id.as_deref())
+            {
+                Some(parent) if self.merged_ids.contains(parent) => at = parent,
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// Whether `branch_id` is stacked on `ancestor_id`, directly or through
@@ -164,13 +213,17 @@ impl ProjectStackFlags {
     }
 }
 
-/// The head of the branch's pull request, when that pull request is merged.
-fn merged_head(branch: &store::Branch) -> Option<MergedParentHead> {
-    let merged = branch
+/// Whether GitHub last reported the branch's pull request as merged.
+fn pr_is_merged(branch: &store::Branch) -> bool {
+    branch
         .pr_state
         .as_deref()
-        .is_some_and(|state| state.eq_ignore_ascii_case("MERGED"));
-    if !merged {
+        .is_some_and(|state| state.eq_ignore_ascii_case("MERGED"))
+}
+
+/// The head of the branch's pull request, when that pull request is merged.
+fn merged_head(branch: &store::Branch) -> Option<MergedParentHead> {
+    if !pr_is_merged(branch) {
         return None;
     }
     Some(MergedParentHead {

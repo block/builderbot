@@ -254,7 +254,8 @@ fn the_default_branch_attached_as_a_branch_stacks_nothing() {
 
 /// The stored default branch can be the `main` detection falls back to. In
 /// a repository whose default branch is `develop`, a branch based on
-/// `develop` is on the default branch, which its checkout knows: it is
+/// `develop` is on the default branch. Its checkout says `develop`, so the
+/// stored `main` is not taken for the default branch, and the branch is
 /// told nothing of a stack.
 #[test]
 fn a_fallback_default_branch_puts_no_stack_wording_in_a_session() {

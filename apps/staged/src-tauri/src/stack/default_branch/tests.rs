@@ -68,8 +68,8 @@ fn stored(default_branch: &str) -> DefaultBranches {
 /// The review's case. The repository's default branch is `develop`, but it
 /// was first seen offline, so detection fell back and `main` is stored.
 /// A branch on `develop` was then reported as stacked on a branch the
-/// project does not have, to the user and to agents. The checkout knows
-/// the default branch, and the branch is a root.
+/// project does not have, to the user and to agents. The checkout says
+/// `develop`, so the stored `main` is not taken, and the branch is a root.
 #[test]
 fn a_fallback_default_branch_does_not_make_the_real_one_an_outside_base() {
     let store = Store::in_memory().unwrap();
@@ -84,21 +84,69 @@ fn a_fallback_default_branch_does_not_make_the_real_one_an_outside_base() {
     assert_eq!(link.depth, 0);
 }
 
-/// With the checkout's default branch in hand, the answers are the ones
-/// for that default branch: a branch on the stored `main` is the one that
-/// is stacked outside the project.
+/// The mirror of it. The default branch was `master` when the clone was
+/// made and is `main` now, which is what is stored: origin was asked after
+/// the rename. Nothing refreshes the clone's `origin/HEAD`, so it still
+/// says `master`, and the clone has both branches. Going by the checkout,
+/// every branch on `main` was stacked on a branch the project does not
+/// have, as soon as one branch made the read.
 #[test]
-fn the_checkouts_default_branch_is_used_over_the_stored_one() {
+fn a_stale_origin_head_does_not_make_the_stored_default_branch_an_outside_base() {
+    let store = Store::in_memory().unwrap();
+    let (project, repo) = project_storing(&store, Some("main"));
+    let feature = branch_on(&store, &repo, "feature", "origin/main", 10);
+    // On a base the project lacks, which is what makes the read.
+    let outside = branch_on(&store, &repo, "outside", "origin/release", 20);
+    let checkout = worktree_with_default_branch(&store, &feature, "master");
+    checkout.run_git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    assert_eq!(
+        crate::git::origin_head_branch(checkout.path()).as_deref(),
+        Some("master"),
+        "the checkout does say master"
+    );
+
+    let links = links(&store, &project);
+
+    assert_eq!(links[&feature.id].external_base, None);
+    assert_eq!(links[&feature.id].parent_branch_id, None);
+    // The two disagree, so no default branch is known and no base is
+    // reported as outside the project.
+    assert_eq!(links[&outside.id].external_base, None);
+
+    // Once the checkout's `origin/HEAD` is refreshed they agree, and the
+    // base the project lacks is reported.
+    checkout.run_git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ]);
+    let links = self::links(&store, &project);
+    assert_eq!(links[&feature.id].external_base, None);
+    assert_eq!(links[&outside.id].external_base.as_deref(), Some("release"));
+}
+
+/// A stored default branch and a checkout that disagree confirm neither:
+/// the checkout's is not taken over the stored one, nor the stored one
+/// over the checkout's. No branch has an outside base, whichever of the
+/// two its base is.
+#[test]
+fn a_checkout_that_disagrees_with_the_stored_default_branch_confirms_neither() {
     let store = Store::in_memory().unwrap();
     let (project, repo) = project_storing(&store, Some("main"));
     let on_develop = branch_on(&store, &repo, "on-develop", "origin/develop", 10);
     let on_main = branch_on(&store, &repo, "on-main", "origin/main", 20);
+    let on_release = branch_on(&store, &repo, "on-release", "origin/release", 30);
     let _checkout = worktree_with_default_branch(&store, &on_develop, "develop");
 
     let links = links(&store, &project);
 
-    assert_eq!(links[&on_develop.id].external_base, None);
-    assert_eq!(links[&on_main.id].external_base.as_deref(), Some("main"));
+    for branch in [&on_develop, &on_main, &on_release] {
+        assert_eq!(
+            links[&branch.id].external_base, None,
+            "{}",
+            branch.branch_name
+        );
+    }
 }
 
 /// A stored default branch that no checkout confirms is not known. A
@@ -243,26 +291,39 @@ fn the_default_branch_is_read_only_where_the_resolver_uses_it() {
 }
 
 /// The two halves together, over inputs: the stored default branch selects
-/// the repositories, and only a checkout's answer is passed on.
+/// the repositories, and it is passed on only when a checkout says the
+/// same.
 #[test]
-fn only_a_checkouts_answer_is_passed_to_the_resolver() {
+fn only_a_default_branch_the_checkout_agrees_with_is_passed_to_the_resolver() {
     let store = Store::in_memory().unwrap();
     let (_, repo) = project_storing(&store, Some("main"));
     let outside = branch_on(&store, &repo, "outside", "origin/release", 10);
     let inputs = [input("outside", "origin/release")];
+    let listed_in = |checkout: &TempGitRepo| {
+        [(
+            outside.clone(),
+            Some(checkout.path().to_str().unwrap().to_string()),
+        )]
+    };
 
     let none = confirmed_default_branches(&inputs, &[(outside.clone(), None)], &stored("main"));
     assert!(!none.contains(REPO));
 
-    let checkout = checkout_with_default_branch("trunk");
-    let listed = [(
-        outside.clone(),
-        Some(checkout.path().to_str().unwrap().to_string()),
-    )];
-    let confirmed = confirmed_default_branches(&inputs, &listed, &stored("main"));
-    assert_eq!(confirmed.get(REPO), Some("trunk"));
+    let agrees = checkout_with_default_branch("main");
+    let confirmed = confirmed_default_branches(&inputs, &listed_in(&agrees), &stored("main"));
+    assert_eq!(confirmed.get(REPO), Some("main"));
+    // Either spelling of the stored one.
+    let confirmed =
+        confirmed_default_branches(&inputs, &listed_in(&agrees), &stored("origin/main"));
+    assert_eq!(confirmed.get(REPO), Some("main"));
+
+    // A checkout that says another branch confirms neither.
+    let differs = checkout_with_default_branch("trunk");
+    let neither = confirmed_default_branches(&inputs, &listed_in(&differs), &stored("main"));
+    assert!(!neither.contains(REPO));
 
     // A repository with nothing stored is not asked about.
-    let unasked = confirmed_default_branches(&inputs, &listed, &DefaultBranches::default());
+    let unasked =
+        confirmed_default_branches(&inputs, &listed_in(&agrees), &DefaultBranches::default());
     assert!(!unasked.contains(REPO));
 }

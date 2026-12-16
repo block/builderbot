@@ -272,6 +272,185 @@ fn a_merged_head_counts_only_when_it_was_merged_into_this_branchs_base() {
     assert!(flags.inputs_for(&on_api.id).merged_parents.is_empty());
 }
 
+/// `main` <- `p` <- `q` <- `c`, all in the project. `q` is merged into
+/// `p`, then `p` into `main`, and `c` ends up on `main`. `q`'s stored base
+/// is still `origin/p`, the branch its pull request went into. Its commits
+/// reached `main` with `p`'s pull request, so its head is asked about for
+/// `c`. Only that head is in `c`'s history: `p`'s is the commit `q`'s
+/// merge made on `p`. Judged by its own base alone, `q` was left out, and
+/// `c` was restacked and squashed as a branch with no parent's commits.
+#[test]
+fn a_head_merged_into_a_merged_parent_counts_for_a_branch_on_that_parents_base() {
+    let store = Store::in_memory().unwrap();
+    let (project, repo) = project_with_repo(&store);
+    branch_with_pr(
+        &store,
+        &repo,
+        ("p", "origin/main", 10),
+        (1, "MERGED", Some(&sha('a'))),
+    );
+    branch_with_pr(
+        &store,
+        &repo,
+        ("q", "origin/p", 20),
+        (2, "MERGED", Some(&sha('b'))),
+    );
+    // A third level: merged into `q`, so into `p`, so into `main`.
+    branch_with_pr(
+        &store,
+        &repo,
+        ("r", "q", 30),
+        (3, "MERGED", Some(&sha('c'))),
+    );
+    let c = branch_on(&store, &repo, "c", "origin/main", 40);
+    let on_release = branch_on(&store, &repo, "on-release", "origin/release", 50);
+
+    let flags = ProjectStackFlags::read(&store, &project.id);
+
+    // Newest first.
+    assert_eq!(merged_numbers(&flags.inputs_for(&c.id)), [3, 2, 1]);
+    assert!(!flags.inputs_for(&c.id).stacked);
+    // None of them reached `release`.
+    assert!(flags.inputs_for(&on_release.id).merged_parents.is_empty());
+}
+
+/// The way from a merged branch to this branch's base goes through merged
+/// pull requests only. `q` was merged into `p`, and `p` is not merged: what
+/// `q` brought is in `p` and not in `main`, so it is no parent's commits to
+/// a branch on `main`. The same holds once `p` is closed.
+#[test]
+fn a_head_merged_into_a_parent_that_is_not_merged_does_not_count() {
+    for parent_state in ["OPEN", "CLOSED"] {
+        let store = Store::in_memory().unwrap();
+        let (project, repo) = project_with_repo(&store);
+        branch_with_pr(
+            &store,
+            &repo,
+            ("p", "origin/main", 10),
+            (1, parent_state, Some(&sha('a'))),
+        );
+        branch_with_pr(
+            &store,
+            &repo,
+            ("q", "origin/p", 20),
+            (2, "MERGED", Some(&sha('b'))),
+        );
+        let c = branch_on(&store, &repo, "c", "origin/main", 30);
+        // A branch on `p` is asked: `q` went into its base.
+        let on_p = branch_on(&store, &repo, "on-p", "origin/p", 40);
+
+        let flags = ProjectStackFlags::read(&store, &project.id);
+
+        assert_eq!(
+            flags.inputs_for(&c.id),
+            StackFlagsInputs::default(),
+            "{parent_state}"
+        );
+        assert_eq!(merged_numbers(&flags.inputs_for(&on_p.id)), [2]);
+    }
+}
+
+/// The way also stops at a branch the project does not have, however the
+/// branches under it were merged: `x` went into `y`, the project has no
+/// `y`, and nothing says where `y` went. And a merged parent need not have
+/// a known head to be passed through.
+#[test]
+fn the_way_to_the_base_stops_at_a_branch_the_project_lacks() {
+    let store = Store::in_memory().unwrap();
+    let (project, repo) = project_with_repo(&store);
+    // `w` went into `x`, `x` into `y`, which the project lacks.
+    branch_with_pr(
+        &store,
+        &repo,
+        ("x", "origin/y", 10),
+        (3, "MERGED", Some(&sha('c'))),
+    );
+    branch_with_pr(
+        &store,
+        &repo,
+        ("w", "origin/x", 20),
+        (4, "MERGED", Some(&sha('d'))),
+    );
+    // `q` went into `p`, whose merged pull request has no head recorded.
+    branch_with_pr(&store, &repo, ("p", "origin/main", 30), (1, "MERGED", None));
+    branch_with_pr(
+        &store,
+        &repo,
+        ("q", "origin/p", 40),
+        (2, "MERGED", Some(&sha('b'))),
+    );
+    let a = branch_on(&store, &repo, "a", "origin/main", 50);
+
+    let inputs = ProjectStackFlags::read(&store, &project.id).inputs_for(&a.id);
+
+    assert_eq!(merged_numbers(&inputs), [2]);
+}
+
+/// A pull request that reached this branch by way of this branch is its
+/// own work, whatever happened to the branch since. `q` was merged into
+/// `p`, and `p` is merged: `q` went into `main` through `p`, which is `p`'s
+/// base. `q` is stacked on `p`, so `p` is not asked about it.
+#[test]
+fn a_head_that_went_through_this_branch_is_not_its_parents() {
+    let store = Store::in_memory().unwrap();
+    let (project, repo) = project_with_repo(&store);
+    let p = branch_with_pr(
+        &store,
+        &repo,
+        ("p", "origin/main", 10),
+        (1, "MERGED", Some(&sha('a'))),
+    );
+    branch_with_pr(
+        &store,
+        &repo,
+        ("q", "origin/p", 20),
+        (2, "MERGED", Some(&sha('b'))),
+    );
+
+    let flags = ProjectStackFlags::read(&store, &project.id);
+
+    assert!(flags.inputs_for(&p.id).merged_parents.is_empty());
+}
+
+/// Merged branches based on each other end the walk. The store's links
+/// have no loop, since the resolver takes one edge out; links that do loop
+/// end it as well.
+#[test]
+fn merged_branches_based_on_each_other_end_the_walk() {
+    let store = Store::in_memory().unwrap();
+    let (project, repo) = project_with_repo(&store);
+    let p = branch_with_pr(
+        &store,
+        &repo,
+        ("p", "origin/q", 10),
+        (1, "MERGED", Some(&sha('a'))),
+    );
+    let q = branch_with_pr(
+        &store,
+        &repo,
+        ("q", "origin/p", 20),
+        (2, "MERGED", Some(&sha('b'))),
+    );
+    let c = branch_on(&store, &repo, "c", "origin/main", 30);
+
+    let mut flags = ProjectStackFlags::read(&store, &project.id);
+    assert!(flags.inputs_for(&c.id).merged_parents.is_empty());
+
+    // The same branches under links that go round.
+    for (branch, parent) in [(&p, &q), (&q, &p)] {
+        flags
+            .links
+            .get_mut(&branch.id)
+            .expect("a link for every branch")
+            .parent_branch_id = Some(parent.id.clone());
+    }
+    assert!(!flags.went_into(&p.id, "main"));
+    assert!(!flags.went_into(&q.id, "main"));
+    assert!(flags.inputs_for(&c.id).merged_parents.is_empty());
+    // A base on the loop is still found.
+    assert!(flags.went_into(&p.id, "p"));
+}
+
 /// The repository's default branch attached as a branch is its own base,
 /// so a pull request merged into it has the base it has. Such a branch is
 /// nobody's parent, so the links do not say the merged branch was stacked

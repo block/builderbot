@@ -16,8 +16,11 @@
 //!
 //! What tells the two apart is where the pull request went: `x` was merged
 //! into `y`, and `a` is based on `main`. A merged head is a parent's only
-//! when its branch's stored base is this branch's base
-//! (`stack::git_flag_inputs`).
+//! when its pull request went into this branch's base: its branch's stored
+//! base is that base, or leads to it through project branches whose own
+//! pull requests are merged (`stack::git_flag_inputs`). The project has no
+//! `y`, so nothing says `x` reached `main`. The case that does lead there
+//! is in `merged_through_parent`.
 
 use super::*;
 use crate::git::{BranchGitStateQuery, EnvSource, FetchMode, StackGitState, WorktreeStatusScope};

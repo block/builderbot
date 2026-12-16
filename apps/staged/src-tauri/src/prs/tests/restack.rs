@@ -9,6 +9,7 @@ use crate::stack::git_flag_inputs::branch_stack_flags_inputs;
 use crate::test_utils::stack_repos::{commit, run_step, Stack, StepRun};
 
 mod merged_into_branch;
+mod merged_through_parent;
 
 fn stacked() -> StackFlagsInputs {
     StackFlagsInputs {

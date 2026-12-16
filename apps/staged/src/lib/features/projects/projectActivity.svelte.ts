@@ -21,9 +21,11 @@
  * stopped asks for nothing. A session's wake-up going away
  * (`session-wakeup-changed`, no longer armed) does too: a session that ended
  * its turn to wait and cannot be woken finishes when the backend gives up on
- * its wake-up, which is no status change. The event does not say why the
- * wake-up went, so a delivery and a "Stop waiting" also ask for a read,
- * which finds nothing moved. And so does anything on the store change feed
+ * its wake-up, which is no status change. So does a session whose woken
+ * turn ended before the backend had removed the wake-up that started it:
+ * that removal records the finish. The event does not say why the wake-up
+ * went, so every delivery and a "Stop waiting" also ask for a read, which
+ * mostly finds nothing moved. And so does anything on the store change feed
  * that can add or remove a finished session under a project: a branch moving
  * or going (`branch-changed`, `project-changed`), and a note, review or
  * commit deleted, which takes its session with it (`notes-changed`,
@@ -193,7 +195,8 @@ export class ProjectActivityStore {
       )
     );
     // A wake-up the backend gives up on finishes its session with no status
-    // change to announce it. Arming one never finishes anything.
+    // change to announce it, and so can the removal of one it delivered.
+    // Arming one never finishes anything.
     this.unlisteners.push(
       listenToEvent<SessionWakeupPayload>(
         SESSION_WAKEUP_EVENT,

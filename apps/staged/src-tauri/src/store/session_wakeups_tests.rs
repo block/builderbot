@@ -608,12 +608,10 @@ fn the_wakeup_claim_takes_a_completed_row_with_that_arming_and_nothing_else() {
     assert_eq!(claimed.status, SessionStatus::Running);
     assert_eq!(claimed.completion_reason, None);
     assert_eq!(claimed.agent_id.as_deref(), Some("acp-1"));
-    // The claim spends the wake-up: it goes in the same transaction, so the
-    // woken turn never runs, or ends, with it still armed.
-    assert_eq!(store.get_session_wakeup(&waiting.id).unwrap(), None);
-    assert!(!store
-        .delete_session_wakeup_armed_at(&waiting.id, 2_000)
-        .unwrap());
+    // Claiming does not remove the wake-up; the delivery does, once the
+    // resume is launched. Until then the row is what has the wake-up
+    // delivered again if the resume never starts.
+    assert!(store.get_session_wakeup(&waiting.id).unwrap().is_some());
 }
 
 /// The claim asks the delivery whether it is still due, on the wake-up's

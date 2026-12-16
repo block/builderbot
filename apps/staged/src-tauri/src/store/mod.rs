@@ -103,6 +103,8 @@ mod session_feed_writer_tests;
 #[cfg(test)]
 mod session_finished_tests;
 #[cfg(test)]
+mod session_finished_wakeup_tests;
+#[cfg(test)]
 mod session_full_tests;
 #[cfg(test)]
 mod session_status_sql_tests;
@@ -145,7 +147,8 @@ pub use session_titles::{
     title_echoes_input,
 };
 pub use session_wakeups::{
-    SessionWakeup, WakeupArming, WakeupArtifactKind, WakeupMode, WakeupSnapshot, WakeupTarget,
+    SessionWakeup, SpentWakeup, WakeupArming, WakeupArtifactKind, WakeupMode, WakeupSnapshot,
+    WakeupTarget,
 };
 pub use tag_import::{
     parse_legacy_status_options, LegacyImportOutcome, LegacyStatusOption, LegacyStatusOptions,

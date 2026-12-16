@@ -36,6 +36,11 @@
 //!   from the moment the wake-up is removed
 //!   (`Store::give_up_session_wakeup_armed_at`). A wait the user calls off
 //!   ("Stop waiting") does not count, as a session the user stops does not.
+//! - **A woken turn that ends before its wake-up is removed.** A delivered
+//!   wake-up stays armed until the delivery removes it, so the turn it
+//!   started can end with it still there and read as a turn that ends
+//!   waiting. That removal is what counts it, from the time the turn ended
+//!   (`Store::spend_session_wakeup_armed_at`).
 //!
 //! A Stop that lands after the turn's work is done is recorded as
 //! `completed` (see `session_wakeups::evaluate::waiting_session_state`), and
@@ -151,8 +156,8 @@ pub(super) mod tests {
     use crate::store::note_session_index_tests::scans;
     use crate::store::session_status_sql_tests::query_plan;
     use crate::store::{
-        now_timestamp, BranchMove, RepoPlacement, SessionWakeup, WakeupArtifactKind, WakeupMode,
-        WakeupTarget,
+        now_timestamp, BranchMove, RepoPlacement, SessionWakeup, SpentWakeup, WakeupArtifactKind,
+        WakeupMode, WakeupTarget,
     };
 
     pub(in crate::store) struct Fixture {
@@ -399,7 +404,7 @@ pub(super) mod tests {
         assert_eq!(activity(&f.store), BTreeMap::new());
 
         // The child ends, and the wake-up is delivered: the parent is
-        // claimed as running, which spends the wake-up.
+        // claimed as running, then its wake-up row is removed.
         complete(&f, &child);
         let armed_at = f
             .store
@@ -412,6 +417,12 @@ pub(super) mod tests {
             .store
             .transition_to_running_for_wakeup(&parent.id, None, armed_at, |_| true)
             .unwrap());
+        assert_eq!(
+            f.store
+                .spend_session_wakeup_armed_at(&parent.id, armed_at)
+                .unwrap(),
+            SpentWakeup::Removed
+        );
         assert_eq!(activity(&f.store), BTreeMap::new(), "woken, and running");
 
         // The turn it was woken for ends with nothing left to wait on.

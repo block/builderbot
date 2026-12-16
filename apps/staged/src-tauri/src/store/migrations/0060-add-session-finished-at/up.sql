@@ -35,14 +35,15 @@
 -- process and in any other Staged process on the same file. A trigger is one
 -- statement of the rule that none of them can miss. It stamps the row's own
 -- `updated_at`, which every status writer sets to now in the same statement.
--- One finish is not a status write, and the store stamps that one itself: a
--- wake-up given up on (see the trigger).
+-- Two finishes are not a status write, and the store stamps those itself,
+-- when it removes a wake-up: one that was delivered to a turn that has
+-- already ended, and one given up on (see the trigger).
 --
 -- The rule is written out four times below, since SQLite has nowhere to name
 -- it once: twice in the backfill, and for the new and the old row in the
 -- trigger. The tests in store/session_finished_tests.rs hold all four to
--- one table of every status and reason, and do not compile when either
--- gains a variant.
+-- one table of every status and reason. It does not compile when either
+-- gains a variant, and a variant given a place in it is asked of all four.
 --
 -- The column is not on the `Session` model: only the project activity read
 -- uses it.
@@ -128,12 +129,16 @@ CREATE INDEX idx_sessions_finished
 -- decides what its going means, and the row cannot say. There are three
 -- ways (store/session_wakeups.rs):
 --
---   - It is delivered. The claim that makes the session `running` removes
---     the wake-up in the same transaction, and the turn that follows ends
---     through here. The removal has to be part of the claim: while it was a
---     separate, later delete, a woken turn that ended before the delete ran
---     ended with its own spent wake-up still in the table, was taken here
---     for a turn that ends waiting, and was never stamped.
+--   - It is delivered. The session is claimed `running` with the wake-up
+--     still armed, so that a claim whose resume never starts is delivered
+--     again, and the delivery removes the row once the resume is launched.
+--     Usually the turn is still running then, and ends through here with
+--     the row gone. But a woken turn that ends before that removal runs
+--     ends with its own wake-up still in the table and is taken here for a
+--     turn that ends waiting. So the removal stamps it: in the removal's
+--     transaction, a session that is `completed` gets `finished_at` set to
+--     its `updated_at`, the time that turn ended
+--     (`Store::spend_session_wakeup_armed_at`).
 --   - The wake-up service gives up on it with no turn to follow: the session
 --     cannot be resumed, or the wake-up names nothing to wait on. The turn
 --     that armed it was the session's last, and no status write is coming to

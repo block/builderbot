@@ -7,8 +7,9 @@
 //! holds each project's creation time and uses it for a project with no
 //! finished session. The frontend loads this lazily, only while a sort uses
 //! it, and refetches when a session finishes, when a session's wake-up goes
-//! away (the wake-up service giving up on one finishes its session with no
-//! status change) and on the store change feed.
+//! away (the wake-up service giving up on one, or removing one it delivered
+//! to a turn that has already ended, finishes its session with no status
+//! change) and on the store change feed.
 
 use std::sync::{Arc, Mutex};
 

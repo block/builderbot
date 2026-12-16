@@ -107,9 +107,11 @@ fn refuse_own_stack(store: &Store, branch: &store::Branch, base: &str) -> Result
 /// -b <branch> origin/<base>` leaves behind, not where the branch is pushed.
 /// Once the base is another branch, the same entry would be read as the
 /// branch's name on origin, and a push would go to the old base. So it is
-/// dropped by whatever changes a base: "Change base" here, and the status
-/// poll when it follows GitHub ([`super::pr_status`]). Dropping it early is
-/// harmless, since it is not read while the base still names it.
+/// dropped by whatever changes a base: "Change base" here, the status poll
+/// when it follows GitHub ([`super::pr_status`]), and "Link anyway" when it
+/// brings a pull request's base (`pr_detection::link_branch_pr`). Dropping
+/// it early is harmless, since it is not read while the base still names
+/// it.
 pub(super) fn drop_upstream_on_base(
     store: &Store,
     branch: &store::Branch,

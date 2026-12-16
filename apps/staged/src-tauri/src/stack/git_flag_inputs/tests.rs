@@ -1,5 +1,6 @@
 use super::*;
 use crate::store::{Branch, Project, ProjectRepo, RepoBadge};
+use crate::test_utils::default_branch_checkout::worktree_with_default_branch;
 
 const REPO: &str = "org/app";
 
@@ -87,6 +88,14 @@ fn a_branch_is_stacked_when_its_base_is_a_stack_parent() {
     let api = branch_on(&store, &repo, "api", "origin/main", 10);
     let ui = branch_on(&store, &repo, "ui", "origin/api", 20);
     let outside = branch_on(&store, &repo, "outside", "origin/release", 30);
+    // A branch on a base the project lacks is stacked once a checkout
+    // confirms the stored default branch, as the branch list reports it.
+    assert!(
+        !ProjectStackFlags::read(&store, &project.id)
+            .inputs_for(&outside.id)
+            .stacked
+    );
+    let _checkout = worktree_with_default_branch(&store, &api, "main");
 
     let flags = ProjectStackFlags::read(&store, &project.id);
 
@@ -264,8 +273,11 @@ fn a_merged_head_counts_only_when_it_was_merged_into_this_branchs_base() {
 }
 
 /// The repository's default branch attached as a branch is its own base,
-/// so a pull request merged into it has the base it has. The links say
-/// that branch was stacked on it, and its head is not asked about.
+/// so a pull request merged into it has the base it has. Such a branch is
+/// nobody's parent, so the links do not say the merged branch was stacked
+/// on it. It is asked about no merged head all the same: a Rebase of
+/// `main` would otherwise leave behind the commits that were merged into
+/// it, as a parent's.
 #[test]
 fn a_branch_merged_into_a_branch_that_is_its_own_base_is_not_a_merged_parent() {
     let store = Store::in_memory().unwrap();
@@ -281,9 +293,11 @@ fn a_branch_merged_into_a_branch_that_is_its_own_base_is_not_a_merged_parent() {
 
     let flags = ProjectStackFlags::read(&store, &project.id);
 
-    assert!(flags.inputs_for(&main.id).merged_parents.is_empty());
+    assert_eq!(flags.inputs_for(&main.id), StackFlagsInputs::default());
     // A sibling on `main` is still asked: `feat` may have been its parent.
     assert_eq!(merged_numbers(&flags.inputs_for(&other.id)), [101]);
+    // Neither is stacked: `main` is no stack parent.
+    assert!(!flags.inputs_for(&other.id).stacked);
 }
 
 /// The cap counts the heads that could be a parent's, so merged branches

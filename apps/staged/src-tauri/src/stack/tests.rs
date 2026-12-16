@@ -318,18 +318,120 @@ fn a_longer_loop_is_broken_once_and_a_branch_hanging_off_it_is_not_flagged() {
     assert_eq!(shown(&links), ["bystander", "b", "c", "a", "tail"]);
 }
 
+/// The repository's default branch attached to the project as a branch:
+/// `main`, based on `origin/main`. It used to be flagged as a loop of one
+/// and taken as the parent of every branch based on `main`, so a project
+/// with it had no roots left: each such branch was described as stacked,
+/// and the rules that guard a stack parent applied to the default branch.
 #[test]
-fn a_branch_based_on_itself_has_no_parent_and_is_flagged() {
-    let links = resolve(&[branch("loop", 1, "origin/loop"), branch("child", 2, "loop")]);
+fn a_branch_that_is_its_own_base_is_neither_a_parent_nor_a_cycle() {
+    let branches = [
+        branch("main", 1, "origin/main"),
+        branch("feature", 2, "main"),
+        branch("other", 3, "origin/main"),
+        branch("on-feature", 4, "feature"),
+    ];
 
-    let link = &links["loop"];
-    assert_eq!(link.parent_branch_id, None);
-    assert!(link.cycle);
-    assert_eq!(link.depth, 0);
-    assert_eq!(link.external_base, None);
-    // It is still a parent.
-    assert_eq!(parent(&links, "child"), Some("loop"));
-    assert!(!links["child"].cycle);
+    // With the default branch known and without: the branch's own base
+    // says it, whatever is stored about the repository.
+    for defaults in [defaults(), DefaultBranches::default()] {
+        let links = resolve_stack(&branches, &defaults);
+
+        let trunk = &links["main"];
+        assert_eq!(trunk.parent_branch_id, None);
+        assert!(!trunk.cycle);
+        assert_eq!(trunk.depth, 0);
+        assert_eq!(trunk.external_base, None);
+        for root in ["feature", "other"] {
+            let link = &links[root];
+            assert_eq!(link.parent_branch_id, None, "{root}");
+            assert_eq!(link.depth, 0, "{root}");
+            // `main` is in the project: it is not an outside parent either.
+            assert_eq!(link.external_base, None, "{root}");
+            assert!(!link.cycle, "{root}");
+        }
+        // A stack on one of those roots is still a stack.
+        assert_eq!(parent(&links, "on-feature"), Some("feature"));
+        assert_eq!(links["on-feature"].depth, 1);
+        // Trees newest first: the stack holds the newest branch.
+        assert_eq!(shown(&links), ["feature", "on-feature", "other", "main"]);
+    }
+}
+
+/// A long-lived branch that is not the default one is its own base as well
+/// (`develop`, based on `origin/develop`). Branches based on it are roots,
+/// and it is not reported as a base the project lacks.
+#[test]
+fn a_branch_based_on_a_branch_that_is_its_own_base_has_no_outside_base() {
+    let links = resolve(&[
+        branch("develop", 1, "origin/develop"),
+        branch("feature", 2, "develop"),
+    ]);
+
+    assert_eq!(parent(&links, "feature"), None);
+    assert_eq!(links["feature"].external_base, None);
+    assert!(!links["develop"].cycle);
+}
+
+/// The default branch is no parent under any base it was attached with.
+/// That needs the default branch to be known: until it is, such a branch is
+/// a branch like any other.
+#[test]
+fn the_repositorys_default_branch_is_never_a_parent() {
+    let branches = [
+        branch("main", 1, "origin/release"),
+        branch("feature", 2, "main"),
+    ];
+
+    let links = resolve(&branches);
+    assert_eq!(parent(&links, "feature"), None);
+    assert_eq!(links["feature"].depth, 0);
+    assert_eq!(links["feature"].external_base, None);
+    // It can still be a child, or stacked outside the project.
+    assert_eq!(links["main"].external_base.as_deref(), Some("release"));
+
+    let unknown = resolve_stack(&branches, &DefaultBranches::default());
+    assert_eq!(parent(&unknown, "feature"), Some("main"));
+
+    // The default branch by its name on origin, not its local name.
+    let renamed = resolve(&[
+        branch("main-2", 1, "origin/release").pushing_to("main"),
+        branch("main", 2, "origin/release").pushing_to("mine"),
+        branch("feature", 3, "main"),
+        branch("on-mine", 4, "mine"),
+    ]);
+    assert_eq!(parent(&renamed, "feature"), None);
+    assert_eq!(parent(&renamed, "on-mine"), Some("main"));
+}
+
+/// The default branch attached under two subpaths of one repository: two
+/// branches whose name on origin is `main`, each based on `main`. They used
+/// to be each other's parent, which is a loop.
+#[test]
+fn two_attachments_of_a_branch_that_is_its_own_base_are_not_a_loop() {
+    let links = resolve(&[
+        branch("main", 1, "origin/main"),
+        branch("main-2", 2, "origin/main").pushing_to("main"),
+        branch("feature", 3, "main"),
+    ]);
+
+    for id in ["main", "main-2", "feature"] {
+        assert_eq!(links[id].parent_branch_id, None, "{id}");
+        assert!(!links[id].cycle, "{id}");
+        assert_eq!(links[id].external_base, None, "{id}");
+    }
+}
+
+/// A fork's `main`, as a pull request against the base repository's
+/// `main`, is not its own base: the two are different branches.
+#[test]
+fn a_fork_headed_branch_is_not_its_own_base() {
+    assert!(branch("main", 1, "origin/main").is_own_base());
+    assert!(branch("main-2", 1, "main").pushing_to("main").is_own_base());
+    assert!(!branch("main", 1, "origin/main")
+        .headed_in_a_fork()
+        .is_own_base());
+    assert!(!branch("feature", 1, "origin/main").is_own_base());
 }
 
 /// Two project branches should never share a name on origin. If they do,

@@ -286,6 +286,11 @@ fn a_parent_with_no_open_pull_request_is_named_as_a_branch() {
 fn a_branch_stacked_on_a_branch_outside_the_project_is_told_so() {
     let widgets = widgets();
     let branch = widgets.branch("feat-x", "origin/release");
+    let _checkout = crate::test_utils::default_branch_checkout::worktree_with_default_branch(
+        &widgets.store,
+        &branch,
+        "main",
+    );
 
     let steps = widgets.steps_for(&branch);
 

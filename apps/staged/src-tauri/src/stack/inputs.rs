@@ -12,15 +12,19 @@
 //!   of a branch that could be a parent with it. See [`needs_origin_name`].
 //! - **The repository's default branch.** The one stored on the
 //!   repository's badge (`repo_badges.default_branch`), which the background
-//!   sync and the default-branch detection fill. It is not looked up here:
-//!   until it is stored, a base that names no project branch is not reported
-//!   as an outside parent.
+//!   sync and the default-branch detection fill, once a local checkout of
+//!   the repository confirms it. The stored value can be the `main` that
+//!   detection falls back to, so on its own it says where to look and
+//!   nothing more: see [`super::default_branch`]. Until one is stored and
+//!   confirmed, a base that names no project branch is not reported as an
+//!   outside parent.
 //!
-//! A project whose repositories each have one branch, which is nearly every
-//! project, makes no git call here.
+//! A project whose repositories each have one branch based on the stored
+//! default branch, which is nearly every project, makes no git call here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use super::default_branch::confirmed_default_branches;
 use super::{bare, repo_key, resolve_stack, DefaultBranches, StackBranch, StackLink};
 use crate::branches::origin_name_in_worktree;
 use crate::store::{self, Store};
@@ -47,7 +51,9 @@ pub(crate) fn listed_project_branches(
     Ok(listed)
 }
 
-/// The default branch of every repository that has one stored.
+/// The default branch of every repository that has one stored. A stored
+/// default branch is not yet a known one: [`project_stack_links`] takes
+/// these and gives the resolver the ones a local checkout confirms.
 ///
 /// A repository can have a badge per subpath. They describe one repository,
 /// so any of them answers. The repository's own badge (no subpath) is taken
@@ -78,28 +84,60 @@ pub(crate) fn stored_default_branches(store: &Store) -> DefaultBranches {
     defaults
 }
 
-/// The stack link of each of a project's branches, by branch id. `branches`
-/// is every branch of the project.
+/// A project's stacks as the branch list shows them.
+#[derive(Debug, Default)]
+pub(crate) struct ProjectStack {
+    /// The stack link of each of the project's branches, by branch id.
+    pub links: HashMap<String, StackLink>,
+    /// The branches that are their own base
+    /// ([`StackBranch::is_own_base`]), by id. The links do not say it: such
+    /// a branch is a root like any other, and so is a branch based on it.
+    pub own_base: HashSet<String>,
+}
+
+/// The project's stacks. `branches` is every branch of the project, and
+/// `stored_default_branches` is [`stored_default_branches`]: the resolver is
+/// given the ones a local checkout confirms.
+pub(crate) fn project_stack(
+    store: &Store,
+    project_id: &str,
+    branches: &[ListedBranch],
+    stored_default_branches: &DefaultBranches,
+) -> Result<ProjectStack, String> {
+    if branches.is_empty() {
+        return Ok(ProjectStack::default());
+    }
+    let inputs = stack_branches(store, project_id, branches, None)?;
+    let default_branches = confirmed_default_branches(&inputs, branches, stored_default_branches);
+    Ok(ProjectStack {
+        links: resolve_stack(&inputs, &default_branches),
+        own_base: inputs
+            .iter()
+            .filter(|branch| branch.is_own_base())
+            .map(|branch| branch.id.clone())
+            .collect(),
+    })
+}
+
+/// The stack link of each of a project's branches, by branch id: the links
+/// of [`project_stack`].
 pub(crate) fn project_stack_links(
     store: &Store,
     project_id: &str,
     branches: &[ListedBranch],
-    default_branches: &DefaultBranches,
+    stored_default_branches: &DefaultBranches,
 ) -> Result<HashMap<String, StackLink>, String> {
-    if branches.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let inputs = stack_branches(store, project_id, branches, None)?;
-    Ok(resolve_stack(&inputs, default_branches))
+    project_stack(store, project_id, branches, stored_default_branches).map(|stack| stack.links)
 }
 
 /// Whether `branch_id` would be its own ancestor with `base` as its base:
 /// `base` names the branch itself, or a branch stacked on it at any depth.
 /// `branches` is every branch of the project, as stored.
 ///
-/// The project is resolved as it would be with that base, and the branch
-/// must not come out on a loop. A branch has one parent, so any loop it is
-/// on runs through its base.
+/// The project is resolved as it would be with that base. The branch must
+/// not be its own base, which the resolver reads as a trunk and not as a
+/// loop, and must not come out on a loop. A branch has one parent, so any
+/// loop it is on runs through its base.
 pub(crate) fn base_would_loop(
     store: &Store,
     project_id: &str,
@@ -108,6 +146,12 @@ pub(crate) fn base_would_loop(
     base: &str,
 ) -> Result<bool, String> {
     let inputs = stack_branches(store, project_id, branches, Some((branch_id, base)))?;
+    if inputs
+        .iter()
+        .any(|branch| branch.id == branch_id && branch.is_own_base())
+    {
+        return Ok(true);
+    }
     let links = resolve_stack(&inputs, &DefaultBranches::default());
     Ok(links.get(branch_id).is_some_and(|link| link.cycle))
 }

@@ -360,6 +360,10 @@ fn the_reply_says_nothing_of_a_stack_for_a_branch_on_the_default_branch() {
     assert_eq!(with_stack_note(reply.clone(), note), reply);
 
     let hotfix = add_on(&project, "hotfix", "release");
+    // Until a local checkout confirms the stored default branch, `release`
+    // is not taken for a branch the project lacks.
+    assert_eq!(added_branch_stack_note(&project.store, &hotfix), None);
+    let _checkout = project.checkout(&hotfix);
     assert_eq!(
         added_branch_stack_note(&project.store, &hotfix).as_deref(),
         Some(

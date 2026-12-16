@@ -18,15 +18,19 @@
 //!   line, directly or through branches the project may not have, has its
 //!   head here by design: those commits are this branch's. A branch the
 //!   links say is stacked on this one is left out as well, whatever its
-//!   base.
+//!   base. And a branch that is its own base has no merged parents at all:
+//!   it is the repository's default branch attached as a branch, or
+//!   another trunk, and a pull request with its base was merged into it.
+//!   The links do not say that, since such a branch is nobody's parent.
 //!
 //! [`ProjectStackFlags`] reads both once for a project. A branch whose
 //! project has no other branch of its repository asks git for nothing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::inputs::{
-    branch_github_repos, listed_project_branches, project_stack_links, stored_default_branches,
+    branch_github_repos, listed_project_branches, project_stack, stored_default_branches,
+    ProjectStack,
 };
 use super::{repo_key, StackLink};
 use crate::git::{self, MergedParentHead, StackFlagsInputs, MAX_MERGED_PARENTS};
@@ -36,6 +40,8 @@ use crate::store::{self, Store};
 #[derive(Debug, Default)]
 pub(crate) struct ProjectStackFlags {
     links: HashMap<String, StackLink>,
+    /// The branches that are their own base, by id.
+    own_base: HashSet<String>,
     /// The repository and the base, as a bare name, of each branch that
     /// has a repository, by branch id.
     places: HashMap<String, BranchPlace>,
@@ -72,7 +78,8 @@ impl ProjectStackFlags {
     fn try_read(store: &Store, project_id: &str) -> Result<Self, String> {
         let branches = listed_project_branches(store, project_id)?;
         let default_branches = stored_default_branches(store);
-        let links = project_stack_links(store, project_id, &branches, &default_branches)?;
+        let ProjectStack { links, own_base } =
+            project_stack(store, project_id, &branches, &default_branches)?;
         let github_repos = branch_github_repos(store, project_id, &branches)?;
 
         let mut places = HashMap::new();
@@ -99,6 +106,7 @@ impl ProjectStackFlags {
         });
         Ok(Self {
             links,
+            own_base,
             places,
             merged,
         })
@@ -112,6 +120,9 @@ impl ProjectStackFlags {
             .get(branch_id)
             .is_some_and(|link| link.parent_branch_id.is_some() || link.external_base.is_some());
         let merged_parents = match self.places.get(branch_id) {
+            // Everything merged into this branch's base was merged into
+            // this branch.
+            Some(_) if self.own_base.contains(branch_id) => Vec::new(),
             Some(place) => self
                 .merged
                 .iter()
@@ -119,10 +130,8 @@ impl ProjectStackFlags {
                 // Merged into the branch this one is based on. The cap
                 // counts only these.
                 .filter(|merged| merged.base == place.base)
-                // Not into this branch, which the bases alone do not rule
-                // out for a branch that is its own base: the repository's
-                // default branch attached as a branch, with what was
-                // merged into it.
+                // Not a branch stacked on this one, whose pull request
+                // went into this branch whatever base it has now.
                 .filter(|merged| !self.is_stacked_on(&merged.branch_id, branch_id))
                 .take(MAX_MERGED_PARENTS)
                 .map(|merged| merged.head.clone())

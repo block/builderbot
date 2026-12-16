@@ -9,6 +9,10 @@
 //! - `base(B)` is `B.base_branch` without `origin/`.
 //! - `parent(B)` is the other branch of the project, in the same GitHub
 //!   repository, whose name on origin is `base(B)`.
+//! - A trunk is never a parent: a branch that is its own base, or the
+//!   repository's default branch attached to the project as a branch.
+//!   Branches based on one are roots, as they are when the project does not
+//!   have it.
 //! - With no such branch, `B` is a root when `base(B)` is the repository's
 //!   default branch, and stacked on a branch the project does not have
 //!   otherwise (`external_base`).
@@ -28,6 +32,7 @@ use serde::Serialize;
 
 use crate::git::branch_name_without_origin;
 
+mod default_branch;
 pub(crate) mod describe;
 pub(crate) mod git_flag_inputs;
 pub(crate) mod inputs;
@@ -81,8 +86,25 @@ pub(crate) struct StackBranch {
     pub fork_headed: bool,
 }
 
+impl StackBranch {
+    /// The branch is its own base: its name on origin is the branch it is
+    /// based on. That is a long-lived branch attached to the project as a
+    /// branch, and nearly always the repository's default branch (`main`
+    /// based on `origin/main`). A fork-headed branch never is: its base
+    /// names a branch of the base repository, and its own name one of the
+    /// fork.
+    pub(crate) fn is_own_base(&self) -> bool {
+        !self.fork_headed && self.origin_name == bare(&self.base_branch)
+    }
+}
+
 /// Each repository's default branch, for the repositories where it is known.
 /// Keyed by `owner/repo` without case, as GitHub compares them.
+///
+/// "Known" is for the caller to decide. The branch list passes only a
+/// default branch that a local checkout confirms
+/// ([`inputs::project_stack_links`]), since a name the resolver is given
+/// here is what turns another base into an outside parent.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DefaultBranches(HashMap<String, String>);
 
@@ -101,7 +123,7 @@ impl DefaultBranches {
         self.0.contains_key(&repo_key(github_repo))
     }
 
-    fn get(&self, github_repo: &str) -> Option<&str> {
+    pub(crate) fn get(&self, github_repo: &str) -> Option<&str> {
         self.0.get(&repo_key(github_repo)).map(String::as_str)
     }
 }
@@ -127,9 +149,16 @@ pub(crate) fn bare(branch: &str) -> &str {
 /// fork. Should several qualify, the oldest is taken. A branch can have any
 /// number of children.
 ///
+/// **Trunks.** Two kinds of branch are never a parent: one that is its own
+/// base ([`StackBranch::is_own_base`]), and one whose name on origin is the
+/// repository's default branch, where `default_branches` knows it. A branch
+/// based on either is a root, with no outside base: its base is in the
+/// project, and it is not a branch to be stacked on.
+///
 /// **Cycles.** Two branches based on each other, or a longer loop, lose the
-/// parent edge of their oldest member, which becomes a root. A branch based
-/// on itself has no parent. All of them are flagged `cycle`.
+/// parent edge of their oldest member, which becomes a root. All of them
+/// are flagged `cycle`. A branch that is its own base is not on a loop: it
+/// has no parent to lead back to it.
 ///
 /// **Order.** The branches form a forest. A tree is a branch with no parent
 /// in the project and everything stacked on it; a branch in no stack is a
@@ -163,6 +192,18 @@ pub(crate) fn resolve_stack(
         }
     }
 
+    // A trunk is in `by_origin_name`, so a base that names it is a base the
+    // project has, and is passed over when a parent is picked.
+    let is_trunk = |index: usize| {
+        let branch = &branches[index];
+        branch.is_own_base()
+            || branch
+                .github_repo
+                .as_deref()
+                .and_then(|repo| default_branches.get(repo))
+                .is_some_and(|default_branch| default_branch == branch.origin_name)
+    };
+
     let mut parent: Vec<Option<usize>> = vec![None; branches.len()];
     let mut cycle = vec![false; branches.len()];
     // The base names a branch of the project, whether or not that edge was
@@ -180,10 +221,8 @@ pub(crate) fn resolve_stack(
         parent[index] = candidates
             .iter()
             .copied()
-            .filter(|&candidate| candidate != index)
+            .filter(|&candidate| candidate != index && !is_trunk(candidate))
             .min_by_key(|&candidate| age(candidate));
-        // Based on itself and on nothing else.
-        cycle[index] = parent[index].is_none();
     }
 
     break_cycles(&mut parent, &mut cycle, age);

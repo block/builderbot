@@ -70,6 +70,7 @@ fn a_branch_in_no_stack_has_no_place() {
 fn a_base_the_project_lacks_is_an_outside_parent() {
     let project = StackProject::new();
     let hotfix = project.branch("hotfix", "origin/release");
+    let _checkout = project.checkout(&hotfix);
     let stacks = read(&project);
 
     let place = stacks.place(&hotfix.id).expect("hotfix is stacked");

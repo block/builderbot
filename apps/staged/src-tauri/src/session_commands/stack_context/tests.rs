@@ -4,6 +4,7 @@
 use super::super::{build_project_context, build_project_session_context};
 use super::*;
 use crate::store::{Branch, Workdir};
+use crate::test_utils::default_branch_checkout::worktree_with_default_branch;
 use crate::test_utils::stack_project::StackProject;
 use crate::test_utils::TempGitRepo;
 
@@ -202,6 +203,7 @@ fn a_merged_parent_is_left_to_the_user() {
 fn a_base_outside_the_project_is_named_as_one() {
     let project = StackProject::new();
     let hotfix = project.branch("hotfix", "origin/release");
+    let _checkout = project.checkout(&hotfix);
 
     let context = repo_session_context(&project, &hotfix);
 
@@ -218,6 +220,58 @@ fn a_base_outside_the_project_is_named_as_one() {
     let gadgets = project.attach("acme/gadgets", None);
     let unknown = project.branch_on(&gadgets, "client", "origin/develop", |_| {});
     assert!(!repo_session_context(&project, &unknown).contains("stacked"));
+}
+
+/// The repository's default branch attached as a branch is its own base.
+/// It is no parent: a branch based on the default branch beside it is told
+/// nothing of a stack, and neither is the default branch or the project
+/// session.
+#[test]
+fn the_default_branch_attached_as_a_branch_stacks_nothing() {
+    let project = StackProject::new();
+    let main = project.branch("main", "origin/main");
+    let feature = project.branch("feat-a", "origin/main");
+
+    for branch in [&main, &feature] {
+        let context = repo_session_context(&project, branch);
+        assert!(!context.contains("tacked"), "{context}");
+    }
+    let context = project_session_context(&project);
+    assert!(!context.contains(PROJECT_SESSION_NOTICE), "{context}");
+    for absent in ["tacked", "Base: "] {
+        assert!(!context.contains(absent), "says {absent:?}: {context}");
+    }
+
+    // A branch on `feat-a` is still stacked, on `feat-a` alone.
+    let child = project.branch("feat-b", "origin/feat-a");
+    let context = repo_session_context(&project, &child);
+    assert!(
+        context.contains("\nThis branch is stacked on `feat-a`"),
+        "{context}"
+    );
+    assert!(!context.contains("stacked on `main`"), "{context}");
+}
+
+/// The stored default branch can be the `main` detection falls back to. In
+/// a repository whose default branch is `develop`, a branch based on
+/// `develop` is on the default branch, which its checkout knows: it is
+/// told nothing of a stack.
+#[test]
+fn a_fallback_default_branch_puts_no_stack_wording_in_a_session() {
+    // The fixture stores `main` for `acme/widgets`.
+    let project = StackProject::new();
+    let feature = project.branch("feature", "origin/develop");
+    let _checkout = worktree_with_default_branch(&project.store, &feature, "develop");
+
+    let context = repo_session_context(&project, &feature);
+    assert!(!context.contains("tacked"), "{context}");
+    let context = project_session_context(&project);
+    assert!(!context.contains("tacked"), "{context}");
+
+    // With no checkout to ask, the stored value is not taken for fact
+    // either way.
+    let unchecked = project.branch("other", "origin/develop");
+    assert!(!repo_session_context(&project, &unchecked).contains("tacked"));
 }
 
 /// A parent checked out under a de-duplicated name is named by its name on
@@ -326,7 +380,8 @@ fn the_project_session_describes_each_branch_in_a_stack() {
     project.branch_with_pr("feat-b", "origin/feat-a", 102, "CLOSED");
     project.branch("feat-c", "origin/feat-b");
     project.branch("docs", "origin/main");
-    project.branch("hotfix", "origin/release");
+    let hotfix = project.branch("hotfix", "origin/release");
+    let _checkout = project.checkout(&hotfix);
 
     let context = project_session_context(&project);
 

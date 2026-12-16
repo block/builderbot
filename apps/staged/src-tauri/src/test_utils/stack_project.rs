@@ -8,12 +8,18 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
+use super::default_branch_checkout::worktree_with_default_branch;
+use super::TempGitRepo;
 use crate::store::{Branch, Project, ProjectRepo, RepoBadge, Store};
 
 pub const REPO: &str = "acme/widgets";
 
 /// The project "Widgets" with `acme/widgets` attached as its primary
 /// repository, whose default branch is stored as `main`.
+///
+/// Stored is not yet known: a base is reported as one the project does not
+/// have only once a local checkout confirms the default branch. A test
+/// that expects that gives a branch one with [`StackProject::checkout`].
 pub struct StackProject {
     pub store: Arc<Store>,
     pub project: Project,
@@ -78,6 +84,13 @@ impl StackProject {
         prepare(&mut branch);
         self.store.create_branch(&branch).unwrap();
         branch
+    }
+
+    /// Give `branch` a local checkout whose `origin/HEAD` is `main`, which
+    /// confirms the stored default branch for every branch of its
+    /// repository. Keep it for as long as the project is read.
+    pub fn checkout(&self, branch: &Branch) -> TempGitRepo {
+        worktree_with_default_branch(&self.store, branch, "main")
     }
 
     /// A branch on `acme/widgets` with no pull request.

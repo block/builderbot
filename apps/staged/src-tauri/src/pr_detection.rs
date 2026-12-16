@@ -345,6 +345,14 @@ async fn write_branch_pr(
 /// next poll compares the PR's base with the base the branch has by then.
 /// Bases are compared by name, so a stored `main` is not rewritten as
 /// `origin/main`.
+///
+/// An upstream on the base the branch leaves is dropped first, as by the
+/// other two writers of a base (`prs::drop_upstream_on_followed_base`). A
+/// branch made by hand from `origin/<base>` tracks that base, which is read
+/// as no upstream only while it is the branch's base. Left in place under
+/// the pull request's base, it would be read as the branch's name on
+/// origin: a push would go to the old base, and the stack would know the
+/// branch by that name.
 fn link_pr_and_follow_its_base(
     store: &Store,
     branch_id: &str,
@@ -357,6 +365,7 @@ fn link_pr_and_follow_its_base(
     if pr.base_ref.is_empty() || git::branch_name_without_origin(seen_base) == pr.base_ref {
         return Ok(false);
     }
+    crate::prs::drop_upstream_on_followed_base(store, branch_id, seen_base);
     store
         .update_branch_base_for_pr(
             branch_id,
@@ -822,6 +831,106 @@ mod tests {
         assert_eq!(linked.base_branch, "origin/release");
     }
 
+    /// A scratch checkout on `fix-login` whose upstream is `merge` on
+    /// origin, registered as the worktree of `branch`.
+    fn worktree_tracking(
+        store: &Store,
+        branch: &crate::store::Branch,
+        merge: &str,
+    ) -> crate::test_utils::TempGitRepo {
+        let scratch = crate::test_utils::TempGitRepo::new();
+        scratch.write_file("a.txt", "one\n");
+        scratch.commit("first");
+        scratch.run_git(&["checkout", "-b", "fix-login"]);
+        scratch.run_git(&["config", "branch.fix-login.remote", "origin"]);
+        scratch.run_git(&[
+            "config",
+            "branch.fix-login.merge",
+            &format!("refs/heads/{merge}"),
+        ]);
+        store
+            .create_workdir(
+                &crate::store::Workdir::new(&branch.project_id, scratch.path().to_str().unwrap())
+                    .with_branch(&branch.id),
+            )
+            .unwrap();
+        scratch
+    }
+
+    fn merge_ref(scratch: &crate::test_utils::TempGitRepo) -> Option<String> {
+        scratch
+            .try_run_git(&["config", "--get", "branch.fix-login.merge"])
+            .ok()
+            .map(|value| value.trim().to_string())
+    }
+
+    /// A branch made by hand with `git checkout -b fix-login origin/main`
+    /// tracks `main`. While `main` is its base that entry is read as no
+    /// upstream. "Link anyway" then moves the base to the PR's and used to
+    /// leave the entry, which from then on named the branch on origin: a
+    /// push went to `main`, and the stack knew the branch as `main`. The
+    /// other two writers of a base drop it; so does this one.
+    #[test]
+    fn linking_a_pr_on_another_base_drops_the_upstream_on_the_old_base() {
+        let (store, branch) = store_with_branch_on("origin/main");
+        let scratch = worktree_tracking(&store, &branch, "main");
+        assert_eq!(
+            crate::branches::resolve_remote_branch_sync(&store, &branch),
+            "fix-login"
+        );
+
+        let base_written = link_pr_and_follow_its_base(
+            &store,
+            &branch.id,
+            &branch.base_branch,
+            &pr(7, "OPEN", "feature/parent", Some("acme/widgets")),
+        )
+        .unwrap();
+
+        assert!(base_written);
+        let linked = store.get_branch(&branch.id).unwrap().unwrap();
+        assert_eq!(linked.base_branch, "origin/feature/parent");
+        assert_eq!(merge_ref(&scratch), None);
+        // Where a push goes, and the name the stack resolver reads.
+        assert_eq!(
+            crate::branches::resolve_remote_branch_sync(&store, &linked),
+            "fix-login"
+        );
+    }
+
+    /// Only an upstream on the base the branch leaves is dropped: the
+    /// branch's own name on origin is kept, and so is an upstream on the
+    /// base when the link writes no base.
+    #[test]
+    fn linking_a_pr_keeps_any_other_upstream() {
+        let (store, branch) = store_with_branch_on("origin/main");
+        let scratch = worktree_tracking(&store, &branch, "fix-login-pushed");
+        let base_written = link_pr_and_follow_its_base(
+            &store,
+            &branch.id,
+            &branch.base_branch,
+            &pr(7, "OPEN", "feature/parent", Some("acme/widgets")),
+        )
+        .unwrap();
+        assert!(base_written);
+        assert_eq!(
+            merge_ref(&scratch).as_deref(),
+            Some("refs/heads/fix-login-pushed")
+        );
+
+        let (store, branch) = store_with_branch_on("origin/main");
+        let scratch = worktree_tracking(&store, &branch, "main");
+        let base_written = link_pr_and_follow_its_base(
+            &store,
+            &branch.id,
+            &branch.base_branch,
+            &pr(7, "OPEN", "main", Some("acme/widgets")),
+        )
+        .unwrap();
+        assert!(!base_written);
+        assert_eq!(merge_ref(&scratch).as_deref(), Some("refs/heads/main"));
+    }
+
     /// `link_branch_pr` cannot run here, since it asks GitHub. Pin that it
     /// links through the write that brings the base, and that the unprompted
     /// paths, which adopt only a PR already on the branch's base, do not.
@@ -838,6 +947,19 @@ mod tests {
         let link = body("link_branch_pr_impl");
         assert!(link.contains("link_pr_and_follow_its_base("), "{link}");
         assert!(!link.contains("write_branch_pr("), "{link}");
+        // The write that brings the base drops a stale upstream first, as
+        // the other two writers of a base do.
+        let from = source
+            .find("\nfn link_pr_and_follow_its_base(")
+            .expect("the write");
+        let write = &source[from..from + source[from..].find("\n}\n").expect("its end")];
+        let drop = write
+            .find("drop_upstream_on_followed_base(")
+            .expect("the upstream drop");
+        let base = write
+            .find(".update_branch_base_for_pr(")
+            .expect("the base write");
+        assert!(drop < base, "{write}");
         for unprompted in ["detect_branch_pr_impl", "recover_branch_pr_impl"] {
             let body = body(unprompted);
             assert!(body.contains("write_branch_pr("), "{unprompted}");

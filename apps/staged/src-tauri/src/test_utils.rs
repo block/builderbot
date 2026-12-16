@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 use crate::git::strip_git_env;
 
+pub mod default_branch_checkout;
 pub mod stack_chain;
 pub mod stack_project;
 pub mod stack_repos;

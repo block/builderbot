@@ -2,7 +2,9 @@ use super::*;
 use crate::branches::{project_branches_with_workdirs, to_branch_with_workdir};
 use crate::project_commands::list_branches_by_project_impl;
 use crate::store::{Branch, Project, ProjectRepo, RepoBadge, Workdir};
-use crate::test_utils::TempGitRepo;
+use crate::test_utils::default_branch_checkout::{
+    checkout_with_default_branch, worktree_with_default_branch,
+};
 
 const REPO: &str = "org/app";
 
@@ -86,6 +88,8 @@ fn the_branch_list_carries_each_branchs_link_in_the_stores_order() {
     let ui = branch_on(&store, &repo, "ui", "origin/api", 20);
     let solo = branch_on(&store, &repo, "solo", "origin/main", 30);
     let outside = branch_on(&store, &repo, "outside", "origin/release", 40);
+    // A checkout that confirms the stored default branch.
+    let _checkout = worktree_with_default_branch(&store, &api, "main");
 
     let listed = project_branches_with_workdirs(&store, &project.id).unwrap();
 
@@ -177,6 +181,7 @@ fn a_branch_of_the_same_name_in_another_repository_is_not_a_parent() {
     badge(&store, "org/other", "", Some("main"));
     let named_alike = branch_on(&store, &app, "shared", "origin/main", 1);
     let based_on_the_name = branch_on(&store, &other, "feature", "origin/shared", 2);
+    let _checkout = worktree_with_default_branch(&store, &based_on_the_name, "main");
 
     let links = links(&store, &project);
 
@@ -207,6 +212,7 @@ fn the_fork_head_is_read_from_the_branch_not_the_repo_row() {
     store.create_branch(&own).unwrap();
     let on_fork = branch_on(&store, &repo, "on-fork", "origin/contrib", 3);
     let on_own = branch_on(&store, &repo, "on-own", "origin/own", 4);
+    let _checkout = worktree_with_default_branch(&store, &on_fork, "main");
 
     let links = links(&store, &project);
 
@@ -228,6 +234,9 @@ fn a_branch_with_no_repo_row_is_in_the_projects_primary_repository() {
     let mut legacy_outside = Branch::new(&project.id, "legacy-outside", "origin/release");
     legacy_outside.created_at = 3;
     store.create_branch(&legacy_outside).unwrap();
+    // The checkout of a branch on the repo row answers for the legacy
+    // branches too: they are in the same repository.
+    let _checkout = worktree_with_default_branch(&store, &child, "main");
 
     let links = links(&store, &project);
 
@@ -260,12 +269,55 @@ fn a_project_with_no_repository_puts_its_branches_in_no_stack() {
     );
 }
 
+/// A repository's default branch attached as a branch, `main` on
+/// `origin/main`, is its own base. The list makes it no parent and flags no
+/// loop, so the branches based on `main` beside it are roots, newest first.
+#[test]
+fn the_default_branch_attached_as_a_branch_is_no_parent_in_the_list() {
+    let store = Store::in_memory().unwrap();
+    let (project, repo) = project_with_repo(&store);
+    let main = branch_on(&store, &repo, "main", "origin/main", 1);
+    let older = branch_on(&store, &repo, "feat-a", "origin/main", 2);
+    let newer = branch_on(&store, &repo, "feat-b", "origin/main", 3);
+    let child = branch_on(&store, &repo, "feat-c", "origin/feat-a", 4);
+
+    let listed = links(&store, &project);
+
+    for root in [&main, &older, &newer] {
+        let link = &listed[&root.id];
+        assert_eq!(link.parent_branch_id, None, "{}", root.branch_name);
+        assert_eq!(link.external_base, None, "{}", root.branch_name);
+        assert_eq!(link.depth, 0, "{}", root.branch_name);
+        assert!(!link.cycle, "{}", root.branch_name);
+    }
+    assert_eq!(
+        listed[&child.id].parent_branch_id.as_deref(),
+        Some(older.id.as_str())
+    );
+    // One block per root, newest first by its newest member: the stack of
+    // `feat-a` (whose child is the newest branch), `feat-b`, then `main`.
+    let mut order: Vec<_> = [&main, &older, &newer, &child]
+        .into_iter()
+        .map(|branch| (listed[&branch.id].position, branch.branch_name.as_str()))
+        .collect();
+    order.sort();
+    let order: Vec<_> = order.into_iter().map(|(_, name)| name).collect();
+    assert_eq!(order, ["feat-a", "feat-c", "feat-b", "main"]);
+
+    // The same once a checkout confirms the stored default branch.
+    let _checkout = worktree_with_default_branch(&store, &newer, "main");
+    assert_eq!(links(&store, &project), listed);
+}
+
+/// The default branch is the stored one that a local checkout confirms:
+/// see `stack/default_branch/tests.rs` for the stored one on its own.
 #[test]
 fn the_default_branch_is_the_one_stored_on_the_repositorys_badge() {
     let store = Store::in_memory().unwrap();
     let (project, repo) = project_with_repo(&store);
     let on_default = branch_on(&store, &repo, "on-default", "origin/main", 1);
     let on_other = branch_on(&store, &repo, "on-other", "origin/develop", 2);
+    let _checkout = worktree_with_default_branch(&store, &on_default, "main");
 
     let links = links(&store, &project);
 
@@ -287,6 +339,7 @@ fn a_repository_with_no_stored_default_branch_reports_no_external_base() {
     store.create_project_repo(&repo, "feature").unwrap();
     badge(&store, "org/fresh", "", None);
     let feature = branch_on(&store, &repo, "feature", "origin/develop", 1);
+    let _checkout = worktree_with_default_branch(&store, &feature, "main");
 
     assert_eq!(links(&store, &project)[&feature.id].external_base, None);
 
@@ -393,9 +446,7 @@ fn a_fork_headed_branch_or_one_alone_in_its_repository_needs_no_origin_name() {
 /// child is found through that.
 #[test]
 fn a_de_duplicated_branch_is_matched_by_the_upstream_in_its_worktree() {
-    let scratch = TempGitRepo::new();
-    scratch.write_file("a.txt", "one\n");
-    scratch.commit("first");
+    let scratch = checkout_with_default_branch("main");
     scratch.run_git(&["branch", "feature-x-2"]);
     scratch.run_git(&["config", "branch.feature-x-2.remote", "origin"]);
     scratch.run_git(&["config", "branch.feature-x-2.merge", "refs/heads/feature-x"]);

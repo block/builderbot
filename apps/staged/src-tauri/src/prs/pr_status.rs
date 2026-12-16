@@ -576,10 +576,13 @@ fn follow_base<R: tauri::Runtime>(
 /// retargets the child, the entry would otherwise turn into the child's
 /// push target, the parent's branch.
 ///
+/// For both writers that give a branch its pull request's base: the status
+/// poll here, and "Link anyway" (`pr_detection::link_branch_pr`).
+///
 /// It goes before the base write, while it is still unread. A failure is
 /// logged and does not stop the base following GitHub, whose base is the
 /// pull request's whatever the checkout says.
-fn drop_upstream_on_followed_base(store: &Store, branch_id: &str, seen_base: &str) {
+pub(crate) fn drop_upstream_on_followed_base(store: &Store, branch_id: &str, seen_base: &str) {
     let dropped = store
         .get_branch(branch_id)
         .map_err(|e| e.to_string())

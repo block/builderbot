@@ -4,9 +4,11 @@
  * The backend emits `branch-base-changed` when the PR status poll finds an
  * open pull request targeting another branch than the one stored as the
  * branch's base, and has written GitHub's over it (see `prs/pr_status.rs`).
- * The change is applied without asking. The branch list, the diff and the
- * timeline are refetched on the store's `branch-changed` as for any branch
- * write, so all this listener does is say that it happened.
+ * The change is applied without asking. The branch list and the timeline
+ * are refetched on the store's `branch-changed` as for any branch write, and
+ * an open diff viewer reads its branch-scope diff again when that write
+ * changed the base (`features/diff/branchBaseWatch.ts`), so all this
+ * listener does is say that it happened.
  *
  * It lives at App level so the toast shows on whichever view the user is on:
  * the branch may be in a project that is not open. Every window and browser

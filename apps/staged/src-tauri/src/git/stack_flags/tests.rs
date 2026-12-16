@@ -9,8 +9,8 @@ use std::sync::Mutex;
 use super::super::cli::{self, run_bounded_while_capturing};
 use super::super::state::{
     compute_branch_git_state_batched_with, compute_branch_git_state_settled,
-    compute_branch_git_state_with, BatchedGitStateQuery, BranchGitState, BranchGitStateQuery,
-    FetchMode, WorktreeStatusScope,
+    compute_branch_git_state_with, local_git_bounded_with, BatchedGitStateQuery, BranchGitState,
+    BranchGitStateQuery, FetchMode, WorktreeStatusScope,
 };
 use super::*;
 use crate::test_utils::run_git_in;
@@ -255,6 +255,170 @@ fn a_parent_merged_with_a_merge_commit_is_not_contained() {
     );
 }
 
+/// A merged head the rows name, on the child, whose change `main` never
+/// got: a commit above the parent's, as a pull request merged into the
+/// parent's leftover branch after the parent was squash-merged is.
+fn late_head(stack: &Stack) -> MergedParentHead {
+    let head_sha = commit(stack.clone.path(), "late.txt", "late 1");
+    commit(stack.clone.path(), "child-2.txt", "child 2");
+    MergedParentHead {
+        pr_number: 102,
+        branch_name: "late".to_string(),
+        head_sha,
+    }
+}
+
+fn not_stacked(merged_parents: Vec<MergedParentHead>) -> StackFlagsInputs {
+    StackFlagsInputs {
+        stacked: false,
+        merged_parents,
+    }
+}
+
+/// A merged head is on the branch and brings three commits `main` lacks,
+/// but merging it into `main` would change `main`: the base does not have
+/// the change. A restack would keep those commits, so nothing is flagged
+/// for them. With the parent's head named too, the flag is for the
+/// parent's one commit, which `main` has, and not for the three.
+#[test]
+fn a_merged_head_whose_change_the_base_lacks_is_not_contained() {
+    let stack = Stack::new();
+    let late = late_head(&stack);
+    stack.parent_is_squash_merged();
+    assert_eq!(
+        stack.clone(&[
+            "rev-list",
+            "--count",
+            &format!("origin/main..{}", late.head_sha)
+        ]),
+        "3"
+    );
+
+    assert_eq!(
+        flags_from_every_build(stack.clone.path(), "main", &not_stacked(vec![late.clone()])),
+        StackGitState::default()
+    );
+
+    let found = flags_from_every_build(
+        stack.clone.path(),
+        "main",
+        &not_stacked(vec![late, stack.merged_parent()]),
+    );
+    assert_eq!(
+        found.parent_commits,
+        Some(ParentCommits {
+            tip_sha: stack.parent_tip.clone(),
+            count: 1,
+            merged_pr_number: Some(101),
+            merged_branch_name: Some("parent".to_string()),
+        })
+    );
+    assert!(found.contains_merged_parent);
+}
+
+/// The parent's first commit, an earlier head of its pull request, against
+/// the squash of both: the two write one line differently, so the merge
+/// conflicts and shows nothing. No flag, in the per-command build (where
+/// `git merge-tree` exits with status 1) and in the script.
+#[test]
+fn a_merged_head_whose_merge_with_the_base_conflicts_is_not_contained() {
+    let stack = Stack::with_two_parent_commits();
+    stack.parent_is_squash_merged();
+    let earlier = MergedParentHead {
+        pr_number: 100,
+        branch_name: "parent".to_string(),
+        head_sha: stack.clone(&["rev-parse", &format!("{}~1", stack.parent_tip)]),
+    };
+
+    assert_eq!(
+        flags_from_every_build(
+            stack.clone.path(),
+            "main",
+            &not_stacked(vec![earlier.clone()])
+        ),
+        StackGitState::default()
+    );
+
+    let found = flags_from_every_build(
+        stack.clone.path(),
+        "main",
+        &not_stacked(vec![earlier, stack.merged_parent()]),
+    );
+    assert_eq!(
+        found
+            .parent_commits
+            .map(|commits| (commits.tip_sha, commits.count)),
+        Some((stack.parent_tip.clone(), 2))
+    );
+}
+
+/// `main` moved on after the parent landed, in another file. Merging the
+/// parent's head into it still changes nothing, so the flag stands.
+#[test]
+fn a_base_that_moved_on_elsewhere_still_contains_the_merged_parent() {
+    let stack = Stack::with_two_parent_commits();
+    stack.squash_merge_parent_on_origin();
+    commit(stack.author.path(), "later.txt", "later on main");
+    stack.author(&["push", "origin", "main"]);
+    stack.fetch();
+
+    let found = flags_from_every_build(
+        stack.clone.path(),
+        "main",
+        &not_stacked(vec![stack.merged_parent()]),
+    );
+
+    assert!(found.contains_merged_parent);
+    assert_eq!(
+        found
+            .parent_commits
+            .map(|commits| (commits.tip_sha, commits.count)),
+        Some((stack.parent_tip.clone(), 2))
+    );
+}
+
+/// The limit of the test, pinned: `main` changed the parent's own lines
+/// again, so the merge conflicts and cannot show that `main` has them.
+/// Nothing is flagged, as nothing would be left behind.
+#[test]
+fn a_base_that_changed_the_parents_lines_again_does_not_contain_it() {
+    let stack = Stack::with_two_parent_commits();
+    stack.squash_merge_parent_on_origin();
+    commit(stack.author.path(), "parent.txt", "parent 3, on main");
+    stack.author(&["push", "origin", "main"]);
+    stack.fetch();
+
+    assert_eq!(
+        flags_from_every_build(
+            stack.clone.path(),
+            "main",
+            &not_stacked(vec![stack.merged_parent()])
+        ),
+        StackGitState::default()
+    );
+}
+
+/// `main` took the parent's change and reverted it, so it does not have the
+/// change. A restack would replay the parent's commits, and nothing is
+/// flagged.
+#[test]
+fn a_base_that_reverted_the_parents_change_does_not_contain_it() {
+    let stack = Stack::with_two_parent_commits();
+    stack.squash_merge_parent_on_origin();
+    stack.author(&["revert", "--no-edit", "HEAD"]);
+    stack.author(&["push", "origin", "main"]);
+    stack.fetch();
+
+    assert_eq!(
+        flags_from_every_build(
+            stack.clone.path(),
+            "main",
+            &not_stacked(vec![stack.merged_parent()])
+        ),
+        StackGitState::default()
+    );
+}
+
 /// Before the child is retargeted its base is still the merged parent,
 /// whose head the base has: nothing is contained yet.
 #[test]
@@ -445,6 +609,16 @@ fn many_merged_heads_cost_one_read_of_the_branchs_commits() {
         )),
         "{calls:?}"
     );
+    // And only a head that brings commits is merged into the base, to see
+    // whether the base has their change.
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.starts_with("merge-tree "))
+            .count(),
+        1,
+        "{calls:?}"
+    );
 }
 
 /// A display refresh reads with a bound on the shell env capture, and
@@ -472,6 +646,42 @@ fn a_bounded_build_settles_when_the_flags_find_nothing() {
     .expect("no read of the flags is a failure");
 
     assert_eq!(build.state.stack, needs_restack_only());
+}
+
+/// A merged head whose merge into the base conflicts is an answer too,
+/// though `git merge-tree` reports it with exit status 1. The bounded
+/// runner alone would take that exit for a failure the captured shell env
+/// might fix, and decline for as long as the branch is in that state. The
+/// state build's runner knows it for an answer, so the build settles.
+#[test]
+fn a_bounded_build_settles_when_a_merged_heads_merge_conflicts() {
+    let stack = Stack::with_two_parent_commits();
+    stack.parent_is_squash_merged();
+    let inputs = not_stacked(vec![MergedParentHead {
+        pr_number: 100,
+        branch_name: "parent".to_string(),
+        head_sha: stack.clone(&["rev-parse", &format!("{}~1", stack.parent_tip)]),
+    }]);
+    let repo = stack.clone.path();
+
+    let declined = compute_branch_git_state_settled(
+        &format!("stack-flags-conflict-raw:{}", repo.display()),
+        |args| run_bounded_while_capturing(repo, args),
+        query("main", &inputs),
+    );
+    assert!(
+        matches!(declined, Err(cli::GitError::CapturedEnvPending(_))),
+        "the bounded read alone declines on the merge's exit status"
+    );
+
+    let build = compute_branch_git_state_settled(
+        &format!("stack-flags-conflict:{}", repo.display()),
+        |args| local_git_bounded_with(repo, args, run_bounded_while_capturing),
+        query("main", &inputs),
+    )
+    .expect("a merge with conflicts is an answer");
+
+    assert_eq!(build.state.stack, StackGitState::default());
 }
 
 /// The flags are on the wire under `stack`, in camel case.

@@ -2,18 +2,19 @@
 //! for the stack flags (`git::StackGitState`).
 //!
 //! Git cannot tell a stack parent from any other base, or a merged pull
-//! request's head from any other commit. The store can:
+//! request's head from any other commit. The store can say which base is a
+//! parent, and which heads are worth looking for:
 //!
 //! - **Stacked.** The branch has a parent in the project or an outside one,
 //!   by the link [`resolve_stack`](super::resolve_stack) gives it. A branch
 //!   whose base is the repository's default branch is not, and its build
 //!   reads nothing more than it did.
 //! - **Merged parents.** The pull request heads of the project's other
-//!   branches in the same repository whose pull request is merged and went
-//!   into the branch this one is based on. That is a parent that was
-//!   squash-merged or rebase-merged, after which this branch was retargeted
-//!   onto the parent's base. A pull request went into this branch's base
-//!   in one of two ways:
+//!   branches in the same repository whose pull request is merged and, by
+//!   the rows, went into the branch this one is based on. That is a parent
+//!   that was squash-merged or rebase-merged, after which this branch was
+//!   retargeted onto the parent's base. By the rows, a pull request went
+//!   into this branch's base in one of two ways:
 //!   - directly: the merged branch's stored base is this branch's base;
 //!   - by way of the branches it was stacked on: its stored base is a
 //!     project branch whose own pull request is merged, and that one's
@@ -34,6 +35,25 @@
 //!   branch, or another trunk, and a pull request with its base was merged
 //!   into it. The links do not say that, since such a branch is nobody's
 //!   parent.
+//!
+//! # The heads are where to look, not the answer
+//!
+//! The list is read off stored bases and pull request states, and those do
+//! not say what a merge did to the repository. With `main` <- `p` <- `q`
+//! <- `c`, the rows are the same whether `q` was merged into `p` before
+//! `p` was squash-merged into `main` or into the leftover `p` after it,
+//! and `main` has `q`'s change only in the first order. No rule over the
+//! rows can tell the two apart.
+//!
+//! So nothing is left behind, refused or flagged on the strength of this
+//! list. It only bounds what git is asked about. A head on it counts as a
+//! parent's when it is on the branch and git shows that the branch's base
+//! already has the change of the commits up to it
+//! (`git::restack::CHANGE_IS_ON_BASE` for the restack and the squash guard,
+//! `git::stack_flags` for the card). A head the list wrongly names is then
+//! kept, and a head it wrongly leaves out is kept too: the first costs one
+//! merge in the object database, the second a conflict or a duplicate in a
+//! rebase. Neither loses a commit.
 //!
 //! [`ProjectStackFlags`] reads both once for a project. A branch whose
 //! project has no other branch of its repository asks git for nothing.

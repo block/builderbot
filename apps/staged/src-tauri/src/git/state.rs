@@ -1012,8 +1012,37 @@ fn local_cache_key(repo: &Path, query: &BranchGitStateQuery<'_>) -> String {
     )
 }
 
+/// What `git merge-tree` printed, when `args` is one and git answered it:
+/// with a clean merge, or with exit status 1 and nothing on stderr, which
+/// is how it says "this merge has conflicts". `None` for any other command
+/// and for a `merge-tree` that failed, which the caller then runs the way
+/// it runs every read.
+///
+/// The stack flags ask whether merging a merged pull request's head into
+/// the base changes anything (`stack_flags::heads_whose_change_the_base_has`),
+/// and read a merge with conflicts as "that cannot be shown". The runners
+/// below take a failure they do not recognise for one the captured shell
+/// env might fix: the foreground build would run the merge again behind
+/// the capture, and the bounded one would decline for as long as the
+/// branch is in that state. A conflict is neither.
+///
+/// The merge is made with the lite env whatever the build's. It reads the
+/// object database and nothing a smudge filter, a credential helper or the
+/// login shell's `PATH` has a say in.
+fn merge_tree_answer(repo: &Path, args: &[&str]) -> Option<String> {
+    if args.first() != Some(&"merge-tree") {
+        return None;
+    }
+    let output = cli::run_lite_output(repo, args).ok()?;
+    let conflicts = output.code == Some(1) && output.stderr.trim().is_empty();
+    (output.success || conflicts).then_some(output.stdout)
+}
+
 /// Run one of a state build's git ops in `repo` with `env_source`'s env.
 fn local_git(repo: &Path, env_source: EnvSource, args: &[&str]) -> Result<String, GitError> {
+    if let Some(answer) = merge_tree_answer(repo, args) {
+        return Ok(answer);
+    }
     match env_source {
         EnvSource::Lite => cli::run_smart(repo, args),
         // Every op the build issues reads refs, the index or the work tree,
@@ -1030,10 +1059,24 @@ fn local_git(repo: &Path, env_source: EnvSource, args: &[&str]) -> Result<String
 /// [`local_git`] with [`EnvSource::CapturedBounded`], saying which reads are
 /// provisional. The fetch waits for the captured env, so it never is.
 fn local_git_bounded(repo: &Path, args: &[&str]) -> Result<BoundedRead, GitError> {
+    local_git_bounded_with(repo, args, cli::run_bounded_read)
+}
+
+/// [`local_git_bounded`] over the bounded read it makes, which a test puts
+/// a read that is still waiting for the capture in place of. A `merge-tree`
+/// that git answered is settled: it does not depend on the env
+/// ([`merge_tree_answer`]).
+pub(super) fn local_git_bounded_with(
+    repo: &Path,
+    args: &[&str],
+    bounded_read: impl Fn(&Path, &[&str]) -> Result<BoundedRead, GitError>,
+) -> Result<BoundedRead, GitError> {
     if args.first() == Some(&"fetch") {
         cli::run(repo, args).map(BoundedRead::settled)
+    } else if let Some(answer) = merge_tree_answer(repo, args) {
+        Ok(BoundedRead::settled(answer))
     } else {
-        cli::run_bounded_read(repo, args)
+        bounded_read(repo, args)
     }
 }
 
@@ -1204,19 +1247,28 @@ const BATCH_GIT_STATE_SCRIPT: &str = concat!(
     // --- Stack flags (only when ${10} or ${11} asks) ---
     // STACK_FORK is an earlier tip of the base that HEAD forked from, when
     // the base has since been rewritten away from it. STACK_MERGED is a
-    // merged head that is on the branch. Each is followed by the number of
-    // its commits the base does not have; the Rust side drops a zero. The
-    // heads in ${11} are commit ids, so the unquoted expansion only splits.
+    // merged head that is on the branch with commits the base lacks, and
+    // whose change the base already has: merging it into the base gives
+    // the base's own tree (`stack_flags::heads_whose_change_the_base_has`).
+    // A merge with conflicts prints more than a tree, and a git with no
+    // `merge-tree --write-tree` prints none, so neither is reported. Each
+    // is followed by the number of its commits the base does not have; the
+    // Rust side drops a zero. The heads in ${11} are commit ids, so the
+    // unquoted expansion only splits.
     "if [ \"${10}\" = 'stacked' ] && [ -n \"$mb\" ]; then\n",
     "  fp=$(git merge-base --fork-point \"$5\" \"$head_sha\" 2>/dev/null || true)\n",
     "  if [ -n \"$fp\" ] && [ \"$fp\" != \"$mb\" ]; then\n",
     "    printf 'STACK_FORK=%s %s\\n' \"$fp\" \"$(git rev-list --count \"$5\"..\"$fp\" 2>/dev/null || echo 0)\"\n",
     "  fi\n",
     "fi\n",
-    "if [ -n \"$base_sha\" ] && [ -n \"$head_sha\" ]; then\n",
+    "if [ -n \"$base_sha\" ] && [ -n \"$head_sha\" ] && [ -n \"${11}\" ]; then\n",
+    "  base_tree=$(git rev-parse --verify --quiet \"$base_sha^{tree}\" 2>/dev/null || true)\n",
     "  for merged_head in ${11}; do\n",
     "    if git merge-base --is-ancestor \"$merged_head\" \"$head_sha\" 2>/dev/null; then\n",
-    "      printf 'STACK_MERGED=%s %s\\n' \"$merged_head\" \"$(git rev-list --count \"$5\"..\"$merged_head\" 2>/dev/null || echo 0)\"\n",
+    "      merged_count=$(git rev-list --count \"$5\"..\"$merged_head\" 2>/dev/null || echo 0)\n",
+    "      if [ \"$merged_count\" -gt 0 ] && [ -n \"$base_tree\" ] && [ \"$(git merge-tree --write-tree --no-messages \"$base_sha\" \"$merged_head\" 2>/dev/null)\" = \"$base_tree\" ]; then\n",
+    "        printf 'STACK_MERGED=%s %s\\n' \"$merged_head\" \"$merged_count\"\n",
+    "      fi\n",
     "    fi\n",
     "  done\n",
     "fi\n",

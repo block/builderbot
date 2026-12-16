@@ -18,22 +18,31 @@
 //!   --fork-point` finds it. A clone with no reflog for the parent has no
 //!   answer, which reads as "not rewritten".
 //! - `contains_merged_parent`: the head of a merged pull request of another
-//!   project branch, one that was merged into this branch's base, is in the
-//!   branch's history and not in its base. That is a parent that was
-//!   squash-merged, or rebase-merged, after which the branch was retargeted
-//!   onto the parent's base. Which heads those are is the caller's to say
-//!   (`stack::git_flag_inputs`): git cannot tell such a head from one that
-//!   was merged into this branch.
+//!   project branch is in the branch's history and not in its base, and
+//!   the base already has the change of the commits up to it. That is a
+//!   parent that was squash-merged, or rebase-merged, after which the
+//!   branch was retargeted onto the parent's base. Which heads to look for
+//!   is the caller's to say (`stack::git_flag_inputs`), from the store's
+//!   rows. Whether a head found on the branch is a parent's is git's:
+//!   merging it into the base must change nothing
+//!   ([`heads_whose_change_the_base_has`]). A head whose commits the base
+//!   lacks in part, such as a pull request that was merged into a branch
+//!   after that branch had itself been squash-merged, is not flagged. That
+//!   is the test a restack makes before it leaves commits behind
+//!   (`restack`), so the flag says what the restack would do.
 //!
 //! With either of the last two set, the branch's diff, commit list and
 //! review range include the parent's commits; [`ParentCommits`] says which.
 //!
-//! Every read here answers with exit status 0. `git merge-base --fork-point`
-//! and `--is-ancestor` say "no" with status 1, which the state build's
-//! runners take for a failure the captured shell env might fix: the
+//! Every read here but one answers with exit status 0. `git merge-base
+//! --fork-point` and `--is-ancestor` say "no" with status 1, which the state
+//! build's runners take for a failure the captured shell env might fix: the
 //! foreground build would retry behind the capture and the bounded one would
 //! decline. So the fork point is computed from the reflog with a plain
 //! `merge-base`, and a merged head is looked up in the branch's own commits.
+//! The one is `git merge-tree`, which says "this merge has conflicts" with
+//! status 1 and has no other way to say it. The local runners know that
+//! exit for an answer (`state::merge_tree_answer`).
 //! The batched script runs in a workspace shell, reads its own exit
 //! statuses, and uses the two flags directly.
 
@@ -73,7 +82,8 @@ pub struct StackGitState {
     /// contains.
     pub parent_rewritten: bool,
     /// The branch carries the head of a merged pull request of another
-    /// project branch, which its base does not have.
+    /// project branch. Its base does not have that commit, and does have
+    /// the change of the commits up to it.
     pub contains_merged_parent: bool,
     /// The parent's commits the branch carries. Set when `parent_rewritten`
     /// or `contains_merged_parent` is.
@@ -119,9 +129,11 @@ pub struct StackFlagsQuery<'a> {
     /// The branch's base is a stack parent, in the project or outside it,
     /// and not the repository's default branch.
     pub stacked: bool,
-    /// Heads of pull requests that were merged into the branch's base,
-    /// which could be on the branch. Any of them that is, with commits the
-    /// base lacks, is read as a parent's.
+    /// Heads of pull requests that the store's rows say were merged into
+    /// the branch's base, which could be on the branch. They are where to
+    /// look and no more: one that is on the branch, with commits the base
+    /// lacks, is read as a parent's only when git shows that the base has
+    /// the change of those commits.
     pub merged_parents: &'a [MergedParentHead],
 }
 
@@ -172,8 +184,9 @@ pub(super) struct CarriedTips {
     /// the fork point with the base as it is now, and how many of its
     /// commits the base no longer has.
     pub rewritten: Option<(String, u32)>,
-    /// Each merged head that is on the branch, as it was asked about, and
-    /// how many of its commits the base does not have.
+    /// Each merged head that is on the branch and whose change the base
+    /// already has, as it was asked about, and how many of its commits the
+    /// base does not have.
     pub merged: Vec<(String, u32)>,
 }
 
@@ -212,7 +225,9 @@ pub(super) fn is_commit_id(value: &str) -> bool {
 /// one `rev-parse` for the tip before them and one `merge-base`; then one
 /// `rev-list --count` when that names a rewritten parent. For merged heads,
 /// one `rev-list` of the branch's own commits however many heads are asked
-/// about, then one `rev-list --count` per head found there.
+/// about, then one `rev-list --count` per head found there. When any of
+/// those brings commits the base lacks, one `rev-parse` for the base's
+/// tree and one `merge-tree` per such head.
 pub(super) fn read_carried_tips<F>(
     run_git: &F,
     query: StackFlagsQuery<'_>,
@@ -231,7 +246,7 @@ where
     };
     CarriedTips {
         rewritten,
-        merged: merged_heads_on_branch(run_git, query.merged_parents, base_ref),
+        merged: merged_heads_on_branch(run_git, query.merged_parents, base_ref, base_sha),
     }
 }
 
@@ -306,15 +321,16 @@ where
 }
 
 /// The merged heads that are among the branch's own commits
-/// (`<base_ref>..HEAD`), each with the number of commits it brings that the
-/// base does not have.
+/// (`<base_ref>..HEAD`) and whose change the base already has, each with
+/// the number of commits it brings that the base does not have.
 ///
-/// A head in that range is an ancestor of HEAD and not of the base, which is
-/// the whole test. A head the clone does not have is never named to git.
+/// A head in that range is an ancestor of HEAD and not of the base. A head
+/// the clone does not have is never named to git.
 fn merged_heads_on_branch<F>(
     run_git: &F,
     parents: &[MergedParentHead],
     base_ref: &str,
+    base_sha: &str,
 ) -> Vec<(String, u32)>
 where
     F: Fn(&[&str]) -> Result<String, String>,
@@ -333,12 +349,65 @@ where
         return Vec::new();
     };
     let own: HashSet<&str> = own.lines().map(str::trim).collect();
-    candidates
+    let on_branch: Vec<(String, u32)> = candidates
         .into_iter()
         .filter(|sha| own.contains(sha.to_ascii_lowercase().as_str()))
         .map(|sha| {
             let count = rev_count(run_git, &format!("{base_ref}..{sha}"));
             (sha.to_string(), count)
+        })
+        .filter(|(_, count)| *count > 0)
+        .collect();
+    heads_whose_change_the_base_has(run_git, on_branch, base_sha)
+}
+
+/// Of the merged heads on the branch, the ones the base already has the
+/// change of: merging the head into the base gives the base's own tree.
+///
+/// Where a pull request's commits ended up is not in the store's rows. A
+/// head they name can be on the branch with commits the base never got:
+/// with `main` <- `p` <- `q` <- `c`, `q`'s head when `q` was merged into
+/// the leftover `p` after `p` had been squash-merged into `main`. Flagged,
+/// those commits would be counted as a parent's, and the restack the card
+/// then offers would leave them on no branch. So a head is a parent's only
+/// when git shows that the base has what its commits change.
+///
+/// `git merge-tree --write-tree` makes the merge in the object database. A
+/// clean merge prints the tree alone. A merge with conflicts prints the
+/// tree and then the conflicted paths, and exits 1; a git older than 2.38
+/// has no `--write-tree` and fails. Both read as "not shown", and so does
+/// a base whose tree cannot be read: the head is not flagged. This is the
+/// test of `restack::CHANGE_IS_ON_BASE` and of the batched script.
+fn heads_whose_change_the_base_has<F>(
+    run_git: &F,
+    heads: Vec<(String, u32)>,
+    base_sha: &str,
+) -> Vec<(String, u32)>
+where
+    F: Fn(&[&str]) -> Result<String, String>,
+{
+    if heads.is_empty() {
+        return heads;
+    }
+    let base_tree_rev = format!("{base_sha}^{{tree}}");
+    let Some(base_tree) = run_git(&["rev-parse", "--verify", "--quiet", &base_tree_rev])
+        .ok()
+        .map(|tree| tree.trim().to_string())
+        .filter(|tree| !tree.is_empty())
+    else {
+        return Vec::new();
+    };
+    heads
+        .into_iter()
+        .filter(|(head, _)| {
+            run_git(&[
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                base_sha,
+                head,
+            ])
+            .is_ok_and(|merged| merged.trim() == base_tree)
         })
         .collect()
 }

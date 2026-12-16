@@ -8,6 +8,7 @@ use crate::git::{MergedParentHead, StackFlagsInputs};
 use crate::stack::git_flag_inputs::branch_stack_flags_inputs;
 use crate::test_utils::stack_repos::{commit, run_step, Stack, StepRun};
 
+mod merge_order;
 mod merged_into_branch;
 mod merged_through_parent;
 
@@ -479,8 +480,10 @@ fn squash_is_refused_when_its_own_fetch_brings_the_rewrite() {
 /// squash-merged parent looks like. Once the fetch has brought the merge,
 /// `main` has the parent's commit and the child carries nothing: the merge
 /// base is the parent's head, and the squash folds only the child's own
-/// commits. A guard in front of the fetch refused this squash and sent the
-/// user to restack a branch that needs no restack.
+/// commits. A guard in front of the fetch used to refuse this squash and
+/// send the user to restack a branch that needs no restack. It no longer
+/// would: the `main` this clone has lacks the parent's change, so the
+/// parent's head is not taken for commits a restack could leave behind.
 #[test]
 fn squash_is_not_refused_against_a_base_its_own_fetch_brings_up_to_date() {
     let stack = Stack::new();
@@ -498,13 +501,17 @@ fn squash_is_not_refused_against_a_base_its_own_fetch_brings_up_to_date() {
     let inputs = merged_only(vec![stack.merged_parent()]);
     let steps = steps_in_stack(PipelineKind::Squash, "main", "main", &inputs);
 
-    // What the clone knows before the fetch is what the guard would refuse.
+    // Before the fetch the parent's head is on the child with a commit the
+    // clone's `main` lacks. That `main` does not have the commit's change
+    // either, so the guard passes there too.
+    assert_eq!(
+        stack.clone(&["rev-list", "--count", "origin/main..origin/parent"]),
+        "1"
+    );
     let guard = git::carried_parent_guard_command("origin/main", inputs.query()).unwrap();
     let stale = run_step("sh", stack.clone.path(), &guard);
-    assert!(!stale.success, "{}", stale.output);
-    assert!(stale
-        .output
-        .starts_with("Restack first: 1 commit(s) up to "));
+    assert!(stale.success, "{}", stale.output);
+    assert_eq!(stale.output, "No commits of a parent on this branch.\n");
 
     let run = run_steps(&stack, &steps);
 

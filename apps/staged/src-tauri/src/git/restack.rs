@@ -27,8 +27,9 @@
 //!   (`git merge-base --fork-point`), when it is not the merge base. Asked
 //!   only for a branch whose base is a stack parent.
 //! - The head of a pull request of another project branch that was merged
-//!   into this branch's base, when it is in the branch's history and has
-//!   commits the base lacks.
+//!   into this branch's base, when it is in the branch's history, has
+//!   commits the base lacks, and the base already has the change those
+//!   commits make (see below).
 //!
 //! When both are found, the one that brings more commits is the upper one
 //! and is the old tip. A tie goes to the merged head. That is the rule of
@@ -36,11 +37,38 @@
 //! are the ones the branch card counts. With neither, the rebase is the
 //! plain one.
 //!
+//! # A merged head is only where to look
+//!
+//! Which heads are asked about comes from the store's rows
+//! (`stack::git_flag_inputs`): the base each branch has and the state of
+//! its pull request. Those say where a pull request was meant to go. They
+//! do not say what reached the base. With `main` <- `p` <- `q` <- `c`, the
+//! rows are the same whether `q` was merged into `p` before `p` was
+//! squash-merged into `main`, or into the leftover `p` after it. In the
+//! first order `main` has `q`'s change, and in the second it does not.
+//!
+//! So the rows only name candidates, and git decides. A restack leaves the
+//! commits up to a merged head behind only when the base already has
+//! their change: merging the head into the base changes nothing
+//! ([`CHANGE_IS_ON_BASE`]). That holds for a parent that was squash-merged
+//! or rebase-merged into the base, and for whatever was merged into that
+//! parent before. It does not hold for a head whose commits the base
+//! never got, in part or in whole, and it cannot be shown when the merge
+//! conflicts or this git cannot make it. In all of those the commits are
+//! kept and replayed with the branch's own. Keeping a commit the base has
+//! shows up as a conflict or as a commit that comes out empty; leaving
+//! behind one it lacks loses work.
+//!
+//! The squash guard and the card's flag (`stack_flags`) make the same
+//! check, so the three agree about a branch.
+//!
 //! The replay starts after the old tip, and leaves out what the base
 //! already has, as a rebase always does (see [`FIND_REPLAY_FROM`] for the
 //! branch that merged its base in).
 //!
-//! The old tip is a guess. A commit that was once the tip of the parent on
+//! The fork point is a guess of another kind, and is not held to that
+//! check: a commit the parent dropped is by its nature not on the parent.
+//! A commit that was once the tip of the parent on
 //! origin and is no longer on it reads as one the parent dropped, and it
 //! may be one that was moved to this branch on purpose. So a restack that
 //! leaves commits behind first keeps the branch's head at a ref
@@ -93,29 +121,66 @@ fn merged_heads(query: StackFlagsQuery<'_>) -> Vec<&str> {
     heads.into_iter().map(|(_, sha)| sha).collect()
 }
 
+/// The test that the base (`$onto`) already has the change the commits up
+/// to `$merged_head` make: merging the head into the base gives the base's
+/// own tree, which is in `$onto_tree`.
+///
+/// `git merge-tree --write-tree` makes the merge in the object database
+/// and touches neither the index nor the work tree. A clean merge prints
+/// the tree alone. A merge with conflicts prints the tree and then the
+/// conflicted paths, and exits 1; a git older than 2.38 has no
+/// `--write-tree`. Neither output equals a tree id, so both read as "not
+/// shown", like a base that has no tree to compare with.
+///
+/// The same merge is the card's check
+/// (`stack_flags::heads_whose_change_the_base_has`) and the batched state
+/// script's.
+const CHANGE_IS_ON_BASE: &str = concat!(
+    "[ -n \"$onto_tree\" ] && ",
+    "[ \"$(git merge-tree --write-tree --no-messages \"$onto\" \"$merged_head\" 2>/dev/null)\" = \"$onto_tree\" ]"
+);
+
 /// Complete `sh` commands that leave the parent's last commit on the branch
 /// in `$old_tip`, or leave it empty, and the number of the parent's commits
 /// the branch carries in `$carried`. They read `$onto`, the ref the branch
 /// is compared with, and change nothing.
+///
+/// A merged head is the old tip only when `$onto` already has the change
+/// of the commits up to it ([`CHANGE_IS_ON_BASE`]). The heads that are on
+/// the branch with commits `$onto` lacks and fail that test are left in
+/// `$kept_heads`, each after a space: their commits are the branch's to
+/// keep.
 ///
 /// Every read that can fail is given a fallback, so the statements never
 /// fail the command they are part of. A head the clone does not have, a
 /// base with no reflog and a base that does not resolve all read as "no old
 /// tip". The heads are commit ids, which a shell does not expand.
 fn find_old_tip_statements(query: StackFlagsQuery<'_>) -> Vec<String> {
-    let mut statements = vec!["old_tip=''".to_string(), "carried=0".to_string()];
+    let mut statements = vec![
+        "old_tip=''".to_string(),
+        "carried=0".to_string(),
+        "kept_heads=''".to_string(),
+    ];
     let heads = merged_heads(query);
     if !heads.is_empty() {
+        statements.push(
+            "onto_tree=$(git rev-parse --verify --quiet \"$onto^{tree}\" 2>/dev/null) || onto_tree=''"
+                .to_string(),
+        );
         statements.push(format!(
             concat!(
                 "for merged_head in {heads}; do ",
                 "if git merge-base --is-ancestor \"$merged_head\" HEAD 2>/dev/null; then ",
                 "n=$(git rev-list --count \"$onto..$merged_head\" 2>/dev/null) || n=0; ",
-                "if [ \"$n\" -gt \"$carried\" ]; then old_tip=$merged_head; carried=$n; fi; ",
+                "if [ \"$n\" -gt \"$carried\" ]; then ",
+                "if {change_is_on_base}; then old_tip=$merged_head; carried=$n; ",
+                "else kept_heads=\"$kept_heads $merged_head\"; fi; ",
+                "fi; ",
                 "fi; ",
                 "done"
             ),
-            heads = heads.join(" ")
+            heads = heads.join(" "),
+            change_is_on_base = CHANGE_IS_ON_BASE,
         ));
     }
     if query.stacked {
@@ -215,6 +280,23 @@ const REPORT_OLD_TIP: &str = concat!(
     "fi"
 );
 
+/// What a restack prints for each merged head it did not take for the old
+/// tip because the base lacks some of the change up to it (`$kept_heads`):
+/// the commits are replayed, so a conflict in one of them, or one that
+/// comes out empty, has its reason on screen. A head under the old tip is
+/// passed over: its commits stay behind with the old tip's, whose change
+/// as a whole the base has.
+const REPORT_KEPT_HEADS: &str = concat!(
+    "for kept_head in $kept_heads; do ",
+    "if [ -z \"$old_tip\" ] || ! git merge-base --is-ancestor \"$kept_head\" \"$old_tip\" 2>/dev/null; then ",
+    "printf 'Restack: %s is the head of a merged pull request and is on this branch, ",
+    "but %s does not have all of the changes up to it. ",
+    "Its commits are kept and replayed with the rest of this branch.\\n' ",
+    "\"$(git rev-parse --short \"$kept_head\" 2>/dev/null || printf '%s' \"$kept_head\")\" \"$onto\"; ",
+    "fi; ",
+    "done"
+);
+
 /// The statements a restack runs before it rebases, once `$onto` and HEAD
 /// are known to resolve: find the old tip and where the replay starts, keep
 /// the branch as it is when commits will be left behind, and say so.
@@ -222,6 +304,7 @@ fn restack_statements(query: StackFlagsQuery<'_>) -> Vec<String> {
     let mut statements = find_old_tip_statements(query);
     statements.push(FIND_REPLAY_FROM.to_string());
     statements.push(keep_old_head_statement());
+    statements.push(REPORT_KEPT_HEADS.to_string());
     statements.push(REPORT_OLD_TIP.to_string());
     statements
 }
@@ -298,7 +381,7 @@ fn old_tip_places(onto_ref: &str, query: StackFlagsQuery<'_>) -> Option<String> 
             .collect::<Vec<_>>()
             .join(", ");
         places.push(format!(
-            "a merged pull request head among {heads} that is an ancestor of HEAD and has commits `{onto_ref}` lacks (`git rev-list --count {onto_ref}..<head>` is above 0)"
+            "a merged pull request head among {heads} that is an ancestor of HEAD, has commits `{onto_ref}` lacks (`git rev-list --count {onto_ref}..<head>` is above 0), and whose changes `{onto_ref}` already has (`git merge-tree --write-tree --no-messages {onto_ref} <head>` prints exactly what `git rev-parse {onto_ref}^{{tree}}` prints, and nothing else)"
         ));
     }
     (!places.is_empty()).then(|| places.join("; or "))

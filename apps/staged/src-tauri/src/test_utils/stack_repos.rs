@@ -165,6 +165,13 @@ impl Stack {
             .any(|sha| sha == commit)
     }
 
+    /// Whether `commit` is in the history of `branch` in the clone.
+    pub fn branch_has(&self, branch: &str, commit: &str) -> bool {
+        self.clone(&["rev-list", branch])
+            .lines()
+            .any(|sha| sha == commit)
+    }
+
     pub fn merged_parent(&self) -> MergedParentHead {
         MergedParentHead {
             pr_number: 101,

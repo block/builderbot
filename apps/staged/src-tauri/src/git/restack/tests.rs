@@ -7,6 +7,7 @@ use super::super::stack_flags::{MergedParentHead, StackFlagsInputs};
 use super::*;
 use crate::test_utils::stack_repos::{commit, run_step, shells, Stack};
 
+mod change_on_base;
 mod recovery;
 
 /// What a restack has where a rebase has `"$onto"` and `$onto`.
@@ -109,7 +110,8 @@ fn a_restack_is_the_rebase_command_replaying_from_the_old_tip() {
     assert!(!restack.contains(['\n', '\r', '\t']), "{restack}");
 
     let statements = restack_statements(inputs.query());
-    // The lookup, then the head kept, then the report that names it.
+    // The lookup, then the head kept, then the heads whose commits are
+    // kept, then the report that names the old tip.
     let lookup = find_old_tip_statements(inputs.query());
     assert_eq!(statements[..lookup.len()], lookup[..]);
     assert_eq!(
@@ -117,6 +119,7 @@ fn a_restack_is_the_rebase_command_replaying_from_the_old_tip() {
         [
             FIND_REPLAY_FROM.to_string(),
             keep_old_head_statement(),
+            REPORT_KEPT_HEADS.to_string(),
             REPORT_OLD_TIP.to_string()
         ]
     );
@@ -157,6 +160,23 @@ fn the_old_tip_lookup_asks_what_the_query_asks() {
         "{only_merged}"
     );
     assert!(!only_merged.contains("nope"));
+    // A head is taken for the old tip only inside the test that the base
+    // has its change, and that test is the merge of the head into the base
+    // compared with the base's own tree.
+    assert!(
+        only_merged.contains(&format!(
+            "if [ \"$n\" -gt \"$carried\" ]; then if {CHANGE_IS_ON_BASE}; then old_tip=$merged_head; carried=$n; else kept_heads=\"$kept_heads $merged_head\"; fi; fi"
+        )),
+        "{only_merged}"
+    );
+    assert_eq!(only_merged.matches("old_tip=$merged_head").count(), 1);
+    assert_eq!(
+        CHANGE_IS_ON_BASE,
+        "[ -n \"$onto_tree\" ] && [ \"$(git merge-tree --write-tree --no-messages \"$onto\" \"$merged_head\" 2>/dev/null)\" = \"$onto_tree\" ]"
+    );
+    assert!(only_merged.contains(
+        "onto_tree=$(git rev-parse --verify --quiet \"$onto^{tree}\" 2>/dev/null) || onto_tree=''"
+    ));
 
     let many = merged_only(
         (0..MAX_MERGED_PARENTS as u64 + 5)
@@ -174,7 +194,7 @@ fn the_old_tip_lookup_asks_what_the_query_asks() {
     unusable.head_sha = "main".to_string();
     assert_eq!(
         find_old_tip_statements(merged_only(vec![unusable]).query()),
-        ["old_tip=''", "carried=0"]
+        ["old_tip=''", "carried=0", "kept_heads=''"]
     );
 }
 
@@ -599,6 +619,14 @@ fn the_by_hand_note_names_where_the_old_tip_is_found() {
             "a".repeat(40),
             "b".repeat(40)
         )),
+        "{only_merged}"
+    );
+
+    // The agent makes the command's check before it takes a head.
+    assert!(
+        only_merged.contains(
+            "and whose changes `origin/main` already has (`git merge-tree --write-tree --no-messages origin/main <head>` prints exactly what `git rev-parse origin/main^{tree}` prints, and nothing else)"
+        ),
         "{only_merged}"
     );
 

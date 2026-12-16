@@ -1987,12 +1987,68 @@ pub async fn create_branch(
 /// Kicks the branch's session queue once the worktree is linked: a session
 /// queued on an unprovisioned branch waits for exactly this, and every setup
 /// entry point (both transports, the project-setup pass, MCP) funnels here.
+///
+/// A worktree this call made has its index refreshed and written back
+/// before it is linked ([`refresh_new_worktree_index`]).
 pub(crate) fn create_and_link_worktree<R: tauri::Runtime>(
     store: &Arc<Store>,
     app_handle: &tauri::AppHandle<R>,
     branch: &store::Branch,
     repo_path: &std::path::Path,
     desired_worktree_path: &std::path::Path,
+) -> Result<String, String> {
+    create_and_link_worktree_with(
+        store,
+        app_handle,
+        branch,
+        repo_path,
+        desired_worktree_path,
+        &refresh_new_worktree_index,
+    )
+}
+
+/// Write the refreshed index of a worktree that was just made, so the
+/// card's reads, which write nothing back (`git::state::NO_OPTIONAL_LOCKS`),
+/// start from an index that agrees with the files.
+///
+/// The refresh holds `.git/index.lock` while it runs, and a pipeline's
+/// rebase that starts meanwhile fails on that lock. Where
+/// [`create_and_link_worktree_with`] calls this, none can start:
+///
+/// - The worktree was made by that call, under the clone's worktree lock,
+///   so nothing ran in it before.
+/// - No branch has it yet. A local session, a pipeline's included, runs in
+///   the path of its branch's workdir row. That row is written after the
+///   refresh. Until then a start is refused with "No worktree for branch"
+///   (`resolve_branch_session_target`) and a queued row is held
+///   (`branch_waits_for_provisioning`). The kick that releases the queue is
+///   sent after the row is written.
+/// - The branch's prerun actions are started by the callers, after the
+///   setup has returned.
+///
+/// A worktree that was there before the call is not refreshed: the checks
+/// above say nothing of what its owner runs in it.
+///
+/// A failure is logged and the setup goes on. The index is then as the
+/// checkout left it.
+fn refresh_new_worktree_index(worktree: &Path) {
+    if let Err(e) = git::refresh_worktree_index(worktree) {
+        log::warn!(
+            "Could not refresh the index of the new worktree '{}': {e}",
+            worktree.display()
+        );
+    }
+}
+
+/// [`create_and_link_worktree`] with the index refresh passed in, so a test
+/// can see when it runs and what the store holds while it does.
+fn create_and_link_worktree_with<R: tauri::Runtime>(
+    store: &Arc<Store>,
+    app_handle: &tauri::AppHandle<R>,
+    branch: &store::Branch,
+    repo_path: &std::path::Path,
+    desired_worktree_path: &std::path::Path,
+    refresh_new_index: &dyn Fn(&Path),
 ) -> Result<String, String> {
     // Serialize worktree creation per branch so that concurrent
     // `setup_worktree_sync` callers do not race.
@@ -2141,6 +2197,16 @@ pub(crate) fn create_and_link_worktree<R: tauri::Runtime>(
         .map_err(|e| e.to_string())?
         .into_iter()
         .find(|wd| wd.path == worktree_str);
+
+    // Before the worktree is linked, and only when this call made it and no
+    // branch has its path: see `refresh_new_worktree_index` for why nothing
+    // can start in it now.
+    let linked_to_no_branch = !tracked_workdir
+        .as_ref()
+        .is_some_and(|wd| wd.branch_id.is_some());
+    if !adopted_existing && linked_to_no_branch {
+        refresh_new_index(&worktree_path);
+    }
 
     match tracked_workdir {
         Some(wd) => match wd.branch_id.as_deref() {
@@ -5684,6 +5750,156 @@ mod upstream_tracking_tests {
         .unwrap();
         assert_eq!(kicker.kicked_branches(), vec![branch.id.clone()]);
         assert_eq!(kicker.flushed(), vec![branch.id.clone()]);
+    }
+
+    /// The index refresh of a new worktree holds `.git/index.lock`, so it
+    /// has to be over before a pipeline can start in the worktree. When it
+    /// runs the worktree is checked out and no branch has it: the branch has
+    /// no workdir row, which is what a session start is refused on and a
+    /// queued row is held on, and the queue has not been kicked. The row and
+    /// the kick come after it.
+    #[test]
+    fn a_new_worktrees_index_is_refreshed_before_anything_can_start_in_it() {
+        let (_origin, clone, _stale) = clone_of_origin(false);
+        let (store, project) = store_with_project();
+        let branch = store::Branch::new(&project.id, "feature-new", "main");
+        store.create_branch(&branch).unwrap();
+        let app = mock_app();
+        let kicker = Arc::new(crate::session_queue::BranchQueueKicker::recording());
+        app.manage(Arc::clone(&kicker));
+        let worktrees = TempDir::new("worktrees");
+        let desired = worktrees.path().join("feature-new");
+
+        let refreshed: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let refresh = |worktree: &Path| {
+            assert_eq!(head_branch(worktree), "feature-new");
+            assert!(store.get_workdir_for_branch(&branch.id).unwrap().is_none());
+            assert!(
+                crate::session_commands::branch_waits_for_provisioning(&store, &branch).unwrap()
+            );
+            assert!(kicker.kicked_branches().is_empty());
+            assert!(kicker.flushed().is_empty());
+            refreshed.lock().unwrap().push(worktree.to_path_buf());
+        };
+
+        let linked = create_and_link_worktree_with(
+            &store,
+            app.handle(),
+            &branch,
+            clone.path(),
+            &desired,
+            &refresh,
+        )
+        .unwrap();
+
+        assert_eq!(*refreshed.lock().unwrap(), vec![PathBuf::from(&linked)]);
+        let workdir = store.get_workdir_for_branch(&branch.id).unwrap().unwrap();
+        assert_eq!(workdir.path, linked);
+        assert!(!crate::session_commands::branch_waits_for_provisioning(&store, &branch).unwrap());
+        assert_eq!(kicker.kicked_branches(), vec![branch.id.clone()]);
+
+        // A worktree that is linked is one a pipeline can be starting in:
+        // the fast path refreshes nothing.
+        create_and_link_worktree_with(
+            &store,
+            app.handle(),
+            &branch,
+            clone.path(),
+            &desired,
+            &refresh,
+        )
+        .unwrap();
+        assert_eq!(refreshed.lock().unwrap().len(), 1);
+    }
+
+    /// A worktree that was there before the setup is linked as it is. What
+    /// its owner runs in it is not known, so its index is not refreshed.
+    #[test]
+    fn a_worktree_that_was_already_there_is_not_refreshed() {
+        let (_origin, clone, _stale) = clone_of_origin(false);
+        let (store, project) = store_with_project();
+        let branch = store::Branch::new(&project.id, "feature-new", "main");
+        store.create_branch(&branch).unwrap();
+        let app = mock_app();
+        let base = TempDir::new("worktree-base");
+        let _elsewhere = git::worktree_seams::worktrees_under(&base.path().canonicalize().unwrap());
+        let desired = git::project_worktree_root_for(&project.id)
+            .unwrap()
+            .join("feature-new");
+        std::fs::create_dir_all(desired.parent().unwrap()).unwrap();
+        git(
+            clone.path(),
+            &[
+                "worktree",
+                "add",
+                desired.to_str().unwrap(),
+                "-b",
+                "feature-new",
+                "origin/main",
+            ],
+        );
+
+        let linked = create_and_link_worktree_with(
+            &store,
+            app.handle(),
+            &branch,
+            clone.path(),
+            &desired,
+            &|worktree: &Path| panic!("refreshed {}", worktree.display()),
+        )
+        .unwrap();
+
+        assert_eq!(PathBuf::from(linked), desired);
+    }
+
+    /// The setup every entry point reaches refreshes with the real thing,
+    /// and nothing else in the app does: any other caller would have to show
+    /// that nothing can start in its worktree.
+    #[test]
+    fn only_worktree_setup_refreshes_an_index() {
+        let source = include_str!("branches.rs");
+        let (production, _tests) = source.split_once("#[cfg(test)]\nmod tests {").unwrap();
+        let body = production
+            .split_once("pub(crate) fn create_and_link_worktree<R: tauri::Runtime>(")
+            .unwrap()
+            .1
+            .split_once("\n}\n")
+            .unwrap()
+            .0;
+        assert!(body.contains("&refresh_new_worktree_index,"), "{body}");
+        assert_eq!(production.matches("refresh_new_index(").count(), 1);
+        assert_eq!(
+            production.matches("git::refresh_worktree_index(").count(),
+            1
+        );
+
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut callers = Vec::new();
+        let mut dirs = vec![src.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs")
+                    && std::fs::read_to_string(&path)
+                        .unwrap()
+                        .contains("refresh_worktree_index(")
+                {
+                    callers.push(path.strip_prefix(&src).unwrap().to_path_buf());
+                }
+            }
+        }
+        callers.sort();
+        assert_eq!(
+            callers,
+            [
+                "branches.rs",
+                "git/index_refresh.rs",
+                "git/state_lock_tests.rs"
+            ]
+            .map(PathBuf::from)
+        );
     }
 
     /// A workspace reaching `Running` asks for the replies held while it

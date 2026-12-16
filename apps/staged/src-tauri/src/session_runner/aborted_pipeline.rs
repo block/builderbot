@@ -11,7 +11,10 @@ use crate::store::{SessionStatus, Store};
 /// (`resolve_pipeline_artifacts_without_ai`). One that aborted keeps it: the
 /// session ends in `error`, so the row becomes a failed row with the reason,
 /// like the row of a session whose agent failed. The user deletes it, as
-/// they do that one.
+/// they do that one. Each refused squash leaves a row of its own, and a
+/// squash that later completes removes none of them: which rows are an
+/// earlier refusal of the same request is not stored, and a row is the
+/// only place its reason is shown.
 ///
 /// The one abort a rebase or a squash has is the squash's guard, which
 /// refuses a branch that carries its parent's commits

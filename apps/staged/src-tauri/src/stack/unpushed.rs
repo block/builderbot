@@ -58,15 +58,20 @@ pub(crate) enum Unpushed {
 impl Unpushed {
     /// Read which it is in `worktree`, the checkout of a branch that pushes
     /// to `name_on_origin`. Up to two bounded reads against the clone's
-    /// remote-tracking ref; nothing is fetched. A read that fails is taken
-    /// as [`Unpushed::Ahead`], the words every refusal had before.
+    /// remote-tracking ref; nothing is fetched. A read that fails, the
+    /// first or the second, is taken as [`Unpushed::Ahead`], the words
+    /// every refusal had before: only git's own answer that the ref is not
+    /// there is [`Unpushed::NotOnOrigin`].
     pub(crate) fn read(worktree: &Path, name_on_origin: &str) -> Self {
-        if !git::has_origin_branch(worktree, name_on_origin) {
-            Self::NotOnOrigin
-        } else if git::origin_has_commits_head_lacks(worktree, name_on_origin).unwrap_or(false) {
-            Self::Diverged
-        } else {
-            Self::Ahead
+        match git::has_origin_branch(worktree, name_on_origin) {
+            Ok(false) => Self::NotOnOrigin,
+            Ok(true)
+                if git::origin_has_commits_head_lacks(worktree, name_on_origin)
+                    .unwrap_or(false) =>
+            {
+                Self::Diverged
+            }
+            Ok(true) | Err(_) => Self::Ahead,
         }
     }
 }
@@ -79,4 +84,55 @@ pub(crate) fn diverged_from_origin(branch_name: &str, name_on_origin: &str) -> S
          checkout lacks, so pushing it would need force and would replace them. Reset its \
          checkout to origin first, or force push it if the checkout is the one to keep."
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::{TempDir, TempGitRepo};
+
+    /// A checkout with one commit and `origin/<name>` at that commit for
+    /// each of `on_origin`.
+    fn checkout_with_origin_refs(on_origin: &[&str]) -> TempGitRepo {
+        let repo = TempGitRepo::new();
+        repo.write_file("a.txt", "a\n");
+        repo.commit("base");
+        for name in on_origin {
+            repo.run_git(&["update-ref", &format!("refs/remotes/origin/{name}"), "HEAD"]);
+        }
+        repo
+    }
+
+    #[test]
+    fn a_ref_origin_lacks_is_told_from_a_read_that_failed() {
+        let repo = checkout_with_origin_refs(&["feat", "nested/deeper"]);
+        assert!(git::has_origin_branch(repo.path(), "feat").unwrap());
+        assert!(!git::has_origin_branch(repo.path(), "other").unwrap());
+        // `origin/nested/deeper` is not `origin/nested`, nor is `origin/feat`
+        // an `origin/fea`.
+        assert!(!git::has_origin_branch(repo.path(), "nested").unwrap());
+        assert!(!git::has_origin_branch(repo.path(), "fea").unwrap());
+        assert!(git::has_origin_branch(repo.path(), "nested/deeper").unwrap());
+
+        let not_a_repo = TempDir::new("not-a-repo");
+        assert!(git::has_origin_branch(not_a_repo.path(), "feat").is_err());
+    }
+
+    /// A read that fails says nothing of origin, so the refusal keeps the
+    /// words it had and does not say "it is not on origin" of a branch that
+    /// may be there.
+    #[test]
+    fn a_failed_read_is_not_taken_for_a_branch_origin_lacks() {
+        let not_a_repo = TempDir::new("not-a-repo");
+        assert_eq!(Unpushed::read(not_a_repo.path(), "feat"), Unpushed::Ahead);
+
+        let repo = checkout_with_origin_refs(&["feat"]);
+        assert_eq!(Unpushed::read(repo.path(), "other"), Unpushed::NotOnOrigin);
+        assert_eq!(Unpushed::read(repo.path(), "feat"), Unpushed::Ahead);
+        repo.write_file("b.txt", "b\n");
+        let moved = repo.commit("origin moves");
+        repo.run_git(&["update-ref", "refs/remotes/origin/moved", &moved]);
+        repo.run_git(&["reset", "-q", "--hard", "HEAD~1"]);
+        assert_eq!(Unpushed::read(repo.path(), "moved"), Unpushed::Diverged);
+    }
 }

@@ -7,6 +7,7 @@ mod env;
 mod files;
 pub mod github;
 mod independent;
+mod index_refresh;
 mod post_checkout_hook;
 mod rebase;
 mod refs;
@@ -73,6 +74,7 @@ pub use independent::{
 };
 #[cfg(test)]
 pub(crate) use independent::{keep_changes_at, restamp_kept_refs_at};
+pub use index_refresh::refresh_worktree_index;
 #[cfg(test)]
 pub(crate) use post_checkout_hook::STOCK_GIT_LFS_POST_CHECKOUT;
 pub use post_checkout_hook::{

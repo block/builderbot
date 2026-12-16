@@ -1460,9 +1460,19 @@ pub fn has_unpushed_commits(worktree: &Path, remote_branch: &str) -> Result<bool
 /// ref. Nothing is fetched. Without it [`has_unpushed_commits`] answers
 /// "yes" whatever the checkout has, so this is what tells "not on origin"
 /// from "has commits origin lacks".
-pub fn has_origin_branch(worktree: &Path, remote_branch: &str) -> bool {
-    let remote_ref = format!("origin/{remote_branch}");
-    cli::run_bounded(worktree, &["rev-parse", "--verify", &remote_ref]).is_ok()
+///
+/// `Ok(false)` is git's answer that the ref is not there. A read that
+/// failed, or that was cut short under load, is an `Err`: it says nothing
+/// of the ref. The ref is listed and not verified for that reason: `git
+/// rev-parse --verify` exits non-zero for a missing ref as for a failure.
+pub fn has_origin_branch(worktree: &Path, remote_branch: &str) -> Result<bool, GitError> {
+    let remote_ref = format!("refs/remotes/origin/{remote_branch}");
+    // The pattern also lists the refs under it (`origin/a/b` for `a`).
+    let listed = cli::run_bounded(
+        worktree,
+        &["for-each-ref", "--format=%(refname)", &remote_ref],
+    )?;
+    Ok(listed.lines().any(|name| name.trim() == remote_ref))
 }
 
 /// Whether `origin/<remote_branch>` has commits the checkout's HEAD lacks,

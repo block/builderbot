@@ -666,8 +666,35 @@ where
 /// meanwhile fails at once with "Unable to create '.../index.lock': File
 /// exists". A card's state build runs just then, when a session starts on
 /// it. With the option git reads the index and writes nothing, which is
-/// what git provides it for. The cost is that the stat information a status
-/// refreshed is not kept for the next one.
+/// what git provides it for.
+///
+/// The cost: what a read refreshes is not kept, so every read pays for it
+/// again until a git command that writes the index runs in the worktree. A
+/// pipeline's commands and an agent's do; a card nobody works on has
+/// none. The answer is the same either way, only the time differs. Measured
+/// on a scratch repository of 20,000 tracked files (git 2.56, macOS), as the
+/// status of one build, against about 30 ms once the index is written:
+///
+/// - Tracked files whose timestamps changed and whose content did not (a
+///   formatter or a generator that rewrites files with what they held, a
+///   `touch`): each read hashes every such file again. About 1.1 s with all
+///   20,000 touched, and about 250 ms for this repository's 2,400.
+/// - `core.fsmonitor` on (`config_apply` sets it) and the daemon restarted
+///   since the index was last written, as after a reboot: the index holds
+///   the old daemon's token, so each read is told nothing and `lstat`s
+///   every tracked file. About 20 ms more for 20,000 files on a local disk;
+///   it grows with the file count and with how slow an `lstat` is, and this
+///   is the walk fsmonitor is set to spare a monorepo.
+/// - A worktree that `git worktree add` has just made costs nothing more:
+///   the checkout writes the index with the daemon's token and the files'
+///   own stat information. One whose `post-checkout` hook then rewrote
+///   tracked files is the first case from its first read.
+///
+/// [`super::refresh_worktree_index`] writes the index back at the one
+/// moment nothing can be starting in a worktree, the end of its setup,
+/// which settles that last case. No later moment is known to be safe: a
+/// refresh takes the lock this option is here to leave alone. So the first
+/// two cases stand, once they arise, until something else writes the index.
 pub(super) const NO_OPTIONAL_LOCKS: &str = "--no-optional-locks";
 
 fn compute_worktree_state<F>(run_git: &F, scope: WorktreeStatusScope) -> WorktreeGitState

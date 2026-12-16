@@ -634,7 +634,7 @@
                     : status.kind === 'transferring'
                       ? transferringTitle(projectsDataStore.transferringProjects.get(project.id))
                       : undefined}
-                <ContextMenu.Root>
+                <ContextMenu.Root lazy>
                   <!-- Hidden here, on the display: contents wrapper, not on the
                        row inside it: WebKit re-shows children of a contents
                        element superlinearly (100 rows ~550 ms vs ~27 ms). -->

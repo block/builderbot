@@ -71,7 +71,7 @@
 </script>
 
 <div class="board-card-wrapper" hidden={!visible}>
-  <ContextMenu.Root>
+  <ContextMenu.Root lazy>
     <ContextMenu.Trigger class="contents">
       <button
         type="button"

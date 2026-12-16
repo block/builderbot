@@ -651,7 +651,7 @@
                 style:order={cardOrder.orderOf(project.id)}
                 use:trackProjectCard={project.id}
               >
-                <ContextMenu.Root>
+                <ContextMenu.Root lazy>
                   <ContextMenu.Trigger class="contents">
                     <button
                       class="project-card"

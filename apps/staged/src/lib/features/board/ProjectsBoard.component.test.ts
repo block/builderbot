@@ -1292,6 +1292,39 @@ describe('ProjectsBoard', () => {
     expect(commandsMock.setProjectGroupTag).not.toHaveBeenCalled();
   });
 
+  it('mounts a card’s menu when it is first opened, not with the card', async () => {
+    const root = await mountBoard();
+    // What bits-ui's portal parks for a mounted menu, open or closed: anchor
+    // nodes in the portal target (`body` here). One set per card is what
+    // made a long board slow to build and to tear down. The columns' own
+    // menus park theirs with the board, so count from there.
+    const parked = () =>
+      [...document.body.childNodes].filter((node) => node.nodeType !== Node.ELEMENT_NODE).length;
+    const menus = () =>
+      document.querySelectorAll<HTMLElement>('[data-slot="context-menu-content"]');
+    const withBoard = parked();
+
+    card(root, 'p3').dispatchEvent(
+      new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })
+    );
+    await settle();
+
+    // Up from the right-click that mounted it, and only that card's.
+    expect(menus()).toHaveLength(1);
+    expect(menus()[0].getAttribute('data-state')).toBe('open');
+    expect(menuItem(menus()[0], 'Move to')).toBeTruthy();
+
+    menus()[0].dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    );
+    await vi.waitFor(() => expect(menus()).toHaveLength(0));
+    await settle();
+
+    // Closed again, the menu is parked where it was not before: it had not
+    // been mounted with the card.
+    expect(parked()).toBeGreaterThan(withBoard);
+  });
+
   it('moves a card with "Move to" in its context menu', async () => {
     const root = await mountBoard();
 

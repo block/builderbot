@@ -616,6 +616,107 @@ fn removing_a_repo_takes_every_branch_on_it_and_elects_the_next_primary() {
     assert_eq!(f.branches_on(&gadgets), ["feature"]);
 }
 
+/// Removing a repo whose second branch cannot be cleaned up: the first
+/// branch's worktree is gone, so its row goes too, and it is not left in
+/// the project as a branch with no checkout. The failed branch and the one
+/// after it keep their rows and are not touched, the repo stays for them,
+/// and removing the repo again finishes the job.
+#[test]
+fn a_failed_cleanup_while_removing_a_repo_leaves_each_branch_whole() {
+    let f = teardown();
+    let widgets = f.repo("acme/widgets", None);
+    // Created a millisecond apart, so the removal's order is theirs.
+    let branch_at = |name: &str, created_at: i64| {
+        let mut branch = Branch::new(&f.project.id, name, "main").with_project_repo(&widgets.id);
+        branch.created_at = created_at;
+        f.store.create_branch(&branch).unwrap();
+        branch
+    };
+    let first = branch_at("feature-a", 1);
+    let locked = branch_at("feature-b", 2);
+    let third = branch_at("feature-c", 3);
+    let order: Vec<String> = f
+        .store
+        .list_branches_for_project(&f.project.id)
+        .unwrap()
+        .into_iter()
+        .map(|branch| branch.id)
+        .collect();
+    assert_eq!(
+        order,
+        [first.id.clone(), locked.id.clone(), third.id.clone()]
+    );
+    // What each cleanup found in the store when it ran: the branches that
+    // still had a row.
+    let cleaned = Arc::new(Mutex::new(Vec::<(String, Vec<String>)>::new()));
+    let remove = |fail: bool| {
+        let cleaned = Arc::clone(&cleaned);
+        let locked = locked.id.clone();
+        let project_id = f.project.id.clone();
+        tauri::async_runtime::block_on(remove_project_repo_with(
+            f.services(),
+            f.project.id.clone(),
+            widgets.id.clone(),
+            move |store, branch| {
+                let mut rows: Vec<String> = store
+                    .list_branches_for_project(&project_id)
+                    .unwrap()
+                    .into_iter()
+                    .map(|branch| branch.branch_name)
+                    .collect();
+                rows.sort();
+                cleaned.lock().unwrap().push((branch.id.clone(), rows));
+                if fail && branch.id == locked {
+                    Err("worktree is locked".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+        ))
+    };
+
+    assert_eq!(remove(true).unwrap_err(), "worktree is locked");
+
+    // The cleaned-up branch has no row; the other two are whole.
+    assert!(f.store.get_branch(&first.id).unwrap().is_none());
+    assert!(f.store.get_branch(&locked.id).unwrap().is_some());
+    assert!(f.store.get_branch(&third.id).unwrap().is_some());
+    assert_eq!(f.branches_on(&widgets), ["feature-b", "feature-c"]);
+    assert_eq!(f.repos(), [row("acme/widgets", None, true)]);
+    // The branch after the failed one was not cleaned up, and the first
+    // one's row was gone before the second one's cleanup began.
+    assert_eq!(
+        *cleaned.lock().unwrap(),
+        [
+            (
+                first.id.clone(),
+                vec![
+                    "feature-a".to_string(),
+                    "feature-b".to_string(),
+                    "feature-c".to_string()
+                ]
+            ),
+            (
+                locked.id.clone(),
+                vec!["feature-b".to_string(), "feature-c".to_string()]
+            ),
+        ]
+    );
+
+    // Again, with the worktree unlocked: only the two that are left.
+    cleaned.lock().unwrap().clear();
+    remove(false).unwrap();
+    let again: Vec<String> = cleaned
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect();
+    assert_eq!(again, [locked.id.clone(), third.id.clone()]);
+    assert!(f.repos().is_empty());
+    assert_eq!(f.project_primary(), (None, None));
+}
+
 /// A branch added to a repo while the repo is being removed was not torn
 /// down with the others. It keeps its repo row, and the removal says so,
 /// instead of the row going from under it.

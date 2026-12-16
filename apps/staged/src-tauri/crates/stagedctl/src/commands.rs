@@ -27,8 +27,11 @@ use crate::open;
 use crate::projects;
 use crate::tags;
 
+mod repo_rows;
 mod session_filter;
 
+use repo_rows::repo_at_address;
+pub(crate) use repo_rows::{find_repo_row, normalize_subpath};
 use session_filter::session_branch_filter;
 
 /// One command's result: the value `--json` prints, and the human rendering.
@@ -980,31 +983,7 @@ fn resolve_branch(
 
     let repos_raw = client.invoke("list_project_repos", json!({"projectId": project.id}))?;
     let repos: Vec<RepoRow> = parse(&repos_raw, "project repo list")?;
-    let repo = repos
-        .iter()
-        .find(|r| {
-            r.github_repo.eq_ignore_ascii_case(&address.github_repo)
-                && r.subpath.as_deref() == address.subpath.as_deref()
-        })
-        .ok_or_else(|| {
-            let attached: Vec<String> = repos
-                .iter()
-                .map(|r| repo_address(&r.github_repo, r.subpath.as_deref()))
-                .collect();
-            CtlError::command(
-                "not_found",
-                format!(
-                    "project {:?} has no repo {}. Attached repos: {}",
-                    project.name,
-                    repo_address(&address.github_repo, address.subpath.as_deref()),
-                    if attached.is_empty() {
-                        "none".to_string()
-                    } else {
-                        attached.join(", ")
-                    }
-                ),
-            )
-        })?;
+    let repo = repo_at_address(project, &repos, &address)?;
 
     let branches_raw = client.invoke(
         "list_branches_for_project",

@@ -1,19 +1,21 @@
 //! Which branch `repo` + `subpath` + `branch` names: one branch needs no
 //! name, several need one, and the refusals say what the project has.
 
+use std::sync::Arc;
+
 use super::*;
 use crate::store::{Project, ProjectRepo, Workdir};
 
 /// A local project with `acme/widgets` attached, and the branches named on
 /// its repo row, each with a worktree, created in the order given.
 struct Fixture {
-    store: Store,
+    store: Arc<Store>,
     project: Project,
     repo: ProjectRepo,
 }
 
 fn fixture(branch_names: &[&str]) -> Fixture {
-    let store = Store::in_memory().unwrap();
+    let store = Arc::new(Store::in_memory().unwrap());
     let project = Project::new("acme/widgets");
     store.create_project(&project).unwrap();
     let repo = ProjectRepo::new(&project.id, "acme/widgets", None).primary();
@@ -246,6 +248,87 @@ fn the_attached_repo_hint_names_the_branches_and_the_add_branch_tool() {
 
     assert_eq!(hint("acme/gadgets", None), None);
     assert_eq!(hint("acme/widgets", Some("packages/api")), None);
+}
+
+/// The hint follows the refusal of a repository the project already has
+/// and no other. The review's case: the repository is attached and the
+/// project is being transferred, so `add_project_repo` is refused for the
+/// transfer. `add_repo_branch` would be refused for it too, so the error
+/// stands as it is.
+#[test]
+fn only_the_already_attached_refusal_gets_the_hint() {
+    let f = fixture(&["fix-login"]);
+    let add = |subpath: Option<&str>| {
+        tauri::async_runtime::block_on(crate::project_commands::add_project_repo_impl(
+            Arc::clone(&f.store),
+            f.project.id.clone(),
+            "acme/widgets".to_string(),
+            Some("follow-up".to_string()),
+            subpath.map(str::to_string),
+            None,
+            None,
+            None,
+            // Given, so GitHub is not asked for the default branch.
+            Some("main".to_string()),
+            None,
+            false,
+        ))
+        .map(|added| added.branch.branch_name)
+    };
+    let hint = |error: &str| refused_add_hint(&f.store, &f.project.id, "acme/widgets", None, error);
+
+    // The add as the tool makes it, refused because the repo is attached.
+    let attached = add(None).unwrap_err();
+    assert_eq!(
+        attached,
+        "Repository 'acme/widgets' is already attached to this project."
+    );
+    let hinted = hint(&attached).expect("a hint for the already-attached refusal");
+    assert!(hinted.contains("add it with add_repo_branch"), "{hinted}");
+
+    // The same add while the project is being transferred.
+    let transfer = crate::project_transfer::begin(
+        &f.project.id,
+        "transfer",
+        crate::project_transfer::TransferDirection::ToRemote,
+        Vec::new(),
+    )
+    .unwrap();
+    let transferring = add(None).unwrap_err();
+    assert_eq!(transferring, crate::project_transfer::TRANSFER_IN_PROGRESS);
+    assert_eq!(hint(&transferring), None);
+    drop(transfer);
+
+    // Any other failure on the attached repo, likewise.
+    for other in [
+        "Project not found: p1",
+        "The project moved while the repository was being added; add it again.",
+        "Branch 'fix-login' is already tracked for this repository in the project.",
+    ] {
+        assert_eq!(hint(other), None, "{other}");
+    }
+
+    // The refusal names the subpath when the row has one, and is told all
+    // the same.
+    let api = ProjectRepo::new(
+        &f.project.id,
+        "acme/widgets",
+        Some("packages/api".to_string()),
+    );
+    f.store.create_project_repo(&api, "api").unwrap();
+    let attached = add(Some("packages/api")).unwrap_err();
+    assert_eq!(
+        attached,
+        "Repository 'acme/widgets' at subpath 'packages/api' is already attached to this project."
+    );
+    assert!(refused_add_hint(
+        &f.store,
+        &f.project.id,
+        "acme/widgets",
+        Some("packages/api"),
+        &attached
+    )
+    .is_some());
 }
 
 /// A remote project cannot take a second branch of a repository, so the

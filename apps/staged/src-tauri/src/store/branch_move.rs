@@ -25,6 +25,13 @@ use super::{now_timestamp, Store, StoreChange, StoreError};
 ///
 /// The relationship is N:1 — sibling branches can share one row — so the row
 /// only travels when the moved branch is the last one on it.
+///
+/// The caller picks one from the branches it reads before the move, and the
+/// worktree is relocated between that read and the transaction. A branch can
+/// be added to the row, or the last sibling deleted from it, in that time.
+/// [`Store::move_branch_to_project`] therefore checks the choice again inside
+/// its transaction and refuses a move whose choice no longer holds (see
+/// [`STALE_PLACEMENT`]).
 #[derive(Debug, Clone)]
 pub enum RepoPlacement {
     /// Carry the branch's own row into the destination project.
@@ -42,6 +49,12 @@ impl RepoPlacement {
         }
     }
 }
+
+/// The refusal of a move whose [`RepoPlacement`] was chosen from branches that
+/// have changed since. Nothing is written, and a move made again chooses from
+/// the branches as they are then.
+pub(crate) const STALE_PLACEMENT: &str = "The branches this repository has in the project \
+    changed while the branch was being moved, so the branch was not moved. Move it again.";
 
 /// The worktree relocation half of a move: which `workdirs` row to rewrite and
 /// where to. Absent for a branch whose worktree was never set up.
@@ -72,6 +85,18 @@ impl Store {
     /// `workdirs(project_id, path)` unique indexes are the backstop against a
     /// destination that already holds this branch, so violations surface as
     /// user-readable errors rather than raw SQLite text.
+    ///
+    /// The repo placement is held to the branches as they are inside the
+    /// transaction, and the move is refused with [`STALE_PLACEMENT`] when it
+    /// no longer fits them:
+    ///
+    /// - a row is carried across only while the moved branch is the only one
+    ///   on it. Carrying it from under a sibling would leave that sibling in
+    ///   the source project on another project's repo row;
+    /// - a row is cloned only while a sibling still shares it. Cloning the
+    ///   row of a branch that is alone on it would leave the source row with
+    ///   no branch, which still counts as attached and refuses the
+    ///   repository being added again.
     pub fn move_branch_to_project(&self, mv: &BranchMove) -> Result<(), StoreError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
@@ -83,14 +108,39 @@ impl Store {
             RepoPlacement::Reparent { repo_id } => {
                 // Primary is re-elected per project below, so hand the row over
                 // unelected and let the destination decide.
-                tx.execute(
-                    "UPDATE project_repos SET project_id = ?1, is_primary = 0, updated_at = ?2
-                     WHERE id = ?3",
-                    params![mv.target_project_id, now, repo_id],
-                )
-                .map_err(|e| duplicate_repo_error(&e))?;
+                // The guard is part of the write: the row moves only if no
+                // other branch is on it at this point.
+                let carried = tx
+                    .execute(
+                        "UPDATE project_repos SET project_id = ?1, is_primary = 0, updated_at = ?2
+                         WHERE id = ?3
+                           AND NOT EXISTS (
+                               SELECT 1 FROM branches
+                                WHERE project_repo_id = ?3 AND id != ?4)",
+                        params![mv.target_project_id, now, repo_id, mv.branch_id],
+                    )
+                    .map_err(|e| duplicate_repo_error(&e))?;
+                if carried == 0 {
+                    return Err(StoreError(STALE_PLACEMENT.to_string()));
+                }
             }
             RepoPlacement::Clone(repo) => {
+                // A branch with no repo row, the other case a clone is made
+                // for, joins to nothing here and is let through.
+                let alone_on_its_row: bool = tx.query_row(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM branches b
+                          INNER JOIN project_repos r ON r.id = b.project_repo_id
+                          WHERE b.id = ?1
+                            AND NOT EXISTS (
+                                SELECT 1 FROM branches s
+                                 WHERE s.project_repo_id = r.id AND s.id != b.id))",
+                    params![mv.branch_id],
+                    |row| row.get(0),
+                )?;
+                if alone_on_its_row {
+                    return Err(StoreError(STALE_PLACEMENT.to_string()));
+                }
                 // `project_repos.branch_name` is `NOT NULL` and written once
                 // (see `create_project_repo`). The clone exists for the moved
                 // branch, so it is named after that branch, not after
@@ -718,6 +768,155 @@ mod tests {
                 .project_id,
             f.target.id
         );
+    }
+
+    /// The whole of the source and target projects' repo rows and branch
+    /// rows, for asserting that a refused move wrote nothing.
+    fn rows(f: &Fixture) -> String {
+        let mut out = Vec::new();
+        for project in [&f.source, &f.target] {
+            for repo in f.store.list_project_repos(&project.id).unwrap() {
+                out.push(format!(
+                    "repo {} in {} primary={}",
+                    repo.id, repo.project_id, repo.is_primary
+                ));
+            }
+            for branch in f.store.list_branches_for_project(&project.id).unwrap() {
+                out.push(format!(
+                    "branch {} in {} on {:?}",
+                    branch.branch_name, branch.project_id, branch.project_repo_id
+                ));
+            }
+            let project = f.store.get_project(&project.id).unwrap().unwrap();
+            out.push(format!(
+                "project {} primary {:?}",
+                project.name, project.github_repo
+            ));
+        }
+        out.sort();
+        out.join("\n")
+    }
+
+    /// A move planned while its branch was alone on the repo row carries the
+    /// row across. A sibling written on the row before the move commits (an
+    /// add, while the worktree was being relocated) would be left in the
+    /// source project on the target's repo row. The move is refused instead
+    /// and writes nothing.
+    #[test]
+    fn a_row_is_not_carried_from_under_a_branch_added_since_the_plan() {
+        let f = fixture();
+        let workdir = Workdir::new(&f.source.id, "/wt/source/feature").with_branch(&f.branch.id);
+        f.store.create_workdir(&workdir).unwrap();
+        // Planned with the branch alone on its row.
+        let planned = reparent(
+            &f,
+            Some(WorkdirMove {
+                workdir_id: workdir.id.clone(),
+                old_path: workdir.path.clone(),
+                new_path: "/wt/target/feature".to_string(),
+            }),
+        );
+        let sibling = Branch::new(&f.source.id, "added-meanwhile", "origin/main")
+            .with_project_repo(&f.repo.id);
+        f.store.create_branch(&sibling).unwrap();
+        let before = rows(&f);
+
+        let err = f.store.move_branch_to_project(&planned).unwrap_err();
+
+        assert_eq!(err.0, STALE_PLACEMENT);
+        assert_eq!(rows(&f), before);
+        // The repo is still the source's, with both branches on it.
+        let repo = f.store.get_project_repo(&f.repo.id).unwrap().unwrap();
+        assert_eq!(repo.project_id, f.source.id);
+        for id in [&f.branch.id, &sibling.id] {
+            let branch = f.store.get_branch(id).unwrap().unwrap();
+            assert_eq!(branch.project_id, f.source.id);
+            assert_eq!(branch.project_repo_id.as_deref(), Some(f.repo.id.as_str()));
+        }
+        assert_eq!(
+            f.store
+                .get_workdir_for_branch(&f.branch.id)
+                .unwrap()
+                .unwrap()
+                .path,
+            "/wt/source/feature"
+        );
+
+        // Planned again, with the sibling in view, the move is a clone and
+        // goes through.
+        let clone = ProjectRepo::new(&f.target.id, "acme/widgets", None);
+        f.store
+            .move_branch_to_project(&BranchMove {
+                repo: RepoPlacement::Clone(clone.clone()),
+                ..reparent(&f, None)
+            })
+            .unwrap();
+        let moved = f.store.get_branch(&f.branch.id).unwrap().unwrap();
+        assert_eq!(moved.project_repo_id.as_deref(), Some(clone.id.as_str()));
+    }
+
+    /// The other order. A move planned while a sibling shared the row clones
+    /// the row. With the sibling deleted before the move commits, the clone
+    /// would leave the source row with no branch: still attached, so the
+    /// repository could not be added to the source project again. The move is
+    /// refused instead and writes nothing.
+    #[test]
+    fn a_row_is_not_cloned_once_its_last_sibling_is_gone() {
+        let f = fixture();
+        let sibling =
+            Branch::new(&f.source.id, "other", "origin/main").with_project_repo(&f.repo.id);
+        f.store.create_branch(&sibling).unwrap();
+        // Planned with the sibling on the row.
+        let clone = ProjectRepo::new(&f.target.id, "acme/widgets", None);
+        let planned = BranchMove {
+            repo: RepoPlacement::Clone(clone.clone()),
+            ..reparent(&f, None)
+        };
+        // The sibling's delete keeps the row: the moved branch is still on it.
+        assert!(!f.store.delete_branch_and_unused_repo(&sibling.id).unwrap());
+        let before = rows(&f);
+
+        let err = f.store.move_branch_to_project(&planned).unwrap_err();
+
+        assert_eq!(err.0, STALE_PLACEMENT);
+        assert_eq!(rows(&f), before);
+        assert!(f.store.get_project_repo(&clone.id).unwrap().is_none());
+        assert!(f.store.list_project_repos(&f.target.id).unwrap().is_empty());
+
+        // Planned again, the branch is alone on its row and takes it along,
+        // so the source project is left with no row for the repository.
+        f.store.move_branch_to_project(&reparent(&f, None)).unwrap();
+        assert!(f.store.list_project_repos(&f.source.id).unwrap().is_empty());
+        assert_eq!(
+            f.store
+                .get_project_repo(&f.repo.id)
+                .unwrap()
+                .unwrap()
+                .project_id,
+            f.target.id
+        );
+    }
+
+    /// A branch with no repo row has no row to leave empty, so the clone
+    /// made for it is not held to a sibling.
+    #[test]
+    fn a_branch_with_no_repo_row_is_cloned_a_row_without_a_sibling() {
+        let f = fixture();
+        let legacy = Branch::new(&f.source.id, "legacy", "origin/main");
+        f.store.create_branch(&legacy).unwrap();
+        let clone = ProjectRepo::new(&f.target.id, "acme/gadgets", None);
+
+        f.store
+            .move_branch_to_project(&BranchMove {
+                branch_id: legacy.id.clone(),
+                repo: RepoPlacement::Clone(clone.clone()),
+                ..reparent(&f, None)
+            })
+            .unwrap();
+
+        let moved = f.store.get_branch(&legacy.id).unwrap().unwrap();
+        assert_eq!(moved.project_id, f.target.id);
+        assert_eq!(moved.project_repo_id.as_deref(), Some(clone.id.as_str()));
     }
 
     /// A cloned row's own `branch_name` column is the moved branch's name.

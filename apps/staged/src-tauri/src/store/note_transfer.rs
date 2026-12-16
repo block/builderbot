@@ -106,15 +106,20 @@ impl Store {
         }
     }
 
-    /// The branch in `project_id` that tracks `github_repo` at `subpath`.
+    /// The branch in `project_id` that a note from a branch named
+    /// `branch_name` lands on: one that tracks `github_repo` at `subpath`.
     ///
-    /// Several branches can share one repo row; the oldest is the one the
-    /// project was set up with, so it is the one a note lands on.
+    /// Several branches can share one repo row. The one with the name of
+    /// the branch the note comes from is the note's own line of work in
+    /// the destination, so it is taken when there is one. Otherwise the
+    /// oldest is, which is the one the repository was attached with. Names
+    /// are compared exactly, as the store holds them.
     pub fn find_branch_for_repo(
         &self,
         project_id: &str,
         github_repo: &str,
         subpath: Option<&str>,
+        branch_name: &str,
     ) -> Result<Option<Branch>, StoreError> {
         let id: Option<String> = {
             let conn = self.read_conn();
@@ -123,8 +128,8 @@ impl Store {
                  INNER JOIN project_repos pr ON pr.id = b.project_repo_id
                  WHERE pr.project_id = ?1 AND pr.github_repo = ?2
                    AND COALESCE(pr.subpath, '') = COALESCE(?3, '')
-                 ORDER BY b.created_at ASC LIMIT 1",
-                params![project_id, github_repo, subpath],
+                 ORDER BY (b.branch_name = ?4) DESC, b.created_at ASC, b.id ASC LIMIT 1",
+                params![project_id, github_repo, subpath, branch_name],
                 |row| row.get(0),
             )
             .optional()?
@@ -691,6 +696,46 @@ mod tests {
         }
     }
 
+    /// With several branches on the repo row, a note lands on the one named
+    /// like the branch it comes from, and on the oldest when none is.
+    #[test]
+    fn the_landing_branch_is_the_one_of_the_same_name_and_else_the_oldest() {
+        let f = fixture();
+        let on_row = |name: &str, age: i64| {
+            let mut branch = Branch::new(&f.target.id, name, "origin/main")
+                .with_project_repo(f.target_branch.project_repo_id.as_deref().unwrap());
+            branch.created_at = f.target_branch.created_at + age;
+            f.store.create_branch(&branch).unwrap();
+            branch
+        };
+        let second = on_row("part-2", 1_000);
+        let third = on_row("part-3", 2_000);
+        let landing = |name: &str| {
+            f.store
+                .find_branch_for_repo(&f.target.id, "acme/widgets", None, name)
+                .unwrap()
+                .unwrap()
+                .id
+        };
+
+        assert_eq!(landing("part-2"), second.id);
+        assert_eq!(landing("part-3"), third.id);
+        assert_eq!(landing(&f.target_branch.branch_name), f.target_branch.id);
+        // No branch of that name: the oldest, whatever its name.
+        assert_eq!(landing("part-4"), f.target_branch.id);
+        // Names are exact.
+        assert_eq!(landing("Part-2"), f.target_branch.id);
+        assert_eq!(landing("part"), f.target_branch.id);
+
+        // A branch of the name under another subpath is another repo row.
+        let sub = ProjectRepo::new(&f.target.id, "acme/widgets", Some("apps/web".into()));
+        f.store.create_project_repo(&sub, "apps-web").unwrap();
+        let sub_branch =
+            Branch::new(&f.target.id, "apps-web", "origin/main").with_project_repo(&sub.id);
+        f.store.create_branch(&sub_branch).unwrap();
+        assert_eq!(landing("apps-web"), f.target_branch.id);
+    }
+
     #[test]
     fn finds_the_repo_and_branch_by_repo_and_subpath() {
         let f = fixture();
@@ -702,14 +747,14 @@ mod tests {
 
         let root = f
             .store
-            .find_branch_for_repo(&f.target.id, "acme/widgets", None)
+            .find_branch_for_repo(&f.target.id, "acme/widgets", None, "feature")
             .unwrap()
             .unwrap();
         assert_eq!(root.id, f.target_branch.id);
         // An empty subpath is the repo root, like the unique index says.
         assert_eq!(
             f.store
-                .find_branch_for_repo(&f.target.id, "acme/widgets", Some(""))
+                .find_branch_for_repo(&f.target.id, "acme/widgets", Some(""), "feature")
                 .unwrap()
                 .unwrap()
                 .id,
@@ -717,7 +762,7 @@ mod tests {
         );
         assert_eq!(
             f.store
-                .find_branch_for_repo(&f.target.id, "acme/widgets", Some("apps/web"))
+                .find_branch_for_repo(&f.target.id, "acme/widgets", Some("apps/web"), "feature")
                 .unwrap()
                 .unwrap()
                 .id,
@@ -725,7 +770,7 @@ mod tests {
         );
         assert!(f
             .store
-            .find_branch_for_repo(&f.target.id, "acme/gadgets", None)
+            .find_branch_for_repo(&f.target.id, "acme/gadgets", None, "feature")
             .unwrap()
             .is_none());
         assert_eq!(

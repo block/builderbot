@@ -993,7 +993,7 @@ fn help_states_the_transfers_rules_as_the_app_has_them() {
     );
     assert!(
         copy_help.contains(
-            "The repo stays in the project when the copy then fails, and\nthe error names it"
+            "The repo\nstays in the project when the copy then fails, and the error names it"
         ),
         "{copy_help}"
     );
@@ -1007,7 +1007,7 @@ fn help_states_the_transfers_rules_as_the_app_has_them() {
     // The output of a project note's move lists its children, or says that
     // the app could not.
     assert!(
-        move_help.contains("The output lists each child by its\n                 reference"),
+        move_help.contains("The\n                 output lists each child by its reference"),
         "{move_help}"
     );
     assert!(

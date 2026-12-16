@@ -2941,6 +2941,26 @@ fn apply_branch_move(
     branch_id: &str,
     target_project_id: &str,
 ) -> Result<store::Project, String> {
+    apply_branch_move_with(store, branch_id, target_project_id, &|repo, from, to| {
+        git::move_worktree(repo, from, to).map_err(|e| e.to_string())
+    })
+}
+
+/// [`apply_branch_move`], with the relocation of the worktree passed in as
+/// `move_worktree(clone, from, to)`.
+///
+/// The launch lock keeps sessions off the branch. It does not keep a branch
+/// from being added to the repo row, or a sibling from being deleted from
+/// it, while the worktree is relocated: neither holds that lock. The plan's
+/// choice of repo row is therefore checked again by the transaction (see
+/// [`store::RepoPlacement`]), and a move it refuses puts the worktree back,
+/// like any other failed transaction.
+fn apply_branch_move_with(
+    store: &Arc<Store>,
+    branch_id: &str,
+    target_project_id: &str,
+    move_worktree: &dyn Fn(&Path, &Path, &Path) -> Result<(), String>,
+) -> Result<store::Project, String> {
     let launch_lock = crate::session_commands::branch_session_launch_lock_for(branch_id);
     let _guard = launch_lock.lock().unwrap();
 
@@ -2963,7 +2983,7 @@ fn apply_branch_move(
     if let Some(wd) = &mv.workdir {
         let old_path = Path::new(&wd.old_path);
         if old_path.exists() {
-            git::move_worktree(&repo_path, old_path, Path::new(&wd.new_path))
+            move_worktree(&repo_path, old_path, Path::new(&wd.new_path))
                 .map_err(|e| format!("Failed to move worktree: {e}"))?;
             moved_on_disk = true;
         }
@@ -2973,7 +2993,7 @@ fn apply_branch_move(
         // Disk and database have to agree, so undo the half that landed.
         if let (true, Some(wd)) = (moved_on_disk, &mv.workdir) {
             if let Err(revert) =
-                git::move_worktree(&repo_path, Path::new(&wd.new_path), Path::new(&wd.old_path))
+                move_worktree(&repo_path, Path::new(&wd.new_path), Path::new(&wd.old_path))
             {
                 log::warn!(
                     "Failed to move worktree for branch {branch_id} back to {}: {revert}",
@@ -4536,6 +4556,153 @@ mod tests {
             .unwrap();
 
         plan_branch_move(&f.store, &f.branch.id, &f.target.id).unwrap();
+    }
+
+    // ── apply_branch_move: the plan against a row that changed since ────────
+
+    /// A worktree for the fixture's branch in a temp dir, and the moves
+    /// `apply_branch_move_with` asked for, as `(from, to)`.
+    struct MovedWorktree {
+        _dir: tempfile::TempDir,
+        path: String,
+        moves: std::cell::RefCell<Vec<(String, String)>>,
+    }
+
+    impl MovedWorktree {
+        fn for_branch(f: &MoveFixture) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("feature").to_string_lossy().to_string();
+            std::fs::create_dir_all(&path).unwrap();
+            f.store
+                .create_workdir(&store::Workdir::new(&f.source.id, &path).with_branch(&f.branch.id))
+                .unwrap();
+            Self {
+                _dir: dir,
+                path,
+                moves: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+
+        fn record(&self, from: &Path, to: &Path) {
+            self.moves.borrow_mut().push((
+                from.to_string_lossy().to_string(),
+                to.to_string_lossy().to_string(),
+            ));
+        }
+
+        /// Whether the worktree was moved out and then back to where it was.
+        fn was_put_back(&self) -> bool {
+            let moves = self.moves.borrow();
+            moves.len() == 2
+                && moves[0].0 == self.path
+                && moves[1] == (moves[0].1.clone(), self.path.clone())
+        }
+    }
+
+    /// The review's first order: the branch is alone on its repo row when
+    /// the move is planned, and a branch is added to the row while the
+    /// worktree is being relocated. Carrying the row across would leave the
+    /// added branch in the source project on the target's repo row. The move
+    /// is refused, nothing is re-parented and the worktree is put back.
+    #[test]
+    fn a_branch_added_while_the_worktree_moves_refuses_the_move() {
+        let f = move_fixture();
+        let worktree = MovedWorktree::for_branch(&f);
+        let added = store::Branch::new(&f.source.id, "added-meanwhile", "origin/main")
+            .with_project_repo(&f.repo.id);
+
+        let err = apply_branch_move_with(&f.store, &f.branch.id, &f.target.id, &|_, from, to| {
+            worktree.record(from, to);
+            if f.store.get_branch(&added.id).unwrap().is_none() {
+                // What `add_project_branch` writes, on no lock the move holds.
+                f.store.create_branch(&added).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap_err();
+
+        assert_eq!(err, store::STALE_PLACEMENT);
+        assert!(worktree.was_put_back(), "{:?}", worktree.moves.borrow());
+        // The repo row is still the source's, and both branches are on it
+        // there. Neither is left on another project's row.
+        let repo = f.store.get_project_repo(&f.repo.id).unwrap().unwrap();
+        assert_eq!(repo.project_id, f.source.id);
+        for id in [&f.branch.id, &added.id] {
+            let branch = f.store.get_branch(id).unwrap().unwrap();
+            assert_eq!(branch.project_id, f.source.id);
+            assert_eq!(branch.project_repo_id.as_deref(), Some(f.repo.id.as_str()));
+        }
+        assert!(f.store.list_project_repos(&f.target.id).unwrap().is_empty());
+        assert_eq!(
+            f.store
+                .get_workdir_for_branch(&f.branch.id)
+                .unwrap()
+                .unwrap()
+                .path,
+            worktree.path
+        );
+
+        // Made again, the move sees the sibling and clones the row for the
+        // moved branch, leaving the source's row to the added one.
+        apply_branch_move_with(&f.store, &f.branch.id, &f.target.id, &|_, _, _| Ok(())).unwrap();
+        let moved = f.store.get_branch(&f.branch.id).unwrap().unwrap();
+        assert_eq!(moved.project_id, f.target.id);
+        assert_ne!(moved.project_repo_id.as_deref(), Some(f.repo.id.as_str()));
+        let stayed = f.store.get_branch(&added.id).unwrap().unwrap();
+        assert_eq!(stayed.project_repo_id.as_deref(), Some(f.repo.id.as_str()));
+        assert_eq!(
+            f.store
+                .get_project_repo(&f.repo.id)
+                .unwrap()
+                .unwrap()
+                .project_id,
+            f.source.id
+        );
+    }
+
+    /// The review's second order: a sibling shares the repo row when the
+    /// move is planned, so the row is to be cloned, and the sibling is
+    /// deleted while the worktree is being relocated. The clone would leave
+    /// the source's row with no branch, which still counts as attached and
+    /// refuses the repository being added again. The move is refused,
+    /// nothing is written and the worktree is put back.
+    #[test]
+    fn a_sibling_deleted_while_the_worktree_moves_refuses_the_move() {
+        let f = move_fixture();
+        let worktree = MovedWorktree::for_branch(&f);
+        let sibling =
+            store::Branch::new(&f.source.id, "other", "origin/main").with_project_repo(&f.repo.id);
+        f.store.create_branch(&sibling).unwrap();
+
+        let err = apply_branch_move_with(&f.store, &f.branch.id, &f.target.id, &|_, from, to| {
+            worktree.record(from, to);
+            // What deleting the sibling's card writes. The row stays, since
+            // the branch being moved is still on it.
+            f.store.delete_branch_and_unused_repo(&sibling.id).unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+
+        assert_eq!(err, store::STALE_PLACEMENT);
+        assert!(worktree.was_put_back(), "{:?}", worktree.moves.borrow());
+        let branch = f.store.get_branch(&f.branch.id).unwrap().unwrap();
+        assert_eq!(branch.project_id, f.source.id);
+        assert_eq!(branch.project_repo_id.as_deref(), Some(f.repo.id.as_str()));
+        // No row was cloned into the target.
+        assert!(f.store.list_project_repos(&f.target.id).unwrap().is_empty());
+
+        // Made again, the branch is alone on its row and takes it along: the
+        // source project has no row left that would refuse the repository.
+        apply_branch_move_with(&f.store, &f.branch.id, &f.target.id, &|_, _, _| Ok(())).unwrap();
+        assert!(f.store.list_project_repos(&f.source.id).unwrap().is_empty());
+        assert_eq!(
+            f.store
+                .get_project_repo(&f.repo.id)
+                .unwrap()
+                .unwrap()
+                .project_id,
+            f.target.id
+        );
     }
 
     #[test]

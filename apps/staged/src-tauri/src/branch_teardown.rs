@@ -128,6 +128,14 @@ pub(crate) async fn remove_project_repo_impl<R: tauri::Runtime>(
 ///
 /// Every branch on the repo row goes, then the row, as it goes when
 /// [`delete_branch_impl`] deletes its last branch.
+///
+/// Each branch is all-or-nothing, as it is for [`delete_branch_impl`]: its
+/// row is deleted as soon as its own worktree or workspace is gone, and not
+/// once every branch's is. A cleanup that fails stops the removal there. The
+/// branches before it are gone with their rows, and the failed one and the
+/// ones after it are as they were, each still with its checkout, so no
+/// branch is left in the project without one. Removing the repository again
+/// carries on from the failed branch.
 async fn remove_project_repo_with<R, C>(
     services: TeardownServices<R>,
     project_id: String,
@@ -154,13 +162,15 @@ where
     services.stop_work(&branches).await?;
 
     // Run heavy cleanup (worktree removal, remote workspace deletion) off the
-    // main thread so the UI stays responsive for large repos.
+    // main thread so the UI stays responsive for large repos. A branch's row
+    // goes with its own resources (the delete cascades to its commits,
+    // notes, reviews and sessions), before the next branch is touched.
     tauri::async_runtime::spawn_blocking({
         let store = Arc::clone(&store);
-        let branches = branches.clone();
         move || -> Result<(), String> {
             for branch in &branches {
                 cleanup(&store, branch)?;
+                store.delete_branch(&branch.id).map_err(|e| e.to_string())?;
             }
             Ok(())
         }
@@ -168,9 +178,6 @@ where
     .await
     .map_err(|e| format!("Failed to clean up branch resources: {e}"))??;
 
-    for branch in &branches {
-        store.delete_branch(&branch.id).map_err(|e| e.to_string())?;
-    }
     // The row is removed only once no branch is on it. One added while the
     // branches listed above were torn down has had none of that teardown,
     // so it keeps its row instead of losing its repository.

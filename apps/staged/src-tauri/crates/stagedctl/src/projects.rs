@@ -24,8 +24,8 @@ pub use add_branch::{project_add_branch, BranchRequest, ADD_BRANCH_COMMAND};
 use crate::cli::ProjectLocation;
 use crate::client::{Client, CtlError};
 use crate::commands::{
-    branch_summary, find_project, parse, raw_branches_of_repo, repo_address, BranchRow, CmdOutput,
-    Project, RepoAddress, RepoRow,
+    branch_summary, find_project, find_repo_row, normalize_subpath, parse, raw_branches_of_repo,
+    repo_address, BranchRow, CmdOutput, Project, RepoAddress, RepoRow,
 };
 
 /// The dispatch commands behind the two verbs. A Staged from before they
@@ -184,13 +184,6 @@ pub(crate) fn add_repo_args(project_id: &str, repo: &RepoRequest, reason: Option
 // The already-attached check
 // =============================================================================
 
-/// A subpath as the app stores it: without surrounding whitespace or
-/// slashes, and `None` when nothing is left.
-fn normalize_subpath(subpath: Option<&str>) -> Option<&str> {
-    let normalized = subpath?.trim().trim_matches('/').trim();
-    (!normalized.is_empty()).then_some(normalized)
-}
-
 /// Refuse a repo and subpath the project already has, naming the branches
 /// it has there. Repo names compare without case, as GitHub's do. Subpaths
 /// compare exactly, once normalised. The branches are read only for a
@@ -220,14 +213,10 @@ pub(crate) fn ensure_not_attached(
     Err(already_attached(project, existing, &branches))
 }
 
-/// The repo row a project already has for `address`, if any.
+/// The repo row a project already has for `address`, if any: the row
+/// every verb that takes `--repo` finds for it.
 fn find_attached<'a>(attached: &'a [RepoRow], address: &RepoAddress) -> Option<&'a RepoRow> {
-    let wanted_repo = address.github_repo.trim();
-    let wanted_subpath = normalize_subpath(address.subpath.as_deref());
-    attached.iter().find(|row| {
-        row.github_repo.eq_ignore_ascii_case(wanted_repo)
-            && normalize_subpath(row.subpath.as_deref()) == wanted_subpath
-    })
+    find_repo_row(attached, address)
 }
 
 /// The `already_attached` refusal for `existing`, naming the branches the

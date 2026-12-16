@@ -232,12 +232,14 @@ each one leaves behind before choosing:
   they read now, with no session, no parent or child notes, and no
   suggested next steps. The original is untouched.
 - A branch note lands on the destination's branch for the repo and subpath
-  its own branch tracks. A destination that lacks that repo gets it first,
-  the way `stagedctl project add-repo` adds one: a new branch, then a
-  worktree or a clone into the remote workspace and the setup actions, in
-  the background. The output names each repo added. It stays in the
-  project if the transfer then fails, the error names it, and only the
-  user can remove it.
+  its own branch tracks. When the destination has several, that is the one
+  named like the note's branch, and the oldest when none is. A project
+  note's children are placed the same way, each by its own branch. A
+  destination that lacks that repo gets it first, the way `stagedctl
+  project add-repo` adds one: a new branch, then a worktree or a clone
+  into the remote workspace and the setup actions, in the background. The
+  output names each repo added. It stays in the project if the transfer
+  then fails, the error names it, and only the user can remove it.
 
 The app refuses a transfer it cannot make whole, with exit 1 and its own
 reason: a note whose session is still writing it, a move into the project

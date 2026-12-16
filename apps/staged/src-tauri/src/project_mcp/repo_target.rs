@@ -147,15 +147,36 @@ pub(super) fn resolve_repo_target(
     Ok(ResolvedRepoTarget { repo, branch })
 }
 
-/// What `add_project_repo` adds to its error when the repository it was
-/// asked to attach is in the project already: the branches it has there,
+/// What `add_project_repo` adds to `error`, the refusal of its add: the
+/// [`attached_repo_hint`] when the add was refused because the project has
+/// the repository already, and nothing for any other refusal.
+///
+/// An add can fail on an attached repository for another reason, such as a
+/// project that is being transferred. `add_repo_branch` is refused for
+/// that reason too, so pointing at it there would send the agent to a
+/// second refusal.
+pub(super) fn refused_add_hint(
+    store: &Store,
+    project_id: &str,
+    github_repo: &str,
+    subpath: Option<&str>,
+    error: &str,
+) -> Option<String> {
+    if !crate::store::is_already_attached_refusal(error) {
+        return None;
+    }
+    attached_repo_hint(store, project_id, github_repo, subpath)
+}
+
+/// What [`refused_add_hint`] says about a repository that is in the
+/// project already: the branches it has there,
 /// and the tool that adds another, or in a remote project that it cannot
 /// have another. `None` when the project has no such repo row, so the
 /// error stands as it is.
 ///
 /// A missing subpath and a blank one are the same row, as they are to the
 /// index that refuses the second attach.
-pub(super) fn attached_repo_hint(
+fn attached_repo_hint(
     store: &Store,
     project_id: &str,
     github_repo: &str,

@@ -193,14 +193,21 @@ where
     // not be overwritten by the body read before it: from here on the note is
     // the row as it reads now.
     let note = refetch_branch_note(store, &note, mode)?;
-    // A copy into the note's own project lands beside the original. The
-    // lookup would send it to the project's oldest branch on the repo, which
-    // is only the same branch when there is one.
+    // A copy into the note's own project lands beside the original, which
+    // needs no lookup. In another project the note lands on the branch named
+    // like the one it comes from, and on the repo's oldest branch there when
+    // none is: the oldest alone would put the notes of every branch of a
+    // repository on one branch.
     let target_branch = if source_branch.project_id == target.id {
         source_branch
     } else {
         store
-            .find_branch_for_repo(&target.id, &key.github_repo, key.subpath.as_deref())
+            .find_branch_for_repo(
+                &target.id,
+                &key.github_repo,
+                key.subpath.as_deref(),
+                &source_branch.branch_name,
+            )
             .map_err(|e| e.to_string())?
             .ok_or_else(|| {
                 format!(
@@ -406,9 +413,17 @@ fn move_project_note_now(
         .list_child_notes(&note.id)
         .map_err(|e| e.to_string())?
     {
-        let (_, key) = child_repo(store, &note, &child)?;
+        // Each child goes to the branch named like its own, as a branch
+        // note moved on its own does, so the children of two branches of
+        // one repository stay apart where the target has both.
+        let (child_branch, key) = child_repo(store, &note, &child)?;
         let target_branch = store
-            .find_branch_for_repo(&target.id, &key.github_repo, key.subpath.as_deref())
+            .find_branch_for_repo(
+                &target.id,
+                &key.github_repo,
+                key.subpath.as_deref(),
+                &child_branch.branch_name,
+            )
             .map_err(|e| e.to_string())?
             .ok_or_else(|| {
                 format!(
@@ -1382,10 +1397,23 @@ mod tests {
             self.store.create_branch(&branch).map_err(|e| e.to_string())
         }
 
+        /// The target's oldest branch on the repo: the one `attach_repo`
+        /// writes, which has no namesake in `source`.
         fn target_branch(&self) -> Option<Branch> {
             self.store
-                .find_branch_for_repo(&self.target.id, "acme/widgets", Some("apps/web"))
+                .find_branch_for_repo(&self.target.id, "acme/widgets", Some("apps/web"), "")
                 .unwrap()
+        }
+
+        /// A later branch of the repo in `target`, on the row `attach_repo`
+        /// wrote, so the oldest-branch fallback never picks it.
+        fn later_target_branch(&self, name: &str) -> Branch {
+            let oldest = self.target_branch().expect("attach_repo first");
+            let mut branch = Branch::new(&self.target.id, name, "origin/main")
+                .with_project_repo(oldest.project_repo_id.as_deref().unwrap());
+            branch.created_at = oldest.created_at + 1_000;
+            self.store.create_branch(&branch).unwrap();
+            branch
         }
 
         /// A stored attachment on the source branch, written to disk.
@@ -1510,6 +1538,45 @@ mod tests {
         .unwrap();
 
         assert_eq!(moved.branch_id, f.target_branch().unwrap().id);
+    }
+
+    /// The target has two branches of the repo. A note lands on the one
+    /// named like the branch it comes from, not on the oldest, and a note
+    /// from a branch with no namesake there lands on the oldest. A copy
+    /// lands where a move would.
+    #[tokio::test]
+    async fn a_note_lands_on_the_target_branch_named_like_its_own() {
+        let f = fixture();
+        f.attach_repo(RepoKey {
+            github_repo: "acme/widgets".into(),
+            subpath: Some("apps/web".into()),
+        })
+        .unwrap();
+        let oldest = f.target_branch().unwrap();
+        let namesake = f.later_target_branch("feature-2");
+        let later = f.later_source_branch();
+        assert_eq!(later.branch_name, namesake.branch_name);
+        let transfer = |note: &Note, mode| {
+            let id = note.id.clone();
+            let f = &f;
+            async move {
+                transfer_branch_note(&f.store, &id, &f.target.id, mode, never_called)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // From `feature-2`: its namesake, which is not the oldest.
+        let copied = transfer(&f.note_on(&later.id, "Copied", "body"), TransferMode::Copy).await;
+        assert_eq!(copied.branch_id, namesake.id);
+        let moved = transfer(&f.note_on(&later.id, "Moved", "body"), TransferMode::Move).await;
+        assert_eq!(moved.branch_id, namesake.id);
+
+        // From `feature`, which the target has no branch named like: the
+        // oldest, as before.
+        let moved = transfer(&f.note("Findings", "body"), TransferMode::Move).await;
+        assert_eq!(moved.branch_id, oldest.id);
+        assert_ne!(oldest.branch_name, f.source_branch.branch_name);
     }
 
     /// The add-repo step runs before anything about the note changes, so when
@@ -2837,6 +2904,40 @@ mod tests {
             f.store.get_note(&child.id).unwrap().unwrap().branch_id,
             f.target_branch().unwrap().id
         );
+    }
+
+    /// A project note with a child on each of two branches of one repo,
+    /// moved to a project that has that repo with a branch named like the
+    /// second: each child lands on the branch named like its own, and the
+    /// child with no namesake on the oldest. They are not both put on the
+    /// oldest.
+    #[tokio::test]
+    async fn project_note_children_land_on_the_target_branches_named_like_their_own() {
+        let f = fixture();
+        f.attach_repo(RepoKey {
+            github_repo: "acme/widgets".into(),
+            subpath: Some("apps/web".into()),
+        })
+        .unwrap();
+        let oldest = f.target_branch().unwrap();
+        let namesake = f.later_target_branch("feature-2");
+        let later = f.later_source_branch();
+        let (parent, first_child, _) = f.family();
+        let (second_child, _) = f.child_of(&parent, &later.id, "Follow-up");
+
+        transfer_project_note(
+            &f.store,
+            &parent.id,
+            &f.target.id,
+            TransferMode::Move,
+            never_called,
+        )
+        .await
+        .unwrap();
+
+        let landed = |note: &Note| f.store.get_note(&note.id).unwrap().unwrap().branch_id;
+        assert_eq!(landed(&second_child), namesake.id);
+        assert_eq!(landed(&first_child), oldest.id);
     }
 
     /// `sessions.branch_id` is the branch queue's scheduling key; a child

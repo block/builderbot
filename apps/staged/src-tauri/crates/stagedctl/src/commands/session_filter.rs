@@ -2,11 +2,14 @@
 
 use std::collections::HashSet;
 
-use super::{repo_address, BranchRow, Project, RepoAddress, RepoRow};
+use super::{find_repo_row, repo_address, BranchRow, Project, RepoAddress, RepoRow};
 use crate::client::CtlError;
 
 /// The ids of the branches `session list --repo [--branch]` keeps: every
 /// branch the project has of the repo, or the one `--branch` names.
+///
+/// The repo is found the way every verb finds one (see [`find_repo_row`]),
+/// so an address `project add-branch` takes is one this takes.
 ///
 /// A name the repo has no branch of is an error, not an empty filter, which
 /// would print as "no sessions" for a mistyped name. A repo with no branch
@@ -19,22 +22,16 @@ pub(super) fn session_branch_filter(
     branch_flag: Option<&str>,
 ) -> Result<HashSet<String>, CtlError> {
     let address = RepoAddress::parse(repo_flag)?;
-    let repo = repos
-        .iter()
-        .find(|r| {
-            r.github_repo.eq_ignore_ascii_case(&address.github_repo)
-                && r.subpath.as_deref() == address.subpath.as_deref()
-        })
-        .ok_or_else(|| {
-            CtlError::command(
-                "not_found",
-                format!(
-                    "project {:?} has no repo {}",
-                    project.name,
-                    repo_address(&address.github_repo, address.subpath.as_deref())
-                ),
-            )
-        })?;
+    let repo = find_repo_row(repos, &address).ok_or_else(|| {
+        CtlError::command(
+            "not_found",
+            format!(
+                "project {:?} has no repo {}",
+                project.name,
+                repo_address(&address.github_repo, address.subpath.as_deref())
+            ),
+        )
+    })?;
     let on_repo: Vec<&BranchRow> = branches
         .iter()
         .filter(|b| b.project_repo_id.as_deref() == Some(repo.id.as_str()))
@@ -127,6 +124,34 @@ mod tests {
         assert_eq!(
             kept("acme/widgets:services/auth", Some("mt/fix-login")).unwrap(),
             vec!["b3"]
+        );
+    }
+
+    /// The subpath is compared as `project add-repo` and `project
+    /// add-branch` compare it: without surrounding slashes or whitespace.
+    /// A hand-typed spelling of an address those verbs take is taken here.
+    #[test]
+    fn a_subpath_is_matched_however_it_is_typed() {
+        for typed in [
+            "acme/widgets:services/auth",
+            "acme/widgets:/services/auth/",
+            "acme/widgets:services/auth/",
+            "ACME/Widgets: services/auth ",
+        ] {
+            assert_eq!(kept(typed, None).unwrap(), vec!["b3"], "{typed}");
+            assert_eq!(
+                kept(typed, Some("mt/fix-login")).unwrap(),
+                vec!["b3"],
+                "{typed}"
+            );
+        }
+        // A subpath that is only slashes is the repo's root.
+        assert_eq!(kept("acme/widgets:/", None).unwrap(), vec!["b1", "b2"]);
+        // Another directory is still another repo row.
+        let err = kept("acme/widgets:/services/", None).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "not_found: project \"Fix login\" has no repo acme/widgets:/services/"
         );
     }
 

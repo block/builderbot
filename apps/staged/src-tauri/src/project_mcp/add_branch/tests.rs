@@ -454,7 +454,7 @@ fn the_tool_resolves_then_writes_then_sets_up() {
         "{add_repo}"
     );
     assert!(
-        add_repo.contains("repo_target::attached_repo_hint("),
+        add_repo.contains("repo_target::refused_add_hint("),
         "{add_repo}"
     );
     let rest = &tools[tools.find(end).expect(end)..];

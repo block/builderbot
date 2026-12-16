@@ -1284,15 +1284,18 @@ impl ProjectToolsHandler {
             Err(e) => {
                 // A repository the project already has is the refusal an
                 // agent can act on: what it wants is usually another branch
-                // of it, which is `add_repo_branch`'s to add.
+                // of it, which is `add_repo_branch`'s to add. Only that
+                // refusal gets the hint.
                 let attached = github_repo.clone();
+                let refusal = e.clone();
                 let hint = self
                     .blocking(move |handler| {
-                        repo_target::attached_repo_hint(
+                        repo_target::refused_add_hint(
                             &handler.store,
                             &handler.project_id,
                             &attached,
                             subpath.as_deref(),
+                            &refusal,
                         )
                     })
                     .await
@@ -1331,8 +1334,8 @@ impl ProjectToolsHandler {
 }
 
 /// `add_project_repo`'s answer when the add was refused. `attached_hint` is
-/// [`repo_target::attached_repo_hint`]: what to do instead when the
-/// repository is in the project already.
+/// [`repo_target::refused_add_hint`]: what to do instead when the add was
+/// refused because the repository is in the project already.
 fn add_repo_error(error: &str, attached_hint: Option<&str>) -> String {
     match attached_hint {
         Some(hint) => format!("Error adding repo: {error} {hint}"),

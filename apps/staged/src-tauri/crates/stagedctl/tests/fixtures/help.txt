@@ -20,7 +20,9 @@ fallback to the instance file.
 Addressing:
   <project>   a project name or id, as printed by `stagedctl project list`
   --repo      a repo address of the form <owner>/<repo>[:<subpath>], as
-              printed by `stagedctl project get <project>`
+              printed by `stagedctl project get <project>`. Every verb
+              compares the repo's name without case, and the subpath
+              without slashes or spaces around it
   --branch    with --repo, a branch name as printed by `stagedctl project
               get <project>`; needed only when the repo has several
               branches in the project
@@ -944,8 +946,9 @@ its id, so its reference still resolves, and what comes with it depends
 on its kind:
 
   branch note    lands on the destination's branch for the repo and
-                 subpath the note's branch tracks (the oldest such
-                 branch, when the destination has several). Its session
+                 subpath the note's branch tracks. When the destination
+                 has several, that is the one named like the note's
+                 branch, and the oldest when none is. Its session
                  comes with it, so the transcript stays with the note,
                  and so do the images and videos in its body. Its link
                  to the project note it was written under is dropped,
@@ -955,9 +958,10 @@ on its kind:
   project note   lands in the destination project with its session and
                  media, and takes its child notes along. Each child
                  lands, with its own session, on the destination's
-                 branch for its repo and subpath, still linked to the
-                 project note. The output lists each child by its
-                 reference, with the repo and branch it landed on.
+                 branch for its repo and subpath, chosen as for a
+                 branch note, still linked to the project note. The
+                 output lists each child by its reference, with the
+                 repo and branch it landed on.
                  If the app cannot read the children back once the
                  move is done, the output says so and --json has
                  `children: null`. They moved all the same.
@@ -1042,12 +1046,13 @@ videos in the body, and nothing else:
   - no suggested next steps.
 
 A copy of a branch note lands on the destination's branch for the repo
-and subpath the note's branch tracks. A destination that does not track
-that repo gets it first, as in `stagedctl note move`, and the output
-names it. The repo stays in the project when the copy then fails, and
-the error names it. A title another note on the landing branch has gets
-a number: "<title> (2)". A copy of a project note lands in the
-destination project and never adds a repo.
+and subpath the note's branch tracks, the one `stagedctl note move`
+would put it on. A destination that does not track that repo gets it
+first, as in `stagedctl note move`, and the output names it. The repo
+stays in the project when the copy then fails, and the error names it.
+A title another note on the landing branch has gets a number:
+"<title> (2)". A copy of a project note lands in the destination
+project and never adds a repo.
 
 --to may be the project the note is already in. That duplicates the
 note beside the original, on the same branch for a branch note.

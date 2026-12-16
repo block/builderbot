@@ -2114,9 +2114,10 @@ export function getNoteRepo(noteId: string): Promise<ProjectRepo | null> {
 
 /**
  * Move a branch note into another project. The note lands on that project's
- * branch for the same repo + subpath; when the project doesn't track the repo
- * yet it is added first, through the regular add-repo path. Rejects a move
- * into the note's current project.
+ * branch for the same repo + subpath: the one named like the note's branch
+ * when the project has several, else the oldest. When the project doesn't
+ * track the repo yet it is added first, through the regular add-repo path.
+ * Rejects a move into the note's current project.
  *
  * The backend publishes `notes-changed` for both branches (and a project
  * change when a repo was added), so timelines and the sidebar refresh on

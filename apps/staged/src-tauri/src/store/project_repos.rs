@@ -44,7 +44,7 @@ impl Store {
                     .map(|s| format!(" at subpath '{s}'"))
                     .unwrap_or_default();
                 return Err(StoreError(format!(
-                    "Repository '{}'{} is already attached to this project.",
+                    "Repository '{}'{} {ALREADY_ATTACHED}",
                     repo.github_repo, subpath_hint
                 )));
             }
@@ -218,6 +218,18 @@ pub(super) fn remove_unused_repo_row(
         elect_primary_repo(tx, &project_id, now)?;
     }
     Ok(Some(project_id))
+}
+
+/// How [`Store::create_project_repo`]'s refusal of a repo + subpath the
+/// project already has ends.
+const ALREADY_ATTACHED: &str = "is already attached to this project.";
+
+/// Whether `error` is [`Store::create_project_repo`]'s refusal of a repo +
+/// subpath the project already has, as opposed to any other reason an add
+/// can fail for. The refusal travels as text, so it is told by its wording,
+/// which is written here and nowhere else.
+pub(crate) fn is_already_attached_refusal(error: &str) -> bool {
+    error.starts_with("Repository '") && error.ends_with(ALREADY_ATTACHED)
 }
 
 fn is_duplicate_project_repo_error(err: &rusqlite::Error) -> bool {

@@ -26,8 +26,9 @@
 //! - The fork point of the branch and its base, from the base's reflog
 //!   (`git merge-base --fork-point`), when it is not the merge base. Asked
 //!   only for a branch whose base is a stack parent.
-//! - The head of a merged pull request of another project branch, when it
-//!   is in the branch's history and has commits the base lacks.
+//! - The head of a pull request of another project branch that was merged
+//!   into this branch's base, when it is in the branch's history and has
+//!   commits the base lacks.
 //!
 //! When both are found, the one that brings more commits is the upper one
 //! and is the old tip. A tie goes to the merged head. That is the rule of
@@ -38,6 +39,15 @@
 //! The replay starts after the old tip, and leaves out what the base
 //! already has, as a rebase always does (see [`FIND_REPLAY_FROM`] for the
 //! branch that merged its base in).
+//!
+//! The old tip is a guess. A commit that was once the tip of the parent on
+//! origin and is no longer on it reads as one the parent dropped, and it
+//! may be one that was moved to this branch on purpose. So a restack that
+//! leaves commits behind first keeps the branch's head at a ref
+//! ([`PRE_RESTACK_REF_PREFIX`], see [`keep_old_head_statement`]), and its
+//! output lists the commits that stay behind and the command that puts the
+//! branch back as it was ([`REPORT_OLD_TIP`]). A restack that cannot keep
+//! the head does not rebase.
 //!
 //! Unlike the flags, this is shell: it runs as a pipeline step in the
 //! checkout, local or in a workspace, after the step that fetched the base.
@@ -56,6 +66,16 @@ use super::stack_flags::{is_commit_id, StackFlagsQuery, MAX_MERGED_PARENTS};
 /// How the squash guard's refusal starts. The pipeline step's output is all
 /// the user is shown of it.
 pub const RESTACK_FIRST: &str = "Restack first";
+
+/// Where a restack that leaves commits behind keeps the branch as it was:
+/// this, then the branch's name. The ref is in the clone the restack ran
+/// in, is written over by the branch's next restack, and is not pushed.
+pub const PRE_RESTACK_REF_PREFIX: &str = "refs/staged/pre-restack/";
+
+/// Where the head is kept, by commit id, when the ref named after the
+/// branch cannot be written. Git refuses `<prefix>a` while `<prefix>a/b`
+/// exists and the other way round, and the refs of deleted branches stay.
+pub const PRE_RESTACK_REF_BY_COMMIT_PREFIX: &str = "refs/staged/pre-restack-at/";
 
 /// The merged heads the statements ask about: commit ids only, in pull
 /// request order. The loop keeps the first of several heads that bring the
@@ -145,14 +165,66 @@ const FIND_REPLAY_FROM: &str = concat!(
     "fi"
 );
 
-/// What a restack prints before it rebases, when it found an old tip.
+/// Keeps the branch as it is before a restack that leaves commits behind:
+/// its head is written to [`PRE_RESTACK_REF_PREFIX`]`<branch>`, and the ref
+/// is left in `$recover_ref` with the head in `$old_head`. A detached HEAD
+/// goes by `HEAD`, which is no branch's name.
+///
+/// When that ref cannot be written, the head is kept under
+/// [`PRE_RESTACK_REF_BY_COMMIT_PREFIX`] by its commit id, which no other
+/// ref can be in the way of. When that fails too, the command fails with
+/// the branch untouched: the commits a restack leaves behind are on no
+/// branch, and without the ref only the reflog has them.
+fn keep_old_head_statement() -> String {
+    format!(
+        concat!(
+            "if [ -n \"$old_tip\" ]; then ",
+            "old_head=$(git rev-parse --verify --quiet 'HEAD^{{commit}}') || fail \"cannot resolve HEAD\"; ",
+            "restack_branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null) || restack_branch=HEAD; ",
+            "recover_ref=\"{by_branch}$restack_branch\"; ",
+            "if ! git update-ref \"$recover_ref\" \"$old_head\" 2>/dev/null; then ",
+            "recover_ref=\"{by_commit}$old_head\"; ",
+            "kept=$(git update-ref \"$recover_ref\" \"$old_head\" 2>&1) ",
+            "|| fail \"cannot keep this branch as it is at $recover_ref before the restack, so nothing was rebased: $kept\"; ",
+            "fi; ",
+            "fi"
+        ),
+        by_branch = PRE_RESTACK_REF_PREFIX,
+        by_commit = PRE_RESTACK_REF_BY_COMMIT_PREFIX,
+    )
+}
+
+/// What a restack prints before it rebases, when it found an old tip: how
+/// many commits stay behind, which ones (newest first, 50 at most, then how
+/// to list the rest), where the branch is kept as it was, and the
+/// command that puts it back. The command names the commit and not the ref,
+/// so it needs no quoting and still says the same thing after the branch's
+/// next restack has written over the ref.
 const REPORT_OLD_TIP: &str = concat!(
     "if [ -n \"$old_tip\" ]; then ",
     "printf 'Restack: %s commit(s) up to %s belong to the parent of this branch and stay behind. ",
-    "The commits after it are replayed onto %s.\\n\\n' ",
+    "The commits after it are replayed onto %s.\\n' ",
     "\"$carried\" \"$(git rev-parse --short \"$old_tip\")\" \"$onto\"; ",
+    "printf 'The commits that stay behind:\\n'; ",
+    "git log --format='  %h %s' --max-count=50 \"$onto..$old_tip\" 2>&1 || true; ",
+    "if [ \"$carried\" -gt 50 ]; then ",
+    "printf '  ... and %s more: git log %s..%s\\n' \"$((carried - 50))\" \"$onto\" \"$old_tip\"; ",
+    "fi; ",
+    "printf 'This branch as it was before the restack, with those commits, is kept at %s. ",
+    "To put it back: git reset --hard %s\\n\\n' \"$recover_ref\" \"$old_head\"; ",
     "fi"
 );
+
+/// The statements a restack runs before it rebases, once `$onto` and HEAD
+/// are known to resolve: find the old tip and where the replay starts, keep
+/// the branch as it is when commits will be left behind, and say so.
+fn restack_statements(query: StackFlagsQuery<'_>) -> Vec<String> {
+    let mut statements = find_old_tip_statements(query);
+    statements.push(FIND_REPLAY_FROM.to_string());
+    statements.push(keep_old_head_statement());
+    statements.push(REPORT_OLD_TIP.to_string());
+    statements
+}
 
 /// The shell command that rebases the current branch onto `onto_ref` and
 /// leaves behind the commits it carries of its parent.
@@ -161,24 +233,28 @@ const REPORT_OLD_TIP: &str = concat!(
 /// a project with no merged pull request head to look for) this is
 /// [`rebase_preserving_merge_edits_command`], byte for byte. Otherwise it
 /// is that command with the statements that find the old tip in front of
-/// the rebase. With an old tip, the commits after it that `onto_ref` lacks
-/// are replayed onto `onto_ref` and the command says how many stay behind.
-/// With none, it runs the same `git rebase` as the plain command and prints
-/// what that prints.
+/// the rebase. With an old tip, the branch's head is first kept at a ref
+/// (see [`PRE_RESTACK_REF_PREFIX`]), the commits after the old tip that
+/// `onto_ref` lacks are replayed onto `onto_ref`, and the command lists the
+/// commits that stay behind with the command that puts the branch back.
+/// With none, it runs the same `git rebase` as the plain command, writes no
+/// ref and prints what that prints.
 pub fn restack_command(onto_ref: &str, query: StackFlagsQuery<'_>) -> String {
     if !query.asks_git() {
         return rebase_preserving_merge_edits_command(onto_ref);
     }
-    let mut statements = find_old_tip_statements(query);
-    statements.push(FIND_REPLAY_FROM.to_string());
-    statements.push(REPORT_OLD_TIP.to_string());
-    restack_preserving_merge_edits_command(onto_ref, &statements)
+    restack_preserving_merge_edits_command(onto_ref, &restack_statements(query))
 }
 
 /// The shell command that refuses, with exit status 1 and a message that
 /// starts with [`RESTACK_FIRST`], when the current branch carries commits
 /// of its parent that `base_ref` does not have. A squash of such a branch
 /// would fold them into its commit.
+///
+/// It judges against `base_ref` as the clone has it, so it is for after a
+/// fetch of the base. Before one, a parent that was merged with a merge
+/// commit reads as carried: the stale base lacks the parent's commits, and
+/// the fetched one has them.
 ///
 /// `None` for a `query` that asks nothing: such a branch gets no guard. The
 /// command changes nothing and exits 0 whenever it finds no old tip, so the
@@ -237,13 +313,14 @@ pub fn restack_by_hand_note(onto_ref: &str, query: StackFlagsQuery<'_>) -> Strin
         return String::new();
     };
     format!(
-        " This branch may carry commits that belong to the branch it was stacked on, because that branch was rewritten or squash-merged. A plain rebase would replay them. Before you rebase, look for the parent's last commit on this branch: {places}. With several candidates, take the one with the most commits `{onto_ref}` lacks. If there is one, replay only the commits after it: `git rebase --signoff --onto {onto_ref} <that commit>`. If there is none, rebase as usual."
+        " This branch may carry commits that belong to the branch it was stacked on, because that branch was rewritten or squash-merged. A plain rebase would replay them. Before you rebase, look for the parent's last commit on this branch: {places}. With several candidates, take the one with the most commits `{onto_ref}` lacks. If there is one, first keep the branch as it is, since the commits up to that one will be on no branch afterwards: `git update-ref {PRE_RESTACK_REF_PREFIX}<this branch's name> HEAD`. Then replay only the commits after it: `git rebase --signoff --onto {onto_ref} <that commit>`. In your report, list the commits that were left behind (`git log --oneline {onto_ref}..<that commit>`) and say that `git reset --hard <the branch's head from before the rebase>` puts the branch back with them. If there is none, rebase as usual."
     )
 }
 
 /// A paragraph for an agent that has to do the squash by hand (the fetch
-/// failed, so the guard never saw what the fetch brings): how to make the
-/// guard's check once the fetch works, and to stop when it finds something.
+/// failed, and the guard runs only after a fetch that worked): how to make
+/// the guard's check once the fetch works, and to stop when it finds
+/// something.
 /// Empty for a `query` that asks nothing. It starts with a space, to follow
 /// a sentence.
 pub fn squash_by_hand_note(base_ref: &str, query: StackFlagsQuery<'_>) -> String {

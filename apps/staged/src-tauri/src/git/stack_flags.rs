@@ -18,9 +18,12 @@
 //!   --fork-point` finds it. A clone with no reflog for the parent has no
 //!   answer, which reads as "not rewritten".
 //! - `contains_merged_parent`: the head of a merged pull request of another
-//!   project branch is in the branch's history and not in its base. That is
-//!   a parent that was squash-merged, or rebase-merged, after which the
-//!   branch was retargeted onto the parent's base.
+//!   project branch, one that was merged into this branch's base, is in the
+//!   branch's history and not in its base. That is a parent that was
+//!   squash-merged, or rebase-merged, after which the branch was retargeted
+//!   onto the parent's base. Which heads those are is the caller's to say
+//!   (`stack::git_flag_inputs`): git cannot tell such a head from one that
+//!   was merged into this branch.
 //!
 //! With either of the last two set, the branch's diff, commit list and
 //! review range include the parent's commits; [`ParentCommits`] says which.
@@ -116,7 +119,9 @@ pub struct StackFlagsQuery<'a> {
     /// The branch's base is a stack parent, in the project or outside it,
     /// and not the repository's default branch.
     pub stacked: bool,
-    /// Merged pull request heads that could be on the branch.
+    /// Heads of pull requests that were merged into the branch's base,
+    /// which could be on the branch. Any of them that is, with commits the
+    /// base lacks, is read as a parent's.
     pub merged_parents: &'a [MergedParentHead],
 }
 

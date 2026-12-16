@@ -20,6 +20,16 @@ function branches(count: number): string {
   return count === 1 ? '1 branch' : `${count} branches`;
 }
 
+/**
+ * Where the commits a restack leaves behind can be found again. Which ones
+ * they are is decided in the checkout when the restack runs, after the push
+ * of the branch under it, so the dialog cannot name them. The restack's
+ * output does, and the app keeps the branch as it was at a ref (see
+ * `git/restack.rs`).
+ */
+export const LEFT_BEHIND_RECOVERY =
+  "Which commits a branch leaves behind is decided when its restack runs, so they are not listed here. The restack's output lists them, and gives the command that puts the branch back as it was: its head from before is kept in its checkout at refs/staged/pre-restack/<branch>.";
+
 export interface RestackChildrenCopy {
   /** What is about to be queued, over the list of branches. */
   intro: string;
@@ -53,6 +63,7 @@ export function restackChildrenCopy(
     : `${stacked}. Restack and force-push ${them}${one ? '' : ', from the bottom up'}?`;
   const consequences = [
     'Each branch is rebased onto the branch under it as origin has it, which leaves behind the commits it carries from that branch. It is then force-pushed.',
+    LEFT_BEHIND_RECOVERY,
   ];
   if (plan.waitsForPush) {
     consequences.push(

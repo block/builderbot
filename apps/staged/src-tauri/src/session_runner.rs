@@ -13738,19 +13738,20 @@ draft file (its path is in your instructions), counting from the first non-blank
     /// words. A completed session would read as a squash that made no commit.
     #[test]
     fn a_squash_its_guard_refused_reports_restack_first() {
+        // The guard follows the fetch, which is the step before it.
         let steps = vec![
-            abort_step("Check for a parent's commits"),
             abort_step("Fetch latest base"),
+            abort_step("Check for a parent's commits"),
         ];
         let refusal = format!(
             "{}: 2 commit(s) up to abc1234 on this branch belong to its parent.\n",
             crate::git::RESTACK_FIRST
         );
         let (store, config) =
-            store_with_aborted_pipeline(PipelineKind::Squash, &steps, 0, Some(&refusal));
+            store_with_aborted_pipeline(PipelineKind::Squash, &steps, 1, Some(&refusal));
 
         assert_eq!(
-            aborted_pipeline_error(&config, &store, 0).unwrap(),
+            aborted_pipeline_error(&config, &store, 1).unwrap(),
             "Check for a parent's commits failed:\n\nRestack first: 2 commit(s) up to abc1234 on this branch belong to its parent."
         );
     }

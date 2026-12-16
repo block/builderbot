@@ -192,7 +192,9 @@ fn a_merged_branch_under_another_subpath_of_the_repository_counts() {
 
 /// A merged branch that was stacked on this one, directly or through
 /// another branch, was merged into it. Its head is on this branch by design
-/// and is not a parent's.
+/// and is not a parent's. Nor is the head of the branch a branch is still
+/// based on: that pull request went into another branch, and its commits
+/// are under this branch's base.
 #[test]
 fn a_merged_branch_stacked_on_this_one_is_not_a_merged_parent() {
     let store = Store::in_memory().unwrap();
@@ -216,7 +218,103 @@ fn a_merged_branch_stacked_on_this_one_is_not_a_merged_parent() {
     assert!(flags.inputs_for(&api.id).merged_parents.is_empty());
     // `tests` was merged into `ui`, and `ui` is under `tests`.
     assert!(flags.inputs_for(&ui.id).merged_parents.is_empty());
-    assert_eq!(merged_numbers(&flags.inputs_for(&tests.id)), [102]);
+    // `ui` was merged into `api`, and `tests` is still based on `ui`.
+    assert!(flags.inputs_for(&tests.id).merged_parents.is_empty());
+}
+
+/// A merged head is a parent's only when its pull request went into the
+/// branch this one is based on: the merged branch's stored base is this
+/// branch's base, in either spelling. That is the parent that was
+/// squash-merged, after which this branch was retargeted onto its base.
+#[test]
+fn a_merged_head_counts_only_when_it_was_merged_into_this_branchs_base() {
+    let store = Store::in_memory().unwrap();
+    let (project, repo) = project_with_repo(&store);
+    // Merged into `main`, stored without `origin/`.
+    branch_with_pr(
+        &store,
+        &repo,
+        ("api", "main", 10),
+        (101, "MERGED", Some(&sha('a'))),
+    );
+    // Merged into `release`.
+    branch_with_pr(
+        &store,
+        &repo,
+        ("hotfix", "origin/release", 20),
+        (102, "MERGED", Some(&sha('b'))),
+    );
+    // Merged into `mid`, a branch the project does not have.
+    branch_with_pr(
+        &store,
+        &repo,
+        ("leaf", "origin/mid", 30),
+        (103, "MERGED", Some(&sha('c'))),
+    );
+    let on_main = branch_on(&store, &repo, "on-main", "origin/main", 40);
+    let on_release = branch_on(&store, &repo, "on-release", "origin/release", 50);
+    let on_api = branch_on(&store, &repo, "on-api", "origin/api", 60);
+
+    let flags = ProjectStackFlags::read(&store, &project.id);
+
+    assert_eq!(merged_numbers(&flags.inputs_for(&on_main.id)), [101]);
+    assert_eq!(merged_numbers(&flags.inputs_for(&on_release.id)), [102]);
+    // Still based on the merged `api`: nothing was merged into `api`.
+    assert!(flags.inputs_for(&on_api.id).merged_parents.is_empty());
+}
+
+/// The repository's default branch attached as a branch is its own base,
+/// so a pull request merged into it has the base it has. The links say
+/// that branch was stacked on it, and its head is not asked about.
+#[test]
+fn a_branch_merged_into_a_branch_that_is_its_own_base_is_not_a_merged_parent() {
+    let store = Store::in_memory().unwrap();
+    let (project, repo) = project_with_repo(&store);
+    let main = branch_on(&store, &repo, "main", "origin/main", 10);
+    branch_with_pr(
+        &store,
+        &repo,
+        ("feat", "origin/main", 20),
+        (101, "MERGED", Some(&sha('a'))),
+    );
+    let other = branch_on(&store, &repo, "other", "origin/main", 30);
+
+    let flags = ProjectStackFlags::read(&store, &project.id);
+
+    assert!(flags.inputs_for(&main.id).merged_parents.is_empty());
+    // A sibling on `main` is still asked: `feat` may have been its parent.
+    assert_eq!(merged_numbers(&flags.inputs_for(&other.id)), [101]);
+}
+
+/// The cap counts the heads that could be a parent's, so merged branches
+/// with another base do not push them out.
+#[test]
+fn merged_branches_with_another_base_do_not_use_up_the_cap() {
+    let store = Store::in_memory().unwrap();
+    let (project, repo) = project_with_repo(&store);
+    let current = branch_on(&store, &repo, "current", "origin/main", 1);
+    branch_with_pr(
+        &store,
+        &repo,
+        ("parent", "origin/main", 2),
+        (500, "MERGED", Some(&sha('f'))),
+    );
+    for number in 1..=MAX_MERGED_PARENTS as u64 {
+        branch_with_pr(
+            &store,
+            &repo,
+            (
+                &format!("elsewhere-{number}"),
+                "origin/release",
+                100 + number as i64,
+            ),
+            (number, "MERGED", Some(&format!("{number:040x}"))),
+        );
+    }
+
+    let inputs = ProjectStackFlags::read(&store, &project.id).inputs_for(&current.id);
+
+    assert_eq!(merged_numbers(&inputs), [500]);
 }
 
 /// The newest merged branches are kept when a project holds more than one

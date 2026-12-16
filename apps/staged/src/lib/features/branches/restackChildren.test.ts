@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  LEFT_BEHIND_RECOVERY,
   restackChildrenCopy,
   restackLeftOutHeading,
   restackQueuedSummary,
@@ -30,6 +31,7 @@ describe('restackChildrenCopy', () => {
     expect(copy.submitting).toBe('Queueing…');
     expect(copy.consequences).toEqual([
       'Each branch is rebased onto the branch under it as origin has it, which leaves behind the commits it carries from that branch. It is then force-pushed.',
+      "Which commits a branch leaves behind is decided when its restack runs, so they are not listed here. The restack's output lists them, and gives the command that puts the branch back as it was: its head from before is kept in its checkout at refs/staged/pre-restack/<branch>.",
       'A branch waits for the push of the branch under it. If a restack or a push fails, the branches stacked on that branch are skipped and the others carry on.',
       "'feat-a' itself is not rebased or pushed. The work is queued on each branch's card, where it can be stopped.",
     ]);
@@ -44,17 +46,20 @@ describe('restackChildrenCopy', () => {
 
     expect(copy.intro).toBe("1 branch is stacked on 'feat-a'. Restack and force-push it?");
     expect(copy.submit).toBe('Restack and Force Push 1 branch');
-    expect(copy.consequences).toHaveLength(2);
+    expect(copy.consequences).toHaveLength(3);
+    // The force push is what takes the commits a restack leaves behind off
+    // origin, so every confirmation says where they can be found again.
+    expect(copy.consequences[1]).toBe(LEFT_BEHIND_RECOVERY);
     expect(copy.consequences.join(' ')).not.toContain('waits for the push of the branch under it');
   });
 
   it("says the restacks wait when the branch's own push is on its way", () => {
     const copy = restackChildrenCopy({ branchName: 'feat-a', waitsForPush: true, steps: chain });
 
-    expect(copy.consequences[1]).toBe(
+    expect(copy.consequences[2]).toBe(
       "Nothing starts until the push of 'feat-a' that is on its way has finished."
     );
-    expect(copy.consequences).toHaveLength(4);
+    expect(copy.consequences).toHaveLength(5);
   });
 
   it('says why it is offered after "Rebase and force push", and still asks', () => {

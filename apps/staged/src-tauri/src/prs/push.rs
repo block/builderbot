@@ -312,9 +312,43 @@ pub(crate) async fn has_unpushed_commits_impl(
         .map_err(|e| format!("has_unpushed_commits task failed: {e}"))?
 }
 
-/// [`has_unpushed_commits_impl`]'s work: whether the branch's checkout has
-/// commits its branch on origin lacks, by the clone's remote-tracking ref.
-/// Nothing is fetched. A branch that is not on origin has.
+/// Whether `local_branch` of a clone several branches may share has commits
+/// that `origin/<remote_branch>` lacks, by the clone's remote-tracking ref.
+/// A branch that is not on origin has. `run_git` runs git in the clone.
+///
+/// The branch's own ref is compared, not HEAD. A workspace has one clone
+/// per repository, and two branches of the repository (two subpaths) share
+/// it, so HEAD is whichever of them was checked out last. A push names its
+/// local branch in a refspec and runs from any HEAD; asking HEAD whether
+/// that push landed would answer for the sibling. With HEAD on a branch
+/// stacked on this one the answer was "unpushed" for a pushed branch, and
+/// with HEAD on a branch origin already has it was "pushed" for one with
+/// commits still to push.
+///
+/// A clone that has no such local branch cannot say, which is an error.
+pub(super) fn clone_branch_has_unpushed_commits<F>(
+    run_git: F,
+    local_branch: &str,
+    remote_branch: &str,
+) -> Result<bool, String>
+where
+    F: Fn(&[&str]) -> Result<String, String>,
+{
+    let remote_ref = format!("origin/{remote_branch}");
+    // Remote tracking branch doesn't exist — all commits are unpushed
+    if run_git(&["rev-parse", "--verify", &remote_ref]).is_err() {
+        return Ok(true);
+    }
+    let rev_range = format!("{remote_ref}..refs/heads/{local_branch}");
+    let output = run_git(&["rev-list", &rev_range])?;
+    Ok(!output.trim().is_empty())
+}
+
+/// [`has_unpushed_commits_impl`]'s work: whether the branch has commits its
+/// branch on origin lacks, by the clone's remote-tracking ref. Nothing is
+/// fetched. A branch that is not on origin has. A local branch is read in
+/// its own worktree, whose HEAD it is. A remote one is read by its ref in
+/// the workspace's clone ([`clone_branch_has_unpushed_commits`]).
 ///
 /// Reads the store and waits on git, so not for a runtime worker. Besides
 /// the command, this is what says whether a push that ended `completed`
@@ -342,25 +376,14 @@ pub(crate) fn branch_has_unpushed_commits(
             &branch.branch_name,
             &branch.base_branch,
         );
-        let remote_ref = format!("origin/{remote_branch}");
-        // Remote tracking branch doesn't exist — all commits are unpushed
-        if crate::branches::run_workspace_git(
-            workspace_name,
-            repo_subpath.as_deref(),
-            &["rev-parse", "--verify", &remote_ref],
-        )
-        .is_err()
-        {
-            return Ok(true);
-        }
-        let rev_range = format!("{remote_ref}..HEAD");
-        let output = crate::branches::run_workspace_git(
-            workspace_name,
-            repo_subpath.as_deref(),
-            &["rev-list", &rev_range],
-        )
-        .map_err(|e| e.to_string())?;
-        return Ok(!output.trim().is_empty());
+        return clone_branch_has_unpushed_commits(
+            |args| {
+                crate::branches::run_workspace_git(workspace_name, repo_subpath.as_deref(), args)
+                    .map_err(|e| e.to_string())
+            },
+            &branch.branch_name,
+            &remote_branch,
+        );
     }
 
     let workdir = store

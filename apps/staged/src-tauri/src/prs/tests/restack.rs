@@ -8,6 +8,8 @@ use crate::git::{MergedParentHead, StackFlagsInputs};
 use crate::stack::git_flag_inputs::branch_stack_flags_inputs;
 use crate::test_utils::stack_repos::{commit, run_step, Stack, StepRun};
 
+mod merged_into_branch;
+
 fn stacked() -> StackFlagsInputs {
     StackFlagsInputs {
         stacked: true,
@@ -205,12 +207,12 @@ fn a_stacked_branchs_rebase_step_is_the_restack() {
     );
 }
 
-/// A branch that may carry a parent's commits has its squash guarded twice:
-/// first of all, and again once the fetch has brought the base up to date.
-/// A refusal aborts, and is never handed to an agent. The other steps are
-/// the ones every squash has.
+/// A branch that may carry a parent's commits has its squash guarded once,
+/// after the fetch has brought the base up to date and before anything is
+/// reset. A refusal aborts, and is never handed to an agent. The other
+/// steps are the ones every squash has.
 #[test]
-fn a_stacked_branchs_squash_is_guarded_before_and_after_the_fetch() {
+fn a_stacked_branchs_squash_is_guarded_once_after_the_fetch() {
     let inputs = stacked();
     let steps = steps_in_stack(PipelineKind::Squash, "parent", "parent", &inputs);
     let plain = build_commit_pipeline_steps(&PipelineKind::Squash, "parent", "parent").unwrap();
@@ -227,31 +229,39 @@ fn a_stacked_branchs_squash_is_guarded_before_and_after_the_fetch() {
     assert_eq!(
         labels,
         [
-            "Check for a parent's commits",
             "Fetch latest base",
-            "Check again after the fetch",
+            "Check for a parent's commits",
             "View commit history",
             "Soft reset to merge-base",
             "Write squashed commit message",
         ]
     );
-    for index in [0, 2] {
-        let (_, command, on_failure) = command_at(&steps, index);
-        assert_eq!(command, guard);
-        assert!(matches!(
-            on_failure,
-            FailureStrategy::Abort { marker: None }
-        ));
-    }
+    let (_, command, on_failure) = command_at(&steps, 1);
+    assert_eq!(command, guard);
+    assert!(matches!(
+        on_failure,
+        FailureStrategy::Abort { marker: None }
+    ));
+    // Nowhere else: a guard in front of the fetch judges against a base
+    // ref the fetch is about to move.
+    assert_eq!(
+        steps
+            .iter()
+            .filter(
+                |step| matches!(step, PipelineStep::Command { command, .. } if *command == guard)
+            )
+            .count(),
+        1
+    );
 
-    // Without the guards, the steps are the plain squash's, but for two
+    // Without the guard, the steps are the plain squash's, but for two
     // things. The prompt for a failed fetch tells the agent to make the
     // guard's check itself once the fetch works. And the step number the
     // message prompt refers to has moved with the history step.
     let mut unguarded: Vec<PipelineStep> = steps
         .iter()
         .enumerate()
-        .filter(|(index, _)| ![0, 2].contains(index))
+        .filter(|(index, _)| *index != 1)
         .map(|(_, step)| step.clone())
         .collect();
     let Some(PipelineStep::AiHandoff {
@@ -260,8 +270,8 @@ fn a_stacked_branchs_squash_is_guarded_before_and_after_the_fetch() {
     else {
         panic!("expected the squash to end with the message step");
     };
-    assert!(prompt_template.contains("(from step 4)"));
-    *prompt_template = prompt_template.replace("(from step 4)", "(from step 2)");
+    assert!(prompt_template.contains("(from step 3)"));
+    *prompt_template = prompt_template.replace("(from step 3)", "(from step 2)");
     let note = git::squash_by_hand_note("origin/parent", inputs.query());
     assert!(note.contains("do not squash"));
     assert!(note.contains(git::RESTACK_FIRST));
@@ -289,6 +299,7 @@ fn the_rebase_pipeline_restacks_a_child_of_an_amended_parent() {
     let stack = Stack::new();
     commit(stack.clone.path(), "child-2.txt", "child 2");
     let amended = stack.amend_parent_on_origin();
+    let head = stack.clone(&["rev-parse", "child"]);
     let steps = steps_in_stack(PipelineKind::Rebase, "parent", "parent", &stacked());
 
     let run = run_steps(&stack, &steps);
@@ -301,6 +312,20 @@ fn the_rebase_pipeline_restacks_a_child_of_an_amended_parent() {
     assert!(stack.child_has(&amended));
     assert!(!stack.child_has(&stack.parent_tip));
     assert!(run.outputs[1].contains("Restack: 1 commit(s) up to"));
+    // The step's output is where the user reads what was left behind: the
+    // commit, where the branch is kept as it was, and how to put it back.
+    let short = stack.clone(&["rev-parse", "--short", &stack.parent_tip]);
+    assert!(
+        run.outputs[1].contains(&format!(
+            "The commits that stay behind:\n  {short} parent 1\nThis branch as it was before the restack, with those commits, is kept at refs/staged/pre-restack/child. To put it back: git reset --hard {head}\n"
+        )),
+        "{}",
+        run.outputs[1]
+    );
+    assert_eq!(
+        stack.clone(&["rev-parse", "refs/staged/pre-restack/child"]),
+        head
+    );
 }
 
 /// The parent is squash-merged and its branch deleted, and GitHub has
@@ -388,12 +413,12 @@ fn the_rebase_pipeline_rebases_an_intact_stack_as_before() {
     assert!(!run.outputs[1].contains("Restack"));
 }
 
-/// A squash of a branch the checkout already knows to carry its parent's
-/// commits stops at its first step, with "Restack first". Nothing after it
-/// runs: not the fetch, and not the soft reset that would have put the
-/// parent's commit in the branch's one commit.
+/// A squash of a branch that carries its parent's commits stops at the
+/// check that follows the fetch, with "Restack first". Nothing after it
+/// runs: not the soft reset that would have put the parent's commit in the
+/// branch's one commit.
 #[test]
-fn squash_is_refused_with_restack_first_before_anything_runs() {
+fn squash_is_refused_with_restack_first_before_the_reset() {
     let stack = Stack::new();
     commit(stack.clone.path(), "child-2.txt", "child 2");
     stack.parent_is_amended();
@@ -402,12 +427,12 @@ fn squash_is_refused_with_restack_first_before_anything_runs() {
 
     let run = run_steps(&stack, &steps);
 
-    assert_eq!(run.ended, Ended::Aborted(0), "{:?}", run.outputs);
-    assert_eq!(run.outputs.len(), 1);
+    assert_eq!(run.ended, Ended::Aborted(1), "{:?}", run.outputs);
+    assert_eq!(run.outputs.len(), 2);
     assert!(
-        run.outputs[0].starts_with("Restack first: 1 commit(s) up to "),
+        run.outputs[1].starts_with("Restack first: 1 commit(s) up to "),
         "{}",
-        run.outputs[0]
+        run.outputs[1]
     );
     assert_eq!(stack.clone(&["rev-parse", "HEAD"]), head);
     assert_eq!(stack.clone(&["status", "--porcelain"]), "");
@@ -424,9 +449,9 @@ fn squash_is_refused_with_restack_first_before_anything_runs() {
     );
 }
 
-/// The parent was rewritten on origin and the clone has not fetched it, so
-/// the first check passes. The squash's own fetch brings the rewrite, and
-/// the check after it refuses before the reset.
+/// The parent was rewritten on origin and the clone has not fetched it.
+/// The squash's own fetch brings the rewrite, and the check after it
+/// refuses before the reset.
 #[test]
 fn squash_is_refused_when_its_own_fetch_brings_the_rewrite() {
     let stack = Stack::new();
@@ -436,15 +461,59 @@ fn squash_is_refused_when_its_own_fetch_brings_the_rewrite() {
 
     let run = run_steps(&stack, &steps);
 
-    assert_eq!(run.ended, Ended::Aborted(2), "{:?}", run.outputs);
-    assert_eq!(run.outputs[0], "No commits of a parent on this branch.\n");
+    assert_eq!(run.ended, Ended::Aborted(1), "{:?}", run.outputs);
     assert!(
-        run.outputs[2].starts_with("Restack first: "),
+        run.outputs[1].starts_with("Restack first: "),
         "{}",
-        run.outputs[2]
+        run.outputs[1]
     );
     assert_eq!(stack.clone(&["rev-parse", "HEAD"]), head);
     assert_eq!(stack.clone(&["status", "--porcelain"]), "");
+}
+
+/// The parent's pull request is merged with a merge commit, GitHub's
+/// default, and the child is retargeted onto `main`. This clone has not
+/// fetched `main` since. Against the `origin/main` it has, the parent's
+/// head is on the child with a commit `main` lacks, which is what a
+/// squash-merged parent looks like. Once the fetch has brought the merge,
+/// `main` has the parent's commit and the child carries nothing: the merge
+/// base is the parent's head, and the squash folds only the child's own
+/// commits. A guard in front of the fetch refused this squash and sent the
+/// user to restack a branch that needs no restack.
+#[test]
+fn squash_is_not_refused_against_a_base_its_own_fetch_brings_up_to_date() {
+    let stack = Stack::new();
+    commit(stack.clone.path(), "child-2.txt", "child 2");
+    stack.author(&["checkout", "main"]);
+    stack.author(&[
+        "merge",
+        "--no-ff",
+        "parent",
+        "-m",
+        "Merge pull request #101",
+    ]);
+    stack.author(&["push", "origin", "main"]);
+    stack.author(&["push", "origin", "--delete", "parent"]);
+    let inputs = merged_only(vec![stack.merged_parent()]);
+    let steps = steps_in_stack(PipelineKind::Squash, "main", "main", &inputs);
+
+    // What the clone knows before the fetch is what the guard would refuse.
+    let guard = git::carried_parent_guard_command("origin/main", inputs.query()).unwrap();
+    let stale = run_step("sh", stack.clone.path(), &guard);
+    assert!(!stale.success, "{}", stale.output);
+    assert!(stale
+        .output
+        .starts_with("Restack first: 1 commit(s) up to "));
+
+    let run = run_steps(&stack, &steps);
+
+    assert_eq!(run.ended, Ended::ReachedAgent(4), "{:?}", run.outputs);
+    assert_eq!(run.outputs[1], "No commits of a parent on this branch.\n");
+    assert_eq!(stack.clone(&["rev-parse", "HEAD"]), stack.parent_tip);
+    assert_eq!(
+        stack.clone(&["diff", "--cached", "--name-only"]),
+        "child-2.txt\nchild.txt"
+    );
 }
 
 /// A squash-merged parent refuses the same way, from the merged head.
@@ -457,11 +526,11 @@ fn squash_is_refused_for_a_child_of_a_squash_merged_parent() {
 
     let run = run_steps(&stack, &steps);
 
-    assert_eq!(run.ended, Ended::Aborted(0), "{:?}", run.outputs);
-    assert!(run.outputs[0].starts_with("Restack first: "));
+    assert_eq!(run.ended, Ended::Aborted(1), "{:?}", run.outputs);
+    assert!(run.outputs[1].starts_with("Restack first: "));
 }
 
-/// An intact stack squashes: both checks pass, the reset goes to the
+/// An intact stack squashes: the check passes, the reset goes to the
 /// parent's tip the branch started from, and the branch's own changes are
 /// staged for the message step. The same holds once the parent has gained
 /// commits, and for a branch that was restacked first.
@@ -472,21 +541,20 @@ fn squash_goes_through_for_a_branch_with_only_its_own_commits() {
     let steps = steps_in_stack(PipelineKind::Squash, "parent", "parent", &stacked());
 
     let run = run_steps(&stack, &steps);
-    assert_eq!(run.ended, Ended::ReachedAgent(5), "{:?}", run.outputs);
+    assert_eq!(run.ended, Ended::ReachedAgent(4), "{:?}", run.outputs);
     assert_eq!(stack.clone(&["rev-parse", "HEAD"]), stack.parent_tip);
     assert_eq!(
         stack.clone(&["diff", "--cached", "--name-only"]),
         "child-2.txt\nchild.txt"
     );
-    assert_eq!(run.outputs[0], "No commits of a parent on this branch.\n");
-    assert_eq!(run.outputs[2], "No commits of a parent on this branch.\n");
+    assert_eq!(run.outputs[1], "No commits of a parent on this branch.\n");
 
     // The parent gained a commit, which the squash's fetch brings.
     let behind = Stack::new();
     commit(behind.author.path(), "parent-2.txt", "parent 2");
     behind.author(&["push", "origin", "parent"]);
     let run = run_steps(&behind, &steps);
-    assert_eq!(run.ended, Ended::ReachedAgent(5), "{:?}", run.outputs);
+    assert_eq!(run.ended, Ended::ReachedAgent(4), "{:?}", run.outputs);
     assert_eq!(behind.clone(&["rev-parse", "HEAD"]), behind.parent_tip);
     assert_eq!(
         behind.clone(&["diff", "--cached", "--name-only"]),
@@ -496,11 +564,11 @@ fn squash_goes_through_for_a_branch_with_only_its_own_commits() {
     // Refused, restacked, then squashed.
     let rewritten = Stack::new();
     let amended = rewritten.parent_is_amended();
-    assert_eq!(run_steps(&rewritten, &steps).ended, Ended::Aborted(0));
+    assert_eq!(run_steps(&rewritten, &steps).ended, Ended::Aborted(1));
     let restack = steps_in_stack(PipelineKind::Rebase, "parent", "parent", &stacked());
     assert_eq!(run_steps(&rewritten, &restack).ended, Ended::Completed);
     let run = run_steps(&rewritten, &steps);
-    assert_eq!(run.ended, Ended::ReachedAgent(5), "{:?}", run.outputs);
+    assert_eq!(run.ended, Ended::ReachedAgent(4), "{:?}", run.outputs);
     assert_eq!(rewritten.clone(&["rev-parse", "HEAD"]), amended);
     assert_eq!(
         rewritten.clone(&["diff", "--cached", "--name-only"]),

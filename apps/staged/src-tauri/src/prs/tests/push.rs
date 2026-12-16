@@ -339,3 +339,84 @@ fn a_push_works_from_a_clone_that_has_a_sibling_branch_checked_out() {
         "feature-a"
     );
 }
+
+/// A workspace has one clone per repository, so two branches of it (two
+/// subpaths) share a clone and HEAD is whichever was checked out last.
+/// Whether a branch has commits to push is read off the branch's own ref.
+/// Read off HEAD, it answered for the sibling: a pushed branch read as
+/// unpushed while a branch stacked on it was checked out, which refused
+/// "Restack Children" and skipped a restack as "the push did not finish";
+/// and a branch with commits to push read as pushed while HEAD was on a
+/// branch origin already has, which let the restack above it go ahead
+/// onto the old `origin/<branch>`.
+#[test]
+fn a_shared_clone_is_asked_about_the_branch_and_not_about_its_head() {
+    use super::super::push::clone_branch_has_unpushed_commits;
+    use crate::test_utils::stack_repos::{clone_of, commit};
+    use crate::test_utils::{run_git_in, TempDir, TempGitRepo};
+
+    let seed = TempGitRepo::new();
+    seed.write_file("file.txt", "base\n");
+    seed.commit("base");
+    let origin = TempDir::new("origin");
+    let origin_path = origin.path().to_str().unwrap();
+    run_git_in(seed.path(), &["clone", "--bare", ".", origin_path]);
+    let clone = clone_of(origin.path(), "workstation");
+    let git = |args: &[&str]| run_git_in(clone.path(), args);
+    let unpushed = |local: &str, remote: &str| {
+        clone_branch_has_unpushed_commits(
+            |args| crate::git::cli_run(clone.path(), args).map_err(|e| e.to_string()),
+            local,
+            remote,
+        )
+    };
+
+    // `feat-a` is pushed. `feat-b` is stacked on it and has a commit of its
+    // own, which is not on `origin/feat-a`.
+    git(&["checkout", "--no-track", "-b", "feat-a", "origin/main"]);
+    commit(clone.path(), "a.txt", "feat-a 1");
+    git(&["push", "origin", "feat-a"]);
+    git(&["checkout", "--no-track", "-b", "feat-b", "origin/feat-a"]);
+    commit(clone.path(), "b.txt", "feat-b 1");
+
+    // HEAD is on `feat-b`: `feat-a` is pushed all the same.
+    assert_eq!(git(&["rev-parse", "--abbrev-ref", "HEAD"]), "feat-b");
+    assert_eq!(unpushed("feat-a", "feat-a"), Ok(false));
+    assert_eq!(unpushed("feat-b", "feat-b"), Ok(true), "never pushed");
+
+    // `feat-a` gains a commit that is not pushed, and the clone goes back
+    // to `main`, which origin has: `feat-a` still has a commit to push.
+    git(&["checkout", "feat-a"]);
+    commit(clone.path(), "a-2.txt", "feat-a 2");
+    git(&["checkout", "main"]);
+    assert_eq!(unpushed("feat-a", "feat-a"), Ok(true));
+    git(&["push", "origin", "feat-a"]);
+    assert_eq!(unpushed("feat-a", "feat-a"), Ok(false));
+
+    // A checkout that pushes to another name on origin is compared with
+    // that name.
+    git(&["push", "origin", "feat-b:pr-head"]);
+    assert_eq!(unpushed("feat-b", "pr-head"), Ok(false));
+
+    // A clone that has no such branch cannot say.
+    assert!(unpushed("no-such-branch", "feat-a").is_err());
+}
+
+/// The workspace arm of the check goes through that read, with the branch's
+/// own name: the one a push names in its refspec.
+#[test]
+fn a_remote_branchs_unpushed_check_names_its_own_branch() {
+    let source = include_str!("../push.rs");
+    let body = source
+        .split("pub(crate) fn branch_has_unpushed_commits(")
+        .nth(1)
+        .expect("the check exists");
+    let remote_arm = body
+        .split("let workdir = store")
+        .next()
+        .expect("the remote arm comes first");
+
+    assert!(remote_arm.contains("return clone_branch_has_unpushed_commits("));
+    assert!(remote_arm.contains("&branch.branch_name,"));
+    assert!(!remote_arm.contains("HEAD"));
+}

@@ -108,14 +108,15 @@ pub(super) fn build_commit_pipeline_steps(
 ///   carries commits of its parent that the base no longer has, only the
 ///   commits after them are replayed. A rebase onto the branch's own remote
 ///   is not a restack and is unchanged.
-/// - A squash starts with [`git::carried_parent_guard_command`], and runs it
-///   again after the fetch. The squash stops there, with nothing changed,
+/// - A squash runs [`git::carried_parent_guard_command`] once its fetch has
+///   brought the base up to date, and stops there, with nothing changed,
 ///   when the branch carries such commits: the soft reset would fold them
-///   into the branch's commit. The first run is for what the checkout
-///   already knows, which a failed fetch would otherwise hand to the agent
-///   to squash by hand. The second is for what the fetch brought. An agent
-///   that is handed a failed fetch is told to make the same check once the
-///   fetch works ([`git::squash_by_hand_note`]).
+///   into the branch's commit. The guard does not run before the fetch.
+///   Against a base ref the fetch is about to move it refuses a branch
+///   whose parent was merged with a merge commit, which carries nothing
+///   once the base has that merge. An agent that is handed a failed fetch
+///   is told to make the same check once the fetch works
+///   ([`git::squash_by_hand_note`]).
 pub(super) fn build_commit_pipeline_steps_in_stack(
     kind: &PipelineKind,
     base_branch: &str,
@@ -176,20 +177,10 @@ pub(super) fn build_commit_pipeline_steps_in_stack(
             let base_ref = format!("origin/{base_branch}");
             let guard = git::carried_parent_guard_command(&base_ref, stack);
             let by_hand_note = git::squash_by_hand_note(&base_ref, stack);
-            let guard_step = |label: &str| {
-                guard.as_ref().map(|command| PipelineStep::Command {
-                    label: label.to_string(),
-                    command: command.clone(),
-                    // The guard fails only to refuse. Nothing is handed to
-                    // an agent, which would go on to squash by hand.
-                    on_failure: FailureStrategy::Abort { marker: None },
-                })
-            };
             // The message prompt names the history step by its number, which
-            // the guards move.
-            let history_step = if guard.is_some() { 4 } else { 2 };
+            // the guard moves.
+            let history_step = if guard.is_some() { 3 } else { 2 };
             let mut steps = Vec::new();
-            steps.extend(guard_step("Check for a parent's commits"));
             // Fetch first so origin/{base} is up-to-date before computing the
             // merge-base for the destructive soft reset. Without this, a stale
             // remote-tracking ref could cause the reset to target the wrong commit.
@@ -202,7 +193,16 @@ pub(super) fn build_commit_pipeline_steps_in_stack(
                     ),
                 },
             });
-            steps.extend(guard_step("Check again after the fetch"));
+            // Only after the fetch: what the guard reads is the base as
+            // origin has it, and before the fetch that is whatever this
+            // clone last saw.
+            steps.extend(guard.map(|command| PipelineStep::Command {
+                label: "Check for a parent's commits".to_string(),
+                command,
+                // The guard fails only to refuse. Nothing is handed to an
+                // agent, which would go on to squash by hand.
+                on_failure: FailureStrategy::Abort { marker: None },
+            }));
             steps.push(PipelineStep::Command {
                 label: "View commit history".to_string(),
                 command: format!("git log --oneline origin/{base_branch}..HEAD"),

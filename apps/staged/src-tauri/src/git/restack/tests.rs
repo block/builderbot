@@ -7,6 +7,8 @@ use super::super::stack_flags::{MergedParentHead, StackFlagsInputs};
 use super::*;
 use crate::test_utils::stack_repos::{commit, run_step, shells, Stack};
 
+mod recovery;
+
 /// What a restack has where a rebase has `"$onto"` and `$onto`.
 const RESTACK_TARGET: &str = "${replay_from:+--onto \"$onto\"} \"${replay_from:-$onto}\"";
 const RESTACK_FROM: &str = "${replay_from:-$onto}";
@@ -106,9 +108,18 @@ fn a_restack_is_the_rebase_command_replaying_from_the_old_tip() {
     // One line, like the plain command: it travels as one argv element.
     assert!(!restack.contains(['\n', '\r', '\t']), "{restack}");
 
-    let mut statements = find_old_tip_statements(inputs.query());
-    statements.push(FIND_REPLAY_FROM.to_string());
-    statements.push(REPORT_OLD_TIP.to_string());
+    let statements = restack_statements(inputs.query());
+    // The lookup, then the head kept, then the report that names it.
+    let lookup = find_old_tip_statements(inputs.query());
+    assert_eq!(statements[..lookup.len()], lookup[..]);
+    assert_eq!(
+        statements[lookup.len()..],
+        [
+            FIND_REPLAY_FROM.to_string(),
+            keep_old_head_statement(),
+            REPORT_OLD_TIP.to_string()
+        ]
+    );
     let inserted = format!("; {}", statements.join("; "));
     assert_eq!(restack.matches(&inserted).count(), 1);
     // The old tip is looked for after `$onto` and HEAD are known to
@@ -469,10 +480,16 @@ fn a_restack_does_not_replay_the_base_commits_the_branch_merged_in() {
             "{shell}: {}",
             run.output
         );
-        // The commit the replay started from is on no ref.
+        // The commit the replay started from is on no ref. The one ref that
+        // still has the parent's commits is the branch as it was.
         assert_eq!(
-            stack.clone(&["for-each-ref", "--contains", &stack.parent_tip]),
-            "",
+            stack.clone(&[
+                "for-each-ref",
+                "--format=%(refname)",
+                "--contains",
+                &stack.parent_tip
+            ]),
+            "refs/staged/pre-restack/child",
             "{shell}"
         );
     }
@@ -564,6 +581,14 @@ fn the_by_hand_note_names_where_the_old_tip_is_found() {
     assert!(only_stacked.contains("`git merge-base --fork-point origin/parent HEAD`"));
     assert!(only_stacked.contains("`git rebase --signoff --onto origin/parent <that commit>`"));
     assert!(!only_stacked.contains("merged pull request head"));
+    // The agent keeps the branch as it was before it leaves commits behind,
+    // and reports them, as the command does.
+    let keep = only_stacked
+        .find("`git update-ref refs/staged/pre-restack/<this branch's name> HEAD`")
+        .expect("the note says to keep the head");
+    assert!(keep < only_stacked.find("`git rebase --signoff --onto").unwrap());
+    assert!(only_stacked.contains("`git log --oneline origin/parent..<that commit>`"));
+    assert!(only_stacked.contains("`git reset --hard <the branch's head from before the rebase>`"));
 
     let heads = merged_only(vec![merged(9, 'b'), merged(2, 'a')]);
     let only_merged = restack_by_hand_note("origin/main", heads.query());

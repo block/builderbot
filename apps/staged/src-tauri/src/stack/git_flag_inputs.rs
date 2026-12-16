@@ -9,9 +9,16 @@
 //!   whose base is the repository's default branch is not, and its build
 //!   reads nothing more than it did.
 //! - **Merged parents.** The pull request heads of the project's other
-//!   branches in the same repository whose pull request is merged. A branch
-//!   stacked on this one, at any depth, is left out: its pull request was
-//!   merged into this branch, so its head is here by design.
+//!   branches in the same repository whose pull request is merged and went
+//!   into the branch this one is based on: the merged branch's stored base
+//!   is this branch's base. That is a parent that was squash-merged or
+//!   rebase-merged, after which this branch was retargeted onto the
+//!   parent's base. A pull request that was merged anywhere else is not a
+//!   parent's. In particular one that was merged into this branch's own
+//!   line, directly or through branches the project may not have, has its
+//!   head here by design: those commits are this branch's. A branch the
+//!   links say is stacked on this one is left out as well, whatever its
+//!   base.
 //!
 //! [`ProjectStackFlags`] reads both once for a project. A branch whose
 //! project has no other branch of its repository asks git for nothing.
@@ -22,22 +29,31 @@ use super::inputs::{
     branch_github_repos, listed_project_branches, project_stack_links, stored_default_branches,
 };
 use super::{repo_key, StackLink};
-use crate::git::{MergedParentHead, StackFlagsInputs, MAX_MERGED_PARENTS};
+use crate::git::{self, MergedParentHead, StackFlagsInputs, MAX_MERGED_PARENTS};
 use crate::store::{self, Store};
 
 /// The stack links and merged pull request heads of one project's branches.
 #[derive(Debug, Default)]
 pub(crate) struct ProjectStackFlags {
     links: HashMap<String, StackLink>,
-    /// The repository of each branch that has one, by branch id.
-    repos: HashMap<String, String>,
+    /// The repository and the base, as a bare name, of each branch that
+    /// has a repository, by branch id.
+    places: HashMap<String, BranchPlace>,
     merged: Vec<MergedBranch>,
+}
+
+#[derive(Debug)]
+struct BranchPlace {
+    repo: String,
+    base: String,
 }
 
 #[derive(Debug)]
 struct MergedBranch {
     branch_id: String,
     repo: String,
+    /// The branch its pull request was merged into, as a bare name.
+    base: String,
     created_at: i64,
     head: MergedParentHead,
 }
@@ -59,21 +75,23 @@ impl ProjectStackFlags {
         let links = project_stack_links(store, project_id, &branches, &default_branches)?;
         let github_repos = branch_github_repos(store, project_id, &branches)?;
 
-        let mut repos = HashMap::new();
+        let mut places = HashMap::new();
         let mut merged = Vec::new();
         for ((branch, _), github_repo) in branches.iter().zip(github_repos) {
             let Some(repo) = github_repo.as_deref().map(repo_key) else {
                 continue;
             };
+            let base = git::branch_name_without_origin(&branch.base_branch).to_string();
             if let Some(head) = merged_head(branch) {
                 merged.push(MergedBranch {
                     branch_id: branch.id.clone(),
                     repo: repo.clone(),
+                    base: base.clone(),
                     created_at: branch.created_at,
                     head,
                 });
             }
-            repos.insert(branch.id.clone(), repo);
+            places.insert(branch.id.clone(), BranchPlace { repo, base });
         }
         // Newest first, so the cap keeps the branches most likely to matter.
         merged.sort_by(|a, b| {
@@ -81,7 +99,7 @@ impl ProjectStackFlags {
         });
         Ok(Self {
             links,
-            repos,
+            places,
             merged,
         })
     }
@@ -93,11 +111,18 @@ impl ProjectStackFlags {
             .links
             .get(branch_id)
             .is_some_and(|link| link.parent_branch_id.is_some() || link.external_base.is_some());
-        let merged_parents = match self.repos.get(branch_id) {
-            Some(repo) => self
+        let merged_parents = match self.places.get(branch_id) {
+            Some(place) => self
                 .merged
                 .iter()
-                .filter(|merged| merged.branch_id != branch_id && &merged.repo == repo)
+                .filter(|merged| merged.branch_id != branch_id && merged.repo == place.repo)
+                // Merged into the branch this one is based on. The cap
+                // counts only these.
+                .filter(|merged| merged.base == place.base)
+                // Not into this branch, which the bases alone do not rule
+                // out for a branch that is its own base: the repository's
+                // default branch attached as a branch, with what was
+                // merged into it.
                 .filter(|merged| !self.is_stacked_on(&merged.branch_id, branch_id))
                 .take(MAX_MERGED_PARENTS)
                 .map(|merged| merged.head.clone())

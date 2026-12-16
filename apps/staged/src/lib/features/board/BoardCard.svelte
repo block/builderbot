@@ -9,7 +9,11 @@
 
   With a fine pointer on the desktop layout, a press that travels drags the
   card to another column (boardCardDrag); one that doesn't is still a click.
-  A search hides the card rather than unmounting it.
+
+  A column mounts only the cards near the part of it in view (boardWindow),
+  so a card comes and goes as the page scrolls. While it is mounted the
+  board keeps its height, and a card that comes back is held to that height
+  until its contents are laid out again, so nothing under it shifts.
 -->
 <script module lang="ts">
   import type { Project } from '../../types';
@@ -32,6 +36,10 @@
     groupTagChanging(projectId: string): void;
     /** The card's menu has closed and is handing focus back. */
     menuClosed(): void;
+    /** An action for the card's button: the board keeps its height (boardWindow). */
+    sized(node: HTMLElement, projectId: string): { destroy(): void };
+    /** The card's height inside its padding when last laid out, or null. */
+    innerHeightOf(projectId: string): number | null;
   }
 </script>
 
@@ -51,12 +59,15 @@
   interface Props {
     project: Project;
     group: TagGroup;
-    /** False while a search rules the card out. */
-    visible: boolean;
     handlers: BoardCardHandlers;
   }
 
-  let { project, group, visible, handlers }: Props = $props();
+  let { project, group, handlers }: Props = $props();
+
+  // What the card is held to while its contents are skipped: its own height
+  // from the last time it was mounted, where the stylesheet has only the
+  // estimate for a card never laid out.
+  let rememberedHeight = $derived(handlers.innerHeightOf(project.id));
 
   let branches = $derived(projectsDataStore.branchesByProject.get(project.id) ?? []);
   let status = $derived(
@@ -70,7 +81,7 @@
   );
 </script>
 
-<div class="board-card-wrapper" hidden={!visible}>
+<div class="board-card-wrapper">
   <ContextMenu.Root lazy>
     <ContextMenu.Trigger class="contents">
       <button
@@ -78,6 +89,10 @@
         class="board-card"
         class:dragging={handlers.draggingId === project.id}
         data-board-card={project.id}
+        style:contain-intrinsic-block-size={rememberedHeight === null
+          ? null
+          : `auto ${rememberedHeight}px`}
+        use:handlers.sized={project.id}
         onpointerdown={(event) => handlers.press(project.id, event)}
         ondragstart={(event) => event.preventDefault()}
         onclick={() => handlers.open(project.id)}
@@ -122,11 +137,6 @@
     flex-direction: column;
   }
 
-  /* The display above outranks the UA's [hidden] rule. */
-  .board-card-wrapper[hidden] {
-    display: none;
-  }
-
   .board-card {
     position: relative;
     display: flex;
@@ -143,9 +153,12 @@
     transition:
       background-color 0.15s ease,
       opacity 0.15s ease;
-    /* As the grid's cards: skip style, layout and paint for cards out of
-       view (below the fold, or in a column scrolled off to the side). On the
-       button, so its paint containment doesn't clip the focus ring. */
+    /* As the grid's cards: skip style, layout and paint for the cards
+       mounted out of view (the window's overscan, and the few a column
+       keeps wherever they are). On the button, so its paint containment
+       doesn't clip the focus ring. The placeholder is the content-box
+       height of a card with one line of labels, and boardWindow's estimate
+       for a card never laid out: change them together. */
     content-visibility: auto;
     contain-intrinsic-size: auto 46px;
   }

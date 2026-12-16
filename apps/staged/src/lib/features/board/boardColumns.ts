@@ -8,8 +8,8 @@
  * Cards keep the order the projects come in, which is the grid's: the
  * window's sort (projectOrder), newest first by default. Bucketing keeps that
  * order inside each column, so the board never sorts. Every card the filter chips allow is in its column, search matches
- * or not, so a keystroke hides cards rather than rebuilding them; a column's
- * count is the cards a search leaves showing.
+ * or not; a column's count is the cards a search leaves showing, which are
+ * the ones it mounts from (boardWindow).
  */
 
 import type { Project, Tag, TagGroup } from '../../types';

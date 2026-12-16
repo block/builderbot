@@ -77,9 +77,22 @@ Add `--browser webkit` and point `BROWSER_PATH` at Playwright's WebKit launcher,
 
 ## Things to know
 
-- **It does not depend on the call pattern.** Load is finished when every card is in the document,
+- **It does not depend on the call pattern.** Load is finished when the view is showing its cards,
   every project has been handed its branch list by whichever command the app uses, no reply is
   pending, and no frame has been blocked for 500 ms. Updates finish on the last two conditions.
+- **It does not depend on how many cards the view mounts.** A view is showing its cards when every
+  one is in the document, which is all the grid ever needs. A board may instead mount only the
+  cards near the window and leave each run it skips as one `[data-board-card-gap]` element, as tall
+  as those cards and carrying their number. Such a board is showing its cards when the mounted
+  cards and the gaps add up to the project count and no gap is inside the window: the frame in
+  which what the window shows is filled in. "Open pinned board" and "switch grid to board" wait on
+  the same condition, and for a build that mounts every card it is the old one, with nothing extra
+  read from the page. The "cards mounted" column, and the progress line of a pinned-board round,
+  say which kind of build was measured. When comparing a build that windows with one that does
+  not, the load and open rows compare what each has to do before the window is filled, and the
+  update rows compare a board with fewer cards on it against one with all of them.
+- **The card the menu rows use is the first project in the fixture.** It is the top card of its
+  column, which is in view at 1440 by 900 and which a windowed column always mounts.
 - **The mock answers both ways the app reads branches and repos.** The app hydrates many projects
   with `list_branches_by_project` and `list_project_repos_by_project`, each returning one map of
   project id to list, and reads a single project with `list_branches_for_project` and
@@ -88,7 +101,10 @@ Add `--browser webkit` and point `BROWSER_PATH` at Playwright's WebKit launcher,
   counts only the per-project pair, so it shows how much of a load or update still goes one
   project at a time.
 - **Check `misses` and `errors` in the progress output.** A command the mock does not know returns
-  `null` and is listed under `misses`. Page errors are counted under `errors`. Both should be empty.
+  `null` and is listed under `misses`. Page errors are counted under `errors`, and their text is
+  under `errors` in each run of the `--out` JSON. Both should be empty, with one exception: WebKit
+  reports `ResizeObserver loop completed with undelivered notifications.` as a page error on the
+  board views, and Chromium reports none.
 - **Numbers move with machine load.** The 1000-project home-board load took 11.2 s at a load
   average near 12 and 15.8 s near 40. Compare before and after in the same sitting, and read
   `uptime` first.

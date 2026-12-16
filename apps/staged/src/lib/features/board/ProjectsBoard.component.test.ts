@@ -530,10 +530,20 @@ async function moveWithMenu(root: ParentNode, projectId: string, tagName: string
   await settle();
 }
 
-/** Pick `tagName` from another group's submenu in a card's menu, opened from the keyboard. */
-async function pickGroupTag(root: ParentNode, projectId: string, groupId: string, tagName: string) {
+/**
+ * Pick `tagName` from another group's submenu in a card's menu, opened from
+ * the keyboard: with focus on the card, unless `focused` is false, when the
+ * menu is asked for with neither focus nor a press on the card.
+ */
+async function pickGroupTag(
+  root: ParentNode,
+  projectId: string,
+  groupId: string,
+  tagName: string,
+  { focused = true } = {}
+) {
   const el = card(root, projectId);
-  el.focus();
+  if (focused) el.focus();
   el.dispatchEvent(
     new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })
   );
@@ -1641,6 +1651,46 @@ describe('ProjectsBoard card window', () => {
     expect(commandsMock.setProjectGroupTag).toHaveBeenCalledWith(longId(5), 'status', 'done');
     expect(cardsIn(root, 'done')).toEqual([longId(5), 'mover']);
     expect(document.activeElement).toBe(card(root, longId(5)));
+  });
+
+  it('keeps a card whose menu is open, and the menu, when the window leaves it', async () => {
+    const root = await mountLongBoard();
+    const pressed = card(root, longId(5));
+    const menus = () =>
+      document.querySelectorAll<HTMLElement>('[data-slot="context-menu-content"]');
+
+    // A right-click: the secondary button goes down, which starts no drag,
+    // and the menu opens. Focus goes to the menu, not to the card, so the
+    // press is all the board has to keep the card by.
+    pressed.dispatchEvent(pointer('pointerdown', 10, { button: 2, buttons: 2 }));
+    pressed.dispatchEvent(
+      new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })
+    );
+    await settle();
+    expect(menus()).toHaveLength(1);
+    expect(ghost()).toBeNull();
+    expect(pressed.classList.contains('dragging')).toBe(false);
+    expect(document.activeElement).not.toBe(pressed);
+
+    await scrollPageTo(root, -2000);
+
+    // Still the node the menu was opened on, with the card either side, and
+    // its menu still up: the card's menu is mounted inside the card, so a
+    // card that went would take the open menu with it.
+    expect(cardsIn(root, 'idea')).toEqual([longId(0), ...run(4, 6), ...run(20, 45), longId(59)]);
+    expect(card(root, longId(5))).toBe(pressed);
+    expect(menus()).toHaveLength(1);
+    expect(menus()[0].getAttribute('data-state')).toBe('open');
+    expect(menuItem(menus()[0], 'Move to')).toBeTruthy();
+
+    // Closed, the card is still the one that was pressed, there for whatever
+    // the menu hands focus back to.
+    menus()[0].dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    );
+    await vi.waitFor(() => expect(menus()).toHaveLength(0));
+    await settle();
+    expect(card(root, longId(5))).toBe(pressed);
   });
 
   it('mounts a card that "Move to" lands outside the window, and puts focus on it', async () => {
@@ -3299,10 +3349,13 @@ describe('ProjectsBoard under the window sort', () => {
   const BY_PRIORITY = [{ kind: 'group' as const, groupId: 'priority', direction: 'asc' as const }];
 
   /** The Status board over the window's sorted, filtered list, as ProjectsList wires it. */
-  async function mountSorted(state: TagState) {
+  async function mountSorted(
+    state: TagState,
+    cards: Project[] = [project('p1'), project('p2'), project('p3')]
+  ) {
     backend.state = state;
     await tagsStore.load({ force: true });
-    projects.splice(0, projects.length, project('p1'), project('p2'), project('p3'));
+    projects.splice(0, projects.length, ...cards);
     const target = document.createElement('div');
     document.body.appendChild(target);
     component = mount(FilteredBoardHarness, {
@@ -3418,6 +3471,46 @@ describe('ProjectsBoard under the window sort', () => {
     expect(cardsIn(root, 'doing')).toEqual(['p1', 'p3', 'p2']);
     expect(card(root, 'p1')).toBe(moved);
     expect(document.activeElement).toBe(moved);
+  });
+
+  it('mounts a card where a tag picked from its menu sorts it, outside the card window', async () => {
+    // Sixty cards under Doing, the first thirty P0 and the rest P1. jsdom
+    // lays nothing out, so the board mounts the first eighteen of the column
+    // and its last (see the card window block).
+    const ids = Array.from({ length: 60 }, (_, index) => `q${String(index).padStart(3, '0')}`);
+    const root = await mountSorted(
+      tagState(
+        ids.flatMap((projectId, index) => [
+          { projectId, tagId: 'doing' },
+          { projectId, tagId: index < 30 ? 'p0' : 'p1' },
+        ])
+      ),
+      ids.map(project)
+    );
+    setProjectSort(BY_PRIORITY);
+    await settle();
+    expect(cardsIn(root, 'doing')).toEqual([...ids.slice(0, 18), ids[59]]);
+    const picked = card(root, 'q005');
+
+    // The menu is asked for by a `contextmenu` event alone: no press came
+    // first and the card does not hold focus, so the pick is all the board
+    // has to keep the card by. Made P1, q005 sorts to the head of the P1s,
+    // thirty cards down and past the window.
+    await pickGroupTag(root, 'q005', 'priority', 'P1', { focused: false });
+    await nextFrame();
+
+    expect(commandsMock.setProjectGroupTag).toHaveBeenCalledWith('q005', 'priority', 'p1');
+    // There, the same node, with the card either side; the window has
+    // closed up by one behind it.
+    expect(cardsIn(root, 'doing')).toEqual([
+      ...ids.slice(0, 5),
+      ...ids.slice(6, 19),
+      'q029',
+      'q005',
+      'q030',
+      ids[59],
+    ]);
+    expect(card(root, 'q005')).toBe(picked);
   });
 
   it('keeps focus on a card that a re-sort nobody picked moves', async () => {

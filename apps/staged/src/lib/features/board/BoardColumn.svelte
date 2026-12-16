@@ -236,13 +236,19 @@
         onRename={() => void startRename()}
       />
     </header>
-    <div class="board-column-cards" data-board-column-cards={column.key} style:gap="{CARD_GAP}px">
+    <div
+      class="board-column-cards"
+      data-board-column-cards={column.key}
+      style:gap="{CARD_GAP}px"
+      style:--board-card-gap="{CARD_GAP}px"
+    >
       {#each rows as row (isCardGap(row) ? row.gap : row.id)}
         {#if isCardGap(row)}
           <div
             class="board-card-gap"
             data-board-card-gap={row.count}
             style:height="{row.height}px"
+            style:--board-card-pitch="{(row.height + CARD_GAP) / row.count}px"
           ></div>
         {:else}
           <BoardCard project={row} {group} {handlers} />
@@ -448,9 +454,23 @@
     flex-direction: column;
   }
 
-  /* The room of a run of cards that are not mounted. */
+  /* The room of a run of cards that are not mounted, painted as the cards
+     it stands for: a box in the cards' colour for each, at their average
+     height. It is never in view at rest. A scroll fast enough to run past
+     the window's overscan before the page has mounted the cards it reached
+     shows a few frames of it, and they should be of cards that have yet to
+     fill in, not of an empty column. A background only: it takes no part in
+     layout. */
   .board-card-gap {
     flex: none;
+    border-radius: 8px;
+    background: repeating-linear-gradient(
+      to bottom,
+      var(--bg-primary) 0,
+      var(--bg-primary) calc(var(--board-card-pitch) - var(--board-card-gap)),
+      transparent calc(var(--board-card-pitch) - var(--board-card-gap)),
+      transparent var(--board-card-pitch)
+    );
   }
 
   .column-empty {

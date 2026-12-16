@@ -439,7 +439,6 @@
     },
     menuClosed: () => movedCardFocus.menuClosed(),
     sized: (node, projectId) => cardWindow.sized(node, projectId),
-    innerHeightOf: (projectId) => cardWindow.innerHeightOf(projectId),
   };
 
   /**

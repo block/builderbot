@@ -14,9 +14,8 @@
  * Heights are remembered per board (its group, and the phone pager apart,
  * where a column is as wide as the page) for as long as the window lives,
  * not per mount: a pinned board is rebuilt each time it is opened, and the
- * cards a return puts back are then the height they were. A card that has
- * never been laid out counts as the estimate, which is also what its
- * `content-visibility` holds it to until it is.
+ * gaps a return leaves are then the height their cards were. A card that
+ * has never been laid out counts as the estimate.
  */
 
 import {
@@ -26,17 +25,10 @@ import {
   type CardSpan,
 } from './boardWindow';
 
-/** A card's height as last laid out, in px. */
-interface CardSize {
-  /** The whole card: what it takes of its column. */
-  outer: number;
-  /** Inside its padding: what `contain-intrinsic-size` is given. */
-  inner: number;
-}
+/** Each card's height as last laid out, in px: what it takes of its column. */
+const sizesByBoard = new Map<string, Map<string, number>>();
 
-const sizesByBoard = new Map<string, Map<string, CardSize>>();
-
-function sizesFor(board: string): Map<string, CardSize> {
+function sizesFor(board: string): Map<string, number> {
   let sizes = sizesByBoard.get(board);
   if (!sizes) {
     sizes = new Map();
@@ -67,8 +59,6 @@ export interface BoardWindow {
   focused(projectId: string): void;
   /** A card's height as last laid out, or the estimate. */
   heightOf(projectId: string): number;
-  /** The same inside its padding, or null for a card never laid out. */
-  innerHeightOf(projectId: string): number | null;
   /** An action for a card's button: remember its height while it is mounted. */
   sized(node: HTMLElement, projectId: string): { destroy(): void };
   /** Read the columns' layout again. */
@@ -152,9 +142,7 @@ export function createBoardWindow(options: BoardWindowOptions): BoardWindow {
     return () => resizes.disconnect();
   });
 
-  // One observer for every mounted card. A card whose contents are skipped
-  // (content-visibility) reports the height it is held to, which is the
-  // remembered one or the estimate, so what is kept never gets worse.
+  // One observer for every mounted card.
   const cardIds = new WeakMap<Element, string>();
   const cardSizes =
     typeof ResizeObserver === 'undefined'
@@ -162,11 +150,10 @@ export function createBoardWindow(options: BoardWindowOptions): BoardWindow {
       : new ResizeObserver((entries) => {
           for (const entry of entries) {
             const projectId = cardIds.get(entry.target);
-            const outer = entry.borderBoxSize?.[0]?.blockSize ?? 0;
-            const inner = entry.contentBoxSize?.[0]?.blockSize ?? 0;
+            const height = entry.borderBoxSize?.[0]?.blockSize ?? 0;
             // Nothing for a card that isn't laid out (a parked or hidden board).
-            if (projectId === undefined || outer <= 0 || inner <= 0) continue;
-            sizes.set(projectId, { outer, inner });
+            if (projectId === undefined || height <= 0) continue;
+            sizes.set(projectId, height);
           }
         });
   $effect(() => () => cardSizes?.disconnect());
@@ -182,8 +169,7 @@ export function createBoardWindow(options: BoardWindowOptions): BoardWindow {
     focused(projectId) {
       focusedId = projectId;
     },
-    heightOf: (projectId) => sizes.get(projectId)?.outer ?? CARD_HEIGHT_ESTIMATE,
-    innerHeightOf: (projectId) => sizes.get(projectId)?.inner ?? null,
+    heightOf: (projectId) => sizes.get(projectId) ?? CARD_HEIGHT_ESTIMATE,
     sized(node, projectId) {
       cardIds.set(node, projectId);
       cardSizes?.observe(node);

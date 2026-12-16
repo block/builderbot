@@ -24,14 +24,11 @@
 export const CARD_GAP = 6;
 
 /**
- * What a card that has never been laid out is taken to be, in px, inside its
- * padding: BoardCard's `contain-intrinsic-size`, the height of a card with
- * one line of labels.
+ * What a card that has never been laid out is taken to be, in px: about a
+ * card with one line of labels (46px inside BoardCard's padding of 10px top
+ * and bottom).
  */
-export const CARD_INNER_HEIGHT_ESTIMATE = 46;
-
-/** The same card's whole height: BoardCard's padding is 10px top and bottom. */
-export const CARD_HEIGHT_ESTIMATE = CARD_INNER_HEIGHT_ESTIMATE + 20;
+export const CARD_HEIGHT_ESTIMATE = 66;
 
 /**
  * How far past the window's top and bottom cards are mounted, in px: about

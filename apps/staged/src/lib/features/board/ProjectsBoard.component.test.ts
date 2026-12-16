@@ -1769,15 +1769,14 @@ describe('ProjectsBoard card window', () => {
     const observers = new Set<{ callback: ResizeObserverCallback; targets: Set<Element> }>();
     let inert: typeof ResizeObserver;
 
-    function layOut(el: Element, outer: number, inner: number) {
+    function layOut(el: Element, height: number) {
       for (const observer of observers) {
         if (!observer.targets.has(el)) continue;
         observer.callback(
           [
             {
               target: el,
-              borderBoxSize: [{ blockSize: outer, inlineSize: 272 }],
-              contentBoxSize: [{ blockSize: inner, inlineSize: 248 }],
+              borderBoxSize: [{ blockSize: height, inlineSize: 272 }],
             } as unknown as ResizeObserverEntry,
           ],
           {} as ResizeObserver
@@ -1813,12 +1812,10 @@ describe('ProjectsBoard card window', () => {
       observers.clear();
     });
 
-    it('gives a gap the height its cards were, and a card put back the height it had', async () => {
+    it('gives a gap the height its cards were', async () => {
       const root = await mountLongBoard();
-      // A card with a second line of labels: 100px, 80 of it inside its padding.
-      layOut(card(root, longId(3)), 100, 80);
-      // Never laid out, a card is held to the estimate by its stylesheet alone.
-      expect(card(root, longId(3)).style.getPropertyValue('contain-intrinsic-block-size')).toBe('');
+      // A card with a second line of labels: 100px.
+      layOut(card(root, longId(3)), 100);
 
       // Every card under it is 34px further down than the estimate says,
       // which puts q045 past what the window reaches.
@@ -1828,19 +1825,18 @@ describe('ProjectsBoard card window', () => {
         count: 19,
         height: `${18 * 66 + 100 + 18 * 6}px`,
       });
-
-      // Back, the card is held to what it was until it is laid out again,
-      // so nothing under it moves when it is.
-      await scrollPageTo(root, 0);
-      expect(card(root, longId(3)).style.getPropertyValue('contain-intrinsic-block-size')).toBe(
-        'auto 80px'
+      // The boxes it paints for them are spaced as the cards are on average:
+      // nineteen of them, the last ending where the gap does.
+      const gap = column(root, 'idea').querySelector<HTMLElement>('[data-board-card-gap]')!;
+      expect(parseFloat(gap.style.getPropertyValue('--board-card-pitch'))).toBeCloseTo(
+        (18 * 66 + 100 + 18 * 6 + 6) / 19,
+        5
       );
-      expect(card(root, longId(4)).style.getPropertyValue('contain-intrinsic-block-size')).toBe('');
     });
 
     it('remembers a board’s heights after it is closed', async () => {
       const root = await mountLongBoard();
-      layOut(card(root, longId(3)), 100, 80);
+      layOut(card(root, longId(3)), 100);
       unmount(component!);
       component = null;
       document.body.innerHTML = '';

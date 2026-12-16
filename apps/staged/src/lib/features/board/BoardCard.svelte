@@ -12,8 +12,17 @@
 
   A column mounts only the cards near the part of it in view (boardWindow),
   so a card comes and goes as the page scrolls. While it is mounted the
-  board keeps its height, and a card that comes back is held to that height
-  until its contents are laid out again, so nothing under it shifts.
+  board keeps its height, which is the room the column leaves for it while
+  it is not.
+
+  The card is a plain box on purpose: not positioned, and with no containment
+  or `content-visibility`. WebKit paints a strip of the page past each edge
+  of the view ahead of time, and a scroll brings it in before the page has
+  drawn its next frame. A card with either of those was left out of that
+  strip, and came in as bare column for the few frames a fast scroll ran
+  ahead of the page (boardCardPaint.test.ts has what was measured). The
+  status indicator needs a positioned box, and has one of no height
+  (`.board-card-corner`).
 -->
 <script module lang="ts">
   import type { Project } from '../../types';
@@ -38,8 +47,6 @@
     menuClosed(): void;
     /** An action for the card's button: the board keeps its height (boardWindow). */
     sized(node: HTMLElement, projectId: string): { destroy(): void };
-    /** The card's height inside its padding when last laid out, or null. */
-    innerHeightOf(projectId: string): number | null;
   }
 </script>
 
@@ -64,11 +71,6 @@
 
   let { project, group, handlers }: Props = $props();
 
-  // What the card is held to while its contents are skipped: its own height
-  // from the last time it was mounted, where the stylesheet has only the
-  // estimate for a card never laid out.
-  let rememberedHeight = $derived(handlers.innerHeightOf(project.id));
-
   let branches = $derived(projectsDataStore.branchesByProject.get(project.id) ?? []);
   let status = $derived(
     getProjectStatus(
@@ -89,15 +91,14 @@
         class="board-card"
         class:dragging={handlers.draggingId === project.id}
         data-board-card={project.id}
-        style:contain-intrinsic-block-size={rememberedHeight === null
-          ? null
-          : `auto ${rememberedHeight}px`}
         use:handlers.sized={project.id}
         onpointerdown={(event) => handlers.press(project.id, event)}
         ondragstart={(event) => event.preventDefault()}
         onclick={() => handlers.open(project.id)}
       >
-        <ProjectCardStatusIndicator projectId={project.id} {status} />
+        <div class="board-card-corner">
+          <ProjectCardStatusIndicator projectId={project.id} {status} />
+        </div>
         <div class="board-card-header">
           <ProjectStatusIcon
             {project}
@@ -137,8 +138,9 @@
     flex-direction: column;
   }
 
+  /* No `position`, containment or `content-visibility` here: see the top of
+     the file. */
   .board-card {
-    position: relative;
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -153,14 +155,18 @@
     transition:
       background-color 0.15s ease,
       opacity 0.15s ease;
-    /* As the grid's cards: skip style, layout and paint for the cards
-       mounted out of view (the window's overscan, and the few a column
-       keeps wherever they are). On the button, so its paint containment
-       doesn't clip the focus ring. The placeholder is the content-box
-       height of a card with one line of labels, and boardWindow's estimate
-       for a card never laid out: change them together. */
-    content-visibility: auto;
-    contain-intrinsic-size: auto 46px;
+  }
+
+  /* The positioned box the status indicator needs, in the card's top right
+     corner: as wide as the card inside its padding, no height, and the
+     margin takes back the gap a row of the card would get, so the card is
+     laid out as if it weren't there. A stacking context, so the indicator's
+     z-index stays the card's business. */
+  .board-card-corner {
+    position: relative;
+    z-index: 0;
+    height: 0;
+    margin-bottom: -6px;
   }
 
   @media (hover: hover) {
@@ -215,8 +221,10 @@
     font-size: var(--size-xs);
   }
 
+  /* 12px down and 10px in from the card's corner, from a box that starts
+     inside the card's padding (10px 12px). */
   .board-card :global(.status-indicator) {
-    top: 12px;
-    right: 10px;
+    top: 2px;
+    right: -2px;
   }
 </style>

@@ -102,9 +102,10 @@ Add `--browser webkit` and point `BROWSER_PATH` at Playwright's WebKit launcher,
   project at a time.
 - **Check `misses` and `errors` in the progress output.** A command the mock does not know returns
   `null` and is listed under `misses`. Page errors are counted under `errors`, and their text is
-  under `errors` in each run of the `--out` JSON. Both should be empty, with one exception: WebKit
-  reports `ResizeObserver loop completed with undelivered notifications.` as a page error on the
-  board views, and Chromium reports none.
+  under `errors` in each run of the `--out` JSON. Both should be empty. WebKit used to report
+  `ResizeObserver loop completed with undelivered notifications.` on the board views, while the
+  board's cards had `content-visibility: auto`; if it comes back, something is resizing cards
+  again as they are observed.
 - **Numbers move with machine load.** The 1000-project home-board load took 11.2 s at a load
   average near 12 and 15.8 s near 40. Compare before and after in the same sitting, and read
   `uptime` first.

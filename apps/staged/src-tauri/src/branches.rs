@@ -1988,8 +1988,8 @@ pub async fn create_branch(
 /// queued on an unprovisioned branch waits for exactly this, and every setup
 /// entry point (both transports, the project-setup pass, MCP) funnels here.
 ///
-/// A worktree this call made has its index refreshed and written back
-/// before it is linked ([`refresh_new_worktree_index`]).
+/// A worktree the setup did not adopt has its index refreshed and written
+/// back before it is linked ([`refresh_new_worktree_index`]).
 pub(crate) fn create_and_link_worktree<R: tauri::Runtime>(
     store: &Arc<Store>,
     app_handle: &tauri::AppHandle<R>,
@@ -2015,8 +2015,6 @@ pub(crate) fn create_and_link_worktree<R: tauri::Runtime>(
 /// rebase that starts meanwhile fails on that lock. Where
 /// [`create_and_link_worktree_with`] calls this, none can start:
 ///
-/// - The worktree was made by that call, under the clone's worktree lock,
-///   so nothing ran in it before.
 /// - No branch has it yet. A local session, a pipeline's included, runs in
 ///   the path of its branch's workdir row. That row is written after the
 ///   refresh. Until then a start is refused with "No worktree for branch"
@@ -2026,8 +2024,18 @@ pub(crate) fn create_and_link_worktree<R: tauri::Runtime>(
 /// - The branch's prerun actions are started by the callers, after the
 ///   setup has returned.
 ///
-/// A worktree that was there before the call is not refreshed: the checks
-/// above say nothing of what its owner runs in it.
+/// A worktree the setup adopted (`CheckedOutWorktree::adopted_existing`),
+/// which was there before the call, is not refreshed: the checks above say
+/// nothing of what its owner runs in it. Any other is. That is a worktree
+/// this call's `git worktree add` made, under the clone's worktree lock.
+/// It is also one a fallback took after that add failed
+/// (`create_worktree_with_fallback` and its sibling for an existing
+/// branch): the worktree then found for the branch in the project's
+/// directory, which the failed add left or another process made meanwhile.
+///
+/// The refresh waits for the next second to start, at most about 1 s, so
+/// the index it writes is newer than the checkout's files
+/// ([`git::refresh_worktree_index`]). It does not wait for a shell env.
 ///
 /// A failure is logged and the setup goes on. The index is then as the
 /// checkout left it.
@@ -2198,9 +2206,9 @@ fn create_and_link_worktree_with<R: tauri::Runtime>(
         .into_iter()
         .find(|wd| wd.path == worktree_str);
 
-    // Before the worktree is linked, and only when this call made it and no
-    // branch has its path: see `refresh_new_worktree_index` for why nothing
-    // can start in it now.
+    // Before the worktree is linked, and only when the setup did not adopt
+    // it and no branch has its path: see `refresh_new_worktree_index` for
+    // which worktrees those are and why nothing can start in one now.
     let linked_to_no_branch = !tracked_workdir
         .as_ref()
         .is_some_and(|wd| wd.branch_id.is_some());

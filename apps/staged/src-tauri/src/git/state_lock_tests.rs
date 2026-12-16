@@ -5,7 +5,7 @@
 //! they refresh is written back by `refresh_worktree_index`, at a moment
 //! nothing can start in the worktree.
 
-use super::cli::EnvSource;
+use super::cli::{self, EnvSource};
 use super::index_refresh::refresh_worktree_index;
 use super::state::{
     compute_branch_git_state_batched, compute_local_branch_git_state, BranchGitState, FetchMode,
@@ -235,4 +235,58 @@ fn the_refresh_writes_nothing_while_the_index_is_locked() {
 
     assert_eq!(index_identity(repo.path()), stale);
     assert!(lock.exists(), "the refresh removed another command's lock");
+}
+
+/// A checkout writes its files and its index within one second, and git
+/// takes a file that is not older than the index for one that may have
+/// changed since: it compares the content on every read, and a `git status`
+/// that may write the index does, every time. So an index the refresh wrote
+/// back in the second the files were written in would settle nothing. The
+/// refresh waits for the next second first. Here the tracked file is
+/// written as the refresh is called, and the `git status` after it finds
+/// nothing left to write.
+#[test]
+fn a_refresh_in_the_second_its_files_were_written_in_sticks() {
+    let repo = TempGitRepo::new();
+    repo.write_file("tracked.txt", "tracked\n");
+    repo.commit("base");
+    fs::File::options()
+        .write(true)
+        .open(repo.path().join("tracked.txt"))
+        .unwrap()
+        .set_modified(SystemTime::now())
+        .unwrap();
+
+    refresh_worktree_index(repo.path()).unwrap();
+
+    let refreshed = index_identity(repo.path());
+    repo.run_git(&["status", "--porcelain=1", "--untracked-files=no"]);
+    assert_eq!(
+        index_identity(repo.path()),
+        refreshed,
+        "the refresh left the index no newer than the file, so git still compares its content"
+    );
+}
+
+/// Worktree setup waits for the refresh, so the refresh must not wait for a
+/// login shell to start in the new worktree, which `cli::run` does there.
+/// The test build waits for no shell, so this holds the refresh to the
+/// thing that decides it: it runs git with the lite env, and asks for no
+/// captured one. The first step is the control, a run that does ask.
+#[test]
+fn the_refresh_asks_for_no_captured_shell_env() {
+    let repo = repo_with_stale_index_stat();
+    let stale = index_identity(repo.path());
+    let asked = cli::captured_env_asks();
+    cli::run(repo.path(), &["rev-parse", "HEAD"]).unwrap();
+    assert_eq!(cli::captured_env_asks(), asked + 1);
+
+    refresh_worktree_index(repo.path()).unwrap();
+
+    assert_eq!(
+        cli::captured_env_asks(),
+        asked + 1,
+        "the refresh asked for the captured shell env, which worktree setup would wait for"
+    );
+    assert_ne!(index_identity(repo.path()), stale);
 }

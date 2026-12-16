@@ -752,11 +752,28 @@ fn apply_env(command: &mut Command, repo: &Path, source: EnvSource) -> AppliedEn
 }
 
 #[cfg(test)]
-fn apply_env(command: &mut Command, repo: &Path, _source: EnvSource) -> AppliedEnv {
+fn apply_env(command: &mut Command, repo: &Path, source: EnvSource) -> AppliedEnv {
+    if !matches!(source, EnvSource::Lite) {
+        CAPTURED_ENV_ASKS.with(|asks| asks.set(asks.get() + 1));
+    }
     strip_git_env(command);
     own_config_only::apply(command, repo);
     pin_c_locale(command);
     AppliedEnv::Lite
+}
+
+#[cfg(test)]
+thread_local! {
+    static CAPTURED_ENV_ASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many git runs on this thread asked for the captured shell env, with
+/// a bound or without: the runs that wait on a capture in the app build.
+/// The test build's [`apply_env`] gives every run the lite env and waits
+/// for nothing, so this count is what a test can see of that wait.
+#[cfg(test)]
+pub(super) fn captured_env_asks() -> usize {
+    CAPTURED_ENV_ASKS.with(std::cell::Cell::get)
 }
 
 /// The [`EnvSource::CapturedBounded`] arm of [`apply_env`], taking the cache

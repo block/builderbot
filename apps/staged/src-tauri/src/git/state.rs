@@ -685,16 +685,30 @@ where
 ///   every tracked file. About 20 ms more for 20,000 files on a local disk;
 ///   it grows with the file count and with how slow an `lstat` is, and this
 ///   is the walk fsmonitor is set to spare a monorepo.
-/// - A worktree that `git worktree add` has just made costs nothing more:
-///   the checkout writes the index with the daemon's token and the files'
-///   own stat information. One whose `post-checkout` hook then rewrote
-///   tracked files is the first case from its first read.
+/// - A worktree that `git worktree add` has just made. The checkout writes
+///   its files and its index in the same second, and git compares the
+///   content of a file that is not older than the index on every read
+///   ("racily clean"). With fsmonitor on, the daemon also answers the
+///   index's token with the whole checkout, so every file is `lstat`ed
+///   too. On a scratch clone of 2,400 tracked files of 16 KB: 40 to 270 ms
+///   a read with fsmonitor off and 130 to 180 ms with it on, and up to
+///   470 ms on a busier machine, against 15 to 30 ms once the index has
+///   been written in a later second. One whose `post-checkout` hook then
+///   rewrote tracked files is the first case from its first read: 220 to
+///   380 ms there.
 ///
 /// [`super::refresh_worktree_index`] writes the index back at the one
-/// moment nothing can be starting in a worktree, the end of its setup,
-/// which settles that last case. No later moment is known to be safe: a
-/// refresh takes the lock this option is here to leave alone. So the first
-/// two cases stand, once they arise, until something else writes the index.
+/// moment nothing can be starting in a worktree, the end of its setup.
+/// After it no read of that last case compares content, with a hook or
+/// without one. With fsmonitor on one thing is left: git writes the entry
+/// of a file the hook rewrote without its fsmonitor mark, so each read
+/// still `lstat`s those files, and only those, until the index is next
+/// written (1,111 of the scratch clone's 2,400 where the hook touched
+/// 1,111, and up to all of them where it touched them all). A worktree the
+/// app made before it had that refresh is not refreshed, and neither is a
+/// workspace's clone. No later moment is known to be safe: a refresh takes
+/// the lock this option is here to leave alone. So the first two cases
+/// stand, once they arise, until something else writes the index.
 pub(super) const NO_OPTIONAL_LOCKS: &str = "--no-optional-locks";
 
 fn compute_worktree_state<F>(run_git: &F, scope: WorktreeStatusScope) -> WorktreeGitState

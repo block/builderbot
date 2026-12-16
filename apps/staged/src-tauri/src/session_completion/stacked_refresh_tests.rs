@@ -83,13 +83,42 @@ impl Stack {
     /// `status`, less the events it sends through the app handle. Returns
     /// the branches clients are told to read again.
     fn complete(&mut self, session: &Session, status: &str) -> Vec<String> {
-        if let Some((_, effect)) = pending_completion_effect(session, status, Vec::new) {
+        let branch_id = session.branch_id.as_deref().unwrap();
+        if status != "completed" {
+            if pushed_before_ending(session) {
+                announce_branches_stacked_on(&self.project.store, branch_id);
+            }
+        } else if let Some((_, effect)) = pending_completion_effect(session, status, Vec::new) {
             if moved_branch_on_origin(&effect) {
-                let branch_id = session.branch_id.as_deref().unwrap();
                 announce_branches_stacked_on(&self.project.store, branch_id);
             }
         }
         self.read_again()
+    }
+
+    /// A Create PR session on `feat-a` as its row is when the agent it
+    /// handed the pull request to is running: the push step ended in
+    /// `push`, and the handoff step after it has started.
+    fn create_pr_session(&self, push: StepStatus) -> Session {
+        let steps = crate::prs::create_pr_steps_for_test("feat-a", "main");
+        let mut pipeline = PipelineExecution::from_steps(&steps);
+        let pushes = pipeline
+            .steps
+            .iter()
+            .position(|step| step.label == crate::prs::PUSH_STEP_LABEL)
+            .expect("Create PR has a push step");
+        for step in &mut pipeline.steps[..pushes] {
+            step.status = StepStatus::Succeeded;
+        }
+        pipeline.steps[pushes].status = push;
+        assert_eq!(pipeline.steps[pushes + 1].step_type, StepType::AiHandoff);
+        pipeline.steps[pushes + 1].status = StepStatus::Running;
+        pipeline.current_step = pushes + 1;
+
+        let mut session = Session::new_running(CREATE_PR, std::path::Path::new("/tmp"))
+            .with_branch(&self.parent.id);
+        session.pipeline = Some(pipeline);
+        session
     }
 }
 
@@ -119,8 +148,43 @@ fn a_completed_push_of_the_parent_has_the_child_read_again() {
     }
 }
 
+/// The fifth review's warning. Create PR pushes and then hands the pull
+/// request to an agent. When that agent fails, or the session is stopped
+/// during the handoff, the session does not complete, but origin has
+/// moved: the branch stacked on it is read again all the same. The steps
+/// are the ones Create PR builds, so a renamed push step fails this.
+#[test]
+fn a_create_pr_that_pushed_and_then_did_not_complete_has_the_child_read_again() {
+    for status in ["error", "cancelled"] {
+        let mut stack = stack();
+        let session = stack.create_pr_session(StepStatus::Succeeded);
+
+        let read_again = stack.complete(&session, status);
+
+        assert_eq!(read_again, vec![stack.child.id.clone()], "{status}");
+    }
+}
+
+/// A push step that failed left origin as it was. The agent it was handed
+/// to may have pushed before the session ended, but that is not known, so
+/// nothing is read again.
+#[test]
+fn a_create_pr_whose_push_failed_and_then_did_not_complete_has_nothing_read_again() {
+    for status in ["error", "cancelled"] {
+        let mut stack = stack();
+        let session = stack.create_pr_session(StepStatus::Failed);
+
+        assert_eq!(
+            stack.complete(&session, status),
+            Vec::<String>::new(),
+            "{status}"
+        );
+    }
+}
+
 /// A push that origin rejected moved nothing, and neither did a session
-/// that ended in an error or was cancelled.
+/// that ended in an error or was cancelled with no push step that went
+/// through.
 #[test]
 fn a_push_that_did_not_go_through_has_nothing_read_again() {
     let mut stack = stack();
@@ -188,6 +252,14 @@ fn the_completion_side_effects_announce_a_moved_branch_off_the_runtime() {
     };
 
     let effects = body_of("pub fn run_completion_side_effects(");
+    // A session that did not complete is asked whether it had pushed, and
+    // returns before anything that is for a completed one.
+    let not_completed = effects
+        .find("if status != \"completed\" {")
+        .expect("the gate");
+    let pushed_before = effects
+        .find("refresh_after_push_before_ending(store, session_id, branch_id);\n        return;")
+        .expect("the refresh for a session that did not complete");
     let decided = effects
         .find("pending_completion_effect(")
         .expect("the decision");
@@ -198,7 +270,17 @@ fn the_completion_side_effects_announce_a_moved_branch_off_the_runtime() {
     let refreshed = effects
         .find("refresh_branches_stacked_on(store, branch_id)")
         .expect("the refresh");
+    assert!(not_completed < pushed_before && pushed_before < decided);
     assert!(decided < moved && moved < events && events < refreshed);
+
+    let before_ending = body_of("fn refresh_after_push_before_ending(");
+    let asked = before_ending
+        .find("pushed_before_ending(&session)")
+        .expect("whether it had pushed");
+    let refreshed = before_ending
+        .find("refresh_branches_stacked_on(store, branch_id)")
+        .expect("the refresh");
+    assert!(asked < refreshed);
 
     let refresh = body_of("fn refresh_branches_stacked_on(");
     let pool = refresh

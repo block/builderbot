@@ -67,6 +67,7 @@ pub(crate) use pr_status::{
 pub(crate) use pull::pull_or_queue_branch_for_branch;
 #[cfg(test)]
 pub(crate) use push::build_push_pipeline_steps;
+pub(crate) use push::PUSH_STEP_LABEL;
 pub(crate) use push::{
     branch_has_unpushed_commits, has_unpushed_commits_impl,
     start_or_queue_push_pipeline_for_branch, PushVariant,
@@ -74,3 +75,14 @@ pub(crate) use push::{
 pub(crate) use restack_children::{plan_restack_of_children, queue_restack_of_children};
 pub use restack_children::{RestackChildrenPlan, RestackChildrenResponse};
 pub(crate) use retarget::change_base_of_branch;
+
+/// Create PR's steps for `branch`, a branch stacked on nothing, onto
+/// `base`: for tests outside this module that need the pipeline such a
+/// session's row has.
+#[cfg(test)]
+pub(crate) fn create_pr_steps_for_test(
+    branch: &str,
+    base: &str,
+) -> Vec<crate::store::PipelineStep> {
+    create_pr::build_create_pr_pipeline_steps("pull request", base, "", branch, branch, None)
+}

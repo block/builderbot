@@ -139,7 +139,7 @@ pub(super) fn build_create_pr_pipeline_steps(
             on_failure: FailureStrategy::Continue,
         },
         PipelineStep::Command {
-            label: "Push to remote".to_string(),
+            label: super::PUSH_STEP_LABEL.to_string(),
             command: git_push_with_fallback(&format!("-u origin {refspec}")),
             on_failure: FailureStrategy::HandoffToAi {
                 prompt_template: create_pr_handoff_prompt(

@@ -207,6 +207,62 @@ fn a_branch_with_unpushed_commits_is_refused() {
     assert_eq!(stacked.plan(&stacked.a).unwrap().steps.len(), 3);
 }
 
+/// A branch whose checkout is behind a rewrite of it on origin is refused
+/// too, but not told to push: that would need force and would undo the
+/// rewrite. The second end-to-end run was told "Push 'cart-api' first"
+/// here. The remedy named is the one that works, and it is taken after it.
+#[test]
+fn a_branch_behind_a_rewrite_on_origin_is_not_told_to_push() {
+    let stacked = stacked();
+    let (app, kicker) = app_with_kicker();
+    // The rewrite reaches origin and the clone's `origin/feat-a`, and the
+    // checkout is put back on what it had, as when another clone pushed it
+    // and this one fetched.
+    let before = stacked.chain.git("feat-a", &["rev-parse", "HEAD"]);
+    stacked.chain.amend_and_force_push("feat-a");
+    stacked
+        .chain
+        .git("feat-a", &["reset", "--hard", before.trim()]);
+
+    let refused = stacked.restack(&app, &stacked.a).unwrap_err();
+
+    assert_eq!(
+        refused,
+        "'feat-a' has diverged from origin: origin/feat-a has commits its checkout lacks, so \
+         pushing it would need force and would replace them. Reset its checkout to origin \
+         first, or force push it if the checkout is the one to keep. The branches stacked on \
+         it are restacked onto it as origin has it. Nothing was queued."
+    );
+    assert!(!refused.contains("Push 'feat-a' first"), "{refused}");
+    assert_eq!(stacked.plan(&stacked.a).unwrap_err(), refused);
+    assert_eq!(stacked.sessions(), 0);
+    assert!(kicker.kicked().is_empty());
+
+    stacked
+        .chain
+        .git("feat-a", &["reset", "--hard", "origin/feat-a"]);
+    assert_eq!(stacked.plan(&stacked.a).unwrap().steps.len(), 3);
+}
+
+/// A branch the clone has no `origin/` ref for is said to be not on
+/// origin, which is the case whether or not it has a commit of its own.
+#[test]
+fn a_branch_that_is_not_on_origin_is_said_to_be() {
+    let stacked = stacked();
+    let (app, _kicker) = app_with_kicker();
+    stacked.chain.git(
+        "feat-a",
+        &["update-ref", "-d", "refs/remotes/origin/feat-a"],
+    );
+
+    assert_eq!(
+        stacked.restack(&app, &stacked.a).unwrap_err(),
+        "Push 'feat-a' first: it is not on origin, and the branches stacked on it are \
+         restacked onto it as origin has it. Nothing was queued."
+    );
+    assert_eq!(stacked.sessions(), 0);
+}
+
 /// A branch with a push queued or running is not asked whether it is
 /// pushed: the branches directly on it wait for that push. This is what
 /// "Rebase and force push" leaves behind.

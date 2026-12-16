@@ -24,7 +24,8 @@ use serde::Serialize;
 use tauri::AppHandle;
 
 use crate::store::{
-    MessageRole, PipelineExecution, Session, SessionMessage, SessionStatus, StepStatus, Store,
+    MessageRole, PipelineExecution, Session, SessionMessage, SessionStatus, StepStatus, StepType,
+    Store,
 };
 
 // =============================================================================
@@ -101,6 +102,7 @@ pub fn run_completion_side_effects(
     // row; `pending_completion_effect` re-applies the gate as part of the
     // decision it owns.
     if status != "completed" {
+        refresh_after_push_before_ending(store, session_id, branch_id);
         return;
     }
 
@@ -224,13 +226,54 @@ pub fn run_completion_side_effects(
 /// too: its push comes first and may have gone through. A push origin
 /// rejected moved nothing.
 ///
-/// A session that did not complete has no effect at all and is not asked
-/// about. A push step that fails leaves origin as it was; one an agent was
-/// handed and then gave up on is not known to have pushed.
+/// A push an agent was handed counts once the agent has taken a turn,
+/// whether or not it pushed (`classify_completed_push_session`); the
+/// refresh that follows is then one nothing needed.
+///
+/// A session that did not complete has no effect and is not asked here. It
+/// may still have pushed, which is [`pushed_before_ending`]'s question.
 fn moved_branch_on_origin(effect: &CompletionEffect) -> bool {
     match effect {
         CompletionEffect::PrCreated { .. } | CompletionEffect::PrUrlMissing => true,
         CompletionEffect::PushCompleted { outcome } => *outcome == PushOutcome::Succeeded,
+    }
+}
+
+/// Whether a session that ended without completing had pushed its branch
+/// by then: its pipeline's push step is recorded as succeeded.
+///
+/// Create PR is the session this is for. It pushes in a step of its own
+/// and then hands the pull request to an agent, so one that ends in error,
+/// or is stopped, during the handoff has already moved the branch on
+/// origin. A push step that failed left origin as it was, and what an
+/// agent handed that failure then did is not known, so neither counts.
+fn pushed_before_ending(session: &Session) -> bool {
+    session.pipeline.as_ref().is_some_and(|pipeline| {
+        pipeline.steps.iter().any(|step| {
+            step.step_type == StepType::Command
+                && step.label == crate::prs::PUSH_STEP_LABEL
+                && step.status == StepStatus::Succeeded
+        })
+    })
+}
+
+/// The refresh for a session that did not complete: the branches stacked
+/// on its branch are read again if it [`pushed_before_ending`]. One read
+/// of the session row, and nothing else, for a session that pushed
+/// nothing. A session resumed after this and completed announces again,
+/// which costs one more read of each child's card.
+fn refresh_after_push_before_ending(store: &Arc<Store>, session_id: &str, branch_id: Option<&str>) {
+    let Ok(Some(session)) = store.get_session(session_id) else {
+        return;
+    };
+    if !pushed_before_ending(&session) {
+        return;
+    }
+    if let Some(branch_id) = branch_id
+        .map(str::to_string)
+        .or_else(|| session.branch_id.clone())
+    {
+        refresh_branches_stacked_on(store, branch_id);
     }
 }
 

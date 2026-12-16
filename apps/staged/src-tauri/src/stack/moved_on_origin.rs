@@ -36,6 +36,12 @@ use super::describe::ProjectStacks;
 /// parent, which did not move. A branch nothing is stacked on announces
 /// nothing, which is every branch of a project without stacks.
 ///
+/// Only the pushed branch's own project is read. A branch of another
+/// project that is based on this one is not announced, though a second
+/// local project on the same repository shares the clone and so has the
+/// moved `origin/` ref: there the base is a branch from outside the
+/// project, not a stack parent. Its card follows its own refresh.
+///
 /// Blocking: store reads, plus the `git config` reads of
 /// [`ProjectStacks::read`] in a project with several branches of one
 /// repository. A failed read is logged and announces nothing: the cards

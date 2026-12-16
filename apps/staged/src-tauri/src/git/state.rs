@@ -657,11 +657,29 @@ where
     (ahead, behind, merge_base_sha)
 }
 
+/// The global option that keeps a display read's `git status` from taking
+/// `.git/index.lock`.
+///
+/// `git status` takes the lock for as long as it collects, to write the
+/// refreshed index back when it is done. That write is optional, and the
+/// lock is not harmless: a rebase that starts in the same worktree
+/// meanwhile fails at once with "Unable to create '.../index.lock': File
+/// exists". A card's state build runs just then, when a session starts on
+/// it. With the option git reads the index and writes nothing, which is
+/// what git provides it for. The cost is that the stat information a status
+/// refreshed is not kept for the next one.
+pub(super) const NO_OPTIONAL_LOCKS: &str = "--no-optional-locks";
+
 fn compute_worktree_state<F>(run_git: &F, scope: WorktreeStatusScope) -> WorktreeGitState
 where
     F: Fn(&[&str]) -> Result<String, String>,
 {
-    let Ok(output) = run_git(&["status", "--porcelain=1", scope.git_flag()]) else {
+    let Ok(output) = run_git(&[
+        NO_OPTIONAL_LOCKS,
+        "status",
+        "--porcelain=1",
+        scope.git_flag(),
+    ]) else {
         return WorktreeGitState {
             dirty: false,
             modified: 0,
@@ -1213,7 +1231,9 @@ const BATCH_GIT_STATE_SCRIPT: &str = concat!(
     "printf 'BRANCH=%s\\n' \"$(git branch --show-current 2>/dev/null || true)\"\n",
     "if [ \"$7\" = 'uno' ]; then ut_flag='--untracked-files=no'; else ut_flag='--untracked-files=all'; fi\n",
     "echo STATUS_START\n",
-    "git status --porcelain=1 \"$ut_flag\" 2>/dev/null || true\n",
+    // Without the index lock, as in `compute_worktree_state`
+    // (`NO_OPTIONAL_LOCKS`).
+    "git --no-optional-locks status --porcelain=1 \"$ut_flag\" 2>/dev/null || true\n",
     "echo STATUS_END\n",
     "[ -n \"$upstream_missing\" ] && echo 'UPSTREAM_MISSING=true'\n",
     "[ -n \"$fetch_err\" ] && printf 'FETCH_ERR=%s\\n' \"$fetch_err\"\n",

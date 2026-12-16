@@ -32,13 +32,16 @@
 //! (`ensure_pipeline_checkout`), like every rebase.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use serde::Serialize;
 
+use crate::git;
 use crate::session_queue::KickSource;
 use crate::stack::bare;
 use crate::stack::describe::{pull_request_is_merged, ProjectStacks, StackedOn};
+use crate::stack::unpushed::{diverged_from_origin, Unpushed};
 use crate::store::{self, PipelineKind, Store};
 
 use super::commit::queue_restack_and_force_push_locked;
@@ -127,6 +130,41 @@ pub(crate) fn plan_restack_of_children(
     resolve_plan(store, branch_id).map(|resolved| resolved.plan)
 }
 
+/// What "Restack children" says of a branch that is not on origin as its
+/// checkout has it. Which of the three it is decides the advice: a branch
+/// behind a rewrite on origin is not to be pushed, since that would need
+/// force and would undo the rewrite.
+///
+/// A workspace's branch is not read a second time and gets the words for a
+/// branch that is ahead.
+fn unpushed_root_refusal(store: &Store, root: &store::Branch) -> String {
+    let name = &root.branch_name;
+    let restacked = "branches stacked on it are restacked onto it as origin has it. Nothing was \
+                     queued.";
+    let checkout = (root.branch_type != store::BranchType::Remote)
+        .then(|| store.get_workdir_for_branch(&root.id).ok().flatten())
+        .flatten();
+    let Some(checkout) = checkout else {
+        return format!(
+            "Push '{name}' first: it has commits that are not on origin, and the {restacked}"
+        );
+    };
+    let worktree = Path::new(&checkout.path);
+    let name_on_origin = git::upstream_branch_name(worktree, name, &root.base_branch);
+    match Unpushed::read(worktree, &name_on_origin) {
+        Unpushed::NotOnOrigin => {
+            format!("Push '{name}' first: it is not on origin, and the {restacked}")
+        }
+        Unpushed::Ahead => format!(
+            "Push '{name}' first: it has commits that are not on origin, and the {restacked}"
+        ),
+        Unpushed::Diverged => format!(
+            "{} The {restacked}",
+            diverged_from_origin(name, &name_on_origin)
+        ),
+    }
+}
+
 fn resolve_plan(store: &Arc<Store>, branch_id: &str) -> Result<ResolvedPlan, String> {
     crate::project_transfer::ensure_branch_not_transferring(branch_id)?;
     let root = store
@@ -156,13 +194,7 @@ fn resolve_plan(store: &Arc<Store>, branch_id: &str) -> Result<ResolvedPlan, Str
     if push_session_id.is_none() {
         match branch_has_unpushed_commits(store, &root.id) {
             Ok(false) => {}
-            Ok(true) => {
-                return Err(format!(
-                    "Push '{name}' first: it has commits that are not on origin, and the \
-                     branches stacked on it are restacked onto it as origin has it. Nothing \
-                     was queued."
-                ))
-            }
+            Ok(true) => return Err(unpushed_root_refusal(store, &root)),
             Err(e) => {
                 return Err(format!(
                     "Could not tell whether '{name}' is pushed, so nothing was queued: {e}"

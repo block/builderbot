@@ -58,7 +58,55 @@ export function getPendingSessionItems(branchId: string): PendingSessionItem[] {
 }
 
 export function addPendingSession(branchId: string, item: PendingSessionItem): void {
+  // The session ended before its start was answered: see `endPendingSession`.
+  if (item.sessionId && endedSessionIds.has(item.sessionId)) return;
   writePendingSessionItems(branchId, [...readPendingSessionItems(branchId), item]);
+}
+
+/**
+ * The sessions last seen to end, oldest first. A start can be answered after
+ * its session's terminal event: the placeholder it would put up, or give the
+ * session's id to, is for a session with nothing left to wait for.
+ */
+const endedSessionIds = new Set<string>();
+const ENDED_SESSIONS_REMEMBERED = 200;
+
+/**
+ * Drop the placeholders of a session that ended.
+ *
+ * A placeholder stands in for a session's timeline row until a loaded
+ * timeline has that row (`prunePendingSessionItems`). A session can end
+ * with no row for any timeline to have: a rebase or a squash that is stopped
+ * takes its pending commit with it, and so does a rebase that had nothing to
+ * do. When that happens before a timeline with the row was loaded, nothing
+ * ever prunes the placeholder and the card shows "Squashing… Generating
+ * commit" until the app restarts. So the end of the session ends the
+ * placeholder. What the session left, a finished or failed row or nothing,
+ * is in the timeline its terminal event has the card load again.
+ */
+export function endPendingSession(sessionId: string): void {
+  // Re-inserting moves the id to the newest end.
+  endedSessionIds.delete(sessionId);
+  endedSessionIds.add(sessionId);
+  if (endedSessionIds.size > ENDED_SESSIONS_REMEMBERED) {
+    const oldest = endedSessionIds.values().next().value;
+    if (oldest !== undefined) endedSessionIds.delete(oldest);
+  }
+  // Collected first: writing a branch's list changes the map being walked.
+  const holders = [...pendingSessionItemsByBranch].filter(([, items]) =>
+    items.some((item) => item.sessionId === sessionId)
+  );
+  for (const [branchId, items] of holders) {
+    writePendingSessionItems(
+      branchId,
+      items.filter((item) => item.sessionId !== sessionId)
+    );
+  }
+}
+
+/** A session is running, again or for the first time: it has not ended. */
+export function pendingSessionStarted(sessionId: string): void {
+  endedSessionIds.delete(sessionId);
 }
 
 function sessionModeForPendingType(type: PendingSessionItemType): BranchSessionType {
@@ -111,6 +159,11 @@ export function updatePendingSession(
   queueMeta?: string,
   runningMeta?: string
 ): void {
+  // The session ended before its start was answered: see `endPendingSession`.
+  if (endedSessionIds.has(sessionId)) {
+    removePendingSession(branchId, key);
+    return;
+  }
   writePendingSessionItems(
     branchId,
     readPendingSessionItems(branchId).map((item) => {

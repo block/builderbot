@@ -853,6 +853,8 @@
           rateLimitResetsAt: commit.rateLimitResetsAt,
           rateLimitKind: commit.rateLimitKind,
           independentPhase: commit.independentPhase,
+          sessionStatus: commit.sessionStatus,
+          pipelineKind: commit.pipelineKind,
         });
       } else if (isQueued) {
         phase = 'queued';

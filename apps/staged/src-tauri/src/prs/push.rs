@@ -60,6 +60,12 @@ impl PushVariant {
     }
 }
 
+/// The label of the step that pushes, in a push pipeline and in Create PR.
+/// A session's stored pipeline keeps each step's label and status, so this
+/// is how a session that ended without completing is asked whether it had
+/// pushed by then (`session_completion`).
+pub(crate) const PUSH_STEP_LABEL: &str = "Push to remote";
+
 /// Build the single step that pushes the branch to its remote.
 ///
 /// Rebuilt from the persisted `push_force` / `push_no_verify` flags on dequeue
@@ -115,7 +121,7 @@ pub(crate) fn build_push_pipeline_steps(
     };
 
     vec![PipelineStep::Command {
-        label: "Push to remote".to_string(),
+        label: PUSH_STEP_LABEL.to_string(),
         command: push_command,
         on_failure,
     }]

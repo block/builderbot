@@ -1,5 +1,5 @@
 import { awaitsLanding, isImplementingPhase } from '../../shared/independentPhase';
-import type { IndependentPhase } from '../../types';
+import type { IndependentPhase, PipelineKind } from '../../types';
 import {
   RECONCILE_NO_WORKSPACE,
   RECONCILE_PROMPT_NOT_RECEIVED,
@@ -69,6 +69,10 @@ export interface FailedArtifactDetails {
    * or fails keeps its phase, so this says which part did not finish.
    */
   independentPhase?: IndependentPhase | null;
+  /** The session's status, which with `pipelineKind` tells a pipeline that stopped itself. */
+  sessionStatus?: string | null;
+  /** The git pipeline the session ran, for a rebase or squash row. */
+  pipelineKind?: PipelineKind | null;
 }
 
 /**
@@ -80,6 +84,38 @@ export interface FailedArtifactDetails {
  * push did not happen.
  */
 export const DEPENDENCY_SKIPPED_PREFIX = 'Skipped because';
+
+/**
+ * How the error of a pipeline that stopped itself goes from the step's name
+ * to what the step said: "<step> failed:\n\n<output>"
+ * (`aborted_pipeline_error` in the backend's `session_runner`).
+ */
+const STEP_FAILED_WITH_OUTPUT = ' failed:\n\n';
+
+/**
+ * What a git pipeline said when it stopped itself, on one line, or null for
+ * a session that did not end that way.
+ *
+ * A pipeline step can refuse to go on, with no agent involved: a squash's
+ * guard refuses a branch that carries its parent's commits ("Restack first:
+ * …"). The session then ends in `error` with its turn complete, where one
+ * whose agent failed ends as `crashed`, and its row stays on the timeline.
+ * "Session finished — no commit created" would say that nothing was squashed
+ * and not why; the step's own words do. The row's `title` has them in full
+ * when the line is cut short.
+ */
+export function stoppedPipelineReason(
+  completionReason: string | null | undefined,
+  { sessionStatus, pipelineKind, errorMessage }: FailedArtifactDetails
+): string | null {
+  if (!pipelineKind || sessionStatus !== 'error' || completionReason !== 'turn_complete') {
+    return null;
+  }
+  if (!errorMessage) return null;
+  const at = errorMessage.indexOf(STEP_FAILED_WITH_OUTPUT);
+  const said = at === -1 ? errorMessage : errorMessage.slice(at + STEP_FAILED_WITH_OUTPUT.length);
+  return said.replace(/\s+/g, ' ').trim() || null;
+}
 
 /**
  * What a failed row calls the thing that ended, and what it left undone.
@@ -121,6 +157,8 @@ export function failedArtifactSubtitle(
     rateLimitKind,
     isPollingForNote = false,
     independentPhase,
+    sessionStatus,
+    pipelineKind,
   }: FailedArtifactDetails = {}
 ): string {
   const noun = artifactNoun[kind];
@@ -133,6 +171,13 @@ export function failedArtifactSubtitle(
   // The session never started, so it neither finished nor stopped: the row
   // says what it was waiting on.
   if (errorMessage?.startsWith(DEPENDENCY_SKIPPED_PREFIX)) return errorMessage;
+  // A pipeline that stopped itself says why in its own words.
+  const stopped = stoppedPipelineReason(completionReason, {
+    sessionStatus,
+    pipelineKind,
+    errorMessage,
+  });
+  if (stopped) return stopped;
   // Only a commit session has a phase, and only a local one: the remote
   // cases above and below never meet it.
   const { subject, nothing, nothingYet } = failureWording(noun, independentPhase);

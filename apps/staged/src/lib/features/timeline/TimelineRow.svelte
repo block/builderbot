@@ -438,7 +438,9 @@
             class:has-child-badges={childSessionBadges && childSessionBadges.length > 0}
           >
             {#if meta}
-              <span class="meta-item">{meta}</span>
+              <!-- A failed row's reason can be longer than the line: the
+                   title has all of it. -->
+              <span class="meta-item" title={isFailed ? meta : undefined}>{meta}</span>
             {/if}
             {#if secondaryMeta}
               <span class="meta-item meta-sha" class:failed-meta={isFailed}>{secondaryMeta}</span>

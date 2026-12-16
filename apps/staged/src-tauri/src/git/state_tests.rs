@@ -312,7 +312,7 @@ fn bounded_build_declines_a_status_whose_capture_timed_out_while_it_waited() {
     let bound = Duration::from_secs(30);
     let status_waited = Mutex::new(None);
     let error = settled_state(repo.path(), |args| {
-        if args.first() != Some(&"status") {
+        if !args.contains(&"status") {
             return lite_read(repo.path(), args);
         }
         let started = Instant::now();
@@ -638,7 +638,8 @@ fn recorded_state(
 fn subcommands(calls: &[String]) -> Vec<&str> {
     let mut names: Vec<&str> = calls
         .iter()
-        .map(|call| call.split(' ').next().unwrap())
+        // The subcommand, past a global option (`--no-optional-locks`).
+        .map(|call| call.split(' ').find(|word| !word.starts_with('-')).unwrap())
         .collect();
     names.sort_unstable();
     names

@@ -14,6 +14,8 @@ mod restack;
 mod stack_flags;
 mod state;
 #[cfg(test)]
+mod state_lock_tests;
+#[cfg(test)]
 mod state_tests;
 mod status_parse;
 mod types;
@@ -113,13 +115,14 @@ pub use worktree::{
     create_worktree_for_existing_branch_without_lfs_smudge, create_worktree_from_pr,
     create_worktree_from_pr_at_path, discard_worktree_changes, fetch_origin_branch,
     fetch_pr_head_sha, get_commits_since_base, get_full_commit_log, get_head_sha,
-    get_parent_commit, has_unpushed_commits, has_upstream, independent_worktree_containing,
-    independent_worktree_path_for, independent_worktree_root_for, list_worktree_change_paths,
-    list_worktrees, move_worktree, parse_branch_commit_line, parse_worktree_status_paths,
-    project_worktree_path_for, project_worktree_root_for, prune_worktrees, remote_branch_exists,
-    remove_worktree, remove_worktree_keeping_branch, reset_to_commit,
-    run_post_checkout_as_for_a_new_worktree, set_upstream_to_origin,
-    set_upstream_to_origin_or_unset, switch_branch, switch_detached_worktree_to_branch,
-    update_branch_from_pr, worktree_path_for, BranchCommitFields, CommitInfo, UpdateFromPrResult,
-    WorktreeChangePaths, BRANCH_COMMIT_LOG_FORMAT,
+    get_parent_commit, has_origin_branch, has_unpushed_commits, has_upstream,
+    independent_worktree_containing, independent_worktree_path_for, independent_worktree_root_for,
+    list_worktree_change_paths, list_worktrees, move_worktree, origin_has_commits_head_lacks,
+    parse_branch_commit_line, parse_worktree_status_paths, project_worktree_path_for,
+    project_worktree_root_for, prune_worktrees, remote_branch_exists, remove_worktree,
+    remove_worktree_keeping_branch, reset_to_commit, run_post_checkout_as_for_a_new_worktree,
+    set_upstream_to_origin, set_upstream_to_origin_or_unset, switch_branch,
+    switch_detached_worktree_to_branch, update_branch_from_pr, worktree_path_for,
+    BranchCommitFields, CommitInfo, UpdateFromPrResult, WorktreeChangePaths,
+    BRANCH_COMMIT_LOG_FORMAT,
 };

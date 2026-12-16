@@ -40,7 +40,7 @@ use crate::git;
 use crate::stack::inputs::{
     base_would_loop, listed_project_branches, parent_with_base, ListedBranch,
 };
-use crate::stack::unpushed::parent_has_unpushed_commits;
+use crate::stack::unpushed::{diverged_from_origin, parent_has_unpushed_commits, Unpushed};
 use crate::store::{self, Store};
 
 use super::context::resolve_branch_repo_and_subpath;
@@ -145,13 +145,36 @@ fn refuse_unpushed_parent(
             )
         })?;
     if unpushed {
-        return Err(format!(
-            "Push '{}' first: it has commits that are not on origin, and a branch based on \
-             it is compared against origin/{name_on_origin}. The base was not changed.",
-            parent.branch_name
+        return Err(unpushed_parent_refusal(
+            &parent.branch_name,
+            worktree.as_deref(),
+            &name_on_origin,
         ));
     }
     Ok(())
+}
+
+/// What "Change base" says of a parent that has to be on origin in full
+/// first. `worktree` is the parent's checkout, which is there whenever the
+/// parent was asked about.
+fn unpushed_parent_refusal(parent: &str, worktree: Option<&str>, name_on_origin: &str) -> String {
+    let compared = format!("compared against origin/{name_on_origin}. The base was not changed.");
+    let standing = worktree.map_or(Unpushed::Ahead, |worktree| {
+        Unpushed::read(Path::new(worktree), name_on_origin)
+    });
+    match standing {
+        Unpushed::NotOnOrigin => format!(
+            "Push '{parent}' first: it is not on origin, and a branch based on it is {compared}"
+        ),
+        Unpushed::Ahead => format!(
+            "Push '{parent}' first: it has commits that are not on origin, and a branch based \
+             on it is {compared}"
+        ),
+        Unpushed::Diverged => format!(
+            "{} A branch based on it is {compared}",
+            diverged_from_origin(parent, name_on_origin)
+        ),
+    }
 }
 
 /// Drop the branch's upstream if it is `old_base`, the base the branch is

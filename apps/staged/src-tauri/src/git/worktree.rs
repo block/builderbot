@@ -1456,6 +1456,28 @@ pub fn has_unpushed_commits(worktree: &Path, remote_branch: &str) -> Result<bool
     Ok(!output.trim().is_empty())
 }
 
+/// Whether the clone has `origin/<remote_branch>`, by its remote-tracking
+/// ref. Nothing is fetched. Without it [`has_unpushed_commits`] answers
+/// "yes" whatever the checkout has, so this is what tells "not on origin"
+/// from "has commits origin lacks".
+pub fn has_origin_branch(worktree: &Path, remote_branch: &str) -> bool {
+    let remote_ref = format!("origin/{remote_branch}");
+    cli::run_bounded(worktree, &["rev-parse", "--verify", &remote_ref]).is_ok()
+}
+
+/// Whether `origin/<remote_branch>` has commits the checkout's HEAD lacks,
+/// by the clone's remote-tracking ref. Nothing is fetched. With
+/// [`has_unpushed_commits`] also true the two have diverged: a push would
+/// need force and would replace what origin has.
+pub fn origin_has_commits_head_lacks(
+    worktree: &Path,
+    remote_branch: &str,
+) -> Result<bool, GitError> {
+    let range = format!("HEAD..origin/{remote_branch}");
+    let output = cli::run_bounded(worktree, &["rev-list", "-n", "1", &range])?;
+    Ok(!output.trim().is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

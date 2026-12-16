@@ -91,7 +91,13 @@ impl Checkouts {
     }
 }
 
-const NEVER_PUSHED: &str =
+/// A branch that was never pushed is said to be not on origin. It need not
+/// have a commit of its own, so "it has commits that are not on origin",
+/// which the refusal said of it at first, is not always the case.
+const NEVER_PUSHED: &str = "Push 'feat-a' first: it is not on origin, and a branch based on it \
+     is compared against origin/feat-a. The base was not changed.";
+
+const AHEAD_OF_ORIGIN: &str =
     "Push 'feat-a' first: it has commits that are not on origin, and a branch based on it \
      is compared against origin/feat-a. The base was not changed.";
 
@@ -128,7 +134,46 @@ fn a_project_branch_ahead_of_origin_is_refused_as_a_base() {
     checkouts.worktrees.push("feat-a", &[]);
     checkouts.worktrees.commit("feat-a", "feat-a 2");
 
+    checkouts.assert_refused("feat-a", AHEAD_OF_ORIGIN);
+}
+
+/// The second run's rough edge: a branch that was never pushed and has no
+/// commit of its own, its worktree being at `main`. It is refused, and not
+/// with a statement about commits it does not have.
+#[test]
+fn a_never_pushed_branch_with_no_commits_is_not_said_to_have_any() {
+    let mut checkouts = Checkouts::new();
+    checkouts.parent_git(&["reset", "--hard", "origin/main"]);
+    assert!(checkouts
+        .parent_git(&["rev-list", "origin/main..HEAD"])
+        .is_empty());
+
     checkouts.assert_refused("feat-a", NEVER_PUSHED);
+    assert!(!NEVER_PUSHED.contains("has commits"));
+}
+
+/// A parent whose checkout is behind a rewrite of it on origin is not told
+/// to push, which would need force and would undo the rewrite.
+#[test]
+fn a_project_branch_behind_a_rewrite_on_origin_is_not_told_to_push() {
+    let mut checkouts = Checkouts::new();
+    checkouts.worktrees.push("feat-a", &[]);
+    let before = checkouts.parent_git(&["rev-parse", "HEAD"]);
+    checkouts.parent_git(&["commit", "--amend", "-m", "feat-a 1, rewritten"]);
+    checkouts.worktrees.push("feat-a", &["--force"]);
+    checkouts.parent_git(&["reset", "--hard", before.trim()]);
+
+    checkouts.assert_refused(
+        "feat-a",
+        "'feat-a' has diverged from origin: origin/feat-a has commits its checkout lacks, so \
+         pushing it would need force and would replace them. Reset its checkout to origin \
+         first, or force push it if the checkout is the one to keep. A branch based on it is \
+         compared against origin/feat-a. The base was not changed.",
+    );
+
+    checkouts.parent_git(&["reset", "--hard", "origin/feat-a"]);
+    let (changed, _) = checkouts.change_base("feat-a");
+    assert_eq!(changed.unwrap(), "origin/feat-a");
 }
 
 /// Once the parent is pushed the base is taken, the pull request is
@@ -163,8 +208,8 @@ fn the_parent_is_found_and_asked_about_by_its_name_on_origin() {
 
     checkouts.assert_refused(
         "feat-a",
-        "Push 'feat-a-2' first: it has commits that are not on origin, and a branch based on \
-         it is compared against origin/feat-a. The base was not changed.",
+        "Push 'feat-a-2' first: it is not on origin, and a branch based on it is compared \
+         against origin/feat-a. The base was not changed.",
     );
 
     checkouts.parent_git(&["push", "origin", "feat-a-2:feat-a"]);

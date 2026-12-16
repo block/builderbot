@@ -37,3 +37,46 @@ pub(crate) fn parent_has_unpushed_commits(
     };
     git::has_unpushed_commits(worktree, name_on_origin)
 }
+
+/// How a checkout that [`parent_has_unpushed_commits`] answered "yes" for
+/// stands against its branch on origin. The refusal is the same for all
+/// three, but what its owner has to do first is not, so the words differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unpushed {
+    /// The clone has no `origin/<name>`: the branch was never pushed. It
+    /// need not have a commit of its own, so "has commits that are not on
+    /// origin" is not the thing to say of it.
+    NotOnOrigin,
+    /// Origin's branch is behind the checkout. A push brings it up.
+    Ahead,
+    /// Origin's branch also has commits the checkout lacks, as after a
+    /// rewrite pushed from another clone. A push would need force and
+    /// would replace them, so "push first" is the wrong advice.
+    Diverged,
+}
+
+impl Unpushed {
+    /// Read which it is in `worktree`, the checkout of a branch that pushes
+    /// to `name_on_origin`. Up to two bounded reads against the clone's
+    /// remote-tracking ref; nothing is fetched. A read that fails is taken
+    /// as [`Unpushed::Ahead`], the words every refusal had before.
+    pub(crate) fn read(worktree: &Path, name_on_origin: &str) -> Self {
+        if !git::has_origin_branch(worktree, name_on_origin) {
+            Self::NotOnOrigin
+        } else if git::origin_has_commits_head_lacks(worktree, name_on_origin).unwrap_or(false) {
+            Self::Diverged
+        } else {
+            Self::Ahead
+        }
+    }
+}
+
+/// What a refusal says first of a branch that has [`Unpushed::Diverged`]
+/// from origin: what is the case, and what to do instead of a push.
+pub(crate) fn diverged_from_origin(branch_name: &str, name_on_origin: &str) -> String {
+    format!(
+        "'{branch_name}' has diverged from origin: origin/{name_on_origin} has commits its \
+         checkout lacks, so pushing it would need force and would replace them. Reset its \
+         checkout to origin first, or force push it if the checkout is the one to keep."
+    )
+}

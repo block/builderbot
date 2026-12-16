@@ -1,20 +1,21 @@
-//! Project activity: when work last landed in each project, for sorting
-//! projects by "Last updated".
+//! Project activity: when each project's most recent top-level session
+//! finished, for sorting projects by "Last updated".
 //!
-//! Read-only and derived ([`Store::list_project_activity`]): the latest note,
-//! project-note, review or commit timestamp per project, leaving out the rows
-//! a session has started and not yet finished. Sorting stays in the
-//! frontend, which already holds each project's creation time and uses it as
-//! the floor. The frontend loads this lazily, only while a sort uses it, and
-//! refetches on the store change feed.
+//! Read-only and derived ([`Store::list_project_activity`]) from each
+//! session's own finish time: a session no other session spawned, reaching a
+//! real end, success or failure. Sorting stays in the frontend, which already
+//! holds each project's creation time and uses it for a project with no
+//! finished session. The frontend loads this lazily, only while a sort uses
+//! it, and refetches when a session finishes and on the store change feed.
 
 use std::sync::{Arc, Mutex};
 
 use crate::store::{ProjectActivity, Store};
 
-/// A read over the timestamps of every note, project note, review and commit,
-/// run on the blocking pool so a wait on the store never holds the window.
-/// A session starting moves nothing here; its finished work does.
+/// A read over the finish times of the top-level sessions, run on the
+/// blocking pool so a wait on the store never holds the window. A session
+/// starting, pausing, waiting on its child sessions or being stopped moves
+/// nothing here; a top-level session finishing does.
 ///
 /// As for every command in `OFFLOADED_COMMANDS`, only the store handle
 /// lookup may run inline: an `async fn` command runs on a runtime worker,

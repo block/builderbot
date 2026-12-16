@@ -786,9 +786,12 @@ export interface ProjectSearchItem {
 // =============================================================================
 
 /**
- * When a project last saw activity: its latest note, project-note, review or
- * commit timestamp. A session starting is not activity: the row it writes
- * counts once the session has finished it. Derived on read, never stored.
+ * When a project last saw activity: the time its most recent top-level
+ * session finished. Top-level is a session no other session spawned, and
+ * finished is a real end, success or failure: not a turn that ends waiting on
+ * child sessions, a pause that will resume, or a session the user stopped.
+ * A project with no such session has no row. Derived on read from each
+ * session's own finish time.
  */
 export interface ProjectActivity {
   projectId: string;

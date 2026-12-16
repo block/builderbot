@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ProjectActivity } from '../../types';
+import type { ProjectActivity, SessionStatus } from '../../types';
 import type { ProjectSort } from './projectSort';
 
 type Handler = (payload: unknown) => void;
@@ -16,8 +16,13 @@ function row(projectId: string, lastActivityAt: number): ProjectActivity {
   return { projectId, lastActivityAt };
 }
 
-function emit(event: string): void {
-  for (const handler of handlers.get(event) ?? []) handler({});
+function emit(event: string, payload: unknown = {}): void {
+  for (const handler of handlers.get(event) ?? []) handler(payload);
+}
+
+/** A session's status change, as the backend announces it. */
+function sessionStatus(status: SessionStatus): void {
+  emit('session-status-changed', { sessionId: 's1', status });
 }
 
 function fire(type: string): void {
@@ -125,9 +130,56 @@ describe('ProjectActivityStore loading', () => {
       'notes-changed',
       'project-changed',
       'review-changed',
+      'session-status-changed',
     ]);
     store.stop();
-    expect(unlistened).toHaveLength(4);
+    expect(unlistened).toHaveLength(5);
+  });
+
+  it.each([['completed'], ['error']] as const)(
+    'while the sort uses it, a session ending as %s refetches after the delay',
+    async (status) => {
+      const store = await loadedStore();
+      const { REFETCH_DELAY_MS } = await import('./projectActivity.svelte');
+
+      getProjectActivity.mockResolvedValue([row('p1', 99)]);
+      sessionStatus(status);
+      await vi.advanceTimersByTimeAsync(REFETCH_DELAY_MS - 1);
+      expect(getProjectActivity).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(getProjectActivity).toHaveBeenCalledTimes(2);
+      expect(store.activity?.get('p1')).toBe(99);
+    }
+  );
+
+  it.each([['queued'], ['running'], ['disconnected'], ['paused'], ['cancelled']] as const)(
+    'a session becoming %s is not a finish, and refetches nothing',
+    async (status) => {
+      const store = await loadedStore();
+      const { REFETCH_DELAY_MS } = await import('./projectActivity.svelte');
+
+      getProjectActivity.mockResolvedValue([row('p1', 99)]);
+      sessionStatus(status);
+      await vi.advanceTimersByTimeAsync(REFETCH_DELAY_MS * 2);
+      expect(getProjectActivity).toHaveBeenCalledTimes(1);
+      expect(store.activity?.get('p1')).toBe(10);
+
+      // Nor is the map left stale for the next ask.
+      store.ensureLoaded();
+      await flush();
+      expect(getProjectActivity).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it('a session finishing as its note lands refetches once', async () => {
+    await loadedStore();
+    const { REFETCH_DELAY_MS } = await import('./projectActivity.svelte');
+
+    sessionStatus('completed');
+    emit('notes-changed');
+    await vi.advanceTimersByTimeAsync(REFETCH_DELAY_MS);
+    expect(getProjectActivity).toHaveBeenCalledTimes(2);
   });
 
   it.each([['notes-changed'], ['review-changed'], ['branch-changed'], ['project-changed']])(
@@ -249,7 +301,7 @@ describe('ProjectActivityStore loading', () => {
   it('a listener going live after the first read started marks it stale', async () => {
     await loadedStore();
     const { REFETCH_DELAY_MS } = await import('./projectActivity.svelte');
-    expect(established).toHaveLength(4);
+    expect(established).toHaveLength(5);
 
     // Tauri registers asynchronously: a write between the read and the
     // listener going live reached neither. Every listener's establishment

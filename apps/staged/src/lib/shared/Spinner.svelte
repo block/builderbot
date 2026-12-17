@@ -59,9 +59,12 @@
 
   /** Whether the compositor scales the layer's bitmap down, as WebKit does.
    *  Chromium rasterises the layer at the size it ends up, where soft edges
-   *  would only blur it, so it keeps the plain stroke. */
+   *  would only blur it, so it keeps the plain stroke. So does anything that
+   *  names no vendor: outside a browser `navigator` can be missing, or be
+   *  there without one, as Node's is under a server render. */
   function scalesLayerBitmap(): boolean {
-    return typeof navigator !== 'undefined' && navigator.vendor.startsWith('Apple');
+    const vendor: unknown = typeof navigator === 'undefined' ? undefined : navigator.vendor;
+    return typeof vendor === 'string' && vendor.startsWith('Apple');
   }
 </script>
 

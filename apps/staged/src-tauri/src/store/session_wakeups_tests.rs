@@ -609,7 +609,8 @@ fn the_wakeup_claim_takes_a_completed_row_with_that_arming_and_nothing_else() {
     assert_eq!(claimed.completion_reason, None);
     assert_eq!(claimed.agent_id.as_deref(), Some("acp-1"));
     // Claiming does not remove the wake-up; the delivery does, once the
-    // resume is launched.
+    // resume is launched. Until then the row is what has the wake-up
+    // delivered again if the process dies before the resume starts.
     assert!(store.get_session_wakeup(&waiting.id).unwrap().is_some());
 }
 

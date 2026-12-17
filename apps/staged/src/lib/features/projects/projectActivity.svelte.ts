@@ -2,23 +2,43 @@
  * When each project last saw activity, for sorting by "Last updated":
  * `ProjectSortContext.activity` for the one sorted list (projectOrder).
  *
+ * A project's last activity is when its most recent top-level session
+ * finished: a session no other session spawned, reaching a real end,
+ * success or failure. A child session finishing, a turn that ends waiting on
+ * child sessions, a pause that will resume and a session the user stopped
+ * move nothing. The backend decides all of that (store/project_activity.rs)
+ * and answers with one time per project that has one.
+ *
  * Read from SQLite in one backend call and derived there on every read, so
  * it loads on demand, only while the window's sort has a last-updated key,
  * rather than at startup. Sorting stays synchronous: until the first read
  * lands a project's last update is its creation time, and the list settles
  * into place when it does.
  *
- * Freshness comes from the store change feed, as for the search index
- * (projectSearchIndex). A note, review, branch or project write marks the
- * map stale (commit writes publish `branch-changed`), and so does anything
- * that may have lost such an event: a listener going live after the first
- * read started, a web-socket (re)connect, and the page-resume `cache-stale`
- * recovery. While the sort uses it a stale map refetches, coalesced so a
- * burst of writes (a session filling in a note, a branch move) costs one
- * read; otherwise it waits for ensureLoaded, which the sorted list calls
- * when a last-updated key comes back. A session finishing writes its note,
- * review or commit, which publishes one of those events, so there is no
- * session listener.
+ * Freshness comes from four feeds. A session ending as `completed` or
+ * `error` (`session-status-changed`) marks the map stale: those are the two
+ * statuses a finish is recorded on, so a session starting, pausing or being
+ * stopped asks for nothing. A session's wake-up going away
+ * (`session-wakeup-changed`, no longer armed) does too: a session that ended
+ * its turn to wait and cannot be woken finishes when the backend gives up on
+ * its wake-up, which is no status change. So does a session whose woken
+ * turn ended before the backend had removed the wake-up that started it:
+ * that removal records the finish. The event does not say why the wake-up
+ * went, so every delivery and a "Stop waiting" also ask for a read, which
+ * mostly finds nothing moved. And so does anything on the store change feed
+ * that can add or remove a finished session under a project: a branch moving
+ * or going (`branch-changed`, `project-changed`), and a note, review or
+ * commit deleted, which takes its session with it (`notes-changed`,
+ * `review-changed`; commit writes publish `branch-changed`). Last,
+ * `project-activity-changed` is the backend saying a top-level session
+ * finished and none of those said so: an immediate pull, whose session ends
+ * `completed` or `error` with no status event (prs/pull.rs). The map also
+ * goes stale on anything that may have lost such an event: a listener going
+ * live after the first read started, a web-socket (re)connect, and the
+ * page-resume `cache-stale` recovery. While the sort uses it a stale map
+ * refetches, coalesced so a burst (a session finishing as its note lands, a
+ * branch move) costs one read; otherwise it waits for ensureLoaded, which
+ * the sorted list calls when a last-updated key comes back.
  *
  * A failed read keeps the last map and is retried, backing off, for as long
  * as the sort uses it. Nothing else would ask again: unlike a search, a
@@ -41,7 +61,12 @@
 
 import { getProjectActivity } from '../../commands';
 import { listenToEvent, type UnlistenFn } from '../../transport';
-import type { ProjectActivity } from '../../types';
+import type {
+  ProjectActivity,
+  SessionStatus,
+  SessionStatusPayload,
+  SessionWakeupPayload,
+} from '../../types';
 import { sortUsesActivity } from './projectSort';
 import { projectSortPrefs } from './projectSortPrefs.svelte';
 
@@ -53,7 +78,30 @@ export const RETRY_DELAY_MS = 2_000;
 /** The longest wait between retries. */
 export const MAX_RETRY_DELAY_MS = 60_000;
 
-/** The change-feed events after which a project's last activity may have moved. */
+/** The event a session's status change is announced on. */
+const SESSION_STATUS_EVENT = 'session-status-changed';
+
+/** The event a change to a session's wake-up is announced on. */
+const SESSION_WAKEUP_EVENT = 'session-wakeup-changed';
+
+/**
+ * The event for a finish that no status change, wake-up or change-feed event
+ * announces. It has no payload: the whole map is read again.
+ */
+const PROJECT_ACTIVITY_EVENT = 'project-activity-changed';
+
+/**
+ * The statuses a session finishes on. The backend records a finish only on a
+ * move to one of these (migration 0060), so no other status change can move a
+ * project's last activity.
+ */
+const FINISHED_STATUSES: ReadonlySet<SessionStatus> = new Set(['completed', 'error']);
+
+/**
+ * The change-feed events after which a project's finished sessions may be a
+ * different set: a branch moved or deleted, or a session deleted along with
+ * its note, review or commit.
+ */
 const STALE_EVENTS = ['notes-changed', 'review-changed', 'branch-changed', 'project-changed'];
 
 /**
@@ -144,9 +192,35 @@ export class ProjectActivityStore {
     if (this.unlisteners.length > 0) return;
     const markStale = () => this.markStale();
     const recovered = () => this.recovered();
+    // onEstablished: events sent before the listener went live (or while
+    // the web socket was down) are gone, and the read may predate them.
+    this.unlisteners.push(
+      listenToEvent<SessionStatusPayload>(
+        SESSION_STATUS_EVENT,
+        (payload) => {
+          if (FINISHED_STATUSES.has(payload.status)) this.markStale();
+        },
+        { onEstablished: recovered }
+      )
+    );
+    // A wake-up the backend gives up on finishes its session with no status
+    // change to announce it, and so can the removal of one it delivered.
+    // Arming one never finishes anything.
+    this.unlisteners.push(
+      listenToEvent<SessionWakeupPayload>(
+        SESSION_WAKEUP_EVENT,
+        (payload) => {
+          if (!payload.armed) this.markStale();
+        },
+        { onEstablished: recovered }
+      )
+    );
+    // A finish with no status change that the backend announces as such: an
+    // immediate pull's session ending.
+    this.unlisteners.push(
+      listenToEvent(PROJECT_ACTIVITY_EVENT, markStale, { onEstablished: recovered })
+    );
     for (const event of STALE_EVENTS) {
-      // onEstablished: events sent before the listener went live (or while
-      // the web socket was down) are gone, and the read may predate them.
       this.unlisteners.push(listenToEvent(event, markStale, { onEstablished: recovered }));
     }
     // A page freeze or socket gap loses change-feed events for good; the

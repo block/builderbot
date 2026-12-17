@@ -101,6 +101,10 @@ mod session_feed_tests;
 #[cfg(test)]
 mod session_feed_writer_tests;
 #[cfg(test)]
+mod session_finished_tests;
+#[cfg(test)]
+mod session_finished_wakeup_tests;
+#[cfg(test)]
 mod session_full_tests;
 #[cfg(test)]
 mod session_status_sql_tests;

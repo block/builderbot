@@ -23,7 +23,7 @@ export type SortDirection = 'asc' | 'desc';
 export type ProjectSortKey =
   /** By `createdAt`. */
   | { kind: 'created'; direction: SortDirection }
-  /** By last activity (see lastUpdatedAt). */
+  /** By when the project's last top-level session finished (see lastUpdatedAt). */
   | { kind: 'updated'; direction: SortDirection }
   /** By the project's tag in a group, in the group's tag order. */
   | { kind: 'group'; groupId: string; direction: SortDirection };
@@ -267,16 +267,19 @@ export interface ProjectSortContext {
   /** Each project's tag ids. */
   projectTagIds: ReadonlyMap<string, ReadonlySet<string>>;
   /**
-   * When each project last saw activity, for those that have any. Without
-   * it, last updated is the creation time.
+   * When each project's most recent top-level session finished, for those
+   * that have one (projectActivity). Without it, last updated is the
+   * creation time.
    */
   activity?: ReadonlyMap<string, number> | null;
 }
 
 /**
- * When a project was last updated: its latest activity, and never earlier
- * than its creation, so a new project with nothing in it counts as just
- * updated.
+ * When a project was last updated: the time its most recent top-level
+ * session finished, or its creation time when none has, so a new project
+ * with nothing in it counts as just updated. Never earlier than its
+ * creation: a session that finished on a branch before the branch was moved
+ * into a newer project does not date that project before it existed.
  */
 export function lastUpdatedAt(
   project: Pick<Project, 'id' | 'createdAt'>,

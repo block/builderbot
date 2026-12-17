@@ -359,8 +359,10 @@ fn look(
     };
     match decide_in_pass(&snapshot, gate, now, check_ins_from) {
         Decision::Wait => Looked::Waiting,
+        // A pass goes by rows alone, and none of the reasons it finds in
+        // them is the user's doing.
         Decision::Drop(why) => Looked::Dropped {
-            removed: remove(store, &snapshot, why),
+            removed: remove(store, &snapshot, why, Dropped::ByTheService),
         },
         Decision::Fire(reason) => Looked::Due {
             snapshot: Box::new(snapshot),
@@ -375,13 +377,34 @@ fn look(
     }
 }
 
+/// Who a wake-up is being removed for without waking its session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dropped {
+    /// The service found that nothing will wake the session. If the session
+    /// is idle, the turn that armed the wake-up was its last, and the
+    /// removal records it as finished
+    /// (`Store::give_up_session_wakeup_armed_at`). That is a wake-up that
+    /// names nothing to wait on. One whose session was stopped or failed is
+    /// dropped the same way and nothing is recorded for it: a stop is not a
+    /// finish, and a failure was recorded when it happened.
+    ByTheService,
+    /// The user stopped the run that has just ended. A stop is not a finish,
+    /// whatever status that turn was recorded with.
+    ByAStop,
+}
+
 /// Remove the wake-up `snapshot` was read from without waking its session,
 /// for the reason given. Returns whether it was removed: `false` when the
 /// session has armed another since, which is kept.
-fn remove(store: &Store, snapshot: &WakeupSnapshot, why: &str) -> bool {
+fn remove(store: &Store, snapshot: &WakeupSnapshot, why: &str, dropped: Dropped) -> bool {
     let session_id = &snapshot.wakeup.session_id;
+    let armed_at = snapshot.wakeup.created_at;
     log::info!("[session_wakeups] removing the wake-up for {session_id}: {why}");
-    match store.delete_session_wakeup_armed_at(session_id, snapshot.wakeup.created_at) {
+    let removed = match dropped {
+        Dropped::ByTheService => store.give_up_session_wakeup_armed_at(session_id, armed_at),
+        Dropped::ByAStop => store.delete_session_wakeup_armed_at(session_id, armed_at),
+    };
+    match removed {
         Ok(removed) => removed,
         Err(e) => {
             log::warn!("[session_wakeups] could not remove the wake-up for {session_id}: {e}");
@@ -417,8 +440,14 @@ pub(crate) fn settle_ended_run(store: &Store, session_id: &str, stop_requested: 
             return EndedRun::Armed;
         }
     };
+    // Whatever the reason found, a run the user stopped is the user's stop.
+    let dropped = if stop_requested {
+        Dropped::ByAStop
+    } else {
+        Dropped::ByTheService
+    };
     match drop_reason(&snapshot, stop_requested) {
-        Some(why) if remove(store, &snapshot, why) => EndedRun::Removed,
+        Some(why) if remove(store, &snapshot, why, dropped) => EndedRun::Removed,
         _ => EndedRun::Armed,
     }
 }

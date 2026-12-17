@@ -62,8 +62,8 @@ const ASSIGNMENTS: TagState['assignments'] = [
 const BY_PRIORITY: ProjectSort = [{ kind: 'group', groupId: 'priority', direction: 'asc' }];
 const BY_UPDATED: ProjectSort = [{ kind: 'updated', direction: 'desc' }];
 
-function emit(event: string): void {
-  for (const handler of handlers.get(event) ?? []) handler({});
+function emit(event: string, payload: unknown = {}): void {
+  for (const handler of handlers.get(event) ?? []) handler(payload);
 }
 
 /** Let promises, the store's refetches and the root effect run. */
@@ -111,10 +111,10 @@ async function setup({
     filteredSeen,
     sorted: () => ids(projectOrderStore.sortedProjects),
     filtered: () => ids(projectFiltersStore.filteredProjects),
-    /** Land a refetch with `rows`, as a write on the change feed would. */
+    /** Land a refetch with `rows`, as a top-level session finishing would. */
     async activityChanged(rows: ProjectActivity[]) {
       activityRows = rows;
-      emit('notes-changed');
+      emit('session-status-changed', { sessionId: 's1', status: 'completed' });
       await vi.advanceTimersByTimeAsync(REFETCH_DELAY_MS);
       flushSync();
     },
@@ -446,7 +446,7 @@ describe('sorted by last updated', () => {
     expect(filtered()).toEqual(['c', 'a', 'b', 'd']);
   });
 
-  it('re-sorts both lists live when work lands on a project', async () => {
+  it('re-sorts both lists live when a top-level session finishes', async () => {
     storedSort = BY_UPDATED;
     const { projectFiltersStore, activityChanged, sorted, filtered } = await setup();
     projectFiltersStore.toggleFilter({ tagId: 'q4' });
@@ -454,7 +454,7 @@ describe('sorted by last updated', () => {
     expect(sorted()).toEqual(['a', 'b', 'c', 'd']);
     expect(filtered()).toEqual(['b', 'c', 'd']);
 
-    // A session on d writes its note.
+    // A session on d finishes.
     await activityChanged([{ projectId: 'd', lastActivityAt: 900 }]);
     expect(sorted()).toEqual(['d', 'a', 'b', 'c']);
     expect(filtered()).toEqual(['d', 'b', 'c']);

@@ -189,12 +189,6 @@ fn only_the_poll_scheduler_refreshes_in_the_background_lane() {
 // The status write and its event
 // =============================================================================
 
-fn mock_app() -> tauri::App<tauri::test::MockRuntime> {
-    tauri::test::mock_builder()
-        .build(tauri::test::mock_context(tauri::test::noop_assets()))
-        .expect("failed to build mock app")
-}
-
 /// A project with one branch that links pull request #7.
 fn project_with_a_linked_branch() -> (Arc<Store>, store::Project, store::Branch) {
     let store = Arc::new(Store::in_memory().unwrap());

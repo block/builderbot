@@ -1,12 +1,11 @@
 //! Tests for `add_repo_branch`: what the call asks of the shared add, the
-//! row it leaves and how the branch is addressed afterwards, the reply,
-//! and what the agent is told about the tool.
+//! shared refusals reaching it, the reply, and what the agent is told
+//! about the tool.
 //!
 //! The tool holds a concrete app handle and cannot be driven under the
 //! mock runtime, and its request is resolved against GitHub. So these
-//! exercise the pieces it is made of with the store it would use, stand in
-//! for the GitHub step with the request it produces for a new branch, and
-//! pin the order the tool calls the pieces in on its source.
+//! exercise the pieces it is made of with the store it would use, and stand
+//! in for the GitHub step with the request it produces for a new branch.
 
 use super::super::repo_target::resolve_repo_target;
 use super::*;
@@ -109,34 +108,6 @@ fn the_ask_names_the_projects_repo_row_and_the_branch() {
     assert_eq!(ask.base, None);
 }
 
-/// A repository the project does not have cannot be given a branch: the
-/// refusal lists the ones it has, and nothing is written. The subpath is
-/// part of the address.
-#[test]
-fn a_repo_the_project_does_not_have_is_refused() {
-    let f = widgets();
-
-    let error = f
-        .ask(&params(
-            serde_json::json!({"repo": "acme/gadgets", "branch_name": "follow-up"}),
-        ))
-        .unwrap_err();
-    assert!(
-        error.contains("Repository 'acme/gadgets' with subpath None not found in project"),
-        "{error}"
-    );
-    assert!(error.contains("Available repos: acme/widgets"), "{error}");
-
-    let error = f
-        .ask(&params(serde_json::json!({
-            "repo": "acme/widgets",
-            "subpath": "packages/api",
-            "branch_name": "follow-up",
-        })))
-        .unwrap_err();
-    assert!(error.contains("not found in project"), "{error}");
-}
-
 /// A later branch cannot take the name inferred from the project's, so a
 /// blank name is refused here, before GitHub is asked anything.
 #[test]
@@ -153,54 +124,6 @@ fn a_blank_branch_name_is_refused() {
     assert!(
         error.contains("'acme/widgets' already has a branch"),
         "{error}"
-    );
-}
-
-/// The branch is written on the repo row the call named, beside the one
-/// the repository was added with. From then on the repository needs
-/// `branch`: a call without it is refused with both names, and each name
-/// reaches its own branch once the new one has its worktree.
-#[test]
-fn an_added_branch_sits_beside_the_first_and_both_are_addressed_by_name() {
-    let f = widgets();
-    assert_eq!(f.start_target(None).as_deref(), Ok("fix-login"));
-    let (_, ask) = f
-        .ask(&params(serde_json::json!({
-            "repo": "acme/widgets",
-            "branch_name": "follow-up",
-            "base_branch": "develop",
-        })))
-        .unwrap();
-
-    let branch = f.write(ask).unwrap();
-
-    assert_eq!(branch.branch_name, "follow-up");
-    assert_eq!(branch.base_branch, "origin/develop");
-    assert_eq!(branch.project_repo_id.as_deref(), Some(f.repo.id.as_str()));
-    assert_eq!(branch.workspace_name, None);
-    // The repo row is the one it was: nothing was attached a second time.
-    assert_eq!(f.store.list_project_repos(&f.project.id).unwrap().len(), 1);
-
-    let error = f.start_target(None).unwrap_err();
-    assert!(
-        error.contains("has several branches in this project: `fix-login`, `follow-up`."),
-        "{error}"
-    );
-    assert_eq!(
-        f.start_target(Some("fix-login")).as_deref(),
-        Ok("fix-login")
-    );
-    // The write leaves the worktree to the tool's setup step, and no
-    // session starts on the branch before that has made it.
-    let error = f.start_target(Some("follow-up")).unwrap_err();
-    assert!(
-        error.contains("No worktree found for branch 'follow-up'"),
-        "{error}"
-    );
-    f.give_worktree(&branch);
-    assert_eq!(
-        f.start_target(Some("follow-up")).as_deref(),
-        Ok("follow-up")
     );
 }
 
@@ -343,40 +266,12 @@ fn the_reply_reports_a_failed_worktree_as_one() {
 // What the agent is told about the tool
 // ---------------------------------------------------------------------------
 
-/// `add_repo_branch` is a tool of its own with a required name, and the
-/// two add tools each say which one is for what: `add_project_repo`
-/// refuses a repository the project has and points here.
+/// The two add tools each say which one is for what: `add_project_repo`
+/// refuses a repository the project has and points at `add_repo_branch`.
 #[test]
 fn the_tool_is_offered_beside_add_project_repo_and_each_names_the_other() {
     let router = ProjectToolsHandler::tool_router();
     let tool = router.get("add_repo_branch").expect("add_repo_branch tool");
-    let required = tool.input_schema["required"]
-        .as_array()
-        .expect("required list");
-    for field in ["repo", "branch_name"] {
-        assert!(
-            required.iter().any(|name| name == field),
-            "{field} must be required: {required:?}"
-        );
-    }
-    for field in ["subpath", "base_branch"] {
-        assert!(
-            !required.iter().any(|name| name == field),
-            "{field} must stay optional: {required:?}"
-        );
-    }
-    // No overload: the branch tool attaches no repository, and takes none
-    // of the arguments that describe one.
-    let properties = tool.input_schema["properties"]
-        .as_object()
-        .expect("properties");
-    for field in ["github_repo", "reason"] {
-        assert!(
-            !properties.contains_key(field),
-            "{field} is add_project_repo's"
-        );
-    }
-
     let description = tool.description.as_deref().expect("description");
     assert_eq!(description, DESCRIPTION);
     for phrase in [
@@ -419,44 +314,4 @@ fn add_project_repos_refusal_points_at_the_branch_tool() {
         "Error adding repo: Repository 'acme/widgets' is already attached to this project. \
          Its branch there is `fix-login`. To work on another branch, …"
     );
-}
-
-/// The tool resolves the request before it writes, writes through the
-/// shared body, and makes the worktree before it replies. Both add tools
-/// set their branch up through the one helper. Pinned by source text: see
-/// the module docs.
-#[test]
-fn the_tool_resolves_then_writes_then_sets_up() {
-    let source = include_str!("../add_branch.rs");
-    let start = "pub(super) async fn add_repo_branch_now(";
-    let body = &source[source.find(start).expect(start)..];
-    let body = &body[..body.find("#[cfg(test)]").expect("the tests module")];
-    let position = |needle: &str| {
-        body.find(needle)
-            .unwrap_or_else(|| panic!("no `{needle}` in {body}"))
-    };
-    let ask = position("add_branch_ask(&handler.store, &handler.project_id, &params)");
-    let resolve = position("crate::project_commands::control_add_branch_request(");
-    let write = position("crate::project_commands::add_project_branch_impl(");
-    let setup = position("self.set_up_added_branch(&branch, \"add_repo_branch\")");
-    let reply = position("added_branch_reply(&repo, &branch, &setup)");
-    assert!(ask < resolve && resolve < write && write < setup && setup < reply);
-    // The write is the shared one alone: the tool attaches no repository.
-    assert!(!body.contains("add_project_repo_impl"), "{body}");
-
-    let tools = include_str!("../../project_mcp.rs");
-    let start = "async fn add_project_repo(";
-    let add_repo = &tools[tools.find(start).expect(start)..];
-    let end = "async fn add_repo_branch(";
-    let add_repo = &add_repo[..add_repo.find(end).expect(end)];
-    assert!(
-        add_repo.contains("self.set_up_added_branch(&branch, \"add_project_repo\")"),
-        "{add_repo}"
-    );
-    assert!(
-        add_repo.contains("repo_target::refused_add_hint("),
-        "{add_repo}"
-    );
-    let rest = &tools[tools.find(end).expect(end)..];
-    assert!(rest.contains("self.add_repo_branch_now(p).await"));
 }

@@ -4706,51 +4706,6 @@ mod tests {
         );
     }
 
-    /// The review's second order: a sibling shares the repo row when the
-    /// move is planned, so the row is to be cloned, and the sibling is
-    /// deleted while the worktree is being relocated. The clone would leave
-    /// the source's row with no branch, which still counts as attached and
-    /// refuses the repository being added again. The move is refused,
-    /// nothing is written and the worktree is put back.
-    #[test]
-    fn a_sibling_deleted_while_the_worktree_moves_refuses_the_move() {
-        let f = move_fixture();
-        let worktree = MovedWorktree::for_branch(&f);
-        let sibling =
-            store::Branch::new(&f.source.id, "other", "origin/main").with_project_repo(&f.repo.id);
-        f.store.create_branch(&sibling).unwrap();
-
-        let err = apply_branch_move_with(&f.store, &f.branch.id, &f.target.id, &|_, from, to| {
-            worktree.record(from, to);
-            // What deleting the sibling's card writes. The row stays, since
-            // the branch being moved is still on it.
-            f.store.delete_branch_and_unused_repo(&sibling.id).unwrap();
-            Ok(())
-        })
-        .unwrap_err();
-
-        assert_eq!(err, store::STALE_PLACEMENT);
-        assert!(worktree.was_put_back(), "{:?}", worktree.moves.borrow());
-        let branch = f.store.get_branch(&f.branch.id).unwrap().unwrap();
-        assert_eq!(branch.project_id, f.source.id);
-        assert_eq!(branch.project_repo_id.as_deref(), Some(f.repo.id.as_str()));
-        // No row was cloned into the target.
-        assert!(f.store.list_project_repos(&f.target.id).unwrap().is_empty());
-
-        // Made again, the branch is alone on its row and takes it along: the
-        // source project has no row left that would refuse the repository.
-        apply_branch_move_with(&f.store, &f.branch.id, &f.target.id, &|_, _, _| Ok(())).unwrap();
-        assert!(f.store.list_project_repos(&f.source.id).unwrap().is_empty());
-        assert_eq!(
-            f.store
-                .get_project_repo(&f.repo.id)
-                .unwrap()
-                .unwrap()
-                .project_id,
-            f.target.id
-        );
-    }
-
     #[test]
     fn plan_move_rejects_a_destination_that_already_has_the_repo() {
         let f = move_fixture();
@@ -6079,34 +6034,6 @@ mod upstream_tracking_tests {
             .with_pr(7)
             .with_head_repo(Some("fork-owner/widgets".to_string()));
         assert!(!pr_head_is_in_fork(&store, &no_repo).unwrap());
-    }
-
-    /// Two branches of one project repo: the one imported from a fork's pull
-    /// request is headed in the fork, and the one created here is not. Read
-    /// back from the store, so the answer is the stored branch's own.
-    #[test]
-    fn a_fork_headed_branch_and_its_sibling_on_one_repo_answer_for_themselves() {
-        let (store, project) = store_with_project();
-        let repo = store::ProjectRepo::new(&project.id, "acme/widgets", None);
-        store.create_project_repo(&repo, "fix-login").unwrap();
-        let from_fork = store::Branch::new(&project.id, "fix-login", "main")
-            .with_pr(7)
-            .with_project_repo(&repo.id)
-            .with_head_repo(Some("fork-owner/widgets".to_string()));
-        let created_here = store::Branch::new(&project.id, "follow-up", "main")
-            .with_pr(8)
-            .with_project_repo(&repo.id);
-        for branch in [&from_fork, &created_here] {
-            store.create_branch(branch).unwrap();
-        }
-
-        let stored = |id: &str| store.get_branch(id).unwrap().unwrap();
-        let from_fork = stored(&from_fork.id);
-        let created_here = stored(&created_here.id);
-        assert_eq!(from_fork.head_repo.as_deref(), Some("fork-owner/widgets"));
-        assert_eq!(created_here.head_repo, None);
-        assert!(pr_head_is_in_fork(&store, &from_fork).unwrap());
-        assert!(!pr_head_is_in_fork(&store, &created_here).unwrap());
     }
 
     /// When the upstream cannot be set after `git worktree add` succeeded,

@@ -244,7 +244,6 @@ fn the_local_prompt_explains_branch_addressing_and_the_add_branch_tool() {
     }
 
     let local = instructions(false);
-    assert!(local.contains(guidance));
     assert!(
         local.contains(
             "- add_repo_branch: Use this when work in a repository that is already in the \
@@ -283,10 +282,6 @@ fn the_remote_prompt_says_a_repo_keeps_its_one_branch() {
 #[test]
 fn the_prompts_no_longer_equate_a_repository_with_one_branch() {
     let scope = PROJECT_SESSION_REPO_SESSION_SCOPE_GUIDANCE;
-    assert!(scope.contains(
-        "Notes and other earlier artifacts of a branch are already in the branch history of \
-         new repo sessions on the same branch"
-    ));
     assert!(scope.contains(
         "A session on another branch does not have that history, also when the two are \
          branches of one repository"

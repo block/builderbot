@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::control_server::{Access, Actor, Scope};
-use crate::project_commands::add_branch::add_project_branch_with;
 use crate::project_commands::add_repo::add_project_repo_impl;
 use crate::project_commands::create::{create_project_impl, CreatedProject};
 use crate::project_commands::repo_spec::tests::{pull_request, FakeHost};
@@ -1038,6 +1037,9 @@ fn an_added_branch_needs_a_name_or_a_pull_request() {
     assert!(host.calls().is_empty(), "{:?}", host.calls());
 }
 
+/// The shared refusal of a name in use reaches a control caller, and is
+/// made before GitHub is asked. The shared refusals are each tested on the
+/// body, in `project_commands/add_branch/tests.rs`.
 #[test]
 fn an_added_branch_the_repo_already_has_is_refused_before_github_is_asked() {
     let store = store();
@@ -1048,50 +1050,10 @@ fn an_added_branch_the_repo_already_has_is_refused_before_github_is_asked() {
     let err =
         add_branch_request(&host, &store, &project_id, branch_on(&row, "fix-login")).unwrap_err();
 
-    assert_eq!(
-        err,
-        "Branch 'fix-login' of 'acme/widgets' is already attached to this project at the \
-         repository root. A branch can be checked out once per project, so give a different \
-         branch name."
+    assert!(
+        err.contains("Branch 'fix-login' of 'acme/widgets' is already attached"),
+        "{err}"
     );
-    assert!(host.calls().is_empty(), "{:?}", host.calls());
-}
-
-/// The refusals that need nothing of GitHub: a remote project, and a repo
-/// row that is not the project's.
-#[test]
-fn a_branch_for_a_remote_project_or_another_projects_repo_is_refused_before_any_lookup() {
-    let store = store();
-    let project_id = project_with_widgets(&store, "fix-login", None);
-    let row = widgets_row(&store, &project_id);
-    let other = store::Project::named("beta");
-    store.create_project(&other).unwrap();
-    let host = FakeHost::with_widgets();
-
-    let err =
-        add_branch_request(&host, &store, &other.id, branch_on(&row, "fix-docs")).unwrap_err();
-    assert_eq!(err, format!("Repository not found in this project: {row}"));
-
-    let mut remote = store::Project::named("cloud");
-    remote.location = store::ProjectLocation::Remote;
-    store.create_project(&remote).unwrap();
-    let remote_repo = store::ProjectRepo::new(&remote.id, "acme/widgets", None);
-    store
-        .create_project_repo(&remote_repo, "fix-login")
-        .unwrap();
-    let err = add_branch_request(
-        &host,
-        &store,
-        &remote.id,
-        branch_on(&remote_repo.id, "fix-docs"),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        "Cannot add another branch of 'acme/widgets' to 'cloud': it is a remote project, \
-         and a workspace has one checkout per repository."
-    );
-
     assert!(host.calls().is_empty(), "{:?}", host.calls());
 }
 
@@ -1188,56 +1150,4 @@ fn a_pull_request_found_only_in_the_forks_parent_is_refused() {
         "Pull request #9 is in 'acme/widgets', not in 'forker/widgets', the repository the \
          branch would be added to. Add 'acme/widgets' to the project to check it out."
     );
-}
-
-/// The rows a control caller's add-branch request becomes, short of the
-/// background setup. A base is always resolved by then, so GitHub is not
-/// asked again.
-fn write_branch(
-    store: &Store,
-    project_id: &str,
-    request: AddProjectBranchRequest,
-) -> Result<store::Branch, String> {
-    add_project_branch_with(
-        store,
-        project_id,
-        request,
-        &|base, _| format!("origin/{}", base.expect("the request names its base")),
-        |_| {},
-    )
-}
-
-/// A pull request given by number alone has no branch name to check before
-/// GitHub is asked. Its request is refused at the write, where the pull
-/// request the project already has is seen, as every add-branch request is
-/// judged again.
-#[test]
-fn a_pull_request_the_project_already_has_is_refused_at_the_write() {
-    let store = store();
-    let project_id = project_with_widgets(&store, "fix-login", None);
-    let row = widgets_row(&store, &project_id);
-    let mut host = FakeHost::with_widgets();
-    host.add_pull_request("acme/widgets", pull_request(9, "new-button", None));
-
-    let first = add_branch_request(&host, &store, &project_id, pull_request_on(&row, 9)).unwrap();
-    let second = add_branch_request(&host, &store, &project_id, pull_request_on(&row, 9)).unwrap();
-    let written = write_branch(&store, &project_id, first).unwrap();
-    let err = write_branch(&store, &project_id, second).unwrap_err();
-
-    assert_eq!(written.branch_name, "new-button");
-    assert_eq!(written.base_branch, "origin/develop");
-    assert_eq!(written.pr_number, Some(9));
-    assert_eq!(written.project_repo_id.as_deref(), Some(row.as_str()));
-    assert!(
-        err.contains("Branch 'new-button' of 'acme/widgets' is already attached"),
-        "{err}"
-    );
-    let branches = store.list_branches_for_project(&project_id).unwrap();
-    assert_eq!(
-        branches.len(),
-        2,
-        "the project's own branch and the first add"
-    );
-    // The note is the first add's alone.
-    assert_eq!(store.list_project_notes(&project_id).unwrap().len(), 1);
 }

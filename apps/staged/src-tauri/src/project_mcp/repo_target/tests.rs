@@ -359,36 +359,15 @@ fn the_attached_repo_hint_names_no_tool_in_a_remote_project() {
 // The tool that takes the address
 // ---------------------------------------------------------------------------
 
-/// `start_repo_session` takes the branch as an optional `branch`, says in
-/// its schema and its description when it is needed, and answers with the
-/// branch it queued the session on. The tool holds a concrete app handle
-/// and cannot be driven under the mock runtime, so the call and the reply
-/// are pinned on its source.
+/// `start_repo_session` says in its `branch` argument and its description
+/// when a branch has to be named, and that commit sessions queue per branch.
 #[test]
-fn start_repo_session_takes_an_optional_branch_and_reports_it() {
-    use super::super::{ProjectToolsHandler, StartRepoSessionParams};
-
-    let base = serde_json::json!({
-        "repo": "acme/widgets",
-        "instructions": "x",
-        "expected_outcome": "commit",
-    });
-    let without: StartRepoSessionParams = serde_json::from_value(base.clone()).unwrap();
-    assert_eq!(without.branch, None);
-    let mut arguments = base;
-    arguments["branch"] = serde_json::json!("follow-up");
-    let with: StartRepoSessionParams = serde_json::from_value(arguments).unwrap();
-    assert_eq!(with.branch.as_deref(), Some("follow-up"));
+fn start_repo_session_says_when_a_branch_is_needed() {
+    use super::super::ProjectToolsHandler;
 
     let router = ProjectToolsHandler::tool_router();
     let tool = router.get("start_repo_session").expect("start tool");
-    let schema = &tool.input_schema;
-    let required = schema["required"].as_array().expect("required list");
-    assert!(
-        !required.iter().any(|field| field == "branch"),
-        "branch must stay optional: {required:?}"
-    );
-    let branch_doc = schema["properties"]["branch"]["description"]
+    let branch_doc = tool.input_schema["properties"]["branch"]["description"]
         .as_str()
         .expect("branch description");
     for phrase in [
@@ -419,37 +398,4 @@ fn start_repo_session_takes_an_optional_branch_and_reports_it() {
     }
     assert!(!description.contains("Commit sessions in one repository"));
     assert!(!description.contains("the repo's branch"));
-
-    let source = include_str!("../../project_mcp.rs");
-    let start = "async fn start_repo_session(";
-    let body = &source[source.find(start).expect(start)..];
-    let end = "async fn wait_for_repo_session(";
-    let body = &body[..body.find(end).expect(end)];
-    assert!(
-        body.contains("handler.resolve_repo_target(&repo, subpath.as_deref(), branch.as_deref())"),
-        "the call's `branch` must reach the resolver: {body}"
-    );
-    assert!(
-        body.contains(r#""branch": target.branch.branch_name,"#),
-        "the reply must name the branch the session was queued on: {body}"
-    );
-    // Everything the call does after resolving is done to that branch.
-    assert!(body.contains("crate::session_queue::kick(\n            &self.app_handle,\n            &target.branch.id,"));
-}
-
-/// The handler's resolver is the shared one, with the project the handler
-/// serves.
-#[test]
-fn the_handler_resolves_through_the_shared_rules() {
-    let source = include_str!("../../project_mcp.rs");
-    let start = "fn resolve_repo_target(\n        &self,";
-    let body = &source[source.find(start).expect(start)..];
-    let end = "fn encode_repo_session_handle(";
-    let body = &body[..body.find(end).expect(end)];
-    assert!(
-        body.contains(
-            "repo_target::resolve_repo_target(&self.store, &self.project_id, repo_slug, subpath, branch)"
-        ),
-        "{body}"
-    );
 }

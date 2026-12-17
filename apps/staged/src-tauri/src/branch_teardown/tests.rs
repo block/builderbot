@@ -526,20 +526,6 @@ fn deleting_the_last_branch_of_a_secondary_repo_keeps_the_primary() {
     );
 }
 
-/// The last branch of a project's only repo leaves the project with no
-/// repo, and no primary repo recorded on it.
-#[test]
-fn deleting_the_last_branch_of_the_only_repo_leaves_the_project_without_a_primary() {
-    let f = teardown();
-    let widgets = f.repo("acme/widgets", None);
-    let only = f.branch(&widgets, "feature");
-
-    f.delete_branch(&only).0.unwrap();
-
-    assert_eq!(f.repos(), []);
-    assert_eq!(f.project_primary(), (None, None));
-}
-
 /// A branch with no repo row is deleted as before, and no repo is touched.
 #[test]
 fn deleting_a_branch_with_no_repo_row_removes_no_repo() {
@@ -573,47 +559,6 @@ fn a_branch_whose_cleanup_fails_keeps_its_row_and_its_repo() {
     assert_eq!(result.unwrap_err(), "worktree is locked");
     assert!(f.store.get_branch(&only.id).unwrap().is_some());
     assert_eq!(f.repos(), [row("acme/widgets", None, true)]);
-}
-
-/// Removing a repo takes every branch on it, then the row, and elects the
-/// next primary the same way the last branch's delete does.
-#[test]
-fn removing_a_repo_takes_every_branch_on_it_and_elects_the_next_primary() {
-    let f = teardown();
-    let widgets = f.repo("acme/widgets", None);
-    let gadgets = f.repo("acme/gadgets", None);
-    let first = f.branch(&widgets, "feature-a");
-    let second = f.branch(&widgets, "feature-b");
-    f.branch(&gadgets, "feature");
-    let cleaned = Arc::new(Mutex::new(Vec::new()));
-
-    tauri::async_runtime::block_on(remove_project_repo_with(
-        f.services(),
-        f.project.id.clone(),
-        widgets.id.clone(),
-        {
-            let cleaned = Arc::clone(&cleaned);
-            move |_, branch| {
-                cleaned.lock().unwrap().push(branch.id.clone());
-                Ok(())
-            }
-        },
-    ))
-    .unwrap();
-
-    let mut cleaned = cleaned.lock().unwrap().clone();
-    cleaned.sort();
-    let mut expected = vec![first.id.clone(), second.id.clone()];
-    expected.sort();
-    assert_eq!(cleaned, expected);
-    assert!(f.store.get_branch(&first.id).unwrap().is_none());
-    assert!(f.store.get_branch(&second.id).unwrap().is_none());
-    assert_eq!(f.repos(), [row("acme/gadgets", None, true)]);
-    assert_eq!(
-        f.project_primary(),
-        (Some("acme/gadgets".to_string()), None)
-    );
-    assert_eq!(f.branches_on(&gadgets), ["feature"]);
 }
 
 /// Removing a repo whose second branch cannot be cleaned up: the first

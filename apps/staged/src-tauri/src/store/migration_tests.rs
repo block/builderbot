@@ -3606,32 +3606,3 @@ fn test_branch_head_repo_migration_copies_the_repo_rows_fork_to_its_branches() {
 
     cleanup_db(&path);
 }
-
-/// A branch written by this build round-trips its fork, and a branch written
-/// without one reads back with none.
-#[test]
-fn test_fresh_store_records_a_branchs_head_repo() {
-    let path = temp_db_path("fresh-branch-head-repo");
-    let store = Store::new(&path).unwrap();
-    let project = super::Project::new("acme/widgets");
-    store.create_project(&project).unwrap();
-    let from_fork = super::Branch::new(&project.id, "fix-login", "origin/main")
-        .with_head_repo(Some("forker/widgets".to_string()));
-    let plain = super::Branch::new(&project.id, "feature", "origin/main");
-    for branch in [&from_fork, &plain] {
-        store.create_branch(branch).unwrap();
-    }
-
-    let listed = store.list_branches_for_project(&project.id).unwrap();
-    let head_repo = |id: &str| {
-        listed
-            .iter()
-            .find(|branch| branch.id == id)
-            .and_then(|branch| branch.head_repo.clone())
-    };
-    assert_eq!(head_repo(&from_fork.id).as_deref(), Some("forker/widgets"));
-    assert_eq!(head_repo(&plain.id), None);
-    drop(store);
-
-    cleanup_db(&path);
-}

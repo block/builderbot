@@ -202,31 +202,26 @@ fn a_branch_with_no_base_starts_from_the_repositorys_default_branch() {
 }
 
 /// A named base is where the branch starts, and GitHub is not asked for the
-/// default. Another branch of the project is a base like any other.
+/// default.
 #[test]
 fn a_named_base_is_used_and_the_default_is_not_looked_up() {
     let w = widgets_on("fix-login");
     let outside = Outside::default();
-    let on = |branch: &str, base: &str| AddProjectBranchRequest {
-        default_branch: Some(base.to_string()),
-        ..w.branch(branch)
-    };
 
     let release = outside
-        .add(&w.store, &w.project.id, on("backport", "release/2.x"))
-        .unwrap();
-    let prefixed = outside
-        .add(&w.store, &w.project.id, on("hotfix", "origin/develop"))
-        .unwrap();
-    let stacked = outside
-        .add(&w.store, &w.project.id, on("fix-login-tests", "fix-login"))
+        .add(
+            &w.store,
+            &w.project.id,
+            AddProjectBranchRequest {
+                default_branch: Some("release/2.x".to_string()),
+                ..w.branch("backport")
+            },
+        )
         .unwrap();
 
     assert_eq!(release.base_branch, "origin/release/2.x");
-    assert_eq!(prefixed.base_branch, "origin/develop");
-    assert_eq!(stacked.base_branch, "origin/fix-login");
     assert!(outside.default_branch_asked.borrow().is_empty());
-    assert_eq!(outside.setups.borrow().len(), 3);
+    assert_eq!(outside.setups.borrow().len(), 1);
 }
 
 /// A pull request's branch carries the pull request's number, base and

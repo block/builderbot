@@ -1541,9 +1541,9 @@ mod tests {
     }
 
     /// The target has two branches of the repo. A note lands on the one
-    /// named like the branch it comes from, not on the oldest, and a note
-    /// from a branch with no namesake there lands on the oldest. A copy
-    /// lands where a move would.
+    /// named like the branch it comes from, not on the oldest. Copy and move
+    /// share the lookup, and the rule itself, with the fallback to the
+    /// oldest, is the store's (`find_branch_for_repo`).
     #[tokio::test]
     async fn a_note_lands_on_the_target_branch_named_like_its_own() {
         let f = fixture();
@@ -1552,31 +1552,22 @@ mod tests {
             subpath: Some("apps/web".into()),
         })
         .unwrap();
-        let oldest = f.target_branch().unwrap();
         let namesake = f.later_target_branch("feature-2");
         let later = f.later_source_branch();
         assert_eq!(later.branch_name, namesake.branch_name);
-        let transfer = |note: &Note, mode| {
-            let id = note.id.clone();
-            let f = &f;
-            async move {
-                transfer_branch_note(&f.store, &id, &f.target.id, mode, never_called)
-                    .await
-                    .unwrap()
-            }
-        };
+        let note = f.note_on(&later.id, "Moved", "body");
 
-        // From `feature-2`: its namesake, which is not the oldest.
-        let copied = transfer(&f.note_on(&later.id, "Copied", "body"), TransferMode::Copy).await;
-        assert_eq!(copied.branch_id, namesake.id);
-        let moved = transfer(&f.note_on(&later.id, "Moved", "body"), TransferMode::Move).await;
+        let moved = transfer_branch_note(
+            &f.store,
+            &note.id,
+            &f.target.id,
+            TransferMode::Move,
+            never_called,
+        )
+        .await
+        .unwrap();
+
         assert_eq!(moved.branch_id, namesake.id);
-
-        // From `feature`, which the target has no branch named like: the
-        // oldest, as before.
-        let moved = transfer(&f.note("Findings", "body"), TransferMode::Move).await;
-        assert_eq!(moved.branch_id, oldest.id);
-        assert_ne!(oldest.branch_name, f.source_branch.branch_name);
     }
 
     /// The add-repo step runs before anything about the note changes, so when

@@ -15,7 +15,7 @@
  * lands a project's last update is its creation time, and the list settles
  * into place when it does.
  *
- * Freshness comes from three feeds. A session ending as `completed` or
+ * Freshness comes from four feeds. A session ending as `completed` or
  * `error` (`session-status-changed`) marks the map stale: those are the two
  * statuses a finish is recorded on, so a session starting, pausing or being
  * stopped asks for nothing. A session's wake-up going away
@@ -29,7 +29,10 @@
  * that can add or remove a finished session under a project: a branch moving
  * or going (`branch-changed`, `project-changed`), and a note, review or
  * commit deleted, which takes its session with it (`notes-changed`,
- * `review-changed`; commit writes publish `branch-changed`). The map also
+ * `review-changed`; commit writes publish `branch-changed`). Last,
+ * `project-activity-changed` is the backend saying a top-level session
+ * finished and none of those said so: an immediate pull, whose session ends
+ * `completed` or `error` with no status event (prs/pull.rs). The map also
  * goes stale on anything that may have lost such an event: a listener going
  * live after the first read started, a web-socket (re)connect, and the
  * page-resume `cache-stale` recovery. While the sort uses it a stale map
@@ -80,6 +83,12 @@ const SESSION_STATUS_EVENT = 'session-status-changed';
 
 /** The event a change to a session's wake-up is announced on. */
 const SESSION_WAKEUP_EVENT = 'session-wakeup-changed';
+
+/**
+ * The event for a finish that no status change, wake-up or change-feed event
+ * announces. It has no payload: the whole map is read again.
+ */
+const PROJECT_ACTIVITY_EVENT = 'project-activity-changed';
 
 /**
  * The statuses a session finishes on. The backend records a finish only on a
@@ -205,6 +214,11 @@ export class ProjectActivityStore {
         },
         { onEstablished: recovered }
       )
+    );
+    // A finish with no status change that the backend announces as such: an
+    // immediate pull's session ending.
+    this.unlisteners.push(
+      listenToEvent(PROJECT_ACTIVITY_EVENT, markStale, { onEstablished: recovered })
     );
     for (const event of STALE_EVENTS) {
       this.unlisteners.push(listenToEvent(event, markStale, { onEstablished: recovered }));

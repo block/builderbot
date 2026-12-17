@@ -97,6 +97,14 @@ fn test_registry() -> Arc<session_runner::SessionRegistry> {
     Arc::new(session_runner::SessionRegistry::new())
 }
 
+/// An app with no windows, for what a test has to hand an `AppHandle`: its
+/// events are heard with `listen_any`.
+fn mock_app() -> tauri::App<tauri::test::MockRuntime> {
+    tauri::test::mock_builder()
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .expect("failed to build mock app")
+}
+
 fn setup_branch_store() -> (Arc<Store>, store::Branch) {
     let store = Arc::new(Store::in_memory().unwrap());
     let project = store::Project::new("test-owner/test-repo");

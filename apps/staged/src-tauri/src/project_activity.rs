@@ -9,11 +9,33 @@
 //! it, and refetches when a session finishes, when a session's wake-up goes
 //! away (the wake-up service giving up on one, or removing one it delivered
 //! to a turn that has already ended, finishes its session with no status
-//! change) and on the store change feed.
+//! change), on the store change feed, and on
+//! [`PROJECT_ACTIVITY_CHANGED_EVENT`], for a finish that none of those
+//! announces.
 
 use std::sync::{Arc, Mutex};
 
 use crate::store::{ProjectActivity, Store};
+
+/// The event a client hears when a top-level session finished and nothing
+/// else says so: no `session-status-changed`, no wake-up going away, nothing
+/// on the store change feed.
+///
+/// Its one emitter is an immediate pull (`prs::pull`), whose marker session
+/// ends `completed` or `error`, which records a finish, and is deliberately
+/// not announced as a status change. The event names no session and carries
+/// no payload: all a client does with it is read the activity again, and no
+/// status listener hears it.
+pub(crate) const PROJECT_ACTIVITY_CHANGED_EVENT: &str = "project-activity-changed";
+
+/// Tell every client that the answer of [`get_project_activity`] may have
+/// moved. For after the write that records the finish, so the read the event
+/// asks for finds it.
+pub(crate) fn announce_project_activity_changed<R: tauri::Runtime>(
+    app_handle: &tauri::AppHandle<R>,
+) {
+    crate::web_server::emit_to_all(app_handle, PROJECT_ACTIVITY_CHANGED_EVENT, ());
+}
 
 /// A read over the finish times of the top-level sessions, run on the
 /// blocking pool so a wait on the store never holds the window. A session

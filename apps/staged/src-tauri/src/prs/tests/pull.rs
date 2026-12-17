@@ -20,10 +20,12 @@ async fn dropping_the_request_future_mid_pull_no_longer_strands_the_marker() {
     store.create_workdir(&workdir).unwrap();
 
     let registry = test_registry();
+    let app = mock_app();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let request = pull_or_queue_branch_with(
         Arc::clone(&store),
         Arc::clone(&registry),
+        app.handle().clone(),
         branch.id.clone(),
         |_marker_session_id| async { Ok(()) },
         move || {
@@ -159,9 +161,10 @@ fn a_pull_in_flight_keeps_other_branch_work_off_the_worktree() {
 #[test]
 fn finishing_an_immediate_pull_frees_the_branch_and_records_the_failure() {
     let (store, branch) = setup_branch_store();
+    let app = mock_app();
 
     let ok = claim_pull(&store, &branch.id);
-    finish_immediate_pull_session(&store, &ok, None);
+    finish_immediate_pull_session(&store, app.handle(), &ok, None);
     let completed = store.get_session(&ok).unwrap().unwrap();
     assert_eq!(completed.status, store::SessionStatus::Completed);
     assert!(!store.has_running_session_for_branch(&branch.id).unwrap());
@@ -169,6 +172,7 @@ fn finishing_an_immediate_pull_frees_the_branch_and_records_the_failure() {
     let failed_id = claim_pull(&store, &branch.id);
     finish_immediate_pull_session(
         &store,
+        app.handle(),
         &failed_id,
         Some("Cannot pull with uncommitted changes"),
     );
@@ -179,6 +183,161 @@ fn finishing_an_immediate_pull_frees_the_branch_and_records_the_failure() {
         Some("Cannot pull with uncommitted changes")
     );
     assert!(!store.has_running_session_for_branch(&branch.id).unwrap());
+}
+
+// =============================================================================
+// The marker's end and the "Last updated" project sort
+// =============================================================================
+
+/// What a client hears from an immediate pull, in order: each event's name
+/// and, read as the event is emitted, the project's last activity
+/// (`Store::list_project_activity`), which is what a client asks for when it
+/// hears `project-activity-changed`.
+type HeardEvents = Arc<Mutex<Vec<(&'static str, Option<i64>)>>>;
+
+fn pull_events(
+    app: &tauri::App<tauri::test::MockRuntime>,
+    store: &Arc<Store>,
+    project_id: &str,
+) -> HeardEvents {
+    use tauri::Listener;
+
+    let heard = HeardEvents::default();
+    for name in [
+        crate::project_activity::PROJECT_ACTIVITY_CHANGED_EVENT,
+        "session-status-changed",
+    ] {
+        let heard = Arc::clone(&heard);
+        let store = Arc::clone(store);
+        let project_id = project_id.to_string();
+        app.handle().listen_any(name, move |_| {
+            let last_activity_at = store
+                .list_project_activity()
+                .unwrap()
+                .into_iter()
+                .find(|activity| activity.project_id == project_id)
+                .map(|activity| activity.last_activity_at);
+            heard.lock().unwrap().push((name, last_activity_at));
+        });
+    }
+    heard
+}
+
+/// The marker of an immediate pull is a top-level session on the branch, and
+/// it ends `completed` or `error`: a finish, which moves the project's last
+/// activity. No `session-status-changed` says so (see
+/// `claim_or_queue_pull_for_branch`), and when the checkout check fails
+/// nothing else a client hears about changes either. So the pull's task
+/// announces the finish itself, after the write, as an event only the
+/// activity read listens to.
+#[tokio::test]
+async fn an_immediate_pull_that_fails_its_checkout_check_announces_the_projects_activity() {
+    let (store, branch) = setup_branch_store();
+    let app = mock_app();
+    let heard = pull_events(&app, &store, &branch.project_id);
+    assert!(store.list_project_activity().unwrap().is_empty());
+
+    let marker_id = Arc::new(Mutex::new(None));
+    let checked = Arc::clone(&marker_id);
+    let result = pull_or_queue_branch_with(
+        Arc::clone(&store),
+        test_registry(),
+        app.handle().clone(),
+        branch.id.clone(),
+        move |marker_session_id| async move {
+            *checked.lock().unwrap() = Some(marker_session_id);
+            Err("The clone is on another branch".to_string())
+        },
+        || panic!("a pull that failed its checkout check must not run"),
+        || {},
+    )
+    .await;
+    assert_eq!(result, Err("The clone is on another branch".to_string()));
+
+    let marker_id = marker_id.lock().unwrap().clone().expect("the marker row");
+    let marker = store.get_session(&marker_id).unwrap().unwrap();
+    assert_eq!(marker.status, store::SessionStatus::Error);
+    let finished_at = store
+        .session_finished_at(&marker_id)
+        .expect("a failed pull is a finish");
+
+    // One event, heard once the finish could be read, and no status change.
+    assert_eq!(
+        *heard.lock().unwrap(),
+        vec![(
+            crate::project_activity::PROJECT_ACTIVITY_CHANGED_EVENT,
+            Some(finished_at)
+        )]
+    );
+}
+
+/// The same for a pull that fast-forwards: the client that asked reloads the
+/// branch's timeline, which is not the activity read, and no other client
+/// hears anything.
+#[tokio::test]
+async fn an_immediate_pull_that_succeeds_announces_the_projects_activity() {
+    let (store, branch) = setup_branch_store();
+    let app = mock_app();
+    let heard = pull_events(&app, &store, &branch.project_id);
+
+    let marker_id = Arc::new(Mutex::new(None));
+    let checked = Arc::clone(&marker_id);
+    let result = pull_or_queue_branch_with(
+        Arc::clone(&store),
+        test_registry(),
+        app.handle().clone(),
+        branch.id.clone(),
+        move |marker_session_id| async move {
+            *checked.lock().unwrap() = Some(marker_session_id);
+            Ok(())
+        },
+        || Ok(()),
+        || {},
+    )
+    .await;
+    assert_eq!(result, Ok(None));
+
+    let marker_id = marker_id.lock().unwrap().clone().expect("the marker row");
+    let marker = store.get_session(&marker_id).unwrap().unwrap();
+    assert_eq!(marker.status, store::SessionStatus::Completed);
+    let finished_at = store
+        .session_finished_at(&marker_id)
+        .expect("a pull that ran is a finish");
+    assert_eq!(
+        *heard.lock().unwrap(),
+        vec![(
+            crate::project_activity::PROJECT_ACTIVITY_CHANGED_EVENT,
+            Some(finished_at)
+        )]
+    );
+}
+
+/// A marker that something else ended first (a Stop, an app quit) is that
+/// writer's to announce. The pull's own write then lands on nothing, records
+/// no finish and says nothing.
+#[test]
+fn a_marker_already_ended_is_not_announced_again() {
+    let (store, branch) = setup_branch_store();
+    let app = mock_app();
+    let heard = pull_events(&app, &store, &branch.project_id);
+
+    let marker = claim_pull(&store, &branch.id);
+    assert!(store
+        .transition_from_running(
+            &marker,
+            store::SessionStatus::Cancelled,
+            None,
+            Some(&store::CompletionReason::Interrupted),
+        )
+        .unwrap());
+
+    finish_immediate_pull_session(&store, app.handle(), &marker, None);
+
+    assert_eq!(
+        store.get_session(&marker).unwrap().unwrap().status,
+        store::SessionStatus::Cancelled
+    );
+    assert!(heard.lock().unwrap().is_empty());
 }
 
 #[test]

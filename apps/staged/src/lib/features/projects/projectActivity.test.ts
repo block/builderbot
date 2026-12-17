@@ -128,13 +128,14 @@ describe('ProjectActivityStore loading', () => {
     expect([...handlers.keys()].sort()).toEqual([
       'branch-changed',
       'notes-changed',
+      'project-activity-changed',
       'project-changed',
       'review-changed',
       'session-status-changed',
       'session-wakeup-changed',
     ]);
     store.stop();
-    expect(unlistened).toHaveLength(6);
+    expect(unlistened).toHaveLength(7);
   });
 
   it.each([['completed'], ['error']] as const)(
@@ -180,6 +181,21 @@ describe('ProjectActivityStore loading', () => {
     getProjectActivity.mockResolvedValue([row('p1', 99)]);
     emit('session-wakeup-changed', { sessionId: 's1', armed: false });
     await vi.advanceTimersByTimeAsync(REFETCH_DELAY_MS);
+    expect(getProjectActivity).toHaveBeenCalledTimes(2);
+    expect(store.activity?.get('p1')).toBe(99);
+  });
+
+  it('a finish the backend announces on its own refetches: an immediate pull has no status event', async () => {
+    const store = await loadedStore();
+    const { REFETCH_DELAY_MS } = await import('./projectActivity.svelte');
+
+    getProjectActivity.mockResolvedValue([row('p1', 99)]);
+    // As the backend sends it: no payload.
+    emit('project-activity-changed', null);
+    await vi.advanceTimersByTimeAsync(REFETCH_DELAY_MS - 1);
+    expect(getProjectActivity).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(1);
     expect(getProjectActivity).toHaveBeenCalledTimes(2);
     expect(store.activity?.get('p1')).toBe(99);
   });
@@ -328,7 +344,7 @@ describe('ProjectActivityStore loading', () => {
   it('a listener going live after the first read started marks it stale', async () => {
     await loadedStore();
     const { REFETCH_DELAY_MS } = await import('./projectActivity.svelte');
-    expect(established).toHaveLength(6);
+    expect(established).toHaveLength(7);
 
     // Tauri registers asynchronously: a write between the read and the
     // listener going live reached neither. Every listener's establishment

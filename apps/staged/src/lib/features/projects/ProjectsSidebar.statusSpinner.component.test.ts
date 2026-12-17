@@ -190,8 +190,9 @@ describe('ProjectsSidebar row status spinner', () => {
       data.statuses.set('p1', status(kind));
       await mountSidebar();
 
-      expect(rotor('p1')!.style.width).toBe('12px');
-      expect(rotor('p1')!.style.height).toBe('12px');
+      // The size it asks for: its SVG's attributes, which a host may override.
+      const svg = rotor('p1')!.querySelector('svg')!;
+      expect([svg.getAttribute('width'), svg.getAttribute('height')]).toEqual(['12', '12']);
       expect(wave('p1')).toBeNull();
       expect(rotor('p2')).toBeNull();
       expect(rotor('p3')).toBeNull();

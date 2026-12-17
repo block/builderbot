@@ -86,6 +86,11 @@ function intersect(intersecting: boolean): void {
 const indicators = () => [...target.querySelectorAll<HTMLElement>('.status-indicator')];
 const indicator = () => indicators()[0];
 const rotors = () => [...target.querySelectorAll<HTMLElement>('.spinner-rotor')];
+/** The size a spinner asks for: its SVG's attributes, which a host may override. */
+const iconSize = (rotor: HTMLElement) => {
+  const svg = rotor.querySelector('svg')!;
+  return [svg.getAttribute('width'), svg.getAttribute('height')];
+};
 const waves = () => [...target.querySelectorAll<HTMLElement>('.sine-wave-container')];
 const spinning = () => rotors().map((el) => el.classList.contains('spinning'));
 const kindOf = (el: HTMLElement) => el.className.replace(/\bs-\S+|svelte-\S+/g, '').trim();
@@ -134,8 +139,7 @@ describe('ProjectCardStatusIndicator', () => {
 
       expect(indicators().map(kindOf)).toEqual(['status-indicator spinner']);
       expect(rotors()).toHaveLength(1);
-      expect(rotors()[0].style.width).toBe('14px');
-      expect(rotors()[0].style.height).toBe('14px');
+      expect(iconSize(rotors()[0])).toEqual(['14', '14']);
       expect(waves()).toHaveLength(0);
       expect(indicator().title).toBe('');
     });
@@ -178,7 +182,7 @@ describe('ProjectCardStatusIndicator', () => {
       expect(indicators().map(kindOf)).toEqual(['status-indicator wave-spinner']);
       expect(waves()).toHaveLength(1);
       expect(rotors()).toHaveLength(1);
-      expect(rotors()[0].style.width).toBe('14px');
+      expect(iconSize(rotors()[0])).toEqual(['14', '14']);
     });
 
     it.each(['idle', 'unread', 'disconnected', 'deleting'] as const)(

@@ -1,10 +1,19 @@
 <!--
   Spinner.svelte — the busy icon: an arc turning once a second.
 
-  The outer box never moves; inside it a square of exactly `size` turns about
-  its own centre on a CSS transform animation. The square is the pivot, so it
-  must stay square and must not shrink: a flexible or line-height box here
-  turns about a point that is not the icon's centre, and the icon wobbles.
+  The outer box never moves. Inside it the frame is the icon's own box, and
+  the icon turns about the frame's centre on a CSS transform animation.
+  Where that centre is comes from the frame's size as a length (container
+  query units), never from a percentage or an offset in layout: see the
+  rotor's rule.
+
+  The icon is whatever size its host lays an SVG out at. Buttons, menu items
+  and badges size the SVGs inside them from their own stylesheets, some with
+  `!important`, and `size` is only the SVG's width and height attributes,
+  which any such rule overrides. Nothing here sets a size against the host.
+  The frame wraps an empty SVG that takes the host's size the way the icon
+  itself would, so the footprint is the host's; the drawing is a second SVG
+  the same rules size the same way.
 
   The animation only runs while the icon can be seen: its workspace layer is
   showing, the document is visible and the outer box is in the viewport.
@@ -12,18 +21,21 @@
   everywhere kept WebKit restyling for every spinner on a covered layer or
   inside a card that `content-visibility: auto` had skipped.
 
-  The icon is drawn SCALE times its size and the keyframes scale it back
-  down. WebKit rasterises a composited layer once, upright, at the size it is
-  laid out, and the compositor resamples that bitmap as it turns; at the
-  icon's own size that blurred the stroke everywhere but the quarter turns.
-  Resampling a larger bitmap needs the stroke's edge already softened across
-  one device pixel, or it aliases instead: that is what the soft edges are.
+  The icon is drawn SCALE times its size and the rotor scales it back
+  down. WebKit rasterises a composited layer once, upright, at the size its
+  content is painted, and the compositor resamples that bitmap as it turns;
+  at the icon's own size that blurred the stroke everywhere but the quarter
+  turns. The lens is what paints it larger: a transform inside the rotor's
+  layer, so the SVG keeps the host's layout size. Resampling a larger bitmap
+  needs the stroke's edge already softened across one device pixel, or it
+  aliases instead: that is what the soft edges are.
 -->
 <script lang="ts" module>
-  /** How many times its size the icon is drawn, before the keyframes scale it
+  /** How many times its size the icon is drawn, before the rotor scales it
    *  back. 10 is the smallest factor at which the turning icon measured as
    *  steady and as sharp as one redrawn every frame, at every size in use;
-   *  the stylesheet's 0.1 and -500% are this number. */
+   *  the stylesheet's 10, 0.1 and 500 (ten halves, as a percentage of the
+   *  frame) are this number. */
   const SCALE = 10;
 
   /** The stroke's edge as SCALE steps across one device pixel, widest first:
@@ -52,6 +64,7 @@
 
 <script lang="ts">
   import { useWorkspaceLayer } from '../features/layout/workspaceLayer';
+  import { watchLayoutWidth } from './layoutWidth';
   import { watchOnScreen } from './onScreen';
 
   let {
@@ -75,48 +88,62 @@
 
   let spinning = $derived(layer.visible && onScreen);
 
-  // Only a turning icon is resampled, so only it carries the soft edges; the
-  // rest stay one path each.
+  // The bitmap is resampled whether it is turning or paused (a paused rotor
+  // keeps its layer), so the soft edges do not come and go with `spinning`:
+  // an icon that stops in view looks exactly as it did turning.
   const softEdges = scalesLayerBitmap();
+
+  // The soft edges are sized against the icon as drawn, which is the host's
+  // size where it has one and `size` otherwise (and until the first report).
+  let frame = $state<HTMLSpanElement>();
+  let laidOut = $state(0);
+  $effect(() => {
+    if (softEdges && frame) return watchLayoutWidth(frame, (width) => (laidOut = width));
+  });
+  let drawn = $derived(laidOut || size);
 </script>
 
-<!-- The observed box is this one: the rotor's own box turns with it. The
-     rotor stays `size` square, so the layout is the icon's; the larger
-     drawing overflows it down and right and the transform brings it back.
-     The drawing's size is inline as well as an attribute: buttons, menu
-     items and badges size the SVGs inside them from their own stylesheets,
-     and a drawing that is not SCALE times the rotor turns off centre. -->
+<!-- The observed box is the outer one, which holds still. The frame is the
+     first SVG's box; the gauge covers it and is the size container that
+     gives the rotor the frame's size as a length. The rotor,
+     the lens and the drawing all start at the frame's corner. -->
 <div class="spinner {className}" aria-hidden="true" bind:this={box}>
-  <span class="spinner-rotor" class:spinning style:width="{size}px" style:height="{size}px">
-    <svg
-      class="spinner-svg"
-      xmlns="http://www.w3.org/2000/svg"
-      width={size * SCALE}
-      height={size * SCALE}
-      style:width="{size * SCALE}px"
-      style:height="{size * SCALE}px"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      stroke-width="2"
-      stroke-linecap="round"
-      stroke-linejoin="round"
-    >
-      {#if spinning && softEdges}
-        <!-- View box units per CSS pixel, doubled because moving the edge out
-             widens the stroke on both sides: 24 units span `size` pixels. -->
-        <g class="spinner-soft" style:--spinner-unit={48 / size}>
-          {#each SOFT_EDGES as edge (edge.offset)}
+  <span class="spinner-frame" bind:this={frame}>
+    <svg class="spinner-box" width={size} height={size}></svg>
+    <span class="spinner-gauge">
+      <span class="spinner-rotor" class:spinning>
+        <span class="spinner-lens">
+          <svg
+            class="spinner-svg"
+            xmlns="http://www.w3.org/2000/svg"
+            width={size}
+            height={size}
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            {#if softEdges}
+              <!-- View box units per CSS pixel, doubled because moving the
+                   edge out widens the stroke on both sides: 24 units span the
+                   icon. -->
+              <g class="spinner-soft" style:--spinner-unit={48 / drawn}>
+                {#each SOFT_EDGES as edge (edge.offset)}
+                  {#each PATHS[icon] as d (d)}
+                    <path {d} stroke-opacity={edge.opacity} style:--spinner-edge={edge.offset} />
+                  {/each}
+                {/each}
+              </g>
+            {/if}
             {#each PATHS[icon] as d (d)}
-              <path {d} stroke-opacity={edge.opacity} style:--spinner-edge={edge.offset} />
+              <path class="spinner-plain" {d} />
             {/each}
-          {/each}
-        </g>
-      {/if}
-      {#each PATHS[icon] as d (d)}
-        <path class="spinner-plain" {d} />
-      {/each}
-    </svg>
+          </svg>
+        </span>
+      </span>
+    </span>
   </span>
 </div>
 
@@ -128,31 +155,86 @@
     line-height: 0;
   }
 
-  /* The centre is written into the keyframes rather than left to
-     `transform-origin`: WebKit rounds a composited layer's origin to a whole
-     device pixel, so at 1x an 11px or 13px square (centre on a half pixel)
-     turned about a point half a pixel off on each axis and the arc orbited
-     by 0.7px. A translate is not rounded, and percentages resolve against
-     this box, so the pivot is the exact centre at any size and scale. The
-     last translate is the centre of the drawing, SCALE times this box.
+  /* Exactly the box the host gave the icon: it wraps the first SVG and
+     nothing else has a say in its size. `fit-content` keeps it that even
+     where a caller's class has made the outer box something other than a
+     flex container. */
+  .spinner-frame {
+    position: relative;
+    display: block;
+    flex: none;
+    width: fit-content;
+  }
 
-     The resting transform is the first keyframe (about a 0 0 origin the
-     translates cancel), so the icon is its own size wherever the animation
-     is off.
+  /* Empty: it is here to be sized by whatever sizes an icon in this host. */
+  .spinner-box {
+    display: block;
+  }
+
+  /* The frame again, as a size container: inside it `50cqw` and `50cqh` are
+     half the frame, exactly, as lengths. */
+  .spinner-gauge {
+    position: absolute;
+    inset: 0;
+    container-type: size;
+  }
+
+  /* The rotor sits on the frame's corner, where the SMIL spinner's SVG sat,
+     and turns about the frame's centre: out to the centre, turn, down to a
+     tenth, and back by the drawing's own half. The keyframes repeat the
+     whole list and differ only in the angle.
+
+     Both distances are lengths because WebKit rounds everything else they
+     could be for a composited layer: a `transform-origin` to a whole device
+     pixel, the box that a percentage resolves against to whole CSS pixels,
+     and an offset in layout inside the layer to a device pixel, which the
+     lens then magnifies. Any of the three moves the pivot off the centre of
+     an 11px icon at 1x, or of the 9.75px and 11.375px icons that buttons
+     ask for, and the arc orbits by up to a pixel. So every box in here has
+     its corner on the frame's corner and no size of its own, and the only
+     offsets are these two lengths.
+
+     The drawing hangs down and right of that corner, and the layer with it.
+     Centred on the pivot instead, the layer reaches up and left of the icon
+     by five times its size, and WebKit stops drawing a layer that reaches
+     past the top or left of the window like that: the icon goes missing
+     near those edges.
+
+     It is one `transform` and not the `translate`, `rotate` and `scale`
+     properties around a shorter one: the production CSS minifier folds
+     those properties into a `transform` in the same rule, in the wrong
+     order or not at all, and the icon lands off its box.
+
+     At rest the list cancels against the lens, so the icon is its own size
+     and in its own place before the animation applies.
 
      The play state is set here, on the rotor, and nowhere above it: a class
      or custom property on an ancestor would restyle that whole subtree. No
      `will-change` either: it would promote every retained spinner. */
   .spinner-rotor {
-    display: block;
-    flex: none;
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 0;
+    height: 0;
     transform-origin: 0 0;
-    transform: scale(0.1);
+    transform: translate(50cqw, 50cqh) scale(0.1) translate(-500cqw, -500cqh);
     animation: spinner-rotate 1s linear infinite paused;
   }
 
   .spinner-rotor.spinning {
     animation-play-state: running;
+  }
+
+  /* Paints the drawing SCALE times its size into the rotor's layer, from
+     the corner. A transform and not a larger layout box: the SVG's size
+     belongs to the host. It is not composited itself, so it costs no layer. */
+  .spinner-lens {
+    display: block;
+    width: 0;
+    height: 0;
+    transform-origin: 0 0;
+    transform: scale(10);
   }
 
   .spinner-svg {
@@ -197,18 +279,24 @@
 
   @keyframes spinner-rotate {
     from {
-      transform: translate(50%, 50%) rotate(0deg) scale(0.1) translate(-500%, -500%);
+      transform: translate(50cqw, 50cqh) rotate(0deg) scale(0.1) translate(-500cqw, -500cqh);
     }
     to {
-      transform: translate(50%, 50%) rotate(360deg) scale(0.1) translate(-500%, -500%);
+      transform: translate(50cqw, 50cqh) rotate(360deg) scale(0.1) translate(-500cqw, -500cqh);
     }
   }
 
-  /* The icon stays as the busy mark; only its turning goes. A still icon is
-     drawn at its own size, where the soft edges would blur it. */
+  /* The icon stays as the busy mark; only its turning goes. With no
+     animation the rotor has no layer, so the icon is painted directly at its
+     own size, where the soft edges would blur it. */
   @media (prefers-reduced-motion: reduce) {
     .spinner-rotor {
       animation: none;
+      transform: none;
+    }
+
+    .spinner-lens {
+      transform: none;
     }
 
     .spinner-soft {

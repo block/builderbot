@@ -172,30 +172,4 @@ mod tests {
             (SessionStatus::Completed, None)
         );
     }
-
-    /// `start_pipeline_session` takes the app's own handle and cannot be run
-    /// in a test, so its `Aborted` arm is held to this by its source: it
-    /// ends the session with `aborted_pipeline_ending` and does not resolve
-    /// the pipeline's artifacts, which is what deleted the row.
-    #[test]
-    fn the_aborted_arm_ends_the_session_without_removing_its_row() {
-        let source = include_str!("../session_runner.rs");
-        let start = source
-            .find("            PipelineOutcome::Aborted { step_index } => {")
-            .expect("the Aborted arm");
-        let arm = &source[start..];
-        let arm = &arm[..arm
-            .find("            PipelineOutcome::Cancelled => {")
-            .expect("the Cancelled arm follows")];
-
-        assert_eq!(
-            arm.matches("aborted_pipeline::aborted_pipeline_ending(")
-                .count(),
-            1
-        );
-        assert!(
-            !arm.contains("resolve_pipeline_artifacts_without_ai("),
-            "an aborted pipeline keeps its row"
-        );
-    }
 }

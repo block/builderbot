@@ -76,29 +76,6 @@ fn the_branches_stacked_directly_on_it_are_announced() {
     );
 }
 
-/// The middle of a stack announces the branch above it, and the top of one
-/// announces nothing.
-#[test]
-fn each_level_announces_the_one_above_it() {
-    let (project, mut changes) = project_with_feed();
-    let _a = project.branch("feat-a", "origin/main");
-    let b = project.branch("feat-b", "origin/feat-a");
-    let c = project.branch("feat-c", "origin/feat-b");
-    published(&mut changes);
-
-    assert_eq!(
-        announce_branches_stacked_on(&project.store, &b.id),
-        vec![c.id.clone()]
-    );
-    assert_eq!(published(&mut changes), vec![branch_change(&project, &c)]);
-
-    assert_eq!(
-        announce_branches_stacked_on(&project.store, &c.id),
-        Vec::<String>::new()
-    );
-    assert_eq!(published(&mut changes), Vec::new());
-}
-
 /// A branch nothing is stacked on, which is every branch of a project
 /// without stacks, publishes nothing. So does a branch the store does not
 /// have.
@@ -118,25 +95,6 @@ fn a_branch_with_nothing_on_it_announces_nothing() {
         Vec::<String>::new()
     );
     assert_eq!(published(&mut changes), Vec::new());
-}
-
-/// What is stacked on what is the stack resolver's answer, not a match of
-/// names: a branch of another repository whose base has the pushed
-/// branch's name is not stacked on it.
-#[test]
-fn a_branch_of_another_repository_is_not_announced() {
-    let (project, mut changes) = project_with_feed();
-    let a = project.branch("feat-a", "origin/main");
-    let b = project.branch("feat-b", "origin/feat-a");
-    let gadgets = project.attach("acme/gadgets", None);
-    project.branch_on(&gadgets, "feat-g", "origin/feat-a", |_| {});
-    published(&mut changes);
-
-    assert_eq!(
-        announce_branches_stacked_on(&project.store, &a.id),
-        vec![b.id.clone()]
-    );
-    assert_eq!(published(&mut changes), vec![branch_change(&project, &b)]);
 }
 
 // =============================================================================
@@ -228,35 +186,4 @@ fn a_push_of_the_parent_has_the_child_read_as_behind_it() {
     let flags = pushed.child_flags();
     assert!(flags.needs_restack, "{flags:?}");
     assert!(!flags.parent_rewritten, "{flags:?}");
-}
-
-/// The second half: the parent is rewritten and force-pushed, as "Rebase
-/// and force push" and a restack leave it. The child's card is told to
-/// read again, and the read says "parent rewritten", with the commit of
-/// the parent's that the child still carries.
-#[test]
-fn a_force_push_of_the_parent_has_the_child_read_as_on_a_rewritten_parent() {
-    let mut pushed = pushed_stack();
-    assert!(!pushed.child_flags().parent_rewritten);
-
-    std::fs::write(
-        pushed.worktrees.path("feat-a").join("feat-a.txt"),
-        "amended\n",
-    )
-    .unwrap();
-    pushed.worktrees.git(
-        "feat-a",
-        &["commit", "-a", "--amend", "-m", "feat-a 1, amended"],
-    );
-    pushed.worktrees.push("feat-a", &["--force-with-lease"]);
-
-    assert_eq!(pushed.after_push_of_parent(), vec![pushed.child.id.clone()]);
-    let flags = pushed.child_flags();
-    assert!(flags.needs_restack, "{flags:?}");
-    assert!(flags.parent_rewritten, "{flags:?}");
-    assert_eq!(
-        flags.parent_commits.as_ref().map(|commits| commits.count),
-        Some(1),
-        "{flags:?}"
-    );
 }

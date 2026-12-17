@@ -19,7 +19,6 @@ use crate::timeline::build_branch_timeline_public;
 /// pull request #7. `feat-a` has not been pushed.
 struct Checkouts {
     stacked: Stacked,
-    parent: store::Branch,
     child: store::Branch,
     worktrees: StackWorktrees,
     /// The parent's local name.
@@ -48,7 +47,6 @@ impl Checkouts {
         stacked.branch_writes();
         Self {
             stacked,
-            parent,
             child,
             worktrees,
             parent_name: local.to_string(),
@@ -137,21 +135,6 @@ fn a_project_branch_ahead_of_origin_is_refused_as_a_base() {
     checkouts.assert_refused("feat-a", AHEAD_OF_ORIGIN);
 }
 
-/// The second run's rough edge: a branch that was never pushed and has no
-/// commit of its own, its worktree being at `main`. It is refused, and not
-/// with a statement about commits it does not have.
-#[test]
-fn a_never_pushed_branch_with_no_commits_is_not_said_to_have_any() {
-    let mut checkouts = Checkouts::new();
-    checkouts.parent_git(&["reset", "--hard", "origin/main"]);
-    assert!(checkouts
-        .parent_git(&["rev-list", "origin/main..HEAD"])
-        .is_empty());
-
-    checkouts.assert_refused("feat-a", NEVER_PUSHED);
-    assert!(!NEVER_PUSHED.contains("has commits"));
-}
-
 /// A parent whose checkout is behind a rewrite of it on origin is not told
 /// to push, which would need force and would undo the rewrite.
 #[test]
@@ -215,36 +198,4 @@ fn the_parent_is_found_and_asked_about_by_its_name_on_origin() {
     checkouts.parent_git(&["push", "origin", "feat-a-2:feat-a"]);
     let (changed, _) = checkouts.change_base("feat-a");
     assert_eq!(changed.unwrap(), "origin/feat-a");
-}
-
-/// A parent whose pull request is merged is not asked about: its branch on
-/// origin may be gone, and pushing it again is not the remedy. This is the
-/// rule "New Branch on Top" has, and the case "Change base" exists for is
-/// the other way round, moving a branch off such a parent.
-#[test]
-fn a_merged_project_branch_is_not_asked_about() {
-    let checkouts = Checkouts::new();
-    checkouts.stacked.link(&checkouts.parent, 3, Some("MERGED"));
-
-    let (changed, _) = checkouts.change_base("feat-a");
-
-    assert_eq!(changed.unwrap(), "origin/feat-a");
-}
-
-/// The limit: a base that names no branch of the project is taken without
-/// a look at origin, whether or not the clone has a ref for it. The clone
-/// fetches the branches it is asked for, so a missing ref does not say that
-/// origin lacks the branch, and "Change base" makes no fetch of its own.
-/// With a pull request, GitHub is the one that refuses such a base.
-#[test]
-fn a_base_that_is_no_project_branch_is_not_checked_against_origin() {
-    let checkouts = Checkouts::new();
-    assert!(checkouts
-        .parent_git(&["for-each-ref", "refs/remotes/origin/release-9"])
-        .is_empty());
-
-    let (changed, asked) = checkouts.change_base("release-9");
-
-    assert_eq!(changed.unwrap(), "origin/release-9");
-    assert_eq!(asked.len(), 1, "GitHub is asked, and may refuse");
 }

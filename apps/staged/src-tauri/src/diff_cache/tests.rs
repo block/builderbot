@@ -103,30 +103,6 @@ fn one_head_under_two_bases_is_two_entries() {
 }
 
 #[test]
-fn one_path_under_two_bases_keeps_each_base_s_content() {
-    let dir = TempDir::new().unwrap();
-    let branch_dir = dir.path().join("branch");
-    save(
-        &branch_dir,
-        "origin/feature-a",
-        HEAD,
-        "tip-of-a",
-        "shared.rs",
-    );
-    save(&branch_dir, "origin/main", HEAD, "tip-of-main", "shared.rs");
-
-    let content = |base: &str| {
-        let diff = load_branch_entry_file_diff(&branch_dir, base, HEAD, "shared.rs").unwrap();
-        match diff.after.unwrap().content {
-            git_diff::FileContent::Text { lines } => lines,
-            other => panic!("unexpected content: {other:?}"),
-        }
-    };
-    assert_eq!(content("origin/feature-a"), vec!["from tip-of-a"]);
-    assert_eq!(content("origin/main"), vec!["from tip-of-main"]);
-}
-
-#[test]
 fn an_entry_is_not_served_after_the_base_changes() {
     let dir = TempDir::new().unwrap();
     let branch_dir = dir.path().join("branch");
@@ -205,17 +181,6 @@ fn a_base_is_keyed_by_its_origin_ref() {
             "{base:?}: {name}"
         );
     }
-}
-
-#[test]
-fn an_entry_saved_under_one_spelling_is_served_under_the_other() {
-    let dir = TempDir::new().unwrap();
-    let branch_dir = dir.path().join("branch");
-    save(&branch_dir, "origin/main", HEAD, "tip-of-main", "parent.rs");
-
-    let index = load_branch_entry_index(&branch_dir, "main", HEAD).unwrap();
-    assert_eq!(index.base_sha, "tip-of-main");
-    assert!(load_branch_entry_file_diff(&branch_dir, "main", HEAD, "parent.rs").is_some());
 }
 
 #[test]

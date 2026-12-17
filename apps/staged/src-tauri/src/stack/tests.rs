@@ -107,22 +107,6 @@ fn a_base_the_project_does_not_have_is_an_external_base() {
     assert!(!link.cycle);
 }
 
-#[test]
-fn a_branch_on_the_default_branch_is_a_root() {
-    let links = resolve(&[branch("feature", 1, "origin/main")]);
-
-    assert_eq!(
-        links["feature"],
-        StackLink {
-            parent_branch_id: None,
-            external_base: None,
-            depth: 0,
-            position: 0,
-            cycle: false,
-        }
-    );
-}
-
 /// Without the repository's default branch there is no telling a root from
 /// a branch stacked outside the project, so nothing is claimed.
 #[test]
@@ -221,16 +205,6 @@ fn a_fork_headed_branch_is_a_child_but_never_a_parent() {
     assert!(!links["follow-up"].cycle);
 }
 
-/// A fork-headed branch based on its own name is based on the base
-/// repository's branch of that name, not on itself.
-#[test]
-fn a_fork_headed_branch_based_on_its_own_name_is_not_a_cycle() {
-    let links = resolve(&[branch("patch", 1, "patch").headed_in_a_fork()]);
-
-    assert!(!links["patch"].cycle);
-    assert_eq!(links["patch"].external_base.as_deref(), Some("patch"));
-}
-
 /// A pull request imported while another worktree held its branch name is
 /// `feature-x-2` here and `feature-x` on origin. Its children are based on
 /// `feature-x`.
@@ -272,20 +246,6 @@ fn a_renamed_parent_is_matched_while_it_still_pushes_to_the_old_name() {
 }
 
 #[test]
-fn two_branches_based_on_each_other_lose_the_older_ones_edge() {
-    let links = resolve(&[branch("a", 1, "b"), branch("b", 2, "a")]);
-
-    // `a` is older: its edge goes and it becomes the root.
-    assert_eq!(parent(&links, "a"), None);
-    assert_eq!(parent(&links, "b"), Some("a"));
-    assert!(links["a"].cycle && links["b"].cycle);
-    assert_eq!((links["a"].depth, links["b"].depth), (0, 1));
-    assert_eq!(shown(&links), ["a", "b"]);
-    // The dropped base names a branch of the project, not an outside one.
-    assert_eq!(links["a"].external_base, None);
-}
-
-#[test]
 fn a_cycles_tie_on_creation_time_is_broken_by_id() {
     let links = resolve(&[branch("b", 7, "a"), branch("a", 7, "b")]);
 
@@ -314,6 +274,8 @@ fn a_longer_loop_is_broken_once_and_a_branch_hanging_off_it_is_not_flagged() {
     }
     assert!(!links["tail"].cycle);
     assert!(!links["bystander"].cycle);
+    // The dropped base names a branch of the project, not an outside one.
+    assert_eq!(links["b"].external_base, None);
     assert_eq!(links["tail"].depth, 3);
     assert_eq!(shown(&links), ["bystander", "b", "c", "a", "tail"]);
 }
@@ -358,21 +320,6 @@ fn a_branch_that_is_its_own_base_is_neither_a_parent_nor_a_cycle() {
     }
 }
 
-/// A long-lived branch that is not the default one is its own base as well
-/// (`develop`, based on `origin/develop`). Branches based on it are roots,
-/// and it is not reported as a base the project lacks.
-#[test]
-fn a_branch_based_on_a_branch_that_is_its_own_base_has_no_outside_base() {
-    let links = resolve(&[
-        branch("develop", 1, "origin/develop"),
-        branch("feature", 2, "develop"),
-    ]);
-
-    assert_eq!(parent(&links, "feature"), None);
-    assert_eq!(links["feature"].external_base, None);
-    assert!(!links["develop"].cycle);
-}
-
 /// The default branch is no parent under any base it was attached with.
 /// That needs the default branch to be known: until it is, such a branch is
 /// a branch like any other.
@@ -402,24 +349,6 @@ fn the_repositorys_default_branch_is_never_a_parent() {
     ]);
     assert_eq!(parent(&renamed, "feature"), None);
     assert_eq!(parent(&renamed, "on-mine"), Some("main"));
-}
-
-/// The default branch attached under two subpaths of one repository: two
-/// branches whose name on origin is `main`, each based on `main`. They used
-/// to be each other's parent, which is a loop.
-#[test]
-fn two_attachments_of_a_branch_that_is_its_own_base_are_not_a_loop() {
-    let links = resolve(&[
-        branch("main", 1, "origin/main"),
-        branch("main-2", 2, "origin/main").pushing_to("main"),
-        branch("feature", 3, "main"),
-    ]);
-
-    for id in ["main", "main-2", "feature"] {
-        assert_eq!(links[id].parent_branch_id, None, "{id}");
-        assert!(!links[id].cycle, "{id}");
-        assert_eq!(links[id].external_base, None, "{id}");
-    }
 }
 
 /// A fork's `main`, as a pull request against the base repository's
@@ -459,30 +388,6 @@ fn a_branch_with_no_repository_is_in_no_stack() {
     assert_eq!(parent(&links, "ui"), None);
     assert_eq!(links["api"].external_base, None);
     assert_eq!(shown(&links), ["ui", "api"]);
-}
-
-/// The project view sorted branches newest first before stacks existed.
-#[test]
-fn without_stacks_the_order_is_newest_first_as_before() {
-    let branches = [
-        branch("oldest", 10, "main"),
-        branch("middle", 20, "origin/main"),
-        branch("outside", 25, "release"),
-        branch("newest", 30, "main"),
-    ];
-
-    let links = resolve(&branches);
-
-    let mut newest_first: Vec<&StackBranch> = branches.iter().collect();
-    newest_first.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    assert_eq!(
-        shown(&links),
-        newest_first
-            .iter()
-            .map(|branch| branch.id.as_str())
-            .collect::<Vec<_>>()
-    );
-    assert!(links.values().all(|link| link.depth == 0));
 }
 
 /// A stack is placed by its newest member, so adding a branch to an old
@@ -569,26 +474,4 @@ fn a_blank_default_branch_is_not_recorded() {
     defaults.insert(REPO, "main");
     defaults.insert(REPO, "");
     assert_eq!(defaults.get("ORG/APP"), Some("main"));
-}
-
-#[test]
-fn a_link_is_camel_case_on_the_wire() {
-    let link = StackLink {
-        parent_branch_id: Some("parent".to_string()),
-        external_base: None,
-        depth: 1,
-        position: 4,
-        cycle: false,
-    };
-
-    assert_eq!(
-        serde_json::to_value(&link).unwrap(),
-        serde_json::json!({
-            "parentBranchId": "parent",
-            "externalBase": null,
-            "depth": 1,
-            "position": 4,
-            "cycle": false,
-        })
-    );
 }

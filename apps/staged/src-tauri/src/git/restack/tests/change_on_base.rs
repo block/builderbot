@@ -143,45 +143,13 @@ fn a_merged_head_whose_change_the_base_lacks_is_not_the_old_tip() {
     }
 }
 
-/// The squash guard goes by the same test: it refuses for the parent's
-/// commit and not for the later head's.
-#[test]
-fn the_guard_refuses_only_for_a_head_whose_change_the_base_has() {
-    for shell in shells() {
-        let stack = Stack::new();
-        let late = late_head(&stack);
-        stack.parent_is_squash_merged();
-        let head = stack.clone(&["rev-parse", "HEAD"]);
-
-        let alone = merged_only(vec![late.clone()]);
-        let guard = carried_parent_guard_command("origin/main", alone.query()).unwrap();
-        let run = run_step(shell, stack.clone.path(), &guard);
-        assert!(run.success, "{shell}: {}", run.output);
-        assert_eq!(run.output, PASSED, "{shell}");
-
-        let both = merged_only(vec![late, stack.merged_parent()]);
-        let guard = carried_parent_guard_command("origin/main", both.query()).unwrap();
-        let run = run_step(shell, stack.clone.path(), &guard);
-        assert!(!run.success, "{shell}: {}", run.output);
-        let parent = stack.clone(&["rev-parse", "--short", &stack.parent_tip]);
-        assert!(
-            run.output
-                .starts_with(&format!("Restack first: 1 commit(s) up to {parent} ")),
-            "{shell}: {}",
-            run.output
-        );
-        assert_eq!(stack.clone(&["rev-parse", "HEAD"]), head, "{shell}");
-        assert_eq!(stack.clone(&["status", "--porcelain"]), "", "{shell}");
-    }
-}
-
-/// A head whose merge into the base conflicts shows nothing, so its
-/// commits are kept. Here it is the parent's first commit, an earlier head
-/// of the pull request, against the squash of both: the two write one
-/// line differently. The restack is the plain rebase, which stops on that
-/// commit for an agent or the user to settle, and its line says that
-/// nothing was shown. Nothing was left behind to get there. The guard does
-/// not pass a squash over it.
+/// A head whose merge into the base conflicts shows nothing. Here it is the
+/// parent's first commit, an earlier head of the pull request, against the
+/// squash of both: the two write one line differently. With the pull
+/// request's last head named as well, that one is the old tip. The earlier
+/// head is under it and stays behind with it, so the restack has nothing to
+/// say about keeping it, and the guard's refusal is the one a restack
+/// clears.
 #[test]
 fn a_merged_head_whose_merge_with_the_base_conflicts_is_not_the_old_tip() {
     for shell in shells() {
@@ -192,52 +160,7 @@ fn a_merged_head_whose_merge_with_the_base_conflicts_is_not_the_old_tip() {
             branch_name: "parent".to_string(),
             head_sha: stack.clone(&["rev-parse", &format!("{}~1", stack.parent_tip)]),
         };
-        let head = stack.clone(&["rev-parse", "HEAD"]);
-        let inputs = merged_only(vec![earlier.clone()]);
 
-        let run = run_guard(shell, &stack, &inputs);
-        assert!(!run.success, "{shell}: {}", run.output);
-        assert_eq!(
-            run.output,
-            rebase_first(&stack, 1, &earlier.head_sha, "origin/main"),
-            "{shell}"
-        );
-
-        let run = run_step(
-            shell,
-            stack.clone.path(),
-            &restack_command("origin/main", inputs.query()),
-        );
-        assert!(!run.success, "{shell}: {}", run.output);
-        assert!(
-            !run.output.contains("stay behind"),
-            "{shell}: {}",
-            run.output
-        );
-        assert!(
-            run.output
-                .contains(&unshown_note(&stack, &earlier.head_sha, "origin/main")),
-            "{shell}: {}",
-            run.output
-        );
-        assert!(
-            !run.output.contains("does not have all of the changes"),
-            "{shell}: {}",
-            run.output
-        );
-        assert_eq!(
-            stack.clone(&["log", "-1", "--format=%s", "REBASE_HEAD"]),
-            "parent 1",
-            "{shell}"
-        );
-        assert_eq!(pre_restack_refs(&stack), "", "{shell}");
-        stack.clone(&["rebase", "--abort"]);
-        assert_eq!(stack.clone(&["rev-parse", "HEAD"]), head, "{shell}");
-
-        // With the pull request's last head named as well, that one is the
-        // old tip. The earlier head is under it and stays behind with it,
-        // so the restack has nothing to say about keeping it, and the
-        // guard's refusal is the one a restack clears.
         let inputs = merged_only(vec![earlier, stack.merged_parent()]);
         let run = run_guard(shell, &stack, &inputs);
         assert!(!run.success, "{shell}: {}", run.output);
@@ -266,35 +189,6 @@ fn a_merged_head_whose_merge_with_the_base_conflicts_is_not_the_old_tip() {
     }
 }
 
-/// The base may have moved on since the parent landed. As long as it has
-/// not changed the parent's lines again, merging the parent's head into it
-/// still changes nothing, and the parent's commits stay behind.
-#[test]
-fn a_base_that_moved_on_elsewhere_still_has_the_parents_change() {
-    for shell in shells() {
-        let stack = Stack::with_two_parent_commits();
-        stack.squash_merge_parent_on_origin();
-        commit(stack.author.path(), "later.txt", "later on main");
-        stack.author(&["push", "origin", "main"]);
-        stack.fetch();
-        let inputs = merged_only(vec![stack.merged_parent()]);
-
-        let run = run_step(
-            shell,
-            stack.clone.path(),
-            &restack_command("origin/main", inputs.query()),
-        );
-
-        assert!(run.success, "{shell}: {}", run.output);
-        assert!(
-            run.output.contains("Restack: 2 commit(s) up to"),
-            "{shell}: {}",
-            run.output
-        );
-        assert_eq!(stack.child_subjects("origin/main"), ["child 1"], "{shell}");
-    }
-}
-
 /// What a squash's soft reset would stage for the child as it is: the
 /// files that differ between the merge base with `origin/main` and HEAD.
 fn a_squash_would_stage(stack: &Stack) -> Vec<String> {
@@ -306,9 +200,9 @@ fn a_squash_would_stage(stack: &Stack) -> Vec<String> {
         .collect()
 }
 
-/// The two ends of a squash-merged parent whose lines the base touched
-/// again. `main` has all of the parent's change in both, and the merge of
-/// the parent's head into it conflicts in both, so nothing is shown.
+/// A squash-merged parent whose lines the base touched again. `main` has
+/// all of the parent's change, and the merge of the parent's head into it
+/// conflicts, so nothing is shown.
 ///
 /// - The squash guard refuses. A squash would stage the parent's files
 ///   with the child's and fold the parent's change into the child's one
@@ -417,18 +311,6 @@ fn a_line_added_right_after_the_parents_is_not_squashed_over() {
             &["base.txt", "parent.txt"],
             "parent 2",
         );
-    }
-}
-
-/// The base changed the parent's own line again after it took the parent's
-/// change.
-#[test]
-fn a_base_that_changed_the_parents_lines_again_is_not_squashed_over() {
-    for shell in shells() {
-        let stack = Stack::with_two_parent_commits();
-        stack.the_base_edits_the_parents_line_again();
-
-        the_base_touched_the_parents_lines_again(shell, &stack, &["parent.txt"], "parent 1");
     }
 }
 

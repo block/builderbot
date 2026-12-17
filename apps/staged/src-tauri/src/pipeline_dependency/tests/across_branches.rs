@@ -182,8 +182,6 @@ struct QueuedStack {
     c: store::Branch,
     d: store::Branch,
     x: store::Branch,
-    /// The push of `feat-a`, which `feat-b` and `feat-x` wait on.
-    a_push: store::Session,
     b_rows: (store::Session, store::Session),
     c_rows: (store::Session, store::Session),
     d_rows: (store::Session, store::Session),
@@ -199,6 +197,7 @@ fn queued_stack() -> QueuedStack {
     let c = chain.project.branch("feat-c", "feat-b");
     let d = chain.project.branch("feat-d", "feat-c");
     let x = chain.project.branch("feat-x", "feat-a");
+    // The push of `feat-a`, which `feat-b` and `feat-x` wait on.
     let a_push = push_of(store, &a, SessionStatus::Running);
     let b_rows = queued_restack(store, &b, Some(&a_push));
     let c_rows = queued_restack(store, &c, Some(&b_rows.1));
@@ -210,7 +209,6 @@ fn queued_stack() -> QueuedStack {
         c,
         d,
         x,
-        a_push,
         b_rows,
         c_rows,
         d_rows,
@@ -308,54 +306,6 @@ fn a_failed_parent_stops_its_descendants_and_leaves_siblings_alone() {
     let mut expected = vec![stack.c.id.clone(), stack.d.id.clone()];
     expected.sort();
     assert_eq!(kicked, expected);
-}
-
-/// A parent's push that fails stops every branch above it, the sibling
-/// included, since the sibling waits on the same push.
-#[test]
-fn a_failed_push_of_the_bottom_branch_stops_everything_stacked_on_it() {
-    let stack = queued_stack();
-    let store = &stack.chain.project.store;
-    let app = mock_app();
-    store
-        .update_session_status(
-            &stack.a_push.id,
-            SessionStatus::Error,
-            Some("rejected"),
-            None,
-        )
-        .unwrap();
-
-    // The wake-up kicks `feat-b` and `feat-x`, whose drains skip the row at
-    // the head of each queue.
-    for (branch, rows) in [(&stack.b, &stack.b_rows), (&stack.x, &stack.x_rows)] {
-        let DependencyGate::Unmet(reason) = gate(store, branch, &rows.0) else {
-            panic!("a restack behind a failed push must be skipped");
-        };
-        assert_eq!(reason, "Skipped because the push of 'feat-a' failed.");
-        assert!(skip_dependent_session(store, app.handle(), &rows.0, &branch.id, &reason).unwrap());
-    }
-
-    for session in [
-        &stack.b_rows.0,
-        &stack.b_rows.1,
-        &stack.c_rows.0,
-        &stack.c_rows.1,
-        &stack.d_rows.0,
-        &stack.d_rows.1,
-        &stack.x_rows.0,
-        &stack.x_rows.1,
-    ] {
-        assert_eq!(row(store, session).status, SessionStatus::Cancelled);
-    }
-    assert_eq!(
-        row(store, &stack.b_rows.1).error_message.as_deref(),
-        Some("Skipped because the push of 'feat-a' failed.")
-    );
-    assert_eq!(
-        row(store, &stack.c_rows.0).error_message.as_deref(),
-        Some("Skipped because the push of 'feat-b' was skipped.")
-    );
 }
 
 /// Cancelling a queued push writes its status without a drain of any

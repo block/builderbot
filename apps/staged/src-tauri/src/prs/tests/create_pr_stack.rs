@@ -378,13 +378,6 @@ const PUSH_FIRST: &str = "Push 'feat-a' first: it has commits that are not on or
                           request was created.";
 
 #[test]
-fn a_parent_that_was_never_pushed_stops_the_pull_request() {
-    let parent = checked_out_parent("feat-a");
-
-    assert_eq!(parent.stack().unwrap_err(), PUSH_FIRST);
-}
-
-#[test]
 fn a_parent_with_a_commit_origin_lacks_stops_the_pull_request_until_it_is_pushed() {
     let parent = checked_out_parent("feat-a");
     parent.git(&["push", "origin", "feat-a"]);
@@ -420,27 +413,4 @@ fn a_de_duplicated_parent_is_asked_about_under_its_name_on_origin() {
         "Push 'feat-a-2' first: it has commits that are not on origin, and a pull request \
          for 'feat-b' is compared against origin/feat-a. No pull request was created."
     );
-}
-
-/// The pipeline reads the stack before it builds its steps, off the
-/// runtime, and a refusal is the command's error: no session is started.
-#[test]
-fn the_pipeline_checks_the_parent_before_it_builds_or_starts_anything() {
-    let source = include_str!("../create_pr.rs");
-    let start = source
-        .find("pub(crate) async fn start_create_pr_pipeline_for_branch(")
-        .expect("the pipeline's entry point");
-    let body = &source[start..];
-    let at = |needle: &str| {
-        body.find(needle)
-            .unwrap_or_else(|| panic!("`{needle}` in the entry point"))
-    };
-
-    let read = at("store::store_blocking(move || PrStack::read(&store, &branch))");
-    assert!(read < at("build_create_pr_pipeline_steps("));
-    assert!(read < at("resolve_remote_branch("));
-    assert!(read < at("start_pipeline_for_branch("));
-    assert!(at("stack.as_ref(),") > at("build_create_pr_pipeline_steps("));
-    // The join error and the refusal both end the command.
-    assert!(body[read..].contains(".map_err(|e| format!(\"create_pr stack check failed: {e}\"))??"));
 }

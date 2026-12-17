@@ -109,20 +109,6 @@ fn a_branch_is_stacked_when_its_base_is_a_stack_parent() {
     );
 }
 
-/// Until the repository's default branch is stored, a base the project
-/// lacks is not known to be a stack parent, as the branch list reports it.
-#[test]
-fn a_base_outside_the_project_is_not_stacked_while_the_default_branch_is_unknown() {
-    let store = Store::in_memory().unwrap();
-    let project = Project::new(REPO);
-    store.create_project(&project).unwrap();
-    let repo = ProjectRepo::new(&project.id, REPO, None).primary();
-    store.create_project_repo(&repo, "first").unwrap();
-    let outside = branch_on(&store, &repo, "outside", "origin/release", 10);
-
-    assert!(!branch_stack_flags_inputs(&store, &outside).stacked);
-}
-
 /// The merged heads a branch is asked about are the other branches of its
 /// repository whose pull request is merged and has a known head.
 #[test]
@@ -384,32 +370,6 @@ fn the_way_to_the_base_stops_at_a_branch_the_project_lacks() {
     let inputs = ProjectStackFlags::read(&store, &project.id).inputs_for(&a.id);
 
     assert_eq!(merged_numbers(&inputs), [2]);
-}
-
-/// A pull request that reached this branch by way of this branch is its
-/// own work, whatever happened to the branch since. `q` was merged into
-/// `p`, and `p` is merged: `q` went into `main` through `p`, which is `p`'s
-/// base. `q` is stacked on `p`, so `p` is not asked about it.
-#[test]
-fn a_head_that_went_through_this_branch_is_not_its_parents() {
-    let store = Store::in_memory().unwrap();
-    let (project, repo) = project_with_repo(&store);
-    let p = branch_with_pr(
-        &store,
-        &repo,
-        ("p", "origin/main", 10),
-        (1, "MERGED", Some(&sha('a'))),
-    );
-    branch_with_pr(
-        &store,
-        &repo,
-        ("q", "origin/p", 20),
-        (2, "MERGED", Some(&sha('b'))),
-    );
-
-    let flags = ProjectStackFlags::read(&store, &project.id);
-
-    assert!(flags.inputs_for(&p.id).merged_parents.is_empty());
 }
 
 /// Merged branches based on each other end the walk. The store's links

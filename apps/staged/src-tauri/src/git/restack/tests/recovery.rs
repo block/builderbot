@@ -286,24 +286,3 @@ fn a_restack_that_cannot_keep_the_head_does_not_rebase() {
         );
     }
 }
-
-/// The two prefixes the command writes under are the ones the module
-/// names, and the plain command writes no ref at all.
-#[test]
-fn only_a_restack_names_the_recovery_refs() {
-    let restack = restack_command("origin/parent", stacked().query());
-    assert!(restack.contains(&format!(
-        "recover_ref=\"{PRE_RESTACK_REF_PREFIX}$restack_branch\""
-    )));
-    assert!(restack.contains(&format!(
-        "recover_ref=\"{PRE_RESTACK_REF_BY_COMMIT_PREFIX}$old_head\""
-    )));
-    assert_eq!(PRE_RESTACK_REF_PREFIX, "refs/staged/pre-restack/");
-
-    let plain = rebase_preserving_merge_edits_command("origin/parent");
-    assert!(!plain.contains("git update-ref"));
-    assert!(!plain.contains("refs/staged"));
-    // Nor does the squash guard, which changes nothing.
-    let guard = carried_parent_guard_command("origin/parent", stacked().query()).unwrap();
-    assert!(!guard.contains("update-ref"));
-}

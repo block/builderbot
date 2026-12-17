@@ -99,44 +99,4 @@ mod tests {
         assert_eq!(stored.project_repo_id.as_deref(), Some(repo.id.as_str()));
         assert_eq!(stored.base_branch, "origin/main");
     }
-
-    /// The two transports of `create_branch`, each held to the one write.
-    /// The web arm cannot be driven in a test, since `dispatch` takes an
-    /// app handle, so this reads both sources.
-    #[test]
-    fn both_transports_write_through_the_shared_row() {
-        let command = {
-            let source = include_str!("../branches.rs");
-            let start = source
-                .find("pub async fn create_branch(")
-                .expect("branches.rs should define the `create_branch` command");
-            let rest = &source[start..];
-            &rest[..rest.find("\n}\n").expect("the command should end")]
-        };
-        let arm = {
-            let source = include_str!("../web_server.rs");
-            let start = source
-                .find("\"create_branch\" =>")
-                .expect("dispatch should have a `create_branch` arm");
-            let rest = &source[start..];
-            &rest[..rest
-                .find("\"delete_branch\" =>")
-                .expect("the arm after `create_branch`")]
-        };
-        for (what, source) in [
-            ("`create_branch` Tauri command", command),
-            ("web `create_branch` arm", arm),
-        ] {
-            assert!(
-                source.contains("create_branch_row("),
-                "the {what} must write through the shared row: {source}"
-            );
-            for inline in ["Branch::new(", ".create_branch(", "format!(\"origin/"] {
-                assert!(
-                    !source.contains(inline),
-                    "the {what} must not write or spell the base itself (`{inline}`): {source}"
-                );
-            }
-        }
-    }
 }

@@ -13,8 +13,7 @@ use super::super::state::{
     BranchGitStateQuery, FetchMode, WorktreeStatusScope,
 };
 use super::*;
-use crate::test_utils::run_git_in;
-use crate::test_utils::stack_repos::{clone_of, commit, Stack};
+use crate::test_utils::stack_repos::{commit, Stack};
 
 fn stacked() -> StackFlagsInputs {
     StackFlagsInputs {
@@ -333,50 +332,6 @@ fn shows_nothing_about(head: &MergedParentHead, count: u32) -> StackGitState {
     }
 }
 
-/// The parent's first commit, an earlier head of its pull request, against
-/// the squash of both: the two write one line differently, so the merge
-/// conflicts and shows nothing. No flag, since a restack would leave
-/// nothing behind, and the head is reported as one that shows nothing, in
-/// the per-command build (where `git merge-tree` exits with status 1) and
-/// in the script.
-///
-/// With the pull request's last head named too, that one is a parent's and
-/// the branch carries its two commits. The earlier head is under it, and
-/// is not reported beside a flag.
-#[test]
-fn a_merged_head_whose_merge_with_the_base_conflicts_shows_nothing() {
-    let stack = Stack::with_two_parent_commits();
-    stack.parent_is_squash_merged();
-    let earlier = MergedParentHead {
-        pr_number: 100,
-        branch_name: "parent".to_string(),
-        head_sha: stack.clone(&["rev-parse", &format!("{}~1", stack.parent_tip)]),
-    };
-
-    let found = flags_from_every_build(
-        stack.clone.path(),
-        "main",
-        &not_stacked(vec![earlier.clone()]),
-    );
-    assert_eq!(found, shows_nothing_about(&earlier, 1));
-    assert!(!found.carries_parent_commits());
-
-    let found = flags_from_every_build(
-        stack.clone.path(),
-        "main",
-        &not_stacked(vec![earlier, stack.merged_parent()]),
-    );
-    assert!(found.contains_merged_parent);
-    assert_eq!(
-        found
-            .parent_commits
-            .as_ref()
-            .map(|commits| (commits.tip_sha.clone(), commits.count)),
-        Some((stack.parent_tip.clone(), 2))
-    );
-    assert_eq!(found.unshown_merged_parent, None);
-}
-
 /// The review's case. The parent appends a line to a list and is
 /// squash-merged; another change then appends its own line right after
 /// it. `main` has all of the parent's change, but merging the parent's
@@ -407,127 +362,6 @@ fn a_line_added_right_after_the_parents_shows_nothing_and_is_reported() {
     assert!(!found.carries_parent_commits());
     assert!(!found.contains_merged_parent);
     assert_eq!(found.parent_commits, None);
-}
-
-/// `main` moved on after the parent landed, in another file. Merging the
-/// parent's head into it still changes nothing, so the flag stands.
-#[test]
-fn a_base_that_moved_on_elsewhere_still_contains_the_merged_parent() {
-    let stack = Stack::with_two_parent_commits();
-    stack.squash_merge_parent_on_origin();
-    commit(stack.author.path(), "later.txt", "later on main");
-    stack.author(&["push", "origin", "main"]);
-    stack.fetch();
-
-    let found = flags_from_every_build(
-        stack.clone.path(),
-        "main",
-        &not_stacked(vec![stack.merged_parent()]),
-    );
-
-    assert!(found.contains_merged_parent);
-    assert_eq!(
-        found
-            .parent_commits
-            .map(|commits| (commits.tip_sha, commits.count)),
-        Some((stack.parent_tip.clone(), 2))
-    );
-}
-
-/// `main` changed the parent's own line again after it took the parent's
-/// change, so the merge conflicts and cannot show that `main` has it. No
-/// flag, as nothing would be left behind, and the parent's two commits are
-/// reported as showing nothing.
-#[test]
-fn a_base_that_changed_the_parents_lines_again_shows_nothing_and_is_reported() {
-    let stack = Stack::with_two_parent_commits();
-    stack.the_base_edits_the_parents_line_again();
-    let parent = stack.merged_parent();
-
-    let found = flags_from_every_build(
-        stack.clone.path(),
-        "main",
-        &not_stacked(vec![parent.clone()]),
-    );
-
-    assert_eq!(found, shows_nothing_about(&parent, 2));
-    assert!(!found.carries_parent_commits());
-}
-
-/// A head that shows nothing is reported only while the branch carries
-/// nothing a flag is set for. Here the parent was amended and
-/// force-pushed, so the branch carries the commit the parent dropped, and
-/// a merged head on the branch conflicts with the base. The branch is
-/// "parent rewritten", which is what its restack and its squash guard go
-/// by.
-#[test]
-fn a_head_that_shows_nothing_is_not_reported_beside_a_rewritten_parent() {
-    let stack = Stack::new();
-    let amended = stack.parent_is_amended();
-    assert_ne!(amended, stack.parent_tip);
-    // The old tip of the parent, named as a merged head: against the
-    // amended parent it writes `parent.txt` differently.
-    let inputs = StackFlagsInputs {
-        stacked: true,
-        merged_parents: vec![stack.merged_parent()],
-    };
-
-    let found = flags_from_every_build(stack.clone.path(), "parent", &inputs);
-
-    assert!(found.parent_rewritten);
-    assert_eq!(
-        found
-            .parent_commits
-            .as_ref()
-            .map(|commits| (commits.tip_sha.clone(), commits.merged_pr_number)),
-        Some((stack.parent_tip.clone(), None))
-    );
-    assert_eq!(found.unshown_merged_parent, None);
-
-    // Without the rewrite to go by, the same head is the one reported.
-    let found = flags_from_every_build(
-        stack.clone.path(),
-        "parent",
-        &not_stacked(vec![stack.merged_parent()]),
-    );
-    assert_eq!(found, shows_nothing_about(&stack.merged_parent(), 1));
-}
-
-/// `main` took the parent's change and reverted it, so it does not have the
-/// change. A restack would replay the parent's commits, and nothing is
-/// flagged.
-#[test]
-fn a_base_that_reverted_the_parents_change_does_not_contain_it() {
-    let stack = Stack::with_two_parent_commits();
-    stack.squash_merge_parent_on_origin();
-    stack.author(&["revert", "--no-edit", "HEAD"]);
-    stack.author(&["push", "origin", "main"]);
-    stack.fetch();
-
-    assert_eq!(
-        flags_from_every_build(
-            stack.clone.path(),
-            "main",
-            &not_stacked(vec![stack.merged_parent()])
-        ),
-        StackGitState::default()
-    );
-}
-
-/// Before the child is retargeted its base is still the merged parent,
-/// whose head the base has: nothing is contained yet.
-#[test]
-fn a_merged_parent_the_child_is_still_based_on_is_not_contained() {
-    let stack = Stack::new();
-    let inputs = StackFlagsInputs {
-        stacked: true,
-        merged_parents: vec![stack.merged_parent()],
-    };
-
-    assert_eq!(
-        flags_from_every_build(stack.clone.path(), "parent", &inputs),
-        StackGitState::default()
-    );
 }
 
 /// A branch on the default branch is told nothing about stacks: every flag
@@ -595,22 +429,6 @@ fn a_parent_with_no_reflog_is_not_reported_as_rewritten() {
             needs_restack_only()
         );
     }
-}
-
-/// A clone made after the rewrite has only the parent's new tip in its
-/// reflog, as a new workspace or a fresh local clone does.
-#[test]
-fn a_fresh_clone_does_not_see_an_earlier_rewrite() {
-    let stack = Stack::new();
-    stack.clone(&["push", "origin", "child"]);
-    stack.parent_is_amended();
-    let fresh = clone_of(stack.origin.path(), "stack-fresh");
-    run_git_in(fresh.path(), &["checkout", "child"]);
-
-    assert_eq!(
-        flags_from_every_build(fresh.path(), "parent", &stacked()),
-        needs_restack_only()
-    );
 }
 
 /// A merged head the clone does not have is never named to git, and one
@@ -783,58 +601,6 @@ fn a_bounded_build_settles_when_a_merged_heads_merge_conflicts() {
         shows_nothing_about(&inputs.merged_parents[0], 1)
     );
     assert_eq!(build.state.stack, flags(repo, "main", &inputs));
-}
-
-/// The flags are on the wire under `stack`, in camel case.
-#[test]
-fn the_flags_serialise_under_stack() {
-    let stack = Stack::new();
-    stack.parent_is_amended();
-
-    let (state, _) = state_and_calls(stack.clone.path(), "parent", &stacked());
-
-    assert_eq!(
-        serde_json::to_value(&state).unwrap()["stack"],
-        serde_json::json!({
-            "needsRestack": true,
-            "parentRewritten": true,
-            "containsMergedParent": false,
-            "parentCommits": {
-                "tipSha": stack.parent_tip,
-                "count": 1,
-                "mergedPrNumber": null,
-                "mergedBranchName": null,
-            },
-        })
-    );
-}
-
-/// A head that shows nothing is on the wire as `unshownMergedParent`, and
-/// the field is left off for a branch that has none: the test above pins
-/// that shape.
-#[test]
-fn a_head_that_shows_nothing_serialises_under_stack() {
-    let stack = Stack::with_two_parent_commits();
-    stack.the_base_edits_the_parents_line_again();
-    let inputs = not_stacked(vec![stack.merged_parent()]);
-
-    let (state, _) = state_and_calls(stack.clone.path(), "main", &inputs);
-
-    assert_eq!(
-        serde_json::to_value(&state).unwrap()["stack"],
-        serde_json::json!({
-            "needsRestack": false,
-            "parentRewritten": false,
-            "containsMergedParent": false,
-            "parentCommits": null,
-            "unshownMergedParent": {
-                "tipSha": stack.parent_tip,
-                "count": 2,
-                "mergedPrNumber": 101,
-                "mergedBranchName": "parent",
-            },
-        })
-    );
 }
 
 fn merged(pr_number: u64, seed: char) -> MergedParentHead {

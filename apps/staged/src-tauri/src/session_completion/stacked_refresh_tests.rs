@@ -6,8 +6,7 @@
 //! session ([`pending_completion_effect`]), whether that moved the branch
 //! on origin ([`moved_branch_on_origin`]), and the announcement
 //! (`stack::moved_on_origin`). They are run in its order on real session
-//! rows, with the store's change feed standing where the clients are, and
-//! one test of the source holds the function to that order.
+//! rows, with the store's change feed standing where the clients are.
 
 use tokio::sync::broadcast::Receiver;
 
@@ -220,74 +219,4 @@ fn a_session_that_pushes_nothing_has_nothing_read_again() {
     let rebase = stack.session("Rebase the current branch", StepStatus::Succeeded, "ok");
 
     assert_eq!(stack.complete(&rebase, "completed"), Vec::<String>::new());
-}
-
-/// Which outcomes count as a move.
-#[test]
-fn a_push_or_a_pull_request_moves_the_branch_and_a_rejection_does_not() {
-    assert!(moved_branch_on_origin(&CompletionEffect::PushCompleted {
-        outcome: PushOutcome::Succeeded
-    }));
-    assert!(!moved_branch_on_origin(&CompletionEffect::PushCompleted {
-        outcome: PushOutcome::RejectedNonFastForward
-    }));
-    assert!(moved_branch_on_origin(&CompletionEffect::PrCreated {
-        pr_url: "https://github.com/acme/widgets/pull/12".to_string(),
-        pr_number: 12,
-    }));
-    assert!(moved_branch_on_origin(&CompletionEffect::PrUrlMissing));
-}
-
-/// The function the session runner calls makes the same three steps, in
-/// that order, and hands the announcement to the blocking pool: it reads
-/// the store and can run git, and the caller may be a runtime worker.
-#[test]
-fn the_completion_side_effects_announce_a_moved_branch_off_the_runtime() {
-    let source = include_str!("../session_completion.rs");
-    let body_of = |signature: &str| {
-        let from = source
-            .find(signature)
-            .unwrap_or_else(|| panic!("no {signature}"));
-        &source[from..from + source[from..].find("\n}\n").expect("its end")]
-    };
-
-    let effects = body_of("pub fn run_completion_side_effects(");
-    // A session that did not complete is asked whether it had pushed, and
-    // returns before anything that is for a completed one.
-    let not_completed = effects
-        .find("if status != \"completed\" {")
-        .expect("the gate");
-    let pushed_before = effects
-        .find("refresh_after_push_before_ending(store, session_id, branch_id);\n        return;")
-        .expect("the refresh for a session that did not complete");
-    let decided = effects
-        .find("pending_completion_effect(")
-        .expect("the decision");
-    let moved = effects
-        .find("moved_branch_on_origin(&effect)")
-        .expect("whether the branch moved");
-    let events = effects.find("match effect {").expect("the events");
-    let refreshed = effects
-        .find("refresh_branches_stacked_on(store, branch_id)")
-        .expect("the refresh");
-    assert!(not_completed < pushed_before && pushed_before < decided);
-    assert!(decided < moved && moved < events && events < refreshed);
-
-    let before_ending = body_of("fn refresh_after_push_before_ending(");
-    let asked = before_ending
-        .find("pushed_before_ending(&session)")
-        .expect("whether it had pushed");
-    let refreshed = before_ending
-        .find("refresh_branches_stacked_on(store, branch_id)")
-        .expect("the refresh");
-    assert!(asked < refreshed);
-
-    let refresh = body_of("fn refresh_branches_stacked_on(");
-    let pool = refresh
-        .find("tauri::async_runtime::spawn_blocking(")
-        .expect("the blocking pool");
-    let announced = refresh
-        .find("announce_branches_stacked_on(&store, &branch_id)")
-        .expect("the announcement");
-    assert!(pool < announced);
 }

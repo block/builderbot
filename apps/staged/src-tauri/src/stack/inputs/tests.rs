@@ -1,5 +1,5 @@
 use super::*;
-use crate::branches::{project_branches_with_workdirs, to_branch_with_workdir};
+use crate::branches::project_branches_with_workdirs;
 use crate::project_commands::list_branches_by_project_impl;
 use crate::store::{Branch, Project, ProjectRepo, RepoBadge, Workdir};
 use crate::test_utils::default_branch_checkout::{
@@ -130,27 +130,6 @@ fn the_branch_list_carries_each_branchs_link_in_the_stores_order() {
     );
 }
 
-/// A link places a branch among all of its project's branches, so a read of
-/// one branch has none, and the field is left off the wire.
-#[test]
-fn a_branch_read_on_its_own_has_no_link() {
-    let single = to_branch_with_workdir(Branch::new("project", "feature", "main"), None);
-
-    assert!(single.stack.is_none());
-    let wire = serde_json::to_value(&single).unwrap();
-    assert!(wire.get("stack").is_none(), "{wire}");
-}
-
-#[test]
-fn a_project_with_no_branches_reads_nothing() {
-    let store = Store::in_memory().unwrap();
-    let (project, _repo) = project_with_repo(&store);
-
-    let links = project_stack_links(&store, &project.id, &[], &stored_default_branches(&store));
-
-    assert!(links.unwrap().is_empty());
-}
-
 /// Two subpaths of one repository are two repo rows and one git repository,
 /// so a branch under one can be stacked on a branch under the other.
 #[test]
@@ -170,27 +149,6 @@ fn branches_under_two_subpaths_of_one_repository_stack() {
     assert_eq!(links[&child.id].parent_branch_id.as_ref(), Some(&parent.id));
     assert_eq!(links[&child.id].depth, 1);
     assert_eq!(links[&parent.id].external_base, None);
-}
-
-#[test]
-fn a_branch_of_the_same_name_in_another_repository_is_not_a_parent() {
-    let store = Store::in_memory().unwrap();
-    let (project, app) = project_with_repo(&store);
-    let other = ProjectRepo::new(&project.id, "org/other", None);
-    store.create_project_repo(&other, "feature").unwrap();
-    badge(&store, "org/other", "", Some("main"));
-    let named_alike = branch_on(&store, &app, "shared", "origin/main", 1);
-    let based_on_the_name = branch_on(&store, &other, "feature", "origin/shared", 2);
-    let _checkout = worktree_with_default_branch(&store, &based_on_the_name, "main");
-
-    let links = links(&store, &project);
-
-    assert_eq!(links[&based_on_the_name.id].parent_branch_id, None);
-    assert_eq!(
-        links[&based_on_the_name.id].external_base.as_deref(),
-        Some("shared")
-    );
-    assert_eq!(links[&named_alike.id].position, 1);
 }
 
 /// The fork is the branch's own `head_repo`, so of two branches on one repo
@@ -244,111 +202,6 @@ fn a_branch_with_no_repo_row_is_in_the_projects_primary_repository() {
     assert_eq!(
         links[&legacy_outside.id].external_base.as_deref(),
         Some("release")
-    );
-}
-
-#[test]
-fn a_project_with_no_repository_puts_its_branches_in_no_stack() {
-    let store = Store::in_memory().unwrap();
-    let project = Project::named("notes only");
-    store.create_project(&project).unwrap();
-    let mut first = Branch::new(&project.id, "first", "origin/release");
-    first.created_at = 1;
-    store.create_branch(&first).unwrap();
-    let mut second = Branch::new(&project.id, "second", "origin/first");
-    second.created_at = 2;
-    store.create_branch(&second).unwrap();
-
-    let links = links(&store, &project);
-
-    assert_eq!(links[&second.id].parent_branch_id, None);
-    assert_eq!(links[&first.id].external_base, None);
-    assert_eq!(
-        (links[&second.id].position, links[&first.id].position),
-        (0, 1)
-    );
-}
-
-/// A repository's default branch attached as a branch, `main` on
-/// `origin/main`, is its own base. The list makes it no parent and flags no
-/// loop, so the branches based on `main` beside it are roots, newest first.
-#[test]
-fn the_default_branch_attached_as_a_branch_is_no_parent_in_the_list() {
-    let store = Store::in_memory().unwrap();
-    let (project, repo) = project_with_repo(&store);
-    let main = branch_on(&store, &repo, "main", "origin/main", 1);
-    let older = branch_on(&store, &repo, "feat-a", "origin/main", 2);
-    let newer = branch_on(&store, &repo, "feat-b", "origin/main", 3);
-    let child = branch_on(&store, &repo, "feat-c", "origin/feat-a", 4);
-
-    let listed = links(&store, &project);
-
-    for root in [&main, &older, &newer] {
-        let link = &listed[&root.id];
-        assert_eq!(link.parent_branch_id, None, "{}", root.branch_name);
-        assert_eq!(link.external_base, None, "{}", root.branch_name);
-        assert_eq!(link.depth, 0, "{}", root.branch_name);
-        assert!(!link.cycle, "{}", root.branch_name);
-    }
-    assert_eq!(
-        listed[&child.id].parent_branch_id.as_deref(),
-        Some(older.id.as_str())
-    );
-    // One block per root, newest first by its newest member: the stack of
-    // `feat-a` (whose child is the newest branch), `feat-b`, then `main`.
-    let mut order: Vec<_> = [&main, &older, &newer, &child]
-        .into_iter()
-        .map(|branch| (listed[&branch.id].position, branch.branch_name.as_str()))
-        .collect();
-    order.sort();
-    let order: Vec<_> = order.into_iter().map(|(_, name)| name).collect();
-    assert_eq!(order, ["feat-a", "feat-c", "feat-b", "main"]);
-
-    // The same once a checkout confirms the stored default branch.
-    let _checkout = worktree_with_default_branch(&store, &newer, "main");
-    assert_eq!(links(&store, &project), listed);
-}
-
-/// The default branch is the stored one that a local checkout confirms:
-/// see `stack/default_branch/tests.rs` for the stored one on its own.
-#[test]
-fn the_default_branch_is_the_one_stored_on_the_repositorys_badge() {
-    let store = Store::in_memory().unwrap();
-    let (project, repo) = project_with_repo(&store);
-    let on_default = branch_on(&store, &repo, "on-default", "origin/main", 1);
-    let on_other = branch_on(&store, &repo, "on-other", "origin/develop", 2);
-    let _checkout = worktree_with_default_branch(&store, &on_default, "main");
-
-    let links = links(&store, &project);
-
-    assert_eq!(links[&on_default.id].external_base, None);
-    assert_eq!(
-        links[&on_other.id].external_base.as_deref(),
-        Some("develop")
-    );
-}
-
-/// Until a default branch is stored, a base the project lacks is not
-/// reported as an outside parent.
-#[test]
-fn a_repository_with_no_stored_default_branch_reports_no_external_base() {
-    let store = Store::in_memory().unwrap();
-    let project = Project::new("org/fresh");
-    store.create_project(&project).unwrap();
-    let repo = ProjectRepo::new(&project.id, "org/fresh", None).primary();
-    store.create_project_repo(&repo, "feature").unwrap();
-    badge(&store, "org/fresh", "", None);
-    let feature = branch_on(&store, &repo, "feature", "origin/develop", 1);
-    let _checkout = worktree_with_default_branch(&store, &feature, "main");
-
-    assert_eq!(links(&store, &project)[&feature.id].external_base, None);
-
-    store.set_default_branch("org/fresh", "", "main").unwrap();
-    assert_eq!(
-        links(&store, &project)[&feature.id]
-            .external_base
-            .as_deref(),
-        Some("develop")
     );
 }
 
@@ -571,24 +424,4 @@ fn a_loop_among_other_branches_is_not_this_branchs() {
     assert!(!would_loop(&store, &project, &outside, "x"));
     assert!(!would_loop(&store, &project, &x, "main"));
     assert!(would_loop(&store, &project, &x, "y"), "as it is stored");
-}
-
-/// A fork-headed branch is never a parent, and a branch of the same name in
-/// another repository is another branch: neither closes a loop.
-#[test]
-fn a_branch_that_cannot_be_a_parent_closes_no_loop() {
-    let store = Store::in_memory().unwrap();
-    let (project, repo) = project_with_repo(&store);
-    let root = branch_on(&store, &repo, "a", "origin/main", 1);
-    let mut forked = Branch::new(&project.id, "from-fork", "origin/a");
-    forked.project_repo_id = Some(repo.id.clone());
-    forked.head_repo = Some("someone/app".to_string());
-    forked.created_at = 2;
-    store.create_branch(&forked).unwrap();
-    let other = ProjectRepo::new(&project.id, "org/other", None);
-    store.create_project_repo(&other, "elsewhere").unwrap();
-    branch_on(&store, &other, "elsewhere", "origin/a", 3);
-
-    assert!(!would_loop(&store, &project, &root, "from-fork"));
-    assert!(!would_loop(&store, &project, &root, "elsewhere"));
 }

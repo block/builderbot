@@ -137,16 +137,6 @@ impl Stack {
         self.fetch();
     }
 
-    /// After [`Self::with_two_parent_commits`]: the parent is squash-merged
-    /// into `main`, and `main` then changes the parent's own line again.
-    /// Merging the parent's head into it conflicts.
-    pub fn the_base_edits_the_parents_line_again(&self) {
-        self.squash_merge_parent_on_origin();
-        commit(self.author.path(), "parent.txt", "parent 3, on main");
-        self.author(&["push", "origin", "main"]);
-        self.fetch();
-    }
-
     pub fn author(&self, args: &[&str]) -> String {
         run_git_in(self.author.path(), args)
     }
@@ -212,13 +202,6 @@ impl Stack {
     /// Whether `commit` is in the child's history.
     pub fn child_has(&self, commit: &str) -> bool {
         self.clone(&["rev-list", "child"])
-            .lines()
-            .any(|sha| sha == commit)
-    }
-
-    /// Whether `commit` is in the history of `branch` in the clone.
-    pub fn branch_has(&self, branch: &str, commit: &str) -> bool {
-        self.clone(&["rev-list", branch])
             .lines()
             .any(|sha| sha == commit)
     }

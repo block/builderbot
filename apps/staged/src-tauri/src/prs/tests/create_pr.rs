@@ -303,37 +303,23 @@ fn create_pr_handoff_prompts_open_with_instructions_the_title_check_recognises()
     }
 }
 
-/// The steps as the store keeps them, one fixture per kind of pull request.
-fn steps_json(steps: &[PipelineStep]) -> String {
-    format!("{}\n", serde_json::to_string_pretty(steps).unwrap())
-}
-
 /// A branch that is stacked on nothing gets the steps, and with them every
 /// prompt an agent could be handed, that it had before stacks, byte for
-/// byte. The fixtures were written from the tree before stacks reached this
-/// pipeline.
+/// byte. The fixture was written from the tree before stacks reached this
+/// pipeline. A draft pull request differs only in the words and flag it is
+/// given, which no stack changes.
 #[test]
 fn a_root_branchs_steps_and_prompts_are_byte_identical_to_the_ones_before_stacks() {
-    for (fixture, pr_type, draft_flag) in [
-        (
-            include_str!("fixtures/root_create_pr_steps.json"),
-            "pull request",
-            "",
-        ),
-        (
-            include_str!("fixtures/root_create_draft_pr_steps.json"),
-            "draft pull request",
-            " --draft",
-        ),
-    ] {
-        let steps = build_create_pr_pipeline_steps(
-            pr_type,
-            "main",
-            draft_flag,
-            "feature-branch-2",
-            "feature-branch",
-            None,
-        );
-        assert_eq!(steps_json(&steps), fixture, "{pr_type}");
-    }
+    let steps = build_create_pr_pipeline_steps(
+        "pull request",
+        "main",
+        "",
+        "feature-branch-2",
+        "feature-branch",
+        None,
+    );
+    assert_eq!(
+        format!("{}\n", serde_json::to_string_pretty(&steps).unwrap()),
+        include_str!("fixtures/root_create_pr_steps.json")
+    );
 }

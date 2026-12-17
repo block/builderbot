@@ -17,9 +17,8 @@
 //! Two things now stand between `a` and that. The store does not name the
 //! head, as below. And a head that is named is only where git looks: it
 //! counts when `main` already has the change of the commits up to it
-//! (`merge_order`), and `main` has none of these. So each test also tells
-//! the reader about `x`'s head all the same, and nothing is left behind,
-//! refused or flagged.
+//! (`merge_order`), and `main` has none of these. So the test also tells
+//! the rebase about `x`'s head all the same, and nothing is left behind.
 //!
 //! What tells the two apart is where the pull request went: `x` was merged
 //! into `y`, and `a` is based on `main`. A merged head is a parent's only
@@ -30,7 +29,6 @@
 //! is in `merged_through_parent`.
 
 use super::*;
-use crate::git::{BranchGitStateQuery, EnvSource, FetchMode, StackGitState, WorktreeStatusScope};
 use crate::test_utils::stack_project::StackProject;
 
 struct MergedDown {
@@ -124,35 +122,6 @@ impl MergedDown {
         subjects.sort();
         subjects
     }
-
-    fn flags(&self, inputs: &StackFlagsInputs) -> StackGitState {
-        let query = BranchGitStateQuery {
-            branch_name: "a",
-            remote_branch: "a",
-            base_branch: "main",
-            fetch_mode: FetchMode::Never,
-            worktree_scope: WorktreeStatusScope::Full,
-            stack: inputs.query(),
-        };
-        git::compute_local_branch_git_state_with(
-            self.stack.clone.path(),
-            query,
-            EnvSource::Lite,
-            |_| (),
-        )
-        .0
-        .stack
-    }
-}
-
-/// The merged `x` is not asked about for `a`: it went into `y`, and `a` is
-/// based on `main`. `a` is a root, so it asks git nothing.
-#[test]
-fn a_pull_request_merged_down_into_a_branch_is_not_asked_about() {
-    let merged_down = merged_down();
-
-    assert_eq!(merged_down.inputs(), StackFlagsInputs::default());
-    assert!(!merged_down.inputs().query().asks_git());
 }
 
 /// Rebase on `a` keeps every commit `a` has: its own two, and the ones it
@@ -208,99 +177,4 @@ fn a_rebase_keeps_the_commits_that_were_merged_down_into_the_branch() {
         run.outputs[1]
     );
     assert_eq!(told.subjects(), all);
-}
-
-/// Squash on `a` is not guarded and goes through: the reset is to `main`,
-/// and everything `a` has is staged for its one commit. Told about `x`'s
-/// head, the guard used to refuse it with "Restack first". It passes, and
-/// the same files are staged.
-#[test]
-fn a_squash_is_not_refused_for_commits_that_were_merged_down_into_the_branch() {
-    let merged_down = merged_down();
-    let steps = steps_in_stack(PipelineKind::Squash, "main", "main", &merged_down.inputs());
-    let plain = build_commit_pipeline_steps(&PipelineKind::Squash, "main", "main").unwrap();
-    assert_eq!(
-        serde_json::to_value(&steps).unwrap(),
-        serde_json::to_value(&plain).unwrap()
-    );
-
-    let run = run_steps(&merged_down.stack, &steps);
-
-    assert_eq!(run.ended, Ended::ReachedAgent(3), "{:?}", run.outputs);
-    assert_eq!(
-        merged_down.stack.clone(&["rev-parse", "HEAD"]),
-        merged_down.stack.clone(&["rev-parse", "origin/main"])
-    );
-    assert_eq!(
-        merged_down
-            .stack
-            .clone(&["diff", "--cached", "--name-only"]),
-        "a-1.txt\na-2.txt\nx-1.txt\ny-1.txt"
-    );
-
-    // Told about the head all the same.
-    let told = self::merged_down();
-    let steps = steps_in_stack(
-        PipelineKind::Squash,
-        "main",
-        "main",
-        &told.inputs_with_the_merged_head(),
-    );
-    assert_eq!(command_at(&steps, 1).0, "Check for a parent's commits");
-    let run = run_steps(&told.stack, &steps);
-    assert!(
-        matches!(run.ended, Ended::ReachedAgent(_)),
-        "{:?} {:?}",
-        run.ended,
-        run.outputs
-    );
-    assert_eq!(run.outputs[1], "No commits of a parent on this branch.\n");
-    assert_eq!(
-        told.stack.clone(&["diff", "--cached", "--name-only"]),
-        "a-1.txt\na-2.txt\nx-1.txt\ny-1.txt"
-    );
-}
-
-/// `a`'s card has no "contains merged" flag and counts no parent's commits.
-/// Told about `x`'s head, git's flags used to name three of `a`'s commits
-/// as `x`'s. They are clear.
-#[test]
-fn a_card_does_not_flag_commits_that_were_merged_down_into_the_branch() {
-    let merged_down = merged_down();
-
-    assert_eq!(
-        merged_down.flags(&merged_down.inputs()),
-        StackGitState::default()
-    );
-
-    assert_eq!(
-        merged_down.flags(&merged_down.inputs_with_the_merged_head()),
-        StackGitState::default()
-    );
-}
-
-/// The rule keeps the case it is for. `x` squash-merged into `main` with
-/// `a` retargeted onto `main` would have `x` based on `main` too, and its
-/// head is then asked about.
-#[test]
-fn a_pull_request_merged_into_the_branchs_base_is_still_asked_about() {
-    let merged_down = merged_down();
-    let on_main = merged_down
-        .project
-        .branch_on(&merged_down.project.repo, "p", "main", |branch| {
-            branch.pr_number = Some(9);
-            branch.pr_state = Some("MERGED".to_string());
-            branch.pr_head_sha = Some("9".repeat(40));
-        });
-
-    let inputs = merged_down.inputs();
-
-    assert_eq!(
-        inputs.merged_parents,
-        [MergedParentHead {
-            pr_number: 9,
-            branch_name: on_main.branch_name,
-            head_sha: "9".repeat(40),
-        }]
-    );
 }

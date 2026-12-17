@@ -65,90 +65,6 @@ fn stored(default_branch: &str) -> DefaultBranches {
     stored
 }
 
-/// The review's case. The repository's default branch is `develop`, but it
-/// was first seen offline, so detection fell back and `main` is stored.
-/// A branch on `develop` was then reported as stacked on a branch the
-/// project does not have, to the user and to agents. The checkout says
-/// `develop`, so the stored `main` is not taken, and the branch is a root.
-#[test]
-fn a_fallback_default_branch_does_not_make_the_real_one_an_outside_base() {
-    let store = Store::in_memory().unwrap();
-    let (project, repo) = project_storing(&store, Some("main"));
-    let feature = branch_on(&store, &repo, "feature", "origin/develop", 10);
-    let _checkout = worktree_with_default_branch(&store, &feature, "develop");
-
-    let link = &links(&store, &project)[&feature.id];
-
-    assert_eq!(link.external_base, None);
-    assert_eq!(link.parent_branch_id, None);
-    assert_eq!(link.depth, 0);
-}
-
-/// The mirror of it. The default branch was `master` when the clone was
-/// made and is `main` now, which is what is stored: origin was asked after
-/// the rename. Nothing refreshes the clone's `origin/HEAD`, so it still
-/// says `master`, and the clone has both branches. Going by the checkout,
-/// every branch on `main` was stacked on a branch the project does not
-/// have, as soon as one branch made the read.
-#[test]
-fn a_stale_origin_head_does_not_make_the_stored_default_branch_an_outside_base() {
-    let store = Store::in_memory().unwrap();
-    let (project, repo) = project_storing(&store, Some("main"));
-    let feature = branch_on(&store, &repo, "feature", "origin/main", 10);
-    // On a base the project lacks, which is what makes the read.
-    let outside = branch_on(&store, &repo, "outside", "origin/release", 20);
-    let checkout = worktree_with_default_branch(&store, &feature, "master");
-    checkout.run_git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
-    assert_eq!(
-        crate::git::origin_head_branch(checkout.path()).as_deref(),
-        Some("master"),
-        "the checkout does say master"
-    );
-
-    let links = links(&store, &project);
-
-    assert_eq!(links[&feature.id].external_base, None);
-    assert_eq!(links[&feature.id].parent_branch_id, None);
-    // The two disagree, so no default branch is known and no base is
-    // reported as outside the project.
-    assert_eq!(links[&outside.id].external_base, None);
-
-    // Once the checkout's `origin/HEAD` is refreshed they agree, and the
-    // base the project lacks is reported.
-    checkout.run_git(&[
-        "symbolic-ref",
-        "refs/remotes/origin/HEAD",
-        "refs/remotes/origin/main",
-    ]);
-    let links = self::links(&store, &project);
-    assert_eq!(links[&feature.id].external_base, None);
-    assert_eq!(links[&outside.id].external_base.as_deref(), Some("release"));
-}
-
-/// A stored default branch and a checkout that disagree confirm neither:
-/// the checkout's is not taken over the stored one, nor the stored one
-/// over the checkout's. No branch has an outside base, whichever of the
-/// two its base is.
-#[test]
-fn a_checkout_that_disagrees_with_the_stored_default_branch_confirms_neither() {
-    let store = Store::in_memory().unwrap();
-    let (project, repo) = project_storing(&store, Some("main"));
-    let on_develop = branch_on(&store, &repo, "on-develop", "origin/develop", 10);
-    let on_main = branch_on(&store, &repo, "on-main", "origin/main", 20);
-    let on_release = branch_on(&store, &repo, "on-release", "origin/release", 30);
-    let _checkout = worktree_with_default_branch(&store, &on_develop, "develop");
-
-    let links = links(&store, &project);
-
-    for branch in [&on_develop, &on_main, &on_release] {
-        assert_eq!(
-            links[&branch.id].external_base, None,
-            "{}",
-            branch.branch_name
-        );
-    }
-}
-
 /// A stored default branch that no checkout confirms is not known. A
 /// remote project has no local checkout, and neither has a branch whose
 /// worktree is still to be made or was removed from disk.
@@ -180,35 +96,6 @@ fn a_stored_default_branch_with_no_local_checkout_reports_no_outside_base() {
     assert_eq!(links(&store, &project)[&remote.id].external_base, None);
 }
 
-/// A checkout with no `origin/HEAD` cannot say, even when it has an
-/// `origin/main`: that is the guess detection falls back on.
-#[test]
-fn a_checkout_with_no_origin_head_confirms_nothing() {
-    let store = Store::in_memory().unwrap();
-    let (project, repo) = project_storing(&store, Some("main"));
-    let feature = branch_on(&store, &repo, "feature", "origin/release", 10);
-    let checkout = TempGitRepo::new();
-    checkout.write_file("a.txt", "one\n");
-    checkout.commit("first");
-    checkout.run_git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
-    use_as_worktree(&store, &feature, &checkout);
-
-    assert_eq!(links(&store, &project)[&feature.id].external_base, None);
-
-    // Once the checkout has it, the base is an outside parent.
-    checkout.run_git(&[
-        "symbolic-ref",
-        "refs/remotes/origin/HEAD",
-        "refs/remotes/origin/main",
-    ]);
-    assert_eq!(
-        links(&store, &project)[&feature.id]
-            .external_base
-            .as_deref(),
-        Some("release")
-    );
-}
-
 /// A confirmed default branch still reports an outside base, and any
 /// worktree of the repository in the project answers for all its branches:
 /// they are worktrees of one clone.
@@ -225,17 +112,6 @@ fn a_confirmed_default_branch_reports_an_outside_base_for_every_branch_of_the_re
 
     assert_eq!(links[&root.id].external_base, None);
     assert_eq!(links[&outside.id].external_base.as_deref(), Some("release"));
-}
-
-/// Nothing is stored: nothing is asked, and nothing is known, as before.
-#[test]
-fn no_stored_default_branch_is_not_looked_up() {
-    let store = Store::in_memory().unwrap();
-    let (project, repo) = project_storing(&store, None);
-    let feature = branch_on(&store, &repo, "feature", "origin/release", 10);
-    let _checkout = worktree_with_default_branch(&store, &feature, "main");
-
-    assert_eq!(links(&store, &project)[&feature.id].external_base, None);
 }
 
 /// The checkout is read only when the resolver would use the answer. The

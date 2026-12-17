@@ -191,36 +191,6 @@ fn rebases_beside_a_looping_state_build_never_fail_on_the_index_lock() {
     );
 }
 
-/// The refresh writes back what the state builds leave unwritten. After it
-/// the index agrees with the files: the `git status` that replaced a stale
-/// index in the control above finds nothing to write, and the state builds
-/// still write nothing.
-#[test]
-fn the_refresh_writes_the_index_the_state_builds_leave_stale() {
-    let repo = repo_with_stale_index_stat();
-    let stale = index_identity(repo.path());
-    local_state(repo.path(), "main", WorktreeStatusScope::Full);
-    assert_eq!(index_identity(repo.path()), stale);
-
-    refresh_worktree_index(repo.path()).unwrap();
-
-    let refreshed = index_identity(repo.path());
-    assert_ne!(refreshed, stale, "the refresh did not write the index");
-    assert!(
-        !repo.path().join(".git/index.lock").exists(),
-        "the refresh left its lock behind"
-    );
-    repo.run_git(&["status", "--porcelain=1", "--untracked-files=no"]);
-    assert_eq!(
-        index_identity(repo.path()),
-        refreshed,
-        "a plain `git status` still had stat information to write after the refresh"
-    );
-    let state = local_state(repo.path(), "main", WorktreeStatusScope::Full);
-    assert!(!state.worktree.dirty, "{:?}", state.worktree);
-    assert_eq!(index_identity(repo.path()), refreshed);
-}
-
 /// The refresh is a `git status` that takes the lock, which is why it is
 /// kept to one caller: while another git command holds `.git/index.lock`
 /// it still answers, and it writes nothing.

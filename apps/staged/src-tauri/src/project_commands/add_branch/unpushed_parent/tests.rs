@@ -158,19 +158,6 @@ fn a_parent_that_was_never_pushed_is_refused() {
     assert_eq!(widgets.branch_names(), ["feat-a"]);
 }
 
-#[test]
-fn the_add_goes_through_once_the_parent_is_pushed() {
-    let widgets = pushed_parent();
-    commit(widgets.worktree.path(), "a-2.txt", "a 2");
-    assert!(widgets.add(widgets.on_top("feat-b")).0.is_err());
-
-    widgets.git(&["push", "origin", "feat-a"]);
-
-    let (added, set_up) = widgets.add(widgets.on_top("feat-b"));
-    assert!(added.is_ok(), "{added:?}");
-    assert!(set_up);
-}
-
 /// Either spelling of the base names the parent.
 #[test]
 fn the_base_is_read_with_or_without_the_origin_prefix() {

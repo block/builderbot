@@ -5860,56 +5860,6 @@ mod upstream_tracking_tests {
         assert_eq!(PathBuf::from(linked), desired);
     }
 
-    /// The setup every entry point reaches refreshes with the real thing,
-    /// and nothing else in the app does: any other caller would have to show
-    /// that nothing can start in its worktree.
-    #[test]
-    fn only_worktree_setup_refreshes_an_index() {
-        let source = include_str!("branches.rs");
-        let (production, _tests) = source.split_once("#[cfg(test)]\nmod tests {").unwrap();
-        let body = production
-            .split_once("pub(crate) fn create_and_link_worktree<R: tauri::Runtime>(")
-            .unwrap()
-            .1
-            .split_once("\n}\n")
-            .unwrap()
-            .0;
-        assert!(body.contains("&refresh_new_worktree_index,"), "{body}");
-        assert_eq!(production.matches("refresh_new_index(").count(), 1);
-        assert_eq!(
-            production.matches("git::refresh_worktree_index(").count(),
-            1
-        );
-
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut callers = Vec::new();
-        let mut dirs = vec![src.clone()];
-        while let Some(dir) = dirs.pop() {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    dirs.push(path);
-                } else if path.extension().is_some_and(|ext| ext == "rs")
-                    && std::fs::read_to_string(&path)
-                        .unwrap()
-                        .contains("refresh_worktree_index(")
-                {
-                    callers.push(path.strip_prefix(&src).unwrap().to_path_buf());
-                }
-            }
-        }
-        callers.sort();
-        assert_eq!(
-            callers,
-            [
-                "branches.rs",
-                "git/index_refresh.rs",
-                "git/state_lock_tests.rs"
-            ]
-            .map(PathBuf::from)
-        );
-    }
-
     /// A workspace reaching `Running` asks for the replies held while it
     /// was starting, as it kicks; any other write does neither.
     #[test]

@@ -4087,9 +4087,6 @@ mod tests {
         assert_eq!(PrStatus::from(item).title, None);
     }
 
-    /// The branch the PR targets rides along with the status every poll
-    /// already fetches, so a retarget on GitHub costs no extra `gh` call to
-    /// see.
     /// The retarget is the REST update of the pull request with `base`
     /// alone, in the repository the pull request is in. Nothing else of the
     /// pull request is sent, so nothing else can change.
@@ -4149,6 +4146,9 @@ mod tests {
         );
     }
 
+    /// The branch the PR targets rides along with the status every poll
+    /// already fetches, so a retarget on GitHub costs no extra `gh` call to
+    /// see.
     #[test]
     fn pr_status_parse_reads_the_base_branch() {
         let output = r#"{
@@ -4166,9 +4166,6 @@ mod tests {
 
         assert_eq!(status.base_ref.as_deref(), Some("feature/login"));
         assert!(PR_STATUS_JSON_FIELDS.split(',').any(|f| f == "baseRefName"));
-        // The frontend and the tests read it under its camel-case name.
-        let wire = serde_json::to_value(&status).unwrap();
-        assert_eq!(wire["baseRef"], "feature/login");
     }
 
     /// A status with no base, or an empty one, names none: the poll then

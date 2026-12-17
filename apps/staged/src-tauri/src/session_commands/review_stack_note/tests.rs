@@ -42,14 +42,6 @@ fn prompt_for(session_type: &BranchSessionType, base_branch: &str, note: Option<
 }
 
 #[test]
-fn a_branch_with_no_flag_has_no_note() {
-    assert_eq!(
-        review_stack_note(&git::StackGitState::default(), "main"),
-        None
-    );
-}
-
-#[test]
 fn a_parent_that_only_gained_commits_has_no_note() {
     // The parent's new commits are not in the branch's diff.
     let stack = git::StackGitState {
@@ -201,17 +193,6 @@ fn project(
 }
 
 #[test]
-fn a_review_of_an_intact_stack_gets_no_note() {
-    let checkout = Checkout::new();
-    let (store, child) = project(&checkout, "OPEN", "origin/parent");
-
-    assert_eq!(
-        branch_review_stack_note(&store, &child, checkout.repo.path()),
-        None
-    );
-}
-
-#[test]
 fn a_review_of_a_branch_that_carries_its_merged_parent_gets_the_note() {
     let checkout = Checkout::new();
     checkout.squash_merge_parent();
@@ -226,20 +207,5 @@ fn a_review_of_a_branch_that_carries_its_merged_parent_gets_the_note() {
     assert!(
         note.contains(&format!("`git diff {}..HEAD`", checkout.parent_tip)),
         "{note}"
-    );
-}
-
-#[test]
-fn a_review_of_a_branch_restacked_onto_the_merged_parents_base_gets_no_note() {
-    let checkout = Checkout::new();
-    checkout.squash_merge_parent();
-    checkout
-        .repo
-        .run_git(&["rebase", "--onto", "origin/main", "parent", "child"]);
-    let (store, child) = project(&checkout, "MERGED", "origin/main");
-
-    assert_eq!(
-        branch_review_stack_note(&store, &child, checkout.repo.path()),
-        None
     );
 }

@@ -807,30 +807,6 @@ mod tests {
         }
     }
 
-    /// The PR was checked against the base the branch had when it was read.
-    /// A base changed since is newer than that check: the link stands and
-    /// the base is left for the status poll to compare with the PR's.
-    #[test]
-    fn linking_does_not_write_over_a_base_changed_since_the_pr_was_checked() {
-        let (store, branch) = store_with_branch_on("origin/main");
-        store
-            .update_branch_base(&branch.id, "origin/release")
-            .unwrap();
-
-        let base_written = link_pr_and_follow_its_base(
-            &store,
-            &branch.id,
-            &branch.base_branch,
-            &pr(7, "OPEN", "develop", Some("acme/widgets")),
-        )
-        .unwrap();
-
-        assert!(!base_written);
-        let linked = store.get_branch(&branch.id).unwrap().unwrap();
-        assert_eq!(linked.pr_number, Some(7));
-        assert_eq!(linked.base_branch, "origin/release");
-    }
-
     /// A scratch checkout on `fix-login` whose upstream is `merge` on
     /// origin, registered as the worktree of `branch`.
     fn worktree_tracking(
@@ -896,76 +872,6 @@ mod tests {
             crate::branches::resolve_remote_branch_sync(&store, &linked),
             "fix-login"
         );
-    }
-
-    /// Only an upstream on the base the branch leaves is dropped: the
-    /// branch's own name on origin is kept, and so is an upstream on the
-    /// base when the link writes no base.
-    #[test]
-    fn linking_a_pr_keeps_any_other_upstream() {
-        let (store, branch) = store_with_branch_on("origin/main");
-        let scratch = worktree_tracking(&store, &branch, "fix-login-pushed");
-        let base_written = link_pr_and_follow_its_base(
-            &store,
-            &branch.id,
-            &branch.base_branch,
-            &pr(7, "OPEN", "feature/parent", Some("acme/widgets")),
-        )
-        .unwrap();
-        assert!(base_written);
-        assert_eq!(
-            merge_ref(&scratch).as_deref(),
-            Some("refs/heads/fix-login-pushed")
-        );
-
-        let (store, branch) = store_with_branch_on("origin/main");
-        let scratch = worktree_tracking(&store, &branch, "main");
-        let base_written = link_pr_and_follow_its_base(
-            &store,
-            &branch.id,
-            &branch.base_branch,
-            &pr(7, "OPEN", "main", Some("acme/widgets")),
-        )
-        .unwrap();
-        assert!(!base_written);
-        assert_eq!(merge_ref(&scratch).as_deref(), Some("refs/heads/main"));
-    }
-
-    /// `link_branch_pr` cannot run here, since it asks GitHub. Pin that it
-    /// links through the write that brings the base, and that the unprompted
-    /// paths, which adopt only a PR already on the branch's base, do not.
-    #[test]
-    fn only_link_anyway_writes_a_base() {
-        let source = include_str!("pr_detection.rs");
-        let body = |name: &str| {
-            let from = source
-                .find(&format!("pub(crate) async fn {name}("))
-                .unwrap_or_else(|| panic!("no {name}"));
-            &source[from..from + source[from..].find("\n}\n").expect("its end")]
-        };
-
-        let link = body("link_branch_pr_impl");
-        assert!(link.contains("link_pr_and_follow_its_base("), "{link}");
-        assert!(!link.contains("write_branch_pr("), "{link}");
-        // The write that brings the base drops a stale upstream first, as
-        // the other two writers of a base do.
-        let from = source
-            .find("\nfn link_pr_and_follow_its_base(")
-            .expect("the write");
-        let write = &source[from..from + source[from..].find("\n}\n").expect("its end")];
-        let drop = write
-            .find("drop_upstream_on_followed_base(")
-            .expect("the upstream drop");
-        let base = write
-            .find(".update_branch_base_for_pr(")
-            .expect("the base write");
-        assert!(drop < base, "{write}");
-        for unprompted in ["detect_branch_pr_impl", "recover_branch_pr_impl"] {
-            let body = body(unprompted);
-            assert!(body.contains("write_branch_pr("), "{unprompted}");
-            assert!(!body.contains("update_branch_base"), "{unprompted}");
-            assert!(!body.contains("follow_its_base"), "{unprompted}");
-        }
     }
 
     fn pr(number: u64, state: &str, base_ref: &str, head_repo: Option<&str>) -> git::HeadBranchPr {

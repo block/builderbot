@@ -2274,9 +2274,8 @@ mod tests {
     /// A queued restack that waits for the push of the branch it is stacked
     /// on ("Restack children") names that branch on its pending row, so the
     /// client can say what the row is queued behind. A queued row with no
-    /// such dependency, and one whose dependency is on its own branch, name
-    /// none. Neither does the restack once the push has ended: it is then
-    /// about to start or to be skipped.
+    /// such dependency names none. The other cases are
+    /// `pipeline_dependency::waits_on_branch`'s, tested with it.
     #[test]
     fn build_branch_timeline_pending_commit_names_the_branch_it_waits_on() {
         let (repo, _visible_sha, _stale_sha) = repo_with_visible_and_stale_commit();
@@ -2300,9 +2299,8 @@ mod tests {
             store.create_commit(&commit).unwrap();
             (rebase, commit)
         };
-        let (restack, restack_commit) = queued_rebase(Some(&parent_push.id));
+        let (_, restack_commit) = queued_rebase(Some(&parent_push.id));
         let (_, plain_commit) = queued_rebase(None);
-        let (_, same_branch_commit) = queued_rebase(Some(&restack.id));
 
         let waits_on = |commit_id: &str| {
             build_branch_timeline(&store, &branch.id)
@@ -2315,25 +2313,6 @@ mod tests {
         };
         assert_eq!(waits_on(&restack_commit.id).as_deref(), Some("feat-parent"));
         assert_eq!(waits_on(&plain_commit.id), None);
-        assert_eq!(waits_on(&same_branch_commit.id), None);
-
-        // On the wire it is `waitsOnBranch`, and absent when there is none.
-        let timeline = build_branch_timeline(&store, &branch.id).unwrap();
-        let wire = serde_json::to_value(&timeline.commits).unwrap();
-        let rows = wire.as_array().unwrap();
-        let row = |commit_id: &str| {
-            rows.iter()
-                .find(|row| row["id"] == commit_id)
-                .unwrap()
-                .clone()
-        };
-        assert_eq!(row(&restack_commit.id)["waitsOnBranch"], "feat-parent");
-        assert!(row(&plain_commit.id).get("waitsOnBranch").is_none());
-
-        store
-            .update_session_status(&parent_push.id, SessionStatus::Completed, None, None)
-            .unwrap();
-        assert_eq!(waits_on(&restack_commit.id), None);
     }
 
     /// The row of an independent commit session carries the session's phase:

@@ -373,25 +373,6 @@ fn the_reply_says_nothing_of_a_stack_for_a_branch_on_the_default_branch() {
     );
 }
 
-/// The stack is read after the branch is set up, on the blocking pool, and
-/// goes after the reply. Pinned by source text: see the module docs.
-#[test]
-fn the_tool_reads_the_stack_off_the_runtime_after_the_setup() {
-    let source = include_str!("../add_branch.rs");
-    let start = "pub(super) async fn add_repo_branch_now(";
-    let body = &source[source.find(start).expect(start)..];
-    let body = &body[..body.find("#[cfg(test)]").expect("the tests module")];
-    let position = |needle: &str| {
-        body.find(needle)
-            .unwrap_or_else(|| panic!("no `{needle}` in {body}"))
-    };
-    let setup = position("self.set_up_added_branch(&branch, \"add_repo_branch\")");
-    let stack =
-        position("self.blocking(move |handler| added_branch_stack_note(&handler.store, &branch))");
-    let reply = position("with_stack_note(added_branch_reply(&repo, &branch, &setup), stack_note)");
-    assert!(setup < stack && stack < reply);
-}
-
 // ---------------------------------------------------------------------------
 // What the agent is told about the tool
 // ---------------------------------------------------------------------------

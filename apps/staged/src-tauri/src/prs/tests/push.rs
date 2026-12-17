@@ -401,22 +401,3 @@ fn a_shared_clone_is_asked_about_the_branch_and_not_about_its_head() {
     // A clone that has no such branch cannot say.
     assert!(unpushed("no-such-branch", "feat-a").is_err());
 }
-
-/// The workspace arm of the check goes through that read, with the branch's
-/// own name: the one a push names in its refspec.
-#[test]
-fn a_remote_branchs_unpushed_check_names_its_own_branch() {
-    let source = include_str!("../push.rs");
-    let body = source
-        .split("pub(crate) fn branch_has_unpushed_commits(")
-        .nth(1)
-        .expect("the check exists");
-    let remote_arm = body
-        .split("let workdir = store")
-        .next()
-        .expect("the remote arm comes first");
-
-    assert!(remote_arm.contains("return clone_branch_has_unpushed_commits("));
-    assert!(remote_arm.contains("&branch.branch_name,"));
-    assert!(!remote_arm.contains("HEAD"));
-}

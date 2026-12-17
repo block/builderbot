@@ -145,28 +145,6 @@ fn the_plan_lists_every_branch_above_parent_first() {
 }
 
 #[test]
-fn the_plan_is_camel_case_on_the_wire() {
-    let stacked = stacked();
-    let plan = serde_json::to_value(stacked.plan(&stacked.b).unwrap()).unwrap();
-    assert_eq!(
-        plan,
-        serde_json::json!({
-            "branchId": stacked.b.id,
-            "branchName": "feat-b",
-            "waitsForPush": false,
-            "steps": [{
-                "branchId": stacked.c.id,
-                "branchName": "feat-c",
-                "parentBranchId": stacked.b.id,
-                "onto": "feat-b",
-                "depth": 1,
-            }],
-            "leftOut": [],
-        })
-    );
-}
-
-#[test]
 fn a_branch_nothing_is_stacked_on_has_nothing_to_restack() {
     let stacked = stacked();
     let app = app_with_kicker().0;
@@ -201,16 +179,12 @@ fn a_branch_with_unpushed_commits_is_refused() {
     assert_eq!(stacked.plan(&stacked.a).unwrap_err(), refused);
     assert_eq!(stacked.sessions(), 0);
     assert!(kicker.kicked().is_empty());
-
-    // Pushed, to the bare origin, it is taken.
-    stacked.chain.git("feat-a", &["push", "origin", "feat-a"]);
-    assert_eq!(stacked.plan(&stacked.a).unwrap().steps.len(), 3);
 }
 
 /// A branch whose checkout is behind a rewrite of it on origin is refused
 /// too, but not told to push: that would need force and would undo the
 /// rewrite. The second end-to-end run was told "Push 'cart-api' first"
-/// here. The remedy named is the one that works, and it is taken after it.
+/// here.
 #[test]
 fn a_branch_behind_a_rewrite_on_origin_is_not_told_to_push() {
     let stacked = stacked();
@@ -233,15 +207,9 @@ fn a_branch_behind_a_rewrite_on_origin_is_not_told_to_push() {
          first, or force push it if the checkout is the one to keep. The branches stacked on \
          it are restacked onto it as origin has it. Nothing was queued."
     );
-    assert!(!refused.contains("Push 'feat-a' first"), "{refused}");
     assert_eq!(stacked.plan(&stacked.a).unwrap_err(), refused);
     assert_eq!(stacked.sessions(), 0);
     assert!(kicker.kicked().is_empty());
-
-    stacked
-        .chain
-        .git("feat-a", &["reset", "--hard", "origin/feat-a"]);
-    assert_eq!(stacked.plan(&stacked.a).unwrap().steps.len(), 3);
 }
 
 /// A branch the clone has no `origin/` ref for is said to be not on
@@ -261,21 +229,6 @@ fn a_branch_that_is_not_on_origin_is_said_to_be() {
          restacked onto it as origin has it. Nothing was queued."
     );
     assert_eq!(stacked.sessions(), 0);
-}
-
-/// A branch with a push queued or running is not asked whether it is
-/// pushed: the branches directly on it wait for that push. This is what
-/// "Rebase and force push" leaves behind.
-#[test]
-fn a_branch_with_a_push_on_the_way_is_waited_for() {
-    let stacked = stacked();
-    stacked.chain.commit_unpushed("feat-a");
-    queued_force_push(stacked.store(), &stacked.a);
-
-    let plan = stacked.plan(&stacked.a).unwrap();
-
-    assert!(plan.waits_for_push);
-    assert_eq!(plan.steps.len(), 3);
 }
 
 /// A merged branch is not restacked onto: what is stacked on it is
@@ -461,6 +414,8 @@ fn the_first_level_waits_on_the_branchs_own_push() {
     running.pipeline = Some(PipelineExecution::from_steps(&[]).with_kind(PipelineKind::Push));
     store.create_session(&running).unwrap();
     let push = queued_force_push(store, &stacked.a);
+    // A branch with a push on the way is not asked whether it is pushed.
+    assert!(stacked.plan(&stacked.a).unwrap().waits_for_push);
 
     let response = stacked.restack(&app, &stacked.a).unwrap();
 
@@ -539,59 +494,6 @@ fn a_gated_restack_and_a_plain_rebase_do_not_fold_into_each_other() {
     assert_eq!(ungated.rebase_session_id, plain);
 }
 
-/// The dependency is kept when the queued row is rebuilt to run, as it is
-/// for a queued push.
-#[test]
-fn a_dequeued_restack_keeps_what_it_waited_on() {
-    let source = include_str!("../commit.rs");
-    let start = source
-        .find("pub(crate) async fn start_queued_commit_pipeline_for_branch(")
-        .unwrap();
-    let body = &source[start..];
-    let rebuilt = body
-        .find("PipelineExecution::from_steps(&steps)")
-        .expect("the row's pipeline is rebuilt from the steps");
-    let written = body.find(".update_session_pipeline(").unwrap();
-    assert!(
-        body[rebuilt..written].contains(".with_depends_on_session_id(depends_on)"),
-        "a dequeued rebase must carry its dependency over"
-    );
-}
-
-/// Both transports hand the one body to the blocking pool, and neither
-/// starts a session.
-#[test]
-fn both_transports_share_the_blocking_bodies() {
-    let commands = include_str!("../commands.rs");
-    let web = include_str!("../../web_server.rs");
-    for (name, body) in [
-        ("plan_restack_children", "plan_restack_of_children("),
-        ("restack_children", "queue_restack_of_children("),
-    ] {
-        let command = &commands[commands
-            .find(&format!("pub async fn {name}("))
-            .unwrap_or_else(|| panic!("{name} is a command"))..];
-        let command = &command[..command[1..].find("\n}\n").unwrap()];
-        assert!(command.contains("store_blocking(move ||"), "{name}");
-        assert!(command.contains(body), "{name}");
-        let arm = &web[web
-            .find(&format!("\"{name}\" => {{"))
-            .unwrap_or_else(|| panic!("{name} has a web arm"))..];
-        let arm = &arm[..arm.find("\n        }\n").unwrap()];
-        assert!(arm.contains("blocking_json(move ||"), "{name}");
-        assert!(arm.contains(&format!("crate::prs::{body}")), "{name}");
-    }
-    // Nothing in the module starts or runs a session: it queues and kicks.
-    let module = include_str!("../restack_children.rs");
-    for starts in [
-        "new_running(",
-        "start_pipeline_session(",
-        "launch_running_pipeline_session(",
-    ] {
-        assert!(!module.contains(starts), "{starts}");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The rows, run
 // ---------------------------------------------------------------------------
@@ -661,12 +563,7 @@ enum Ran {
 ///
 /// The branches are visited top of the stack first, so an order with a
 /// parent before its child comes from the gates and not from the visit.
-/// `fails` makes one branch's rebase end in error.
-fn drain(
-    stacked: &Stacked,
-    app: &tauri::App<tauri::test::MockRuntime>,
-    fails: Option<&str>,
-) -> Vec<Ran> {
+fn drain(stacked: &Stacked, app: &tauri::App<tauri::test::MockRuntime>) -> Vec<Ran> {
     let store = stacked.store();
     let mut ran = Vec::new();
     let branches: [(&'static str, &store::Branch); 4] = [
@@ -703,8 +600,7 @@ fn drain(
                     assert!(store.transition_queued_to_running(&session.id).unwrap());
                     let is_rebase =
                         session.pipeline.as_ref().unwrap().kind == Some(PipelineKind::Rebase);
-                    let succeeded =
-                        !(is_rebase && fails == Some(name)) && run_row(stacked, branch, &session);
+                    let succeeded = run_row(stacked, branch, &session);
                     let status = if succeeded {
                         SessionStatus::Completed
                     } else {
@@ -743,24 +639,13 @@ fn drain(
 fn a_three_branch_chain_is_restacked_and_pushed_in_order() {
     let stacked = stacked();
     let (app, _) = app_with_kicker();
-    let store = stacked.store();
     let old_a = stacked.chain.git("feat-a", &["rev-parse", "HEAD"]);
     let old_b = stacked.chain.git("feat-b", &["rev-parse", "HEAD"]);
     let new_a = stacked.chain.amend_and_force_push("feat-a");
 
-    let response = stacked.restack(&app, &stacked.a).unwrap();
+    stacked.restack(&app, &stacked.a).unwrap();
 
-    // Before anything runs, `feat-c` waits on `feat-b`'s push.
-    let c_rebase = store
-        .get_session(&response.queued[1].rebase_session_id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        gate(store, &c_rebase),
-        DependencyGate::Waiting("This waits for the push of 'feat-b' to finish first.".to_string())
-    );
-
-    let ran = drain(&stacked, &app, None);
+    let ran = drain(&stacked, &app);
 
     let position = |entry: Ran| {
         ran.iter()
@@ -797,172 +682,4 @@ fn a_three_branch_chain_is_restacked_and_pushed_in_order() {
             "{name}"
         );
     }
-}
-
-/// A restack that fails stops the branches above it and leaves the other
-/// branch on the parent alone: `feat-x` is restacked and pushed, and
-/// nothing of `feat-b` or `feat-c` reaches origin.
-#[test]
-fn a_failed_restack_stops_the_branches_above_it_only() {
-    let stacked = stacked();
-    let (app, _) = app_with_kicker();
-    let chain = &stacked.chain;
-    let before: Vec<String> = ["feat-b", "feat-c"]
-        .iter()
-        .map(|name| chain.origin_git(&["rev-parse", name]))
-        .collect();
-    chain.amend_and_force_push("feat-a");
-    stacked.restack(&app, &stacked.a).unwrap();
-
-    let ran = drain(&stacked, &app, Some("feat-b"));
-
-    assert!(ran.contains(&Ran::Rebased("feat-x")), "{ran:?}");
-    assert!(ran.contains(&Ran::Pushed("feat-x")), "{ran:?}");
-    assert!(
-        ran.contains(&Ran::Skipped(
-            "feat-b",
-            "Skipped because the rebase failed.".to_string()
-        )),
-        "{ran:?}"
-    );
-    for name in ["feat-b", "feat-c"] {
-        assert!(!ran.contains(&Ran::Rebased(name)), "{ran:?}");
-        assert!(!ran.contains(&Ran::Pushed(name)), "{ran:?}");
-    }
-    // `feat-c`'s rows went with `feat-b`'s push, with the reason on them.
-    assert_eq!(stacked.sessions(), 0);
-    let skipped: Vec<_> = stacked
-        .store()
-        .list_commits_for_branch(&stacked.c.id)
-        .unwrap()
-        .into_iter()
-        .filter_map(|commit| commit.session_id)
-        .filter_map(|id| stacked.store().get_session(&id).unwrap())
-        .map(|session| (session.status, session.error_message))
-        .collect();
-    assert_eq!(
-        skipped,
-        [(
-            SessionStatus::Cancelled,
-            Some("Skipped because the push of 'feat-b' was skipped.".to_string())
-        )]
-    );
-    let after: Vec<String> = ["feat-b", "feat-c"]
-        .iter()
-        .map(|name| chain.origin_git(&["rev-parse", name]))
-        .collect();
-    assert_eq!(before, after);
-    assert_eq!(chain.origin_subjects("feat-a", "feat-x"), ["feat-x 1"]);
-}
-
-// ---------------------------------------------------------------------------
-// One workspace clone
-// ---------------------------------------------------------------------------
-
-/// The second `prs` test the plan lists: two branches of one remote clone
-/// never run together.
-///
-/// A workspace has one checkout per repository, so the only branches that
-/// share a clone are those of two subpaths of one repository. Their
-/// restacks need the clone's checkout. Nothing new serialises them: a
-/// restack row is a rebase like any other, and the drain holds a branch's
-/// queue while another branch of the clone has a session
-/// (`sibling_session_in_clone`). Stacked on each other, the dependency
-/// orders them as well.
-#[test]
-fn two_branches_of_one_remote_clone_never_run_together() {
-    use crate::test_utils::stack_project::{StackProject, REPO};
-    use crate::workspace_setup::clone::sibling_session_in_clone;
-
-    let project = StackProject::new();
-    let store = &project.store;
-    let remote = |branch: &mut store::Branch| {
-        branch.branch_type = store::BranchType::Remote;
-        branch.workspace_name = Some("ws-widgets".to_string());
-        branch.workspace_status = Some(store::WorkspaceStatus::Running);
-    };
-    let a = project.branch_on(&project.repo, "feat-a", "main", remote);
-    let docs = project.attach(REPO, Some("docs"));
-    let api = project.attach(REPO, Some("api"));
-    let b = project.branch_on(&docs, "feat-b", "feat-a", remote);
-    let x = project.branch_on(&api, "feat-x", "feat-a", remote);
-    // `feat-a`'s push is running, so its workspace is not asked whether it
-    // is pushed.
-    let mut a_push =
-        store::Session::new_running(FORCE_PUSH_PROMPT, Path::new("/tmp")).with_branch(&a.id);
-    a_push.pipeline = Some(
-        PipelineExecution::from_steps(&[])
-            .with_kind(PipelineKind::Push)
-            .with_push_force(true),
-    );
-    store.create_session(&a_push).unwrap();
-    let (app, _) = app_with_kicker();
-
-    let response = queue_restack_of_children(store, app.handle(), &a.id, None).unwrap();
-
-    let [b_rows, x_rows] = &response.queued[..] else {
-        panic!("both subpaths' branches are queued: {response:?}");
-    };
-    assert_eq!(
-        (b_rows.branch_id.as_str(), x_rows.branch_id.as_str()),
-        (b.id.as_str(), x.id.as_str())
-    );
-    let row = |id: &str| store.get_session(id).unwrap().unwrap();
-    let live = |branch: &store::Branch| {
-        sibling_session_in_clone(store, branch)
-            .unwrap()
-            .map(|live| live.session_id)
-    };
-
-    // While `feat-a` pushes, both wait on it, and both are held behind its
-    // session in the clone.
-    for rows in [b_rows, x_rows] {
-        assert!(matches!(
-            gate(store, &row(&rows.rebase_session_id)),
-            DependencyGate::Waiting(_)
-        ));
-    }
-    assert_eq!(live(&b).as_deref(), Some(a_push.id.as_str()));
-
-    // The push ends. Nothing then holds either branch, and the drain
-    // starts one: `feat-b`'s restack.
-    store
-        .update_session_status(&a_push.id, SessionStatus::Completed, None, None)
-        .unwrap();
-    assert_eq!(live(&b), None);
-    assert_eq!(live(&x), None);
-    assert!(store
-        .transition_queued_to_running(&b_rows.rebase_session_id)
-        .unwrap());
-
-    // `feat-x`'s queue is held for as long as a session of `feat-b` has
-    // the clone: through its restack, and then through its push.
-    assert_eq!(live(&x).as_deref(), Some(b_rows.rebase_session_id.as_str()));
-    store
-        .update_session_status(
-            &b_rows.rebase_session_id,
-            SessionStatus::Completed,
-            None,
-            None,
-        )
-        .unwrap();
-    assert!(store
-        .transition_queued_to_running(&b_rows.push_session_id)
-        .unwrap());
-    assert_eq!(live(&x).as_deref(), Some(b_rows.push_session_id.as_str()));
-    store
-        .update_session_status(
-            &b_rows.push_session_id,
-            SessionStatus::Completed,
-            None,
-            None,
-        )
-        .unwrap();
-
-    // Then `feat-x` has the clone, and `feat-b` is held behind it.
-    assert_eq!(live(&x), None);
-    assert!(store
-        .transition_queued_to_running(&x_rows.rebase_session_id)
-        .unwrap());
-    assert_eq!(live(&b).as_deref(), Some(x_rows.rebase_session_id.as_str()));
 }

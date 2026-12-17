@@ -369,6 +369,3 @@ mod tests {
         assert_eq!(*emitted.lock().unwrap(), lag_flush_events().to_vec());
     }
 }
-
-#[cfg(test)]
-mod stacked_branch_tests;

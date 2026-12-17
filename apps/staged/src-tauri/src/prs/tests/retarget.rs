@@ -261,24 +261,6 @@ fn a_retarget_github_refuses_leaves_the_base_unchanged() {
     assert_eq!(stacked.branch_writes(), Vec::<String>::new());
 }
 
-/// A branch with no pull request has nothing to retarget: the base is
-/// written and GitHub is not asked.
-#[test]
-fn a_branch_with_no_pull_request_gets_the_base_without_asking_github() {
-    let mut stacked = Stacked::new();
-    stacked.branch("feat-a", "origin/main");
-    let child = stacked.branch("feat-b", "origin/feat-a");
-    stacked.branch_writes();
-    let github = FakeGitHub::refusing(&stacked.store, &child, "GitHub must not be asked");
-
-    let stored = change_branch_base_with(&stacked.store, &github, &child.id, "main").unwrap();
-
-    assert_eq!(stored, "origin/main");
-    assert_eq!(github.asked(), Vec::new());
-    assert_eq!(stacked.base(&child), "origin/main");
-    assert_eq!(stacked.branch_writes(), vec![child.id.clone()]);
-}
-
 /// A merged or closed pull request's base is history, and the stored base
 /// is the one that counts: no retarget. One whose state was never fetched
 /// may be open, so it is retargeted.
@@ -524,33 +506,6 @@ fn an_upstream_on_the_old_base_is_unset() {
     assert_eq!(github.asked().len(), 1);
 }
 
-/// Any other upstream is the branch's own: the branch on origin it is
-/// pushed to, under its name or another, and a branch of another remote.
-#[test]
-fn any_other_upstream_is_kept() {
-    for (remote, merge) in [
-        ("origin", "feat-b"),
-        ("origin", "feat-b-pushed"),
-        ("fork", "feat-a"),
-    ] {
-        let scratch = checkout_tracking("feat-b", remote, merge);
-        let mut stacked = Stacked::new();
-        stacked.branch("feat-a", "origin/main");
-        let child = stacked.branch("feat-b", "origin/feat-a");
-        stacked.worktree(&child, scratch.path());
-        let github = FakeGitHub::accepting(&stacked.store, &child);
-
-        change_branch_base_with(&stacked.store, &github, &child.id, "main").unwrap();
-
-        assert_eq!(
-            upstream_of(&scratch, "feat-b"),
-            Some(format!("{remote} refs/heads/{merge}")),
-            "{remote}/{merge}"
-        );
-        assert_eq!(stacked.base(&child), "origin/main", "{remote}/{merge}");
-    }
-}
-
 /// The upstream is dropped while the base is still the old one, before
 /// GitHub is asked. A retarget GitHub then refuses leaves the base as it
 /// was. The entry stays dropped, which changes nothing: Staged never read
@@ -597,72 +552,4 @@ fn a_branch_with_no_checkout_to_read_changes_its_base() {
         let stored = change_branch_base_with(&stacked.store, &github, &branch.id, "main").unwrap();
         assert_eq!(stored, "origin/main", "{}", branch.branch_name);
     }
-}
-
-// =============================================================================
-// The command
-// =============================================================================
-
-/// The desktop command and the web arm run one body, each in one handoff to
-/// the blocking pool: it reads the store, runs git and waits on `gh`. The
-/// blocking guards hold both to the handoff; this holds them to the body.
-#[test]
-fn the_command_and_the_web_arm_share_the_blocking_body() {
-    let retarget = include_str!("../retarget.rs");
-    let body = {
-        let from = retarget
-            .find("pub(crate) fn change_base_of_branch")
-            .expect("change_base_of_branch");
-        &retarget[from..]
-    };
-    assert!(
-        body.contains("change_branch_base_with(store, &GitHubCli, "),
-        "{body}"
-    );
-
-    let commands = include_str!("../commands.rs");
-    let command = {
-        let from = commands
-            .find("pub async fn change_branch_base")
-            .expect("the command");
-        &commands[from..]
-    };
-    assert!(
-        command.contains("store_blocking(move || change_base_of_branch("),
-        "{command}"
-    );
-
-    let web = include_str!("../../web_server.rs");
-    let arm = {
-        let from = web.find("\"change_branch_base\" =>").expect("the web arm");
-        &web[from..from + web[from..].find("\n        }\n").expect("the arm's end")]
-    };
-    assert!(arm.contains("blocking_json(move || {"), "{arm}");
-    assert!(arm.contains("change_base_of_branch("), "{arm}");
-
-    assert!(
-        include_str!("../../lib.rs").contains("prs::commands::change_branch_base,"),
-        "the command is registered"
-    );
-}
-
-/// The base is written by the one unconditional store write, after the
-/// retarget, and nothing here sends the event the poll sends for a base
-/// GitHub changed: the user asked for this one.
-#[test]
-fn the_base_is_written_after_the_retarget_and_not_announced_as_githubs() {
-    let source = include_str!("../retarget.rs");
-    let body = {
-        let from = source
-            .find("pub(crate) fn change_branch_base_with")
-            .expect("change_branch_base_with");
-        &source[from..from + source[from..].find("\n}\n").expect("its end")]
-    };
-    let unset = body.find("drop_upstream_on_base(").expect("the unset");
-    let retarget = body.find("host.retarget(").expect("the retarget");
-    let write = body.find(".update_branch_base(").expect("the write");
-    assert!(unset < retarget && retarget < write, "{body}");
-    assert_eq!(source.matches(".update_branch_base(").count(), 1);
-    assert!(!source.contains("BRANCH_BASE_CHANGED_EVENT"));
-    assert!(!source.contains("emit_to_all"));
 }

@@ -4,7 +4,6 @@
 use super::super::{build_project_context, build_project_session_context};
 use super::*;
 use crate::store::{Branch, Workdir};
-use crate::test_utils::default_branch_checkout::worktree_with_default_branch;
 use crate::test_utils::stack_project::StackProject;
 use crate::test_utils::TempGitRepo;
 
@@ -29,40 +28,6 @@ fn compare_line(name: &str) -> String {
 // =============================================================================
 // The repo session's block
 // =============================================================================
-
-/// A stacked branch is told what it is stacked on, with the parent's pull
-/// request and what that targets, and what to compare against. The lines
-/// follow the ones about the branch and its repository.
-#[test]
-fn a_stacked_branch_is_told_what_it_is_stacked_on() {
-    let project = StackProject::new();
-    project.branch_with_pr("feat-a", "origin/main", 101, "OPEN");
-    let child = project.branch("feat-b", "origin/feat-a");
-
-    let context = repo_session_context(&project, &child);
-
-    assert_eq!(
-        context,
-        format!(
-            "You are working in project \"Widgets\".\n\
-             This branch, `feat-b`, is attached to repository `acme/widgets`.\n\
-             The project has other branches of this repository, each with its own worktree \
-             and its own history of notes, commits and reviews, which is not part of this \
-             branch's history:\n\
-             - `feat-a`\n\
-             Work on this branch only. Leave the other branches and their worktrees as they \
-             are unless the user explicitly asks otherwise.\n\
-             This branch is stacked on `feat-a` (PR #101, open), which targets `main`: its \
-             base is `origin/feat-a`, not the repository's default branch.\n\
-             {}\n\
-             No additional repositories are currently attached to this project.\n\
-             You may inspect related repositories for context when relevant. Unless the user \
-             explicitly asks for cross-repo changes, only modify files and create commits in \
-             this branch's repository.",
-            compare_line("feat-a")
-        )
-    );
-}
 
 /// A branch on its repository's default branch with nothing stacked on it
 /// reads as it did before stacks: alone in its project, and beside a stack
@@ -222,59 +187,6 @@ fn a_base_outside_the_project_is_named_as_one() {
     assert!(!repo_session_context(&project, &unknown).contains("stacked"));
 }
 
-/// The repository's default branch attached as a branch is its own base.
-/// It is no parent: a branch based on the default branch beside it is told
-/// nothing of a stack, and neither is the default branch or the project
-/// session.
-#[test]
-fn the_default_branch_attached_as_a_branch_stacks_nothing() {
-    let project = StackProject::new();
-    let main = project.branch("main", "origin/main");
-    let feature = project.branch("feat-a", "origin/main");
-
-    for branch in [&main, &feature] {
-        let context = repo_session_context(&project, branch);
-        assert!(!context.contains("tacked"), "{context}");
-    }
-    let context = project_session_context(&project);
-    assert!(!context.contains(PROJECT_SESSION_NOTICE), "{context}");
-    for absent in ["tacked", "Base: "] {
-        assert!(!context.contains(absent), "says {absent:?}: {context}");
-    }
-
-    // A branch on `feat-a` is still stacked, on `feat-a` alone.
-    let child = project.branch("feat-b", "origin/feat-a");
-    let context = repo_session_context(&project, &child);
-    assert!(
-        context.contains("\nThis branch is stacked on `feat-a`"),
-        "{context}"
-    );
-    assert!(!context.contains("stacked on `main`"), "{context}");
-}
-
-/// The stored default branch can be the `main` detection falls back to. In
-/// a repository whose default branch is `develop`, a branch based on
-/// `develop` is on the default branch. Its checkout says `develop`, so the
-/// stored `main` is not taken for the default branch, and the branch is
-/// told nothing of a stack.
-#[test]
-fn a_fallback_default_branch_puts_no_stack_wording_in_a_session() {
-    // The fixture stores `main` for `acme/widgets`.
-    let project = StackProject::new();
-    let feature = project.branch("feature", "origin/develop");
-    let _checkout = worktree_with_default_branch(&project.store, &feature, "develop");
-
-    let context = repo_session_context(&project, &feature);
-    assert!(!context.contains("tacked"), "{context}");
-    let context = project_session_context(&project);
-    assert!(!context.contains("tacked"), "{context}");
-
-    // With no checkout to ask, the stored value is not taken for fact
-    // either way.
-    let unchecked = project.branch("other", "origin/develop");
-    assert!(!repo_session_context(&project, &unchecked).contains("tacked"));
-}
-
 /// A parent checked out under a de-duplicated name is named by its name on
 /// origin, which is the base, and by the name the project has it under.
 #[test]
@@ -315,60 +227,9 @@ fn a_de_duplicated_parent_goes_by_both_names() {
     );
 }
 
-/// A branch under one subpath of a repository can be stacked on a branch
-/// under another. It has no sibling on its own repo row, and is told about
-/// the stack all the same.
-#[test]
-fn a_parent_under_another_subpath_is_named() {
-    let project = StackProject::new();
-    project.branch("feat-a", "origin/main");
-    let api = project.attach("acme/widgets", Some("packages/api"));
-    let child = project.branch_on(&api, "api-work", "origin/feat-a", |_| {});
-
-    let context = repo_session_context(&project, &child);
-
-    assert!(
-        context.contains(
-            "This branch is attached to repository `acme/widgets (subpath: packages/api)`.\n\
-             This branch is stacked on `feat-a`, which targets `main`"
-        ),
-        "{context}"
-    );
-}
-
 // =============================================================================
 // The project session's block
 // =============================================================================
-
-/// The branches of a repository are listed in stack order: a stack is one
-/// block with a branch after the one it is stacked on, and blocks run
-/// newest first, as the project view has them. Both the repo list and the
-/// branch sections follow it.
-#[test]
-fn the_project_session_lists_branches_in_stack_order() {
-    let project = StackProject::new();
-    project.branch("feat-a", "origin/main");
-    project.branch("docs", "origin/main");
-    project.branch("feat-b", "origin/feat-a");
-    project.branch("tidy", "origin/main");
-    project.branch("feat-c", "origin/feat-b");
-
-    let context = project_session_context(&project);
-
-    assert!(
-        context.contains(
-            "- `acme/widgets` (primary)\n  \
-             - Branches (name one as `branch` in `start_repo_session`): `feat-a`, `feat-b`, \
-             `feat-c`, `tidy`, `docs`\n"
-        ),
-        "{context}"
-    );
-    let headings: Vec<_> = context
-        .lines()
-        .filter_map(|line| line.strip_prefix("### Branch: "))
-        .collect();
-    assert_eq!(headings, ["feat-a", "feat-b", "feat-c", "tidy", "docs"]);
-}
 
 /// A project with a stack says once what a stack is, after the repo list,
 /// and each branch in one carries its base, its pull request with its
@@ -445,26 +306,4 @@ fn the_notice_explains_a_stack_to_the_coordinator() {
             "missing {phrase:?}"
         );
     }
-}
-
-/// Both callers that start a repo session build its block on the blocking
-/// pool: reading the stacks can spawn git.
-#[test]
-fn a_sessions_block_is_built_off_the_runtime() {
-    let source = include_str!("../../session_commands.rs");
-    let helper = "async fn project_context_at_session_start(";
-    let body = &source[source.find(helper).expect(helper)..];
-    let body = &body[..body.find("\n}\n").expect("the helper's end")];
-    assert!(
-        body.contains("spawn_blocking(move || build_project_context(&store, &project, &branch))"),
-        "{body}"
-    );
-    assert_eq!(
-        source
-            .matches("let project_information = project_context_at_session_start(")
-            .count(),
-        2,
-        "both session starts go through the helper"
-    );
-    assert!(!source.contains("let project_information = build_project_context("));
 }

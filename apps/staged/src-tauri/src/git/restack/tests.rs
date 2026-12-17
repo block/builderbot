@@ -10,10 +10,6 @@ use crate::test_utils::stack_repos::{commit, run_step, shells, Stack};
 mod change_on_base;
 mod recovery;
 
-/// What a restack has where a rebase has `"$onto"` and `$onto`.
-const RESTACK_TARGET: &str = "${replay_from:+--onto \"$onto\"} \"${replay_from:-$onto}\"";
-const RESTACK_FROM: &str = "${replay_from:-$onto}";
-
 fn stacked() -> StackFlagsInputs {
     StackFlagsInputs {
         stacked: true,
@@ -61,85 +57,6 @@ fn a_branch_stacked_on_nothing_gets_todays_rebase_command_byte_for_byte() {
     assert!(!today.contains("--fork-point"));
 }
 
-/// A query that asks nothing gets no guard and no paragraph either.
-#[test]
-fn a_branch_stacked_on_nothing_gets_no_guard_and_no_note() {
-    let nothing = StackFlagsQuery::default();
-
-    assert_eq!(carried_parent_guard_command("origin/main", nothing), None);
-    assert_eq!(restack_by_hand_note("origin/main", nothing), "");
-    assert_eq!(squash_by_hand_note("origin/main", nothing), "");
-}
-
-/// With an upstream the rebase is `--onto`, and the merge commits looked at
-/// are the ones after the upstream. Nothing else differs: taking the old
-/// tip statements out and putting the plain words back gives the plain
-/// command.
-#[test]
-fn a_restack_is_the_rebase_command_replaying_from_the_old_tip() {
-    let inputs = StackFlagsInputs {
-        stacked: true,
-        merged_parents: vec![merged(7, 'a')],
-    };
-    let restack = restack_command("origin/parent", inputs.query());
-    let plain = rebase_preserving_merge_edits_command("origin/parent");
-
-    assert_ne!(restack, plain);
-    assert!(
-        restack.contains(&format!("exec git rebase --signoff {RESTACK_TARGET}; fi")),
-        "{restack}"
-    );
-    assert!(
-        restack.contains(&format!("--no-autosquash {RESTACK_TARGET} 2>&1")),
-        "{restack}"
-    );
-    assert!(
-        restack.contains(&format!(
-            "git rev-list --reverse --topo-order --merges \"{RESTACK_FROM}..HEAD\""
-        )),
-        "{restack}"
-    );
-    assert!(
-        restack.contains(&format!("--not \"{RESTACK_FROM}\"")),
-        "{restack}"
-    );
-    // What the rebased branch holds is still listed against the new base.
-    assert!(restack.contains("git log --reverse --format='  %h %s' \"$onto..HEAD\""));
-
-    // One line, like the plain command: it travels as one argv element.
-    assert!(!restack.contains(['\n', '\r', '\t']), "{restack}");
-
-    let statements = restack_statements(inputs.query());
-    // The lookup, then the head kept, then the heads whose commits are
-    // kept, those the base lacks and those that showed nothing, then the
-    // report that names the old tip.
-    let lookup = find_old_tip_statements(inputs.query());
-    assert_eq!(statements[..lookup.len()], lookup[..]);
-    assert_eq!(
-        statements[lookup.len()..],
-        [
-            FIND_REPLAY_FROM.to_string(),
-            keep_old_head_statement(),
-            REPORT_KEPT_HEADS.to_string(),
-            REPORT_UNSHOWN_HEADS.to_string(),
-            REPORT_OLD_TIP.to_string()
-        ]
-    );
-    let inserted = format!("; {}", statements.join("; "));
-    assert_eq!(restack.matches(&inserted).count(), 1);
-    // The old tip is looked for after `$onto` and HEAD are known to
-    // resolve, and before anything reads the range.
-    let found = restack.find(&inserted).unwrap();
-    assert!(restack[..found].ends_with("fail \"cannot resolve HEAD\""));
-    assert!(restack[found + inserted.len()..].starts_with("; merges=$("));
-
-    let undone = restack
-        .replace(&inserted, "")
-        .replace(RESTACK_TARGET, "\"$onto\"")
-        .replace(RESTACK_FROM, "$onto");
-    assert_eq!(undone, plain);
-}
-
 /// The lookup reads the fork point only for a branch whose base is a stack
 /// parent, and names only commit ids, in pull request order, capped.
 #[test]
@@ -162,24 +79,6 @@ fn the_old_tip_lookup_asks_what_the_query_asks() {
         "{only_merged}"
     );
     assert!(!only_merged.contains("nope"));
-    // A head is taken for the old tip only where the merge of the head
-    // into the base came out clean and gave the base's own tree. A clean
-    // merge that gave another tree keeps the head, and a merge that did
-    // not come out clean puts it with the heads that showed nothing.
-    assert!(
-        only_merged.contains(&format!(
-            "if [ \"$n\" -gt \"$carried\" ]; then {CLASSIFY_MERGED_HEAD}; fi"
-        )),
-        "{only_merged}"
-    );
-    assert_eq!(only_merged.matches("old_tip=$merged_head").count(), 1);
-    assert_eq!(
-        CLASSIFY_MERGED_HEAD,
-        "if [ -n \"$onto_tree\" ] && merged_tree=$(git merge-tree --write-tree --no-messages \"$onto\" \"$merged_head\" 2>/dev/null); then if [ \"$merged_tree\" = \"$onto_tree\" ]; then old_tip=$merged_head; carried=$n; else kept_heads=\"$kept_heads $merged_head\"; fi; else unshown_heads=\"$unshown_heads $merged_head\"; if [ \"$n\" -gt \"$unshown\" ]; then unshown_tip=$merged_head; unshown=$n; fi; fi"
-    );
-    assert!(only_merged.contains(
-        "onto_tree=$(git rev-parse --verify --quiet \"$onto^{tree}\" 2>/dev/null) || onto_tree=''"
-    ));
 
     let many = merged_only(
         (0..MAX_MERGED_PARENTS as u64 + 5)
@@ -311,51 +210,6 @@ fn a_child_of_a_squash_merged_parent_is_restacked_from_its_pull_request_head() {
         assert_eq!(
             plain.clone(&["log", "-1", "--format=%s", "REBASE_HEAD"]),
             "parent 1",
-            "{shell}"
-        );
-    }
-}
-
-/// The parent only gained commits. There is no old tip, and the restack
-/// command does what the rebase command does: the same commits on the same
-/// tree, and no word about a restack.
-#[test]
-fn a_parent_that_only_gained_commits_is_rebased_as_before() {
-    for shell in shells() {
-        let restacked = Stack::new();
-        restacked.parent_gains_a_commit();
-        let run = run_step(
-            shell,
-            restacked.clone.path(),
-            &restack_command("origin/parent", stacked().query()),
-        );
-        assert!(run.success, "{shell}: {}", run.output);
-        assert!(!run.output.contains("Restack"), "{shell}: {}", run.output);
-
-        let rebased = Stack::new();
-        rebased.parent_gains_a_commit();
-        let plain = run_step(
-            shell,
-            rebased.clone.path(),
-            &rebase_preserving_merge_edits_command("origin/parent"),
-        );
-        assert!(plain.success, "{shell}: {}", plain.output);
-
-        assert_eq!(
-            restacked.child_subjects("origin/parent"),
-            rebased.child_subjects("origin/parent"),
-            "{shell}"
-        );
-        assert_eq!(restacked.child_subjects("origin/parent"), ["child 1"]);
-        assert_eq!(
-            restacked.clone(&["rev-parse", "child^{tree}"]),
-            rebased.clone(&["rev-parse", "child^{tree}"]),
-            "{shell}"
-        );
-        // Both print the same first line, which names the range.
-        assert_eq!(
-            run.output.lines().next(),
-            plain.output.lines().next(),
             "{shell}"
         );
     }

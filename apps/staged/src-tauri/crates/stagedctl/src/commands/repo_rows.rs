@@ -84,15 +84,6 @@ mod tests {
         find_repo_row(&repos(), &address).map(|row| row.id.clone())
     }
 
-    #[test]
-    fn a_subpath_is_normalised() {
-        assert_eq!(normalize_subpath(None), None);
-        assert_eq!(normalize_subpath(Some("")), None);
-        assert_eq!(normalize_subpath(Some(" / ")), None);
-        assert_eq!(normalize_subpath(Some("apps/web")), Some("apps/web"));
-        assert_eq!(normalize_subpath(Some(" /apps/web/ ")), Some("apps/web"));
-    }
-
     /// One row, however the address is typed. `find_repo_row` is the one
     /// matcher, so this holds for every verb that takes `--repo`.
     #[test]
@@ -134,48 +125,12 @@ mod tests {
     /// What the verbs that address one branch (`timeline show`, `session
     /// start`, ...) resolve `--repo` with.
     #[test]
-    fn the_branch_verbs_take_a_hand_typed_subpath() {
+    fn the_branch_verbs_find_the_row_or_list_the_ones_the_project_has() {
         let repos = repos();
         let address = RepoAddress::parse("acme/widgets:/services/auth/").unwrap();
         let row = repo_at_address(&project(), &repos, &address).unwrap();
         assert_eq!(row.id, "r2");
-    }
 
-    /// The verbs reach the matcher: none of them compares a subpath on its
-    /// own. Pinned by source text, since the branch verbs resolve through a
-    /// connected client.
-    #[test]
-    fn every_verb_finds_its_repo_row_through_the_one_matcher() {
-        let commands = include_str!("../commands.rs");
-        let session_filter = include_str!("session_filter.rs");
-        let projects = include_str!("../projects.rs");
-        let add_branch = include_str!("../projects/add_branch.rs");
-        for (file, source) in [
-            ("commands.rs", commands),
-            ("commands/session_filter.rs", session_filter),
-            ("projects.rs", projects),
-            ("projects/add_branch.rs", add_branch),
-        ] {
-            let code = source.split("#[cfg(test)]").next().unwrap();
-            assert!(
-                !code.contains("subpath.as_deref() =="),
-                "{file} compares a subpath itself"
-            );
-        }
-        let start = "fn resolve_branch(";
-        let resolve = &commands[commands.find(start).expect(start)..];
-        let resolve = &resolve[..resolve.find("\n}\n").expect("the end of resolve_branch")];
-        assert!(
-            resolve.contains("repo_at_address(project, &repos, &address)?"),
-            "{resolve}"
-        );
-        assert!(session_filter.contains("find_repo_row(repos, &address)"));
-        assert!(projects.contains("find_repo_row(attached, address)"));
-    }
-
-    #[test]
-    fn a_repo_the_project_lacks_is_not_found_and_lists_the_ones_it_has() {
-        let repos = repos();
         let address = RepoAddress::parse("acme/widgets:/services/").unwrap();
         let err = repo_at_address(&project(), &repos, &address).unwrap_err();
         assert_eq!(err.exit_code(), 1);

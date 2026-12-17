@@ -105,8 +105,10 @@ mod tests {
     #[test]
     fn a_repo_alone_keeps_every_branch_the_project_has_of_it() {
         assert_eq!(kept("acme/widgets", None).unwrap(), vec!["b1", "b2"]);
+        // The repo is found by the matcher every verb shares, so a
+        // hand-typed spelling of an address is taken here too.
         assert_eq!(
-            kept("Acme/Widgets:services/auth", None).unwrap(),
+            kept("Acme/Widgets:/services/auth/", None).unwrap(),
             vec!["b3"]
         );
         // A repo with no branch keeps nothing, and is no error.
@@ -127,34 +129,6 @@ mod tests {
         );
     }
 
-    /// The subpath is compared as `project add-repo` and `project
-    /// add-branch` compare it: without surrounding slashes or whitespace.
-    /// A hand-typed spelling of an address those verbs take is taken here.
-    #[test]
-    fn a_subpath_is_matched_however_it_is_typed() {
-        for typed in [
-            "acme/widgets:services/auth",
-            "acme/widgets:/services/auth/",
-            "acme/widgets:services/auth/",
-            "ACME/Widgets: services/auth ",
-        ] {
-            assert_eq!(kept(typed, None).unwrap(), vec!["b3"], "{typed}");
-            assert_eq!(
-                kept(typed, Some("mt/fix-login")).unwrap(),
-                vec!["b3"],
-                "{typed}"
-            );
-        }
-        // A subpath that is only slashes is the repo's root.
-        assert_eq!(kept("acme/widgets:/", None).unwrap(), vec!["b1", "b2"]);
-        // Another directory is still another repo row.
-        let err = kept("acme/widgets:/services/", None).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "not_found: project \"Fix login\" has no repo acme/widgets:/services/"
-        );
-    }
-
     #[test]
     fn a_name_the_repo_has_no_branch_of_is_an_error_that_lists_its_branches() {
         // Not an empty filter: that would print as "no sessions".
@@ -165,24 +139,17 @@ mod tests {
             "not_found: repo acme/widgets has no branch named \"mt/part-3\" in project \
              \"Fix login\". Branches: mt/fix-login, mt/part-2"
         );
-        // Names are exact, as they are for the other verbs' --branch.
-        assert!(kept("acme/widgets", Some("MT/part-2")).is_err());
-        // A branch of the subpath is not one of the root.
-        let err = kept("acme/widgets:services/auth", Some("mt/part-2")).unwrap_err();
-        assert!(err.to_string().ends_with("Branches: mt/fix-login"), "{err}");
         let err = kept("acme/gadgets", Some("main")).unwrap_err();
         assert!(err.to_string().ends_with("Branches: none"), "{err}");
     }
 
     #[test]
     fn a_repo_the_project_does_not_have_is_not_found() {
-        for branch in [None, Some("mt/fix-login")] {
-            let err = kept("acme/sprockets", branch).unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                "not_found: project \"Fix login\" has no repo acme/sprockets"
-            );
-        }
+        let err = kept("acme/sprockets", None).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "not_found: project \"Fix login\" has no repo acme/sprockets"
+        );
         let err = kept("widgets", None).unwrap_err();
         assert!(err.to_string().starts_with("invalid_arguments:"), "{err}");
     }

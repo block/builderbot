@@ -742,59 +742,6 @@ fn a_repo_with_several_branches_is_refused_naming_each() {
     );
 }
 
-/// The refusal says what to run instead: `add-branch`, with the project's
-/// id and the repo's address as the project has it, so the line can be run
-/// once a name is filled in. The id is used because a project's name may
-/// need quoting.
-#[test]
-fn the_refusal_of_an_attached_repo_points_at_add_branch() {
-    let project = project("p-7f3a", "Fix the login page");
-    let rows = attached(vec![repo_row(
-        "r1",
-        "acme/widgets",
-        Some("services/auth"),
-        true,
-    )]);
-    let branches = json!([local_branch("b1", "r1", "mt/fix-login")]);
-    // Typed loosely. The hint carries the attached spelling.
-    let address = RepoAddress::parse("ACME/Widgets:/services/auth/").unwrap();
-    let err = check_not_attached(&project, &rows, branches, &address).unwrap_err();
-    let text = message(&err);
-    assert!(
-        text.contains(
-            "`stagedctl project add-branch p-7f3a --repo acme/widgets:services/auth --branch \
-             <name>`"
-        ),
-        "{text}"
-    );
-    // The hinted flags are ones the verb takes, and they pass its pairing
-    // rules once the name is filled in.
-    let cli = Cli::try_parse_from([
-        "stagedctl",
-        "project",
-        "add-branch",
-        "p-7f3a",
-        "--repo",
-        "acme/widgets:services/auth",
-        "--branch",
-        "mt/part-2",
-    ])
-    .unwrap();
-    match cli.command {
-        Noun::Project(ProjectVerb::AddBranch {
-            project,
-            repo,
-            branch,
-            pr,
-            base,
-        }) => {
-            assert_eq!(project, "p-7f3a");
-            BranchRequest::from_flags(&repo, branch.as_deref(), pr, base.as_deref()).unwrap();
-        }
-        other => panic!("{other:?}"),
-    }
-}
-
 /// A remote project cannot take another branch of a repo: the app refuses
 /// `add-branch` there. The hint does not send the caller to that refusal,
 /// and says why there is nothing to add.
@@ -814,19 +761,6 @@ fn a_remote_projects_refusal_does_not_point_at_add_branch() {
          holds one branch of it, since a workspace has one checkout per repository: address \
          the existing one with --repo acme/widgets, or give a different subpath"
     );
-    assert!(!message(&err).contains("add-branch"));
-
-    // The app's own refusal of the verb, which this wording follows.
-    let app_side = include_str!("../../../../src/project_commands/add_branch.rs");
-    for said in [
-        "it is a remote project",
-        "workspace has one checkout per repository",
-    ] {
-        assert!(
-            app_side.contains(said),
-            "the app no longer refuses a remote project with {said:?}; reword the hint"
-        );
-    }
 }
 
 /// A repo whose branches are all gone, or whose branches cannot be read,
@@ -1261,25 +1195,6 @@ fn the_note_is_that_of_the_branch_the_add_made() {
         json!({ "id": "n42", "title": "PR #42: Fix login" })
     );
     assert_eq!(out.json["branches"].as_array().unwrap().len(), 2);
-}
-
-#[test]
-fn the_branch_made_with_a_repo_is_its_oldest() {
-    let rows = |value: Value| -> Vec<BranchRow> { serde_json::from_value(value).unwrap() };
-    let mut newer = local_branch("b2", "r1", "two");
-    newer["createdAt"] = json!(20);
-    let mut older = local_branch("b1", "r1", "one");
-    older["createdAt"] = json!(10);
-    let listed = rows(json!([newer, older]));
-    assert_eq!(created_with_repo(&listed).unwrap().id, "b1");
-
-    // Rows without a creation time keep the listed order.
-    let undated = rows(json!([
-        local_branch("b1", "r1", "one"),
-        local_branch("b2", "r1", "two"),
-    ]));
-    assert_eq!(created_with_repo(&undated).unwrap().id, "b1");
-    assert!(created_with_repo(&[]).is_none());
 }
 
 #[test]

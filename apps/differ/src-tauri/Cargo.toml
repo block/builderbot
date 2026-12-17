@@ -27,6 +27,6 @@ git-diff = { path = "../../../crates/git-diff" }
 
 # macOS font enumeration
 [target.'cfg(target_os = "macos")'.dependencies]
-core-text = "20"
+core-text = "22"
 
 [workspace]

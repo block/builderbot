@@ -32,11 +32,14 @@
 -->
 <script lang="ts" module>
   /** How many times its size the icon is drawn, before the rotor scales it
-   *  back. 10 is the smallest factor at which the turning icon measured as
-   *  steady and as sharp as one redrawn every frame, at every size in use;
-   *  the stylesheet's 10, 0.1 and 500 (ten halves, as a percentage of the
-   *  frame) are this number. */
-  const SCALE = 10;
+   *  back, at every display density. At 6 the turning icon measures as sharp
+   *  as one redrawn every frame at every size in use, and on a 2x display its
+   *  ink varies over a turn within half a point of a redrawn icon's. On a 1x
+   *  display it varies about twice as much at 11px and 12px; it takes 10 to
+   *  match there, and the layer's memory grows with the square of the
+   *  factor. The stylesheet's 6, 0.166667 and 300 (six halves, as a
+   *  percentage of the frame) are this number. */
+  const SCALE = 6;
 
   /** The stroke's edge as SCALE steps across one device pixel, widest first:
    *  how far each step's edge sits outside the true edge, in device pixels,
@@ -181,8 +184,12 @@
 
   /* The rotor sits on the frame's corner, where the SMIL spinner's SVG sat,
      and turns about the frame's centre: out to the centre, turn, down to a
-     tenth, and back by the drawing's own half. The keyframes repeat the
+     sixth, and back by the drawing's own half. The keyframes repeat the
      whole list and differ only in the angle.
+
+     The sixth is written to six places because that is all the production
+     CSS minifier keeps of any longer form. It leaves the icon two parts in a
+     million over its size, which at 24px is 0.00005px.
 
      Both distances are lengths because WebKit rounds everything else they
      could be for a composited layer: a `transform-origin` to a whole device
@@ -196,9 +203,9 @@
 
      The drawing hangs down and right of that corner, and the layer with it.
      Centred on the pivot instead, the layer reaches up and left of the icon
-     by five times its size, and WebKit stops drawing a layer that reaches
-     past the top or left of the window like that: the icon goes missing
-     near those edges.
+     by two and a half times its size, and WebKit stops drawing a layer that
+     reaches past the top or left of the window like that: the icon goes
+     missing near those edges.
 
      It is one `transform` and not the `translate`, `rotate` and `scale`
      properties around a shorter one: the production CSS minifier folds
@@ -218,7 +225,7 @@
     width: 0;
     height: 0;
     transform-origin: 0 0;
-    transform: translate(50cqw, 50cqh) scale(0.1) translate(-500cqw, -500cqh);
+    transform: translate(50cqw, 50cqh) scale(0.166667) translate(-300cqw, -300cqh);
     animation: spinner-rotate 1s linear infinite paused;
   }
 
@@ -234,7 +241,7 @@
     width: 0;
     height: 0;
     transform-origin: 0 0;
-    transform: scale(10);
+    transform: scale(6);
   }
 
   .spinner-svg {
@@ -264,8 +271,9 @@
     }
   }
 
-  /* The true stroke is 2 view box units wide. At 10px on a 1x display it is
-     under a device pixel, and the narrowest step would come out negative. */
+  /* The true stroke is 2 view box units wide. Under 9.7px on a 1x display
+     that is less of a device pixel than the narrowest step gives up, and the
+     step would come out negative. */
   .spinner-soft path {
     stroke-width: max(
       0px,
@@ -279,10 +287,10 @@
 
   @keyframes spinner-rotate {
     from {
-      transform: translate(50cqw, 50cqh) rotate(0deg) scale(0.1) translate(-500cqw, -500cqh);
+      transform: translate(50cqw, 50cqh) rotate(0deg) scale(0.166667) translate(-300cqw, -300cqh);
     }
     to {
-      transform: translate(50cqw, 50cqh) rotate(360deg) scale(0.1) translate(-500cqw, -500cqh);
+      transform: translate(50cqw, 50cqh) rotate(360deg) scale(0.166667) translate(-300cqw, -300cqh);
     }
   }
 

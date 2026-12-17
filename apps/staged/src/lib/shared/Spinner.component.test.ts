@@ -20,7 +20,10 @@ import {
 // edges), not something jsdom can show.
 
 /** How many times its size the icon is drawn; the keyframes scale it back. */
-const SCALE = 10;
+const SCALE = 6;
+/** The scale back, as the stylesheet can carry it: the production minifier
+ *  keeps six places, so the icon comes out two parts in a million large. */
+const SCALE_BACK = Number((1 / SCALE).toFixed(6));
 
 // Read as source: jsdom applies no component stylesheet.
 const style = spinnerSource.slice(spinnerSource.indexOf('<style>'));
@@ -311,9 +314,9 @@ const HOSTS: {
 // The SMIL spinner was one SVG in the outer box, so a host's rule for SVGs
 // was the icon's size and its footprint. A button that sizes its SVGs with
 // `!important` once left the turning icon a speck circling an empty button:
-// the drawing was meant to be laid out ten times `size`, the host's rule won,
-// and the transform went on scaling it by a tenth. Here every part follows
-// whatever the host lays an SVG out at.
+// the drawing was meant to be laid out several times `size`, the host's rule
+// won, and the transform went on scaling it back down. Here every part
+// follows whatever the host lays an SVG out at.
 describe('Spinner in a host that sizes its SVGs', () => {
   /** The size an SVG is laid out at: a stylesheet's where one sizes it,
    *  else its attributes. */
@@ -327,7 +330,9 @@ describe('Spinner in a host that sizes its SVGs', () => {
   }
 
   /** The size the icon is drawn: the drawing as laid out, magnified by the
-   *  lens and scaled back by the rotor. */
+   *  lens and scaled back by the rotor. The two cancel to the six places of
+   *  SCALE_BACK, which is why sizes are compared to a ten-thousandth of a
+   *  pixel. */
   function drawn(): [number, number] {
     const lensScale = Number(/transform: scale\(([\d.]+)\);/.exec(rule('.spinner-lens'))![1]);
     const rotorScale = Number(/ scale\(([\d.]+)\) /.exec(rule('.spinner-rotor'))![1]);
@@ -380,7 +385,7 @@ describe('Spinner in a host that sizes its SVGs', () => {
     layOut();
 
     expect(laidOut(sizer())).toEqual([12, 12]);
-    expect(drawn()).toEqual([12, 12]);
+    for (const side of drawn()) expect(side).toBeCloseTo(12, 4);
   });
 
   describe.each(HOSTS)('$site, size $spinner', (host) => {
@@ -403,8 +408,8 @@ describe('Spinner in a host that sizes its SVGs', () => {
     it(`is drawn ${host.icon}px`, () => {
       expect(laidOut(drawing())).toEqual([host.icon, host.icon]);
       const [width, height] = drawn();
-      expect(width).toBeCloseTo(host.icon, 9);
-      expect(height).toBeCloseTo(host.icon, 9);
+      expect(width).toBeCloseTo(host.icon, 4);
+      expect(height).toBeCloseTo(host.icon, 4);
     });
 
     it('still has its arc', () => {
@@ -422,7 +427,7 @@ describe('Spinner in a host that sizes its SVGs', () => {
   it('follows the host when its rule changes', () => {
     renderInButton(HOSTS[0]);
     layOut();
-    expect(drawn()[0]).toBeCloseTo(13, 9);
+    expect(drawn()[0]).toBeCloseTo(13, 4);
 
     const button = target.querySelector('button')!;
     button.classList.add('[&_svg]:!size-3');
@@ -430,7 +435,7 @@ describe('Spinner in a host that sizes its SVGs', () => {
     layOut();
 
     expect(laidOut(sizer())).toEqual([9.75, 9.75]);
-    expect(drawn()[0]).toBeCloseTo(9.75, 9);
+    expect(drawn()[0]).toBeCloseTo(9.75, 4);
     expect(Number(soft()[0].style.getPropertyValue('--spinner-unit'))).toBeCloseTo(48 / 9.75, 6);
   });
 
@@ -482,7 +487,7 @@ describe('Spinner soft edges', () => {
 
   beforeEach(() => engine('Apple Computer, Inc.'));
 
-  it('draws the stroke as ten steps across one device pixel', () => {
+  it('draws the stroke as six steps across one device pixel', () => {
     render({ size: 12 });
 
     expect(soft()).toHaveLength(1);
@@ -496,18 +501,24 @@ describe('Spinner soft edges', () => {
     expect(offsets[0]).toBeGreaterThan(0.4);
     expect(offsets[0]).toBeLessThan(0.5);
     for (let index = 1; index < offsets.length; index++) {
-      expect(offsets[index - 1] - offsets[index]).toBeCloseTo(offsets[0] / 4.5, 3);
+      expect(offsets[index - 1] - offsets[index]).toBeCloseTo(offsets[0] / ((SCALE - 1) / 2), 3);
     }
     offsets.forEach((offset, index) => {
       expect(offset + offsets[offsets.length - 1 - index]).toBeCloseTo(0, 6);
     });
+
+    // The steps the 6x drawing was measured with.
+    const measured = [0.4046, 0.2428, 0.0809, -0.0809, -0.2428, -0.4046];
+    offsets.forEach((offset, index) => expect(offset).toBeCloseTo(measured[index], 3));
+    const opacities = [1 / 6, 1 / 5, 1 / 4, 1 / 3, 1 / 2, 1];
+    steps.forEach((step, index) => expect(step.opacity).toBeCloseTo(opacities[index], 3));
   });
 
   it('stacks the steps so each carries the same weight', () => {
     render();
 
     // Painted in order, a step shows through whatever the later, narrower
-    // ones leave uncovered: 1/10 of the first, 1/9 of the rest, and so on.
+    // ones leave uncovered: 1/6 of the first, 1/5 of the rest, and so on.
     let uncovered = 1;
     const weights = edges().map((step) => {
       const weight = step.opacity * uncovered;
@@ -931,10 +942,10 @@ describe('Spinner stylesheet', () => {
   });
 
   /** The rotor's transform at an angle: out to the centre, turn, down to a
-   *  tenth, back by half the drawing. Halves of the frame as container
+   *  sixth, back by half the drawing. Halves of the frame as container
    *  units. */
   const turned = (angle: string) =>
-    `transform: translate(50cqw, 50cqh) ${angle}scale(${1 / SCALE}) translate(-${50 * SCALE}cqw, -${50 * SCALE}cqh);`;
+    `transform: translate(50cqw, 50cqh) ${angle}scale(${SCALE_BACK}) translate(-${50 * SCALE}cqw, -${50 * SCALE}cqh);`;
 
   it('turns about the centre of the frame, which it reaches by lengths', () => {
     expect(rule('from')).toBe(turned('rotate(0deg) '));
@@ -980,8 +991,10 @@ describe('Spinner stylesheet', () => {
   });
 
   it('rests with the icon its own size and in its own place', () => {
-    // With no turn, half the frame out and ten halves back at a tenth
-    // cancel, and so do the lens and the rotor's scale.
+    // With no turn, half the frame out and six halves back at a sixth
+    // cancel, and so do the lens and the rotor's scale: both to the six
+    // places a sixth is written to, which is a ten-thousandth of a percent
+    // of the frame and two parts in a million of the icon's size.
     const rotor = rule('.spinner-rotor');
     expect(rotor).toContain(turned(''));
     const [, out, scale, back] =
@@ -989,8 +1002,10 @@ describe('Spinner stylesheet', () => {
         .exec(rotor)!
         .map(Number);
     const lensScale = Number(/transform: scale\((\d+)\);/.exec(rule('.spinner-lens'))![1]);
-    expect(out - scale * back).toBeCloseTo(0, 12);
-    expect(scale * lensScale).toBeCloseTo(1, 12);
+    expect(Math.abs(out - scale * back)).toBeLessThan(0.00011);
+    expect(Math.abs(scale * lensScale - 1)).toBeLessThan(0.0000021);
+    expect(scale).toBe(SCALE_BACK);
+    expect(back).toBe(50 * SCALE);
     expect(lensScale).toBe(SCALE);
   });
 
@@ -1002,8 +1017,8 @@ describe('Spinner stylesheet', () => {
         .trim();
     expect(at('min-resolution: 1.5dppx')).toBe('--spinner-device-px: 0.5;');
     expect(at('min-resolution: 2.5dppx')).toBe('--spinner-device-px: 0.3333;');
-    // Never a negative width: at 10px on a 1x display the narrowest step
-    // would be one.
+    // Never a negative width: under 9.7px on a 1x display the narrowest
+    // step would be one.
     expect(rule('.spinner-soft path')).toBe(
       'stroke-width: max( 0px, calc(2px + var(--spinner-edge) * var(--spinner-unit) * var(--spinner-device-px) * 1px) );'
     );

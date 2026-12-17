@@ -109,6 +109,7 @@ vi.mock('../layout/TopBarPortal.svelte', () => import('../sessions/testStubs/Emp
 
 import ProjectsList from './ProjectsList.svelte';
 import ProjectsSidebar from './ProjectsSidebar.svelte';
+import { projectsListViewState } from './projectsListViewState.svelte';
 
 function project(index: number): Project {
   return {
@@ -186,6 +187,8 @@ beforeEach(() => {
 
 afterEach(async () => {
   await clear();
+  projectsListViewState.searchQuery = '';
+  vi.restoreAllMocks();
   delete (globalThis as Partial<typeof globalThis>).ResizeObserver;
 });
 
@@ -234,5 +237,99 @@ describe.each([
     // And the next project's is another, not one that was already there.
     await openAndClose(2);
     expect(parked() - closed).toBe(2 * one);
+  });
+});
+
+// A sidebar row is its own menu trigger. A trigger renders a
+// `display: contents` wrapper round what it is given unless it is handed the
+// element through `child`, and with one round every row WebKit took seconds
+// to show a few hundred rows again when a search cleared (measured with
+// scripts/board-perf: 0.7 s for 200 rows and 2.5 to 3 s for 500, against
+// 0.2 s and 0.3 to 0.7 s without). jsdom cannot time that, so these
+// hold the structure: no element between the list and a row, the search's
+// `hidden` on the row itself, and the menu closing as it did with the
+// wrapper.
+describe('the sidebar’s project rows', () => {
+  const rows = (root: HTMLElement) => [...root.querySelectorAll<HTMLElement>('.project-row')];
+
+  it('are children of the list, with no element round each', async () => {
+    const root = await show(ProjectsSidebar as Component, 6);
+    const list = root.querySelector<HTMLElement>('.project-rows')!;
+
+    expect(rows(root)).toHaveLength(6);
+    expect([...list.children]).toEqual(rows(root));
+    for (const row of rows(root)) {
+      // The row is the trigger: the menu's slot and bits-ui's marker are on
+      // the button, which is still the Tab stop it was.
+      expect(row.tagName).toBe('BUTTON');
+      expect(row.getAttribute('data-slot')).toBe('context-menu-trigger');
+      expect(row.hasAttribute('data-context-menu-trigger')).toBe(true);
+      expect(row.tabIndex).toBe(0);
+      expect(row.hasAttribute('tabindex')).toBe(false);
+    }
+    // Nowhere in the sidebar: a `display: contents` trigger is the wrapper.
+    expect(root.querySelector('[data-slot="context-menu-trigger"]:not(.project-row)')).toBeNull();
+  });
+
+  it('are hidden by a search on the row itself, and shown again when it clears', async () => {
+    const root = await show(ProjectsSidebar as Component, 12);
+
+    projectsListViewState.searchQuery = 'Project 1';
+    await settle();
+
+    const shown = rows(root).filter((row) => !row.hidden);
+    expect(shown.map((row) => row.dataset.projectId).sort()).toEqual(['p1', 'p10', 'p11', 'p12']);
+    // Each row carries its own `hidden`; nothing above a row does.
+    for (const row of rows(root)) expect(row.closest('[hidden]')).toBe(row.hidden ? row : null);
+
+    projectsListViewState.searchQuery = '';
+    await settle();
+    expect(root.querySelectorAll('[hidden]')).toHaveLength(0);
+  });
+
+  it('keep their menu open, and acting on its project, when a search hides the row', async () => {
+    const root = await show(ProjectsSidebar as Component, 12);
+    const row = rows(root).find((el) => el.dataset.projectId === 'p2')!;
+
+    rightClick(row);
+    await settle();
+    projectsListViewState.searchQuery = 'Project 1';
+    await settle();
+
+    expect(row.hidden).toBe(true);
+    expect(menus()).toHaveLength(1);
+    expect(menus()[0].getAttribute('data-state')).toBe('open');
+    const { projectActions } = await import('./projectActions.svelte');
+    vi.mocked(projectActions.markProjectUnread).mockClear();
+    [...menus()[0].querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      .find((el) => el.textContent?.trim() === 'Mark as Unread')!
+      .dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await vi.waitFor(() => expect(menus()).toHaveLength(0));
+    expect(vi.mocked(projectActions.markProjectUnread).mock.calls.map(([p]) => p.id)).toEqual([
+      'p2',
+    ]);
+  });
+
+  it('give focus back to what had it when their menu closes, not to the row', async () => {
+    // jsdom lays nothing out, and an element with no box is no Tab stop to
+    // bits-ui, which focuses a trigger on close only when it is one. Give
+    // every element a box, as a browser does.
+    vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(
+      () => [new DOMRect(0, 0, 10, 10)] as unknown as DOMRectList
+    );
+    const root = await show(ProjectsSidebar as Component, 3);
+    const field = root.querySelector<HTMLInputElement>('.search-field input')!;
+    field.focus();
+
+    rightClick(rows(root)[1]);
+    await settle();
+    expect(menus()[0].contains(document.activeElement)).toBe(true);
+    menus()[0].dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    );
+    await vi.waitFor(() => expect(menus()).toHaveLength(0));
+    await settle();
+
+    expect(document.activeElement).toBe(field);
   });
 });

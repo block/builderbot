@@ -635,82 +635,92 @@
                       ? transferringTitle(projectsDataStore.transferringProjects.get(project.id))
                       : undefined}
                 <ContextMenu.Root lazy>
-                  <!-- Hidden here, on the display: contents wrapper, not on the
-                       row inside it: WebKit re-shows children of a contents
-                       element superlinearly (100 rows ~550 ms vs ~27 ms). -->
-                  <ContextMenu.Trigger
-                    class="contents"
-                    hidden={projectRank !== null && !projectRank.has(project.id)}
-                  >
-                    <!-- The flex item, the trigger being display: contents, so
-                         the rank's `order` goes here. -->
-                    <button
-                      class="project-row project-item"
-                      style:order={rowOrder.orderOf(project.id)}
-                      data-project-id={project.id}
-                      use:scrollIfActive={layerProjectId === project.id}
-                      class:active={layerProjectId === project.id}
-                      onclick={() => openProject(project.id)}
-                    >
-                      <ProjectRowContent
-                        {project}
-                        matchReason={matchReasons.get(project.id)}
-                        matchTerms={searchTerms}
-                      />
-                      <div class="row-status">
-                        {#if status.runActionPhase === 'running' && busy}
-                          <span
-                            class="status-running"
-                            title={busyTitle}
-                            in:fade={{ duration: 300, delay: 150 }}
-                            out:fade={{ duration: 150 }}
-                          >
-                            <SineWave size={12} />
-                            <Spinner size={12} />
-                          </span>
-                        {:else if status.runActionPhase === 'running'}
-                          <span
-                            class="status-running"
-                            in:fade={{ duration: 300, delay: 150 }}
-                            out:fade={{ duration: 150 }}
-                          >
-                            <SineWave size={12} />
-                          </span>
-                        {:else if status.kind === 'runAction' || busy}
-                          <span
-                            class="status-running"
-                            title={busyTitle}
-                            in:fade={{ duration: 300, delay: 150 }}
-                            out:fade={{ duration: 150 }}
-                          >
-                            <Spinner size={12} />
-                          </span>
-                        {:else if status.kind === 'disconnected'}
-                          {@const label = disconnectedLabel(
-                            disconnectedSessionsStore.projectReconcileState(project.id)
-                          )}
-                          <span
-                            class="status-disconnected"
-                            title={label}
-                            aria-label={label}
-                            in:fade={{ duration: 300, delay: 150 }}
-                            out:fade={{ duration: 150 }}
-                          >
-                            <CloudOff size={12} />
-                          </span>
-                        {:else if status.kind === 'unread'}
-                          <span
-                            class="status-unread-dot"
-                            aria-label="Unread updates"
-                            in:fade={{ duration: 300, delay: 150 }}
-                            out:fade={{ duration: 150 }}
-                          ></span>
-                        {/if}
-                      </div>
-                    </button>
+                  <!-- The row is its own trigger (`child`), with no element
+                       round it, and a search hides the row itself. A trigger
+                       otherwise renders a `display: contents` wrapper, and
+                       with one round every row WebKit took 0.7 s to show 200
+                       rows again when a search cleared and 2.5 to 3 s for
+                       500, against 0.2 s and 0.3 to 0.7 s for rows that are
+                       children of the list (scripts/board-perf, pinned
+                       board). `focusOnClose` keeps the menu closing as it
+                       did when the wrapper, which is no Tab stop, was the
+                       trigger. -->
+                  <ContextMenu.Trigger>
+                    {#snippet child({ props })}
+                      <!-- `tabindex` after the spread: bits-ui gives a trigger
+                           -1, which would take the row out of the Tab order. -->
+                      <button
+                        {...props}
+                        tabindex={null}
+                        class={['project-row project-item', props.class]}
+                        hidden={projectRank !== null && !projectRank.has(project.id)}
+                        style:order={rowOrder.orderOf(project.id)}
+                        data-project-id={project.id}
+                        use:scrollIfActive={layerProjectId === project.id}
+                        class:active={layerProjectId === project.id}
+                        onclick={() => openProject(project.id)}
+                      >
+                        <ProjectRowContent
+                          {project}
+                          matchReason={matchReasons.get(project.id)}
+                          matchTerms={searchTerms}
+                        />
+                        <div class="row-status">
+                          {#if status.runActionPhase === 'running' && busy}
+                            <span
+                              class="status-running"
+                              title={busyTitle}
+                              in:fade={{ duration: 300, delay: 150 }}
+                              out:fade={{ duration: 150 }}
+                            >
+                              <SineWave size={12} />
+                              <Spinner size={12} />
+                            </span>
+                          {:else if status.runActionPhase === 'running'}
+                            <span
+                              class="status-running"
+                              in:fade={{ duration: 300, delay: 150 }}
+                              out:fade={{ duration: 150 }}
+                            >
+                              <SineWave size={12} />
+                            </span>
+                          {:else if status.kind === 'runAction' || busy}
+                            <span
+                              class="status-running"
+                              title={busyTitle}
+                              in:fade={{ duration: 300, delay: 150 }}
+                              out:fade={{ duration: 150 }}
+                            >
+                              <Spinner size={12} />
+                            </span>
+                          {:else if status.kind === 'disconnected'}
+                            {@const label = disconnectedLabel(
+                              disconnectedSessionsStore.projectReconcileState(project.id)
+                            )}
+                            <span
+                              class="status-disconnected"
+                              title={label}
+                              aria-label={label}
+                              in:fade={{ duration: 300, delay: 150 }}
+                              out:fade={{ duration: 150 }}
+                            >
+                              <CloudOff size={12} />
+                            </span>
+                          {:else if status.kind === 'unread'}
+                            <span
+                              class="status-unread-dot"
+                              aria-label="Unread updates"
+                              in:fade={{ duration: 300, delay: 150 }}
+                              out:fade={{ duration: 150 }}
+                            ></span>
+                          {/if}
+                        </div>
+                      </button>
+                    {/snippet}
                   </ContextMenu.Trigger>
                   <ContextMenu.Content
                     class="min-w-[172px]"
+                    focusOnClose="previous"
                     onCloseAutoFocus={movedRowFocus.menuClosed}
                   >
                     <ContextMenu.Item onSelect={() => projectActions.markProjectUnread(project)}>
@@ -881,12 +891,10 @@
     gap: 4px;
   }
 
-  /* The search hides project rows by their `display: contents` context-menu
-     trigger. The `.contents` utility outranks the UA's [hidden] rule, so
-     restate display: none here rather than lean on Tailwind preflight's
-     `[hidden] { display: none !important }`. Matched by the slot the shadcn
-     wrapper sets, not the class string passed to it. */
-  .projects-list :global([data-slot='context-menu-trigger'][hidden]) {
+  /* The search hides a project row with `hidden`. The row's own `display`
+     outranks the UA's [hidden] rule, so restate display: none here rather
+     than lean on Tailwind preflight's `[hidden] { display: none !important }`. */
+  .project-row[hidden] {
     display: none;
   }
 

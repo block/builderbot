@@ -12,8 +12,13 @@ import {
 // context. jsdom lays nothing out and applies no component stylesheet, so the
 // viewport is a hand-driven observer and the rotor's `spinning` class stands
 // for the running animation; the stylesheet itself is checked as source at
-// the end. That the rotation centre holds still in WebKit is a browser check
-// (see the commit that introduced the rotor), not something jsdom can show.
+// the end. That the rotation centre holds still in WebKit, and that the
+// turning icon is as sharp as one redrawn every frame, are browser checks (see
+// the commits that introduced the rotor and its soft edges), not something
+// jsdom can show.
+
+/** How many times its size the icon is drawn; the keyframes scale it back. */
+const SCALE = 10;
 
 type Mounted = ReturnType<typeof mount>;
 let mounted: Mounted[] = [];
@@ -42,6 +47,13 @@ const rotors = () => [...target.querySelectorAll<HTMLElement>('.spinner-rotor')]
 const outer = () => outers()[0];
 const rotor = () => rotors()[0];
 const spinning = () => rotors().map((el) => el.classList.contains('spinning'));
+const soft = () => [...target.querySelectorAll<SVGGElement>('g.spinner-soft')];
+const plain = () => [...target.querySelectorAll<SVGPathElement>('path.spinner-plain')];
+
+/** The engine the page says it is: WebKit names Apple as its vendor. */
+function engine(vendor: string): void {
+  vi.spyOn(navigator, 'vendor', 'get').mockReturnValue(vendor);
+}
 
 /** What the viewport observer says about every mounted spinner. */
 function intersect(intersecting: boolean, ...elements: Element[]): void {
@@ -97,21 +109,37 @@ describe('Spinner markup', () => {
     render();
 
     expect(rotor().style.width).toBe('16px');
-    expect(target.querySelector('svg')!.getAttribute('width')).toBe('16');
+    expect(target.querySelector('svg')!.getAttribute('width')).toBe(String(16 * SCALE));
   });
 
-  it.each([10, 11, 12, 13, 14, 16, 20, 24])('turns a %ipx square holding a %ipx icon', (size) => {
-    render({ size });
+  it.each([10, 11, 12, 13, 14, 16, 20, 24])(
+    'turns a %ipx square holding the icon drawn ten times that',
+    (size) => {
+      render({ size });
 
-    // The rotor is the pivot: exactly square, sized inline so no stylesheet
-    // or flex parent has a say, with the icon filling it.
-    expect(rotor().style.width).toBe(`${size}px`);
-    expect(rotor().style.height).toBe(`${size}px`);
-    const svg = rotor().querySelector('svg')!;
-    expect(svg.getAttribute('width')).toBe(String(size));
-    expect(svg.getAttribute('height')).toBe(String(size));
-    expect(rotor().children).toHaveLength(1);
-    expect(outer().children).toHaveLength(1);
+      // The rotor is the pivot and the layout: exactly square, sized inline
+      // so no stylesheet or flex parent has a say.
+      expect(rotor().style.width).toBe(`${size}px`);
+      expect(rotor().style.height).toBe(`${size}px`);
+      expect(rotor().style.margin).toBe('');
+      // The drawing is SCALE times the rotor on both axes, or it would turn
+      // off centre once the keyframes scale it back.
+      const svg = rotor().querySelector('svg')!;
+      expect(svg.getAttribute('width')).toBe(String(size * SCALE));
+      expect(svg.getAttribute('height')).toBe(String(size * SCALE));
+      expect(rotor().children).toHaveLength(1);
+      expect(outer().children).toHaveLength(1);
+    }
+  );
+
+  it('sizes the drawing inline, out of reach of a stylesheet that sizes SVGs', () => {
+    // Buttons, menu items and badges give the SVGs inside them a width and
+    // height; a rule like that beats the attributes but not an inline style.
+    render({ size: 12 });
+
+    const svg = target.querySelector('svg')!;
+    expect(svg.style.width).toBe(`${12 * SCALE}px`);
+    expect(svg.style.height).toBe(`${12 * SCALE}px`);
   });
 
   it('hides itself from assistive technology and carries the caller classes on the outer box', () => {
@@ -147,7 +175,131 @@ describe('Spinner markup', () => {
     expect(rotor()).toBe(before);
     expect(rotor().style.width).toBe('20px');
     expect(rotor().style.height).toBe('20px');
-    expect(target.querySelector('svg')!.getAttribute('width')).toBe('20');
+    const svg = target.querySelector('svg')!;
+    expect(svg.getAttribute('width')).toBe(String(20 * SCALE));
+    expect(svg.style.width).toBe(`${20 * SCALE}px`);
+    expect(svg.style.height).toBe(`${20 * SCALE}px`);
+  });
+});
+
+// WebKit turns one bitmap of the icon, SCALE times its size, on the
+// compositor. The soft edges are what that bitmap needs to come out as sharp
+// and as steady as a redrawn icon; only a turning icon has them.
+describe('Spinner soft edges', () => {
+  const edges = () =>
+    [...soft()[0].querySelectorAll('path')].map((path) => ({
+      d: path.getAttribute('d'),
+      offset: Number(path.style.getPropertyValue('--spinner-edge')),
+      opacity: Number(path.getAttribute('stroke-opacity')),
+    }));
+
+  beforeEach(() => engine('Apple Computer, Inc.'));
+
+  it('has none while paused', () => {
+    render();
+
+    expect(spinning()).toEqual([false]);
+    expect(soft()).toHaveLength(0);
+    expect(plain()).toHaveLength(1);
+  });
+
+  it('draws the stroke as ten steps across one device pixel while it turns', () => {
+    render({ size: 12 });
+    intersect(true);
+
+    expect(soft()).toHaveLength(1);
+    const steps = edges();
+    expect(steps).toHaveLength(SCALE);
+    expect(new Set(steps.map((step) => step.d))).toEqual(new Set(['M21 12a9 9 0 1 1-6.219-8.56']));
+
+    // Widest first, evenly spaced and symmetric about the true edge, inside
+    // half a device pixel either way.
+    const offsets = steps.map((step) => step.offset);
+    expect(offsets[0]).toBeGreaterThan(0.4);
+    expect(offsets[0]).toBeLessThan(0.5);
+    for (let index = 1; index < offsets.length; index++) {
+      expect(offsets[index - 1] - offsets[index]).toBeCloseTo(offsets[0] / 4.5, 3);
+    }
+    offsets.forEach((offset, index) => {
+      expect(offset + offsets[offsets.length - 1 - index]).toBeCloseTo(0, 6);
+    });
+  });
+
+  it('stacks the steps so each carries the same weight', () => {
+    render();
+    intersect(true);
+
+    // Painted in order, a step shows through whatever the later, narrower
+    // ones leave uncovered: 1/10 of the first, 1/9 of the rest, and so on.
+    let uncovered = 1;
+    const weights = edges().map((step) => {
+      const weight = step.opacity * uncovered;
+      uncovered -= weight;
+      return weight;
+    });
+    for (const weight of weights) expect(weight).toBeCloseTo(1 / SCALE, 3);
+    expect(uncovered).toBeCloseTo(0, 3);
+  });
+
+  it.each([10, 12, 14, 24])('measures the steps in view box units for a %ipx icon', (size) => {
+    render({ size });
+    intersect(true);
+
+    // 24 units span `size` pixels and the stroke has two edges.
+    expect(Number(soft()[0].style.getPropertyValue('--spinner-unit'))).toBeCloseTo(48 / size, 6);
+  });
+
+  it('keeps the plain icon in place underneath', () => {
+    render();
+    const before = plain()[0];
+    intersect(true);
+
+    expect(plain()).toEqual([before]);
+    expect(soft()[0].nextElementSibling).toBe(before);
+  });
+
+  it('softens both paths of the refresh icon', () => {
+    render({ icon: 'refresh' });
+    intersect(true);
+
+    const steps = edges();
+    expect(steps).toHaveLength(2 * SCALE);
+    expect(steps.slice(0, 2).map((step) => step.d)).toEqual([
+      'M21 12a9 9 0 1 1-9 9 9 9 0 0 1 9-9Z',
+      'M21 12v0',
+    ]);
+    expect(steps[0].offset).toBe(steps[1].offset);
+    expect(plain()).toHaveLength(2);
+  });
+
+  it('drops them when it pauses and draws them again when it resumes', () => {
+    render();
+    intersect(true);
+    const nodes = { rotor: rotor(), svg: target.querySelector('svg'), plain: plain()[0] };
+    expect(soft()).toHaveLength(1);
+
+    intersect(false);
+    expect(soft()).toHaveLength(0);
+
+    intersect(true);
+    expect(soft()).toHaveLength(1);
+    // The animation, and so its phase, belongs to the rotor: it must not be
+    // replaced along the way.
+    expect(rotor()).toBe(nodes.rotor);
+    expect(target.querySelector('svg')).toBe(nodes.svg);
+    expect(plain()[0]).toBe(nodes.plain);
+  });
+
+  it.each(['Google Inc.', ''])('leaves the stroke plain for vendor "%s"', (vendor) => {
+    // Chromium rasterises the layer at the size it ends up, where the steps
+    // would only blur the stroke.
+    engine(vendor);
+    render();
+    intersect(true);
+
+    expect(spinning()).toEqual([true]);
+    expect(soft()).toHaveLength(0);
+    expect(plain()).toHaveLength(1);
   });
 });
 
@@ -375,17 +527,26 @@ describe('Spinner in a workspace layer', () => {
   it('touches nothing but the rotor when the layer flips', () => {
     const layer = renderInLayer({ count: 2 });
     intersect(true);
-    const html = (el: HTMLElement) => el.outerHTML.replaceAll(' spinning', '');
+    // What the flip may change: the rotor's class and the soft edges inside
+    // the drawing.
+    const html = (el: HTMLElement) => {
+      const copy = el.cloneNode(true) as HTMLElement;
+      for (const group of copy.querySelectorAll('g.spinner-soft')) group.remove();
+      return copy.outerHTML.replaceAll(' spinning', '').replaceAll('<!---->', '');
+    };
     const before = outers().map(html);
     const outerClasses = outers().map((el) => el.className);
+    const icons = [...target.querySelectorAll('svg')];
 
     layer.setLayer({ active: false });
     flushSync();
 
     // The play state lives on the rotor alone; the outer box and the icon
     // are not restyled.
+    expect(spinning()).toEqual([false, false]);
     expect(outers().map((el) => el.className)).toEqual(outerClasses);
     expect(outers().map(html)).toEqual(before);
+    expect([...target.querySelectorAll('svg')]).toEqual(icons);
   });
 
   it('starts paused again after a remount, until the observer reports', () => {
@@ -437,9 +598,38 @@ describe('Spinner stylesheet', () => {
   it('turns about the exact centre, written into the keyframes', () => {
     // WebKit rounds a composited layer's transform-origin to a device pixel,
     // which makes odd sizes wobble at 1x; the translate pair is not rounded.
+    // Percentages are the rotor's: its own centre, then the centre of a
+    // drawing SCALE times as large, scaled back in between.
     expect(rule('.spinner-rotor')).toContain('transform-origin: 0 0;');
-    expect(rule('from')).toBe('transform: translate(50%, 50%) rotate(0deg) translate(-50%, -50%);');
-    expect(rule('to')).toBe('transform: translate(50%, 50%) rotate(360deg) translate(-50%, -50%);');
+    const frame = (turn: number) =>
+      `transform: translate(50%, 50%) rotate(${turn}deg) scale(${1 / SCALE}) ` +
+      `translate(${-50 * SCALE}%, ${-50 * SCALE}%);`;
+    expect(rule('from')).toBe(frame(0));
+    expect(rule('to')).toBe(frame(360));
+  });
+
+  it('rests at the first keyframe, so a still icon is its own size', () => {
+    // About a 0 0 origin the first keyframe's translates cancel.
+    expect(rule('.spinner-rotor')).toContain(`transform: scale(${1 / SCALE});`);
+  });
+
+  it('measures the soft edges in device pixels', () => {
+    expect(rule('.spinner-soft')).toBe('--spinner-device-px: 1;');
+    const at = (query: string) =>
+      new RegExp(`@media \\(${query}\\)\\s*\\{\\s*\\.spinner-soft\\s*\\{([^}]*)\\}`)
+        .exec(style)?.[1]
+        .trim();
+    expect(at('min-resolution: 1.5dppx')).toBe('--spinner-device-px: 0.5;');
+    expect(at('min-resolution: 2.5dppx')).toBe('--spinner-device-px: 0.3333;');
+    // Never a negative width: at 10px on a 1x display the narrowest step
+    // would be one.
+    expect(rule('.spinner-soft path')).toBe(
+      'stroke-width: max( 0px, calc(2px + var(--spinner-edge) * var(--spinner-unit) * var(--spinner-device-px) * 1px) );'
+    );
+  });
+
+  it('shows the plain stroke only where there are no soft edges', () => {
+    expect(rule('.spinner-soft ~ .spinner-plain')).toBe('display: none;');
   });
 
   it('keeps the rotor a block that a flex parent cannot shrink', () => {
@@ -447,10 +637,16 @@ describe('Spinner stylesheet', () => {
     expect(rule('.spinner-rotor')).toContain('flex: none;');
   });
 
-  it('stops turning under reduced motion and keeps the icon', () => {
-    const media =
-      /@media \(prefers-reduced-motion: reduce\)\s*\{\s*\.spinner-rotor\s*\{([^}]*)\}/.exec(style);
-    expect(media?.[1].trim()).toBe('animation: none;');
+  it('stops turning under reduced motion and keeps the plain icon', () => {
+    const block = style.slice(style.indexOf('@media (prefers-reduced-motion: reduce)'));
+    const inBlock = (selector: string) =>
+      new RegExp(`\\s${selector.replace(/[.~]/g, '\\$&')}\\s*\\{([^}]*)\\}`)
+        .exec(block)?.[1]
+        .trim();
+    expect(inBlock('.spinner-rotor')).toBe('animation: none;');
+    // A still icon is drawn at its own size, where the steps would blur it.
+    expect(inBlock('.spinner-soft')).toBe('display: none;');
+    expect(inBlock('.spinner-soft ~ .spinner-plain')).toBe('display: inline;');
   });
 
   it('promotes nothing ahead of time and animates nothing in the markup', () => {

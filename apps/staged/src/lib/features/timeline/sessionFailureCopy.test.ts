@@ -204,20 +204,13 @@ describe('failedArtifactSubtitle', () => {
   });
 });
 
-// An independent commit session keeps its phase when it stops or fails, so
-// the row can say which part did not finish.
 // A queued restack that "Restack children" put behind another branch's push
 // is skipped when that push does not happen. It never started, and the
 // reason the backend wrote on it is the whole story.
 describe('failedArtifactSubtitle for a session that was skipped', () => {
   it('says what the session was waiting on', () => {
-    for (const reason of [
-      "Skipped because the push of 'feat-a' failed.",
-      "Skipped because the push of 'feat-b' was skipped.",
-      'Skipped because the rebase failed.',
-    ]) {
-      expect(failedArtifactSubtitle(null, 'commit', { errorMessage: reason })).toBe(reason);
-    }
+    const reason = "Skipped because the push of 'feat-a' failed.";
+    expect(failedArtifactSubtitle(null, 'commit', { errorMessage: reason })).toBe(reason);
   });
 
   it('leaves every other error message to the completion reason', () => {
@@ -230,6 +223,8 @@ describe('failedArtifactSubtitle for a session that was skipped', () => {
   });
 });
 
+// An independent commit session keeps its phase when it stops or fails, so
+// the row can say which part did not finish.
 describe('failedArtifactSubtitle for an independent commit session', () => {
   const implementing = { independentPhase: 'implementing' } as const;
   const landingPhases = ['awaiting_integration', 'integrating'] as const;

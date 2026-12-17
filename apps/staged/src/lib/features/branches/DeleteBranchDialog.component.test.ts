@@ -294,22 +294,16 @@ describe('DeleteBranchDialog, for a branch other branches are stacked on', () =>
     expect(notice()).toBeNull();
   });
 
-  it('lists the branches stacked on it and says what they stay based on', async () => {
+  it('lists the branches stacked on it, and deletes it with them left as they are', async () => {
     await requestDeleteOf(parent, [grandchild, childC, childB]);
 
+    // The wording is deletedParentCopy's, tested in stackChildren.test.ts.
     expect(noticeText()).toContain('2 branches are stacked on this branch:');
     // Its children, oldest first. The branch stacked on a child is not one.
     expect(childRows()).toEqual(['feat-b PR #102', 'feat-c']);
-    expect(noticeText()).toContain(
-      'They stay based on feat-a, which will no longer be in this project.'
-    );
+    expect(noticeText()).toContain('They stay based on feat-a');
     // Its pull request is open: there is nothing to retarget them to.
     expect(retargetButton()).toBeNull();
-    expect(buttonNamed('Delete').disabled).toBe(false);
-  });
-
-  it('deletes the branch with its children left as they are', async () => {
-    await requestDeleteOf(parent, [childB]);
 
     buttonNamed('Delete').click();
     flushSync();
@@ -319,24 +313,18 @@ describe('DeleteBranchDialog, for a branch other branches are stacked on', () =>
     expect(mocks.changeBranchBase).not.toHaveBeenCalled();
   });
 
-  it('offers to retarget them when its pull request is merged', async () => {
-    await requestDeleteOf(mergedParent, [childB, childC]);
-
-    expect(noticeText()).toContain(
-      "This branch's pull request (#101) is merged, so they can be retargeted to main first."
-    );
-    expect(retargetButton()?.textContent?.trim()).toBe('Retarget to main');
-    // The delete is never held back by the offer.
-    expect(buttonNamed('Delete').disabled).toBe(false);
-    expect(mocks.changeBranchBase).not.toHaveBeenCalled();
-  });
-
-  it('retargets each child to its base and keeps the dialog open', async () => {
+  it('offers a retarget once its pull request is merged, one child at a time, with the dialog held open', async () => {
     const finish: (() => void)[] = [];
     mocks.changeBranchBase.mockImplementation(
       () => new Promise<string>((resolve) => finish.push(() => resolve('origin/main')))
     );
     await requestDeleteOf(mergedParent, [childB, childC]);
+
+    expect(noticeText()).toContain('can be retargeted to main first');
+    expect(retargetButton()?.textContent?.trim()).toBe('Retarget to main');
+    // The delete is never held back by the offer.
+    expect(buttonNamed('Delete').disabled).toBe(false);
+    expect(mocks.changeBranchBase).not.toHaveBeenCalled();
 
     retargetButton()!.click();
     flushSync();

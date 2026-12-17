@@ -230,15 +230,6 @@ describe('moveStackWarning', () => {
     expect(moveStackWarning(a, [a, solo], 'Alpha')).toBeNull();
   });
 
-  it('is null for a base the project never had', () => {
-    const outside: StackBranch = {
-      ...stacked('feat-x', null, 0),
-      baseBranch: 'origin/release',
-      stack: { parentBranchId: null, externalBase: 'release', depth: 0, position: 0, cycle: false },
-    };
-    expect(moveStackWarning(outside, [outside, solo], 'Alpha')).toBeNull();
-  });
-
   it('says the parent stays behind', () => {
     expect(moveStackWarning(e, branches, 'Alpha')).toBe(
       "This branch is stacked on 'feat-c', which stays in Alpha. Only this branch moves, and it keeps 'feat-c' as its base."

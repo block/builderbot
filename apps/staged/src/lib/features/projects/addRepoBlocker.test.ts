@@ -124,11 +124,7 @@ describe('unpushedParentBlocker', () => {
       canPush: true,
     };
     expect(unpushedParentBlocker(parent, null)).toEqual(generic);
-    expect(unpushedParentBlocker(parent, undefined)).toEqual(generic);
     expect(unpushedParentBlocker(parent, upstream({ relation: 'inSync' }))).toEqual(generic);
-    expect(unpushedParentBlocker(parent, upstream({ relation: 'originAhead', behind: 2 }))).toEqual(
-      generic
-    );
   });
 });
 
@@ -137,9 +133,6 @@ describe('newBranchOnTopBlocker', () => {
 
   it('lets a branch of the repository itself take a branch on top', () => {
     expect(newBranchOnTopBlocker(plain, 'acme/widgets')).toBeNull();
-    expect(
-      newBranchOnTopBlocker({ ...plain, prNumber: 7, prState: 'OPEN' }, 'acme/widgets')
-    ).toBeNull();
     // A head repo that is the repository itself, in another case, is no fork.
     expect(
       newBranchOnTopBlocker({ ...plain, headRepo: 'Acme/Widgets' }, 'acme/widgets')

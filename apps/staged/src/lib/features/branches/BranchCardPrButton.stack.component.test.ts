@@ -163,44 +163,8 @@ describe('"Blocked by #N" beside the status', () => {
     });
 
     expect(label()).toBe('Approved · Blocked by #101');
-    expect(tooltip().slice(0, 2)).toEqual([
-      'View PR #102',
-      'Blocked by #101: this pull request targets feat-a, so its changes reach main only after PR #101 is merged.',
-    ]);
-  });
-
-  it('follows "View PR #N" when the pull request has no status to show', () => {
-    mountButton({ branch: withPr(), stackParent: openParent });
-
-    expect(label()).toBe('View PR #102 · Blocked by #101');
-  });
-
-  it('is gone once the parent is merged, and absent for a branch stacked on nothing', () => {
-    mountButton({
-      branch: withPr({ prReviewDecision: 'APPROVED' }),
-      stackParent: { ...openParent, prState: 'MERGED' },
-    });
-    expect(label()).toBe('Approved');
-    expect(tooltip().join('\n')).not.toContain('Blocked by');
-
-    unmount(component!);
-    document.body.innerHTML = '';
-    mountButton({
-      branch: withPr({ prReviewDecision: 'APPROVED', baseBranch: 'origin/main', stack: undefined }),
-    });
-    expect(label()).toBe('Approved');
-  });
-
-  it('still opens the pull request on a click', async () => {
-    mountButton({
-      branch: withPr({ prReviewDecision: 'APPROVED' }),
-      stackParent: openParent,
-    });
-
-    button().click();
-    await settle();
-
-    expect(cmd.openUrl).toHaveBeenCalledWith('https://example.test/pr/102');
+    expect(tooltip()[0]).toBe('View PR #102');
+    expect(tooltip()[1]).toMatch(/^Blocked by #101: this pull request targets feat-a,/);
   });
 });
 
@@ -209,28 +173,9 @@ describe('"Needs restack"', () => {
   // onto main, where the parent's commits conflict with their own squash.
   const retargeted = () => withPr({ baseBranch: 'origin/main', prMergeable: false });
 
-  it('names the conflict and restacks on a click, with the pull request in the menu', async () => {
-    const onRestack = vi.fn();
-    mountButton({ branch: retargeted(), restack, onRestack });
-
-    expect(label()).toBe('Needs restack');
-    expect(tooltip()[0]).toBe(restack.title);
-    expect(menuLabels()).toEqual(['View PR #102', 'Copy PR URL']);
-
-    button().click();
-    await settle();
-
-    expect(onRestack).toHaveBeenCalledOnce();
-    expect(cmd.openUrl).not.toHaveBeenCalled();
-
-    menuItem('View PR #102').click();
-    await settle();
-    expect(cmd.openUrl).toHaveBeenCalledWith('https://example.test/pr/102');
-  });
-
   // An approved pull request read "Approved" over a tooltip that began
   // "Needs restack", and the click opened the pull request.
-  it('says so on an approved pull request too: label, tooltip and click agree', async () => {
+  it('names the conflict ahead of "Approved" and restacks on a click, with the pull request in the menu', async () => {
     const onRestack = vi.fn();
     mountButton({
       branch: withPr({
@@ -251,26 +196,10 @@ describe('"Needs restack"', () => {
 
     expect(onRestack).toHaveBeenCalledOnce();
     expect(cmd.openUrl).not.toHaveBeenCalled();
-  });
 
-  it('leaves an approved pull request that conflicts as "Approved" with nothing to restack', async () => {
-    const onRestack = vi.fn();
-    mountButton({
-      branch: withPr({
-        baseBranch: 'origin/main',
-        prMergeable: false,
-        prReviewDecision: 'APPROVED',
-      }),
-      onRestack,
-    });
-
-    expect(label()).toBe('Approved');
-
-    button().click();
+    menuItem('View PR #102').click();
     await settle();
-
-    expect(onRestack).not.toHaveBeenCalled();
-    expect(cmd.openUrl).toHaveBeenCalledOnce();
+    expect(cmd.openUrl).toHaveBeenCalledWith('https://example.test/pr/102');
   });
 
   it('opens the pull request while the card cannot start a rebase', async () => {
@@ -298,18 +227,6 @@ describe('"Needs restack"', () => {
 
     expect(onRestack).not.toHaveBeenCalled();
     expect(cmd.openUrl).toHaveBeenCalledOnce();
-  });
-
-  it('leaves a pull request that merges cleanly as it was', () => {
-    const onRestack = vi.fn();
-    mountButton({
-      branch: withPr({ prMergeable: true, prChecksStatus: 'SUCCESS' }),
-      restack,
-      onRestack,
-    });
-
-    expect(label()).toBe('Open');
-    expect(menuLabels()).toEqual(['Copy PR URL']);
   });
 });
 

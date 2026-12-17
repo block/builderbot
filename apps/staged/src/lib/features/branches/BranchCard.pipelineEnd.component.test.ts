@@ -346,17 +346,14 @@ describe('BranchCard when a squash its guard refused ends', () => {
 
   // What the backend did before it kept the row, and what it still does for
   // a squash or rebase that is stopped, or a rebase with nothing to do: the
-  // session ends and no timeline has a row for it.
-  it.each([
-    ['was refused and left no row', { status: 'error', errorMessage: REFUSAL_ERROR }],
-    ['was stopped', { status: 'cancelled', completionReason: 'interrupted' }],
-    ['finished with nothing to show', { status: 'completed', completionReason: 'turn_complete' }],
-  ] as const)('drops the spinner of a session that %s', async (_ending, payload) => {
+  // session ends and no timeline has a row for it. Which statuses end a
+  // placeholder is the listener's test; every one takes this path.
+  it('drops the spinner of a session that was refused and left no row', async () => {
     await mountCard();
     await squashStarted();
     const loadsBefore = cmd.getBranchTimeline.mock.calls.length;
 
-    sessionEnds(sessionId, payload);
+    sessionEnds(sessionId, { status: 'error', errorMessage: REFUSAL_ERROR });
 
     // With the event, not with the reload: the reload has no row to prune by.
     expect(getPendingSessionItems('branch-1')).toEqual([]);

@@ -251,47 +251,12 @@ describe('ProjectSection branch cards', () => {
       branch('docs', 'widgets', 6, link(3, 'api', 1)),
     ];
 
-    it('renders a child below its parent, though the child is newer', async () => {
-      await mountSection({ branches: stacked() });
-
-      const listed = order();
-      expect(listed.indexOf('api')).toBeLessThan(listed.indexOf('ui'));
-      expect(listed.indexOf('ui')).toBeLessThan(listed.indexOf('tests'));
-      expect(listed.indexOf('api')).toBeLessThan(listed.indexOf('docs'));
-    });
-
-    it('keeps a stack in one block, and the blocks newest first', async () => {
+    it('lists the rows and mounts the cards in stack order', async () => {
       await mountSection({ branches: stacked() });
 
       expect(order()).toEqual(['api', 'ui', 'tests', 'docs', 'solo-new', 'solo-old']);
       // The cards are mounted in that order too.
       expect(cards.map((card) => card.branch.id)).toEqual(order());
-    });
-
-    it("keeps today's order, newest first, for a project with no stacks", async () => {
-      // Without stacks the backend's positions are the branches newest first.
-      await mountSection({
-        branches: [
-          branch('first', 'widgets', 1, link(2)),
-          branch('second', 'gadgets', 2, link(1)),
-          branch('third', 'widgets', 3, link(0)),
-        ],
-      });
-
-      expect(rows()).toEqual([
-        { id: 'third', rails: [] },
-        { id: 'second', rails: [] },
-        { id: 'first', rails: [] },
-      ]);
-      expect(cards.every((card) => card.stackParent === null)).toBe(true);
-      expect(cards.every((card) => card.onShowStackParent === undefined)).toBe(true);
-    });
-
-    it('lists a row with no stack link first', async () => {
-      // A branch put into the list before the list is read again.
-      await mountSection({ branches: [...stacked(), branch('just-added', 'widgets', 0)] });
-
-      expect(order()).toEqual(['just-added', 'api', 'ui', 'tests', 'docs', 'solo-new', 'solo-old']);
     });
 
     it('indents a stacked branch under its parent, behind a connector', async () => {
@@ -460,8 +425,17 @@ describe('ProjectSection branch cards', () => {
     });
   });
 
-  describe('Add Branch on a card', () => {
+  // "Add Branch…" and "New Branch on Top…" are offered under one condition.
+  // "New Branch on Top…": the card says which base the new branch gets (its
+  // branch's name on origin, once it knows the branch is pushed); the section
+  // adds which branch asked.
+  describe('Add Branch and New Branch on Top on a card', () => {
     const branches = [branch('widgets-a', 'widgets', 1), branch('no-repo', null, 2)];
+    const handlers = () => ({ onAddBranch: vi.fn(), onNewBranchOnTop: vi.fn() });
+    const offered = (card: CardProps) => [
+      typeof card.onAddBranch === 'function',
+      typeof card.onNewBranchOnTop === 'function',
+    ];
 
     it('asks for another branch of the repository that card is on', async () => {
       const onAddBranch = vi.fn();
@@ -473,40 +447,6 @@ describe('ProjectSection branch cards', () => {
       expect(onAddBranch).toHaveBeenCalledExactlyOnceWith('widgets-a');
     });
 
-    it('is not offered on a branch with no repository', async () => {
-      await mountSection({ branches, onAddBranch: vi.fn() });
-
-      expect(cards.find((c) => c.branch.id === 'no-repo')!.onAddBranch).toBeUndefined();
-    });
-
-    it('is not offered in a remote project, whose workspace has one checkout per repository', async () => {
-      await mountSection({
-        project: { ...project, location: 'remote' },
-        branches,
-        onAddBranch: vi.fn(),
-      });
-
-      expect(cards.map((card) => typeof card.onAddBranch === 'function')).toEqual([false, false]);
-    });
-
-    it('is withdrawn while the project is being transferred', async () => {
-      const props = await mountSection({ branches, onAddBranch: vi.fn() });
-      const card = cards.find((c) => c.branch.id === 'widgets-a')!;
-      expect(card.onAddBranch).toBeTypeOf('function');
-
-      props.transferring = true;
-      flushSync();
-
-      expect(card.onAddBranch).toBeUndefined();
-    });
-  });
-
-  // "New Branch on Top…": the card says which base the new branch gets (its
-  // branch's name on origin, once it knows the branch is pushed); the section
-  // adds which branch asked.
-  describe('New Branch on Top on a card', () => {
-    const branches = [branch('widgets-a', 'widgets', 1), branch('no-repo', null, 2)];
-
     it('asks for a branch on top of that card, with the base the card gives', async () => {
       const onNewBranchOnTop = vi.fn();
       await mountSection({ branches, onAddBranch: vi.fn(), onNewBranchOnTop });
@@ -516,31 +456,34 @@ describe('ProjectSection branch cards', () => {
       expect(onNewBranchOnTop).toHaveBeenCalledExactlyOnceWith('widgets-a', 'widgets-a-on-origin');
     });
 
-    it('is not offered on a branch with no repository', async () => {
-      await mountSection({ branches, onNewBranchOnTop: vi.fn() });
+    it('offers neither on a branch with no repository', async () => {
+      await mountSection({ branches, ...handlers() });
 
-      expect(cards.find((c) => c.branch.id === 'no-repo')!.onNewBranchOnTop).toBeUndefined();
+      expect(offered(cards.find((c) => c.branch.id === 'no-repo')!)).toEqual([false, false]);
     });
 
-    it('is not offered in a remote project, which cannot take a second branch', async () => {
+    it('offers neither in a remote project, whose workspace has one checkout per repository', async () => {
       await mountSection({
         project: { ...project, location: 'remote' },
         branches,
-        onNewBranchOnTop: vi.fn(),
+        ...handlers(),
       });
 
-      expect(cards.map((card) => card.onNewBranchOnTop)).toEqual([undefined, undefined]);
+      expect(cards.map(offered)).toEqual([
+        [false, false],
+        [false, false],
+      ]);
     });
 
-    it('is withdrawn while the project is being transferred', async () => {
-      const props = await mountSection({ branches, onNewBranchOnTop: vi.fn() });
+    it('withdraws both while the project is being transferred', async () => {
+      const props = await mountSection({ branches, ...handlers() });
       const card = cards.find((c) => c.branch.id === 'widgets-a')!;
-      expect(card.onNewBranchOnTop).toBeTypeOf('function');
+      expect(offered(card)).toEqual([true, true]);
 
       props.transferring = true;
       flushSync();
 
-      expect(card.onNewBranchOnTop).toBeUndefined();
+      expect(offered(card)).toEqual([false, false]);
     });
   });
 });

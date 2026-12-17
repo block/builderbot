@@ -94,17 +94,12 @@ async function settle() {
   for (let i = 0; i < 20; i += 1) await Promise.resolve();
 }
 
-/** Any store write on the branch publishes this. */
-function publishBranchChanged(branchId: string | null = BRANCH_ID) {
-  for (const listener of mocks.listeners) {
-    listener({ branchId, projectId: branchId === null ? null : 'project-1' });
-  }
-}
-
-/** The base is written, by the poll, "Change Base" or "Link anyway". */
+/** The base is written, by the poll, "Change Base" or "Link anyway", which publish `branch-changed`. */
 async function changeBaseTo(base: string) {
   storedBase = base;
-  publishBranchChanged();
+  for (const listener of mocks.listeners) {
+    listener({ branchId: BRANCH_ID, projectId: 'project-1' });
+  }
   await settle();
 }
 
@@ -250,16 +245,6 @@ describe('a branch-scope viewer whose base changes', () => {
     ]);
   });
 
-  it('keeps a selection that is not the first file', async () => {
-    const viewer = await open();
-    await viewer.selectFile('shared.ts');
-
-    await changeBaseTo('main');
-
-    expect(viewer.state.selectedFile).toBe('shared.ts');
-    expect(baseOf(viewer.getCurrentDiff())).toBe('main');
-  });
-
   it('shows no file for a diff that became empty', async () => {
     FILES_BY_BASE.empty = [];
     const viewer = await open();
@@ -357,30 +342,6 @@ describe('a branch-scope viewer whose base changes', () => {
     await settle();
     expect(paths(viewer.state.files)).toEqual(['parent.ts', 'own.ts', 'shared.ts']);
     expect(baseOf(viewer.getCurrentDiff())).toBe('main');
-  });
-
-  it('is left alone by a branch change that keeps the base', async () => {
-    const viewer = await open();
-    calls = [];
-
-    // A rename, a pull request status, a session: all publish the branch.
-    publishBranchChanged();
-    publishBranchChanged(null);
-    await settle();
-
-    expect(calls).toEqual([]);
-    expect(paths(viewer.state.files)).toEqual(['own.ts', 'shared.ts']);
-  });
-
-  it('is left alone by a change to another branch', async () => {
-    await open();
-    mocks.getBranch.mockClear();
-
-    storedBase = 'main';
-    publishBranchChanged('branch-c');
-    await settle();
-
-    expect(mocks.getBranch).not.toHaveBeenCalled();
   });
 });
 

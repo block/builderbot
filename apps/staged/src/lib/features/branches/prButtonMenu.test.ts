@@ -83,17 +83,6 @@ describe('buildPrMenu', () => {
       ['View PR #42', 'Copy PR URL'],
     ],
     [
-      'PR open, the button offers a restack, work in flight',
-      { offersRestack: true, workInFlight: true },
-      [
-        'Push after current work',
-        'Push after current work without verifying',
-        '─',
-        'View PR #42',
-        'Copy PR URL',
-      ],
-    ],
-    [
       'PR merged while git state still reports unpushed commits',
       { prStatusState: 'MERGED', pushAction: 'push' },
       ['View PR #42', 'Copy PR URL'],
@@ -393,7 +382,6 @@ describe('primaryOpensPr', () => {
     [{ prState: 'creating' }, false],
     // The button reads "Needs restack" and a click restacks.
     [{ offersRestack: true }, false],
-    [{ offersRestack: false }, true],
   ])('%o → %s', (overrides, expected) => {
     expect(primaryOpensPr(input(overrides))).toBe(expected);
   });

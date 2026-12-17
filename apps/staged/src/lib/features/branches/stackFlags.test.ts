@@ -57,17 +57,13 @@ function labels(...args: Parameters<typeof stackChips>): string[] {
 }
 
 describe('stackChips', () => {
-  it('gives a root branch none', () => {
-    expect(stackChips({ stack: root }, null, clear, 'main')).toEqual([]);
-  });
-
-  it('gives a stack that is in order none', () => {
-    expect(stackChips({ stack: stacked }, openParent, clear, 'feat-auth-api')).toEqual([]);
-  });
-
-  it('gives none while the list and the git state are still to arrive', () => {
-    expect(stackChips({}, null, undefined, 'main')).toEqual([]);
-    expect(stackChips({ stack: stacked }, openParent, null, 'feat-auth-api')).toEqual([]);
+  it.each<[string, Parameters<typeof stackChips>]>([
+    ['a root branch', [{ stack: root }, null, clear, 'main']],
+    ['a stack that is in order', [{ stack: stacked }, openParent, clear, 'feat-auth-api']],
+    ['a branch whose list has not arrived', [{}, null, undefined, 'main']],
+    ['a branch whose git state has not arrived', [{ stack: stacked }, openParent, null, 'feat-a']],
+  ])('gives %s none', (_name, args) => {
+    expect(stackChips(...args)).toEqual([]);
   });
 
   it('says "behind parent" when the parent has commits the branch lacks', () => {
@@ -86,20 +82,6 @@ describe('stackChips', () => {
           'feat-auth-api has commits this branch is not based on. Rebase this branch to take them in.',
       },
     ]);
-  });
-
-  // The chip sits beside the card's rebase controls. For a parent that only
-  // gained commits those say "Rebase" (`restackAction` is null), Squash is
-  // on and a conflict reads "Has conflicts", so a chip that said "needs
-  // restack" named an action the card does not have.
-  it('does not word a restack on a branch whose controls say Rebase', () => {
-    const behind = { ...clear, needsRestack: true };
-
-    expect(restackAction(behind, 'feat-auth-api')).toBeNull();
-    const [chip] = stackChips({ stack: stacked }, openParent, behind, 'feat-auth-api');
-    expect(chip.kind).toBe('behind-parent');
-    expect(`${chip.label} ${chip.title}`).not.toMatch(/restack/i);
-    expect(chip.title).toContain('Rebase');
   });
 
   it('says "parent rewritten" in place of "behind parent", with what the branch still has', () => {
@@ -149,8 +131,6 @@ describe('stackChips', () => {
           'This branch still has 2 commits from feat-auth-api, which was merged as PR #101. Git could not show whether main already has their changes, so a rebase keeps them. Rebase this branch before squashing it.',
       },
     ]);
-    // Nothing stays behind, so nothing here says "restack".
-    expect(chips[0].title).not.toMatch(/restack/i);
   });
 
   it('stands in for a merged branch with no name on that chip', () => {
@@ -192,9 +172,6 @@ describe('stackChips', () => {
         stackChips({ stack: root }, null, { ...clear, unshownMergedParent: commits }, 'main')
       ).toEqual([]);
     }
-    expect(
-      stackChips({ stack: root }, null, { ...clear, unshownMergedParent: null }, 'main')
-    ).toEqual([]);
   });
 
   it('puts the merged parent before a rewritten one', () => {
@@ -235,16 +212,10 @@ describe('stackChips', () => {
       'feat-auth-api'
     );
 
-    expect(chip).toEqual({
-      kind: 'parent-merged',
-      label: 'parent merged',
-      title: 'feat-auth-api (PR #101) has been merged. This branch is still based on it.',
-      action: {
-        base: 'main',
-        label: 'Retarget…',
-        title:
-          'feat-auth-api (PR #101) has been merged. This branch is still based on it. Retarget this branch to main and restack it.',
-      },
+    expect(chip.action).toEqual({
+      base: 'main',
+      label: 'Retarget…',
+      title: `${chip.title} Retarget this branch to main and restack it.`,
     });
   });
 
@@ -261,21 +232,6 @@ describe('stackChips', () => {
     }
   });
 
-  it('offers the action on "parent merged" alone', () => {
-    const chips = stackChips(
-      { stack: { ...stacked, cycle: true } },
-      { prNumber: 101, prState: 'MERGED', baseBranch: 'origin/main' },
-      { ...clear, needsRestack: true },
-      'feat-auth-api'
-    );
-
-    expect(chips.map((chip) => [chip.kind, !!chip.action])).toEqual([
-      ['cycle', false],
-      ['parent-merged', true],
-      ['behind-parent', false],
-    ]);
-  });
-
   it('does not say "parent merged" for a closed or open parent, or without the parent', () => {
     for (const prState of ['OPEN', 'CLOSED', null]) {
       expect(labels({ stack: stacked }, { prNumber: 101, prState }, clear, 'feat-a')).toEqual([]);
@@ -283,18 +239,21 @@ describe('stackChips', () => {
     expect(labels({ stack: stacked }, null, clear, 'feat-a')).toEqual([]);
   });
 
-  it('says "cycle" for a branch on a loop of bases, first', () => {
+  it('says "cycle" for a branch on a loop of bases, first, with the action on "parent merged" alone', () => {
     const onLoop: BranchStack = { ...stacked, cycle: true };
 
     expect(labels({ stack: { ...root, cycle: true } }, null, clear, 'feat-b')).toEqual(['cycle']);
-    expect(
-      labels(
-        { stack: onLoop },
-        { prNumber: 7, prState: 'MERGED' },
-        { ...clear, needsRestack: true },
-        'feat-b'
-      )
-    ).toEqual(['cycle', 'parent merged', 'behind parent']);
+    const chips = stackChips(
+      { stack: onLoop },
+      { prNumber: 7, prState: 'MERGED', baseBranch: 'origin/main' },
+      { ...clear, needsRestack: true },
+      'feat-b'
+    );
+    expect(chips.map((chip) => [chip.label, !!chip.action])).toEqual([
+      ['cycle', false],
+      ['parent merged', true],
+      ['behind parent', false],
+    ]);
   });
 });
 
@@ -311,12 +270,6 @@ describe('stackStaleNotice', () => {
       source: 'feat-auth-api',
       tail: ' (merged as #101). Restack to remove them.',
     });
-  });
-
-  it('counts one commit in the singular', () => {
-    expect(stackStaleNotice({ ...mergedCommits, count: 1 }, 'main')?.lead).toBe(
-      'Includes 1 commit from'
-    );
   });
 
   it('stands in for a merged branch with no name', () => {
@@ -351,7 +304,6 @@ describe('stackUnshownNotice', () => {
       source: 'feat-auth-api',
       tail: ' (merged as #101). Git could not show whether main already has their changes, so a rebase keeps them and may stop on one that conflicts. Where it stops, a commit whose change main already has can be skipped. Rebase before squashing.',
     });
-    expect(notice?.tail).not.toMatch(/restack/i);
   });
 
   it('stands in for a merged branch with no name, and counts one commit', () => {

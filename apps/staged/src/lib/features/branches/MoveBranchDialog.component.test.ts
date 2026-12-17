@@ -36,6 +36,7 @@ vi.mock(
 );
 
 import MoveBranchDialog from './MoveBranchDialog.svelte';
+import { moveStackWarning } from './moveBranchTarget';
 
 function project(id: string, name: string): Project {
   return {
@@ -119,19 +120,11 @@ describe('MoveBranchDialog, for a branch in a stack', () => {
     expect(warning()).toBeNull();
   });
 
-  it('warns that the parent and the children stay behind', async () => {
+  it("warns with the project's branch list and name", async () => {
     await openFor(middle);
 
-    expect(warning()).toBe(
-      "This branch is stacked on 'feat-a', which stays in Alpha. 'feat-c' is stacked on this branch. It stays in Alpha, stacked on a branch that project no longer has. Only this branch moves, and it keeps 'feat-a' as its base."
-    );
-  });
-
-  it("reads the stack off the project's list, not off the branch it was given", async () => {
-    // A branch a command returned on its own carries no link.
-    await openFor({ ...child, stack: undefined });
-
-    expect(warning()).toContain("This branch is stacked on 'feat-b', which stays in Alpha.");
+    expect(warning()).toContain('which stays in Alpha');
+    expect(warning()).toBe(moveStackWarning(middle, [solo, child, middle, parent], 'Alpha'));
   });
 
   it('still moves the branch', async () => {

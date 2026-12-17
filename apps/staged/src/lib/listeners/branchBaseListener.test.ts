@@ -4,7 +4,9 @@ import type { Branch, BranchBaseChangedEvent } from '../types';
 /**
  * The `branch-base-changed` listener: a base the PR status poll moved to
  * follow GitHub is applied without asking, so it is announced with a toast
- * in every client, whichever view is open.
+ * in every client, whichever view is open. The toast's words are
+ * `describeBranchBaseChange`'s (branchBaseChange.test.ts); this pins the
+ * name it is given, the toast's id and duration, and when there is none.
  */
 
 let callback: ((event: BranchBaseChangedEvent) => void) | undefined;
@@ -84,7 +86,7 @@ describe('listenForBranchBaseChanges', () => {
     expect(info).toHaveBeenCalledTimes(1);
     expect(info).toHaveBeenCalledWith('PR #12 now targets main', {
       id: 'branch-base-changed:branch-b',
-      description: 'feat-b was based on feat-a. Its base changed to main to match GitHub.',
+      description: expect.stringMatching(/^feat-b was based on feat-a\./),
       duration: 12_000,
     });
   });
@@ -94,9 +96,7 @@ describe('listenForBranchBaseChanges', () => {
 
     callback?.(baseChange({ branchId: 'branch-c', from: 'develop' }));
 
-    expect(info.mock.calls[0][1].description).toBe(
-      'other was based on develop. Its base changed to main to match GitHub.'
-    );
+    expect(info.mock.calls[0][1].description).toMatch(/^other was based on develop\./);
   });
 
   it('announces a branch this client has not loaded, without a name', async () => {
@@ -106,10 +106,7 @@ describe('listenForBranchBaseChanges', () => {
     callback?.(baseChange());
 
     expect(info).toHaveBeenCalledTimes(1);
-    expect(info.mock.calls[0][0]).toBe('PR #12 now targets main');
-    expect(info.mock.calls[0][1].description).toBe(
-      'The branch was based on feat-a. Its base changed to main to match GitHub.'
-    );
+    expect(info.mock.calls[0][1].description).toMatch(/^The branch was based on feat-a\./);
   });
 
   it('replaces the toast for a branch whose base moves again', async () => {

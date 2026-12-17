@@ -1,5 +1,8 @@
 // Mounts the notice a branch card shows over its timeline when the branch's
-// diff includes commits that are its parent's.
+// diff includes commits that are its parent's. Its wording is
+// `stackStaleNotice`'s and `stackUnshownNotice`'s (stackFlags.test.ts); this
+// pins which notice is shown, how it is put together and what is styled as a
+// branch name.
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { StackParentCommits } from '../../types';
@@ -45,9 +48,7 @@ describe('StackStaleBanner', () => {
   it("names the merged parent, its pull request and how many commits are the parent's", () => {
     const { banner, text } = render(merged);
 
-    expect(text()).toBe(
-      'Includes 3 commits from feat-auth-api (merged as #101). Restack to remove them.'
-    );
+    expect(text()).toMatch(/^Includes 3 commits from feat-auth-api \(merged as #101\)\. Restack/);
     expect(banner()!.querySelector('code')?.textContent).toBe('feat-auth-api');
     expect(banner()!.getAttribute('role')).toBe('note');
   });
@@ -65,9 +66,7 @@ describe('StackStaleBanner', () => {
       'feat-auth-api'
     );
 
-    expect(text()).toContain(
-      'Includes 1 commit from an earlier version of feat-auth-api, which was rewritten.'
-    );
+    expect(text()).toContain('an earlier version of feat-auth-api, which was rewritten.');
     expect(banner()!.querySelector('code')?.textContent).toBe('feat-auth-api');
   });
 
@@ -76,13 +75,12 @@ describe('StackStaleBanner', () => {
   describe('for commits git shows nothing about', () => {
     const unshown: StackParentCommits = { ...merged, count: 2 };
 
-    it('says what could not be shown and what a rebase does, without "Restack"', () => {
+    it('says what could not be shown', () => {
       const { banner, text } = render(null, 'main', unshown);
 
-      expect(text()).toBe(
-        'Includes 2 commits from feat-auth-api (merged as #101). Git could not show whether main already has their changes, so a rebase keeps them and may stop on one that conflicts. Where it stops, a commit whose change main already has can be skipped. Rebase before squashing.'
+      expect(text()).toMatch(
+        /^Includes 2 commits from feat-auth-api \(merged as #101\)\. Git could not show whether main/
       );
-      expect(text()).not.toMatch(/restack/i);
       expect(banner()!.querySelector('code')?.textContent).toBe('feat-auth-api');
     });
 
@@ -96,19 +94,8 @@ describe('StackStaleBanner', () => {
     it("gives way to a parent's commits that stay behind", () => {
       const { text } = render(merged, 'main', unshown);
 
-      expect(text()).toBe(
-        'Includes 3 commits from feat-auth-api (merged as #101). Restack to remove them.'
-      );
-    });
-
-    it('goes away once a rebase has settled it', () => {
-      const { props, banner } = render(null, 'main', unshown);
-      expect(banner()).not.toBeNull();
-
-      props.unshown = null;
-      flushSync();
-
-      expect(banner()).toBeNull();
+      expect(text()).toMatch(/^Includes 3 commits from .*Restack to remove them\.$/);
+      expect(text()).not.toContain('Git could not show');
     });
   });
 

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // which queues nothing, and the restacks are queued by its button alone.
 
 import RestackChildrenDialog from './RestackChildrenDialog.svelte';
+import { restackChildrenCopy, restackLeftOutHeading, restackNothingCopy } from './restackChildren';
 import { reactiveProps } from '../sessions/testStubs/reactiveProps.svelte';
 import type { RestackChildrenPlan, RestackChildrenResponse } from '../../types';
 
@@ -120,13 +121,11 @@ describe('RestackChildrenDialog', () => {
     expect(props.onRestack).not.toHaveBeenCalled();
     expect(step()).toBe('plan');
     expect(dialogText()).toContain('Restack Children');
-    expect(dialogText()).toContain(
-      "2 branches are stacked on 'feat-a'. Restack and force-push them, from the bottom up?"
-    );
+    // The wording is restackChildrenCopy's, tested in restackChildren.test.ts.
+    const copy = restackChildrenCopy(plan)!;
+    for (const line of [copy.intro, ...copy.consequences]) expect(dialogText()).toContain(line);
     // In the order the restacks run, a branch after the one it is on.
     expect(listed('ol.restack-list li')).toEqual(['feat-b onto feat-a', 'feat-c onto feat-b']);
-    expect(dialogText()).toContain('It is then force-pushed.');
-    expect(dialogText()).toContain("'feat-a' itself is not rebased or pushed.");
   });
 
   it('does not read a plan while it is closed', async () => {
@@ -201,8 +200,7 @@ describe('RestackChildrenDialog', () => {
       onRestack: vi.fn(async () => ({ queued: [response.queued[0]], leftOut })),
     });
 
-    expect(dialogText()).toContain("1 branch is stacked on 'feat-a'. Restack and force-push it?");
-    expect(dialogText()).toContain('2 branches are left out:');
+    expect(dialogText()).toContain(restackLeftOutHeading(leftOut));
     expect(listed('ul.left-out li')).toEqual([
       'feat-merged Its pull request is merged, so it is not rebased or pushed again.',
       "feat-on-merged It is stacked on 'feat-merged', which is left out.",
@@ -231,52 +229,27 @@ describe('RestackChildrenDialog', () => {
         reason: "It is stacked on 'feat-b', which is left out.",
       },
     ];
-    const props = await open({ onPlan: vi.fn(async () => ({ ...plan, steps: [], leftOut })) });
+    const nothing = { ...plan, steps: [], leftOut };
+    const props = await open({ onPlan: vi.fn(async () => nothing) });
 
     expect(step()).toBe('nothing');
-    expect(dialogText()).toContain('Restack Children');
-    expect(dialogText()).toContain("None of the 2 branches stacked on 'feat-a' can be restacked:");
+    const copy = restackNothingCopy(nothing);
+    expect(dialogText()).toContain(copy.lead);
+    expect(dialogText()).toContain(copy.note);
     expect(listed('ul.left-out li')).toEqual([
       'feat-b Its pull request is merged, so it is not rebased or pushed again.',
       "feat-c It is stacked on 'feat-b', which is left out.",
     ]);
-    expect(dialogText()).toContain('Nothing was queued.');
     expect(dialogText()).not.toContain('0 branches');
     expect(dialogText()).not.toContain('Restack and Force Push');
     expect(dialogText()).not.toContain('Restack and force-push');
-    expect([...dialog()!.querySelectorAll('button')].map((b) => b.textContent?.trim())).toEqual(
-      expect.arrayContaining(['Close'])
-    );
-    expect(
-      [...dialog()!.querySelectorAll('button')].some((b) => b.textContent?.trim() === 'Not Now')
-    ).toBe(false);
+    // Close is the only button (the chrome's own close button is one too).
+    const buttons = [...dialog()!.querySelectorAll('button')].map((b) => b.textContent?.trim());
+    expect(new Set(buttons)).toEqual(new Set(['Close']));
 
     await click('Close');
     expect(props.open).toBe(false);
     expect(props.onRestack).not.toHaveBeenCalled();
-  });
-
-  it('says the one branch that is left out cannot be restacked', async () => {
-    await open({
-      afterRewrite: true,
-      onPlan: vi.fn(async () => ({
-        ...plan,
-        steps: [],
-        leftOut: [{ branchId: 'b', branchName: 'feat-b', reason: 'It has no worktree.' }],
-      })),
-    });
-
-    expect(step()).toBe('nothing');
-    expect(dialogText()).toContain("The branch stacked on 'feat-a' cannot be restacked:");
-    expect(listed('ul.left-out li')).toEqual(['feat-b It has no worktree.']);
-  });
-
-  it('says the restacks wait for a push of the branch that is on its way', async () => {
-    await open({ onPlan: vi.fn(async () => ({ ...plan, waitsForPush: true })) });
-
-    expect(dialogText()).toContain(
-      "Nothing starts until the push of 'feat-a' that is on its way has finished."
-    );
   });
 
   it('says why it opened after "Rebase and force push", and still waits to be confirmed', async () => {
@@ -286,7 +259,7 @@ describe('RestackChildrenDialog', () => {
     });
 
     expect(dialogText()).toContain(
-      "Rebasing 'feat-a' rewrites commits they carry, so they need a restack once 'feat-a' is pushed. Restack and force-push them too?"
+      restackChildrenCopy({ ...plan, waitsForPush: true }, true)!.intro
     );
     expect(props.onRestack).not.toHaveBeenCalled();
   });

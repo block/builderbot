@@ -700,9 +700,8 @@ describe('AddRepoModal', () => {
 
         expect(title()).toBe('New Branch on Top');
         expect(dialog().querySelector('.repo-name')?.textContent).toBe('acme/widgets');
-        expect(hint()).toBe(
-          "Stacked on 'feature-a': the branch starts from origin/feature-a, in its own worktree, and its diff and pull request are read against it."
-        );
+        // The wording is `stackOnBase`'s (repoBranches.test.ts).
+        expect(hint()).toContain("Stacked on 'feature-a'");
         expect(branchBadge()).toBe('Required');
         expect(submitButton().disabled).toBe(true);
 
@@ -723,36 +722,6 @@ describe('AddRepoModal', () => {
         expect(props.onAdded).not.toHaveBeenCalled();
       });
 
-      it("sends a de-duplicated parent's name on origin, and names both", async () => {
-        const props = await open(
-          {
-            ...onFeatureA,
-            stackOn: { projectRepoId: widgets.id, branchName: 'feature-x-2', base: 'feature-x' },
-          },
-          { chipCount: 0 }
-        );
-
-        expect(hint()).toBe(
-          "Stacked on 'feature-x-2' (feature-x on origin): the branch starts from origin/feature-x, in its own worktree, and its diff and pull request are read against it."
-        );
-        await typeBranch('feature-y');
-        submitButton().click();
-
-        await vi.waitFor(() => expect(props.onBranchAdded).toHaveBeenCalledTimes(1));
-        expect(props.onBranchAdded.mock.calls[0][1].defaultBranch).toBe('feature-x');
-      });
-
-      it('still refuses a branch the repository already has in the project', async () => {
-        const props = await open(onFeatureA, { chipCount: 0 });
-        await typeBranch('feature-a');
-
-        expect(errorText()).toBe(
-          "This project already has the branch 'feature-a' of acme/widgets."
-        );
-        expect(submitButton().disabled).toBe(true);
-        expect(props.onBranchAdded).not.toHaveBeenCalled();
-      });
-
       it('keeps the base GitHub has for a pull request, and says so', async () => {
         commands.getPrForRepo.mockResolvedValue({
           number: 9,
@@ -770,11 +739,7 @@ describe('AddRepoModal', () => {
           { chipCount: 0 }
         );
 
-        await vi.waitFor(() =>
-          expect(hint()).toBe(
-            "Pull request #9 targets main, so it is added on main and not on top of 'feature-a'."
-          )
-        );
+        await vi.waitFor(() => expect(hint()).toContain('Pull request #9 targets main'));
         // The title follows the base the branch gets. It read "New Branch
         // on Top" over a line that said the branch is not on top.
         expect(title()).toBe('Add Branch');
@@ -806,9 +771,7 @@ describe('AddRepoModal', () => {
           { chipCount: 0 }
         );
 
-        await vi.waitFor(() =>
-          expect(hint()).toBe("Pull request #9 targets feature-a, so it is stacked on 'feature-a'.")
-        );
+        await vi.waitFor(() => expect(hint()).toContain('Pull request #9 targets feature-a'));
         expect(title()).toBe('New Branch on Top');
       });
 

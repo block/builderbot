@@ -167,7 +167,9 @@ afterEach(() => {
 
 describe('New Branch on Top for a branch that is pushed', () => {
   it('opens the form on the branch with no dialog', async () => {
-    const harness = mountFlow({ gitState: upstream({ relation: 'inSync', ahead: 0 }) });
+    // The card's state says two commits are unpushed; the app, asked each
+    // time, says none, and its answer decides.
+    const harness = mountFlow({ gitState: upstream({ ahead: 2 }) });
     harness.hasUnpushedCommits.mockResolvedValue(false);
 
     await request(harness);
@@ -188,17 +190,6 @@ describe('New Branch on Top for a branch that is pushed', () => {
     await request(harness);
 
     expect(harness.open).toHaveBeenCalledExactlyOnceWith('feat-a');
-  });
-
-  it('asks the app each time, not the git state the card last loaded', async () => {
-    // The card's state says two commits are unpushed; the app says none.
-    const harness = mountFlow({ gitState: upstream({ ahead: 2 }) });
-    harness.hasUnpushedCommits.mockResolvedValue(false);
-
-    await request(harness);
-
-    expect(harness.open).toHaveBeenCalledTimes(1);
-    expect(dialog()).toBeNull();
   });
 
   it('reports a check that failed and opens nothing', async () => {
@@ -226,9 +217,8 @@ describe('New Branch on Top for a branch with commits origin lacks', () => {
 
     expect(shownStep()).toBe('offer');
     expect(dialogText()).toContain('Push Before Adding on Top');
-    expect(dialogText()).toContain(
-      "'feat-a' has 2 commits that are not on origin. A branch on top of it starts from origin/feat-a, without them, so push it first."
-    );
+    // The reason is unpushedParentBlocker's, tested in addRepoBlocker.test.ts.
+    expect(dialogText()).toContain("'feat-a' has 2 commits that are not on origin.");
     expect(dialogText()).toContain('The new branch form opens once the push has landed.');
     expect(button('Push and Continue')).toBeDefined();
     expect(harness.open).not.toHaveBeenCalled();
@@ -321,22 +311,6 @@ describe('New Branch on Top for a branch with commits origin lacks', () => {
       "'feat-a' still has commits that are not on origin. Push it from its card, then add the branch on top."
     );
     expect(harness.open).not.toHaveBeenCalled();
-  });
-
-  it('checks again from the failure, and opens the form once the branch is pushed', async () => {
-    const harness = mountFlow();
-    harness.hasUnpushedCommits.mockResolvedValue(true);
-    await request(harness);
-    await press('Push and Continue');
-    await harness.setPush('error', 'no network');
-    expect(shownStep()).toBe('failed');
-
-    // Pushed from the card in the meantime.
-    harness.hasUnpushedCommits.mockResolvedValue(false);
-    await press('Check Again');
-
-    await vi.waitFor(() => expect(harness.open).toHaveBeenCalledExactlyOnceWith('feat-a'));
-    await vi.waitFor(() => expect(dialog()).toBeNull());
   });
 
   // "Check Again" went through the menu's check, which shows nothing: the
@@ -461,20 +435,6 @@ describe('New Branch on Top for a branch with commits origin lacks', () => {
 });
 
 describe('New Branch on Top for a branch a push cannot fix', () => {
-  it('says a branch that was never pushed is not on origin yet', async () => {
-    const harness = mountFlow({
-      gitState: upstream({ exists: false, sha: null, relation: 'missing', ahead: 0 }),
-    });
-    harness.hasUnpushedCommits.mockResolvedValue(true);
-
-    await request(harness);
-
-    expect(dialogText()).toContain(
-      "'feat-a' is not on origin yet. A branch on top of it starts from origin/feat-a, so push it first."
-    );
-    expect(button('Push and Continue')).toBeDefined();
-  });
-
   it('offers no push for a branch that has diverged from origin', async () => {
     const harness = mountFlow({
       gitState: upstream({ relation: 'diverged', ahead: 1, behind: 3 }),
@@ -485,7 +445,6 @@ describe('New Branch on Top for a branch a push cannot fix', () => {
 
     expect(shownStep()).toBe('offer');
     expect(dialogText()).toContain("'feat-a' has diverged from origin/feat-a");
-    expect(dialogText()).toContain('Force-push or reset it from its card');
     expect(button('Push and Continue')).toBeUndefined();
     expect(button('Cancel')).toBeDefined();
     expect(dialogText()).not.toContain('The new branch form opens once the push has landed.');

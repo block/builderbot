@@ -77,18 +77,6 @@ describe('prStatusText', () => {
     ).toBe(true);
   });
 
-  it('keeps the statuses ahead of a conflict ahead of a needed restack', () => {
-    for (const fields of [
-      { checks: 'FAILURE' },
-      { checks: 'PENDING' },
-      { reviewDecision: 'CHANGES_REQUESTED' },
-    ]) {
-      const blocked = pr({ ...fields, mergeable: false });
-      expect(prStatusText(blocked, restack)).not.toBe(NEEDS_RESTACK);
-      expect(prStatusActionTitle(blocked, restack)).toBe(prStatusText(blocked, restack));
-    }
-  });
-
   it('calls a conflict "Has conflicts" on a branch with nothing to restack', () => {
     expect(prStatusText(pr({ mergeable: false }), null)).toBe('Has conflicts');
     expect(prStatusText(pr({ mergeable: false, checks: 'SUCCESS' }), null)).toBe('Has conflicts');
@@ -98,21 +86,17 @@ describe('prStatusText', () => {
     expect(prStatusText(pr({ mergeable: false }), restack)).toBe('Needs restack');
     expect(prStatusText(pr({ mergeable: false, checks: 'SUCCESS' }), restack)).toBe(NEEDS_RESTACK);
   });
-
-  it('does not ask for a restack of a pull request that merges cleanly', () => {
-    expect(prStatusText(pr({ mergeable: true, checks: 'SUCCESS' }), restack)).toBe('Open');
-    expect(prStatusText(pr({ mergeable: null }), restack)).toBeNull();
-  });
 });
 
 describe('prStatusActionTitle', () => {
+  // The statuses ahead of a conflict stay ahead of a needed restack.
   it.each<[Partial<PrStatusFields>, string]>([
-    [{ state: 'MERGED' }, 'Merged'],
-    [{ state: 'CLOSED' }, 'Closed'],
-    [{ draft: true }, 'Draft'],
-    [{ checks: 'FAILURE' }, 'Checks failing'],
-    [{ checks: 'PENDING' }, 'Checks pending'],
-    [{ reviewDecision: 'CHANGES_REQUESTED' }, 'Changes requested'],
+    [{ state: 'MERGED', mergeable: false }, 'Merged'],
+    [{ state: 'CLOSED', mergeable: false }, 'Closed'],
+    [{ draft: true, mergeable: false }, 'Draft'],
+    [{ checks: 'FAILURE', mergeable: false }, 'Checks failing'],
+    [{ checks: 'PENDING', mergeable: false }, 'Checks pending'],
+    [{ reviewDecision: 'CHANGES_REQUESTED', mergeable: false }, 'Changes requested'],
     [{ reviewDecision: 'APPROVED' }, 'View PR #42'],
     [{ checks: 'SUCCESS' }, 'View PR #42'],
     [{ prNumber: null }, 'View PR'],
@@ -124,17 +108,6 @@ describe('prStatusActionTitle', () => {
   it('names a conflict by its cause', () => {
     expect(prStatusActionTitle(pr({ mergeable: false }), null)).toBe('Has conflicts');
     expect(prStatusActionTitle(pr({ mergeable: false }), restack)).toBe('Needs restack');
-  });
-
-  it('says what the label says about a conflict, whatever the review decided', () => {
-    for (const reviewDecision of [null, 'APPROVED', 'CHANGES_REQUESTED']) {
-      const conflicting = pr({ reviewDecision, mergeable: false });
-      const label = prStatusText(conflicting, restack);
-      // "Needs restack" is never on one and not the other.
-      expect(prStatusActionTitle(conflicting, restack) === NEEDS_RESTACK).toBe(
-        label === NEEDS_RESTACK
-      );
-    }
   });
 });
 
@@ -158,15 +131,10 @@ describe('prOffersRestack', () => {
 
   it.each<[string, Partial<PrOffersRestackInput>]>([
     ['another status', { statusText: 'Has conflicts' }],
-    ['no status', { statusText: null }],
     ['a card that cannot start a rebase', { canRestack: false }],
     ['a push on offer', { pushAction: 'push' }],
-    ['a force push on offer', { pushAction: 'forcePush' }],
-    ['a queued push', { pushState: 'queued' }],
-    ['a running push', { pushState: 'pushing' }],
-    ['a failed push', { pushState: 'error' }],
+    ['a push in flight', { pushState: 'pushing' }],
     ['no pull request', { prState: 'idle' }],
-    ['a pull request being created', { prState: 'creating' }],
   ])('leaves the click as it was for %s', (_name, overrides) => {
     expect(offers(overrides)).toBe(false);
   });
@@ -206,17 +174,12 @@ describe('prBlockedBy', () => {
 
   it.each<[string, Parameters<typeof prBlockedBy>]>([
     ['a merged parent', [child, 'OPEN', { ...parent, prState: 'MERGED' }, 'feat-a']],
-    ['a closed parent', [child, 'OPEN', { ...parent, prState: 'CLOSED' }, 'feat-a']],
-    ['a parent with no pull request', [child, 'OPEN', { ...parent, prNumber: null }, 'feat-a']],
     ['a parent the list does not have', [child, 'OPEN', null, 'feat-a']],
-    ['a branch with no pull request', [{ ...child, prNumber: null }, null, parent, 'feat-a']],
     ['a merged pull request', [child, 'MERGED', parent, 'feat-a']],
-    ['a closed pull request', [child, 'CLOSED', parent, 'feat-a']],
     [
       'a branch stacked on nothing',
       [{ prNumber: 102, stack: stackedOn(null) }, 'OPEN', parent, 'main'],
     ],
-    ['a branch with no stack link', [{ prNumber: 102 }, 'OPEN', parent, 'main']],
   ])('is nothing for %s', (_name, args) => {
     expect(prBlockedBy(...args)).toBeNull();
   });

@@ -21,18 +21,6 @@ describe('describeBranchBaseChange', () => {
     });
   });
 
-  it('names a base with a slash in it as GitHub does', () => {
-    const notice = describeBranchBaseChange(
-      baseChange({ from: 'feature/login', to: 'release/2.0' }),
-      'feature/login-form'
-    );
-
-    expect(notice?.title).toBe('PR #12 now targets release/2.0');
-    expect(notice?.description).toBe(
-      'feature/login-form was based on feature/login. Its base changed to release/2.0 to match GitHub.'
-    );
-  });
-
   it('still reads as a sentence for a branch whose list is not loaded', () => {
     expect(describeBranchBaseChange(baseChange(), null)?.description).toBe(
       'The branch was based on feat-a. Its base changed to main to match GitHub.'

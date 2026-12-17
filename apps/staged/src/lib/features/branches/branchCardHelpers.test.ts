@@ -484,11 +484,8 @@ describe('stackBaseCapsule', () => {
     };
   }
 
-  it('leaves the capsule of a root as the plain base', () => {
+  it('leaves the capsule of a root, or of a branch read without a stack link, as the plain base', () => {
     expect(stackBaseCapsule({ baseBranch: 'origin/main', stack: stack() }, null)).toBeNull();
-  });
-
-  it('leaves the capsule as it is for a branch read without a stack link', () => {
     expect(stackBaseCapsule({ baseBranch: 'origin/feat-auth-api' }, null)).toBeNull();
   });
 
@@ -516,13 +513,6 @@ describe('stackBaseCapsule', () => {
     });
     // The parent is not in the list for the moment: still stacked, by name.
     expect(stackBaseCapsule(child, null)?.title).toBe('Stacked on feat-auth-api');
-  });
-
-  it("goes by the base's name, which is the parent's name on origin", () => {
-    // The parent is the de-duplicated local `feat-auth-api-2`, pushing to
-    // origin/feat-auth-api. Its card shows `feat-auth-api`, and so does this.
-    const child = { baseBranch: 'feat-auth-api', stack: stack({ parentBranchId: 'api' }) };
-    expect(stackBaseCapsule(child, { prNumber: 7 })?.label).toBe('feat-auth-api');
   });
 
   it('says a base the project does not have is not in the project', () => {

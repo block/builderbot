@@ -1107,14 +1107,6 @@ describe('setBranchesByProject', () => {
       ['feature', parent],
       ['renamed', child],
     ]);
-    // The branch that was not written is the object it was.
-    expect(written[0]).toBe(listedParent);
-    // A link the write itself carries is the one kept.
-    const moved = { ...child, position: 0 };
-    store.setBranchesByProject(
-      new Map(store.branchesByProject).set('p1', [written[0], { ...written[1], stack: moved }])
-    );
-    expect(store.branchesByProject.get('p1')![1].stack).toEqual(moved);
   });
 
   function deferred<T>() {

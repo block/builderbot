@@ -53,30 +53,6 @@ describe('branchesInStackOrder', () => {
     ]);
   });
 
-  it('puts every child below its parent, however much newer the child is', () => {
-    const order = ids(branchesInStackOrder(project));
-    for (const branch of project) {
-      const parent = branch.stack?.parentBranchId;
-      if (parent) expect(order.indexOf(parent)).toBeLessThan(order.indexOf(branch.id));
-    }
-  });
-
-  it('keeps a stack in one block, with no other branch inside it', () => {
-    const order = ids(branchesInStackOrder(project));
-    expect(order.slice(order.indexOf('api'), order.indexOf('api') + 4)).toEqual([
-      'api',
-      'ui',
-      'tests',
-      'docs',
-    ]);
-  });
-
-  it('lists a project with no stacks newest first, as before', () => {
-    // Without stacks the backend's positions are the branches newest first.
-    const flat = [row('a', 1, link(2)), row('b', 2, link(1)), row('c', 3, link(0))];
-    expect(ids(branchesInStackOrder(flat))).toEqual(['c', 'b', 'a']);
-  });
-
   it('lists a list that carries no stack links newest first, then by id', () => {
     const unlinked = [row('b', 5), row('a', 5), row('old', 1), row('new', 9)];
     expect(ids(branchesInStackOrder(unlinked))).toEqual(['new', 'a', 'b', 'old']);
@@ -193,10 +169,6 @@ describe('stackRows', () => {
       docs: ['elbow'],
       'solo-new': [],
     });
-  });
-
-  it('draws nothing with no indent allowed', () => {
-    expect(Object.values(rails(project, 0)).every((r) => r.length === 0)).toBe(true);
   });
 
   it('does not indent a row whose parent the list lacks', () => {

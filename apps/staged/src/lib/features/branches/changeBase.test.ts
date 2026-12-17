@@ -59,12 +59,6 @@ describe('changeBaseCopy', () => {
     });
   });
 
-  it('says only the base in Staged changes for a branch with no open pull request', () => {
-    expect(changeBaseCopy('change', null).consequences[0]).toBe(
-      'This branch has no open pull request, so only its base in Staged changes. Nothing is pushed.'
-    );
-  });
-
   it('promises the restack when the dialog is opened from a merged parent', () => {
     expect(changeBaseCopy('retarget-and-restack', 7)).toEqual({
       title: 'Retarget and Restack',

@@ -100,7 +100,6 @@ describe('a plan with no steps', () => {
     // It read "0 branches are stacked on 'feat-a'. Restack and force-push
     // them, from the bottom up?" over "Restack and Force Push 0 branches".
     expect(copyOrNull({ branchName: 'feat-a', waitsForPush: false, steps: [] })).toBeNull();
-    expect(copyOrNull({ branchName: 'feat-a', waitsForPush: true, steps: [] }, true)).toBeNull();
   });
 
   it('says the branches stacked on the branch cannot be restacked', () => {

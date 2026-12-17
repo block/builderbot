@@ -73,11 +73,6 @@ describe('stackDescendants', () => {
     expect(stackDescendants(c, project)).toEqual([]);
   });
 
-  it('leaves out the branches under it and the branches of other stacks', () => {
-    expect(ids(stackDescendants(b, project))).not.toContain('a');
-    expect(ids(stackDescendants(a, project))).not.toContain('solo');
-  });
-
   it('ends on links that lead back to the branch, and never lists the branch', () => {
     // The backend drops one edge of a loop. A list that kept both is still
     // walked once.

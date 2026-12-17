@@ -118,11 +118,12 @@ describe('BranchCardActionsBar menu', () => {
     expect(onDelete).not.toHaveBeenCalled();
   });
 
-  it('leaves "Add Branch…" out where the project cannot take another branch', () => {
+  it('leaves "Add Branch…" and the stack entries out without their callbacks', () => {
     mountBar({ onDelete: vi.fn() });
 
     expect(item('Add Branch…')).toBeUndefined();
-    // The rest of the branch's entries are as they were.
+    // No "New Branch on Top…", "Restack Children…" or "Change Base…" either,
+    // and the rest of the branch's entries are as they were.
     expect(items().map((entry) => entry.textContent?.trim())).toEqual([
       'Copy Worktree Path',
       'Rename Branch',
@@ -151,15 +152,10 @@ describe('BranchCardActionsBar menu', () => {
     expect(onDelete).not.toHaveBeenCalled();
   });
 
-  it('offers "Change Base…" for a remote branch too, and not during setup', () => {
-    mountBar({ onChangeBase: vi.fn(), isLocal: false, isRemote: true });
+  it('offers "Change Base…" and "Restack Children…" for a remote branch too', () => {
+    mountBar({ onChangeBase: vi.fn(), onRestackChildren: vi.fn(), isLocal: false, isRemote: true });
     expect(item('Change Base…')).toBeDefined();
-    unmount(component!);
-    component = null;
-    document.body.innerHTML = '';
-
-    mountBar({ onChangeBase: vi.fn(), isSettingUp: true });
-    expect(item('Change Base…')).toBeUndefined();
+    expect(item('Restack Children…')).toBeDefined();
   });
 
   it('deletes the branch, not the repository, from "Delete Branch"', () => {
@@ -278,12 +274,6 @@ describe('BranchCardActionsBar menu', () => {
       expect(onAddBranch).not.toHaveBeenCalled();
     });
 
-    it('is left out where the project cannot take another branch', () => {
-      mountBar({ onDelete: vi.fn() });
-
-      expect(item('New Branch on Top…')).toBeUndefined();
-    });
-
     it('is held, with the reason, on a branch nothing can be stacked on', () => {
       const onNewBranchOnTop = vi.fn();
       const reason =
@@ -296,12 +286,6 @@ describe('BranchCardActionsBar menu', () => {
       entry.click();
 
       expect(onNewBranchOnTop).not.toHaveBeenCalled();
-    });
-
-    it('is not in the menu of a branch still being set up', () => {
-      mountBar({ isSettingUp: true, onNewBranchOnTop: vi.fn(), onDelete: vi.fn() });
-
-      expect(item('New Branch on Top…')).toBeUndefined();
     });
   });
 
@@ -325,27 +309,17 @@ describe('BranchCardActionsBar menu', () => {
       expect(onRestackChildren).toHaveBeenCalledTimes(1);
       expect(onRebaseBranch).not.toHaveBeenCalled();
     });
-
-    it('is left out for a branch nothing is stacked on', () => {
-      mountBar({ onDelete: vi.fn() });
-
-      expect(item('Restack Children…')).toBeUndefined();
-    });
-
-    it('is offered for a remote branch too, and not during setup', () => {
-      mountBar({ onRestackChildren: vi.fn(), isLocal: false, isRemote: true });
-      expect(item('Restack Children…')).toBeDefined();
-      unmount(component!);
-      component = null;
-      document.body.innerHTML = '';
-
-      mountBar({ onRestackChildren: vi.fn(), isSettingUp: true });
-      expect(item('Restack Children…')).toBeUndefined();
-    });
   });
 
-  it('keeps "Add Branch…" out of the menu of a branch still being set up', () => {
-    mountBar({ isSettingUp: true, onAddBranch: vi.fn(), onDelete: vi.fn() });
+  it('keeps "Add Branch…" and the stack entries out of the menu of a branch still being set up', () => {
+    mountBar({
+      isSettingUp: true,
+      onAddBranch: vi.fn(),
+      onChangeBase: vi.fn(),
+      onNewBranchOnTop: vi.fn(),
+      onRestackChildren: vi.fn(),
+      onDelete: vi.fn(),
+    });
 
     expect(items().map((entry) => entry.textContent?.trim())).toEqual(['Delete Branch']);
   });

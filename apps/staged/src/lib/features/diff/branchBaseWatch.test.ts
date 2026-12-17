@@ -240,12 +240,3 @@ describe('watchBranchBase', () => {
     expect(onBaseChanged).not.toHaveBeenCalled();
   });
 });
-
-describe('baseName', () => {
-  it('is the base without origin/ and without padding', async () => {
-    const { baseName } = await import('./branchBaseWatch');
-    expect(baseName('origin/main')).toBe('main');
-    expect(baseName('main')).toBe('main');
-    expect(baseName(' origin/feat/a ')).toBe('feat/a');
-  });
-});

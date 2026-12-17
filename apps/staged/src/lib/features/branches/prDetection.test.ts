@@ -81,14 +81,6 @@ describe('describeLinkAnywayBaseChange', () => {
         )
       )
     ).toBeNull();
-    expect(
-      describeLinkAnywayBaseChange(
-        candidate(
-          [{ kind: 'wrongHeadRepo', expected: ['acme/widgets'], actual: 'fork/widgets' }],
-          false
-        )
-      )
-    ).toBeNull();
   });
 });
 

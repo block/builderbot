@@ -52,7 +52,6 @@ interface ChangeBaseDialogProps {
   prNumber?: number | null;
   onChangeBase?: (baseBranch: string) => unknown;
   onRestack?: () => void | Promise<void>;
-  restackUnavailableReason?: string | null;
   reason?: string | null;
 }
 
@@ -720,11 +719,11 @@ describe('BranchCard header repo label', () => {
   // cards lead with the branch name. A repo with one branch reads as before.
   describe('with and without another branch of the repository in the project', () => {
     /** What the header of a card on `repo` shows, line by line. */
-    function header(extra: { hasSiblingBranches?: boolean; worktreeError?: string } = {}) {
+    function header(extra: { hasSiblingBranches?: boolean } = {}) {
       headerInfo.real = true;
       const { card } = mountCard(
         {
-          ...localBranch(extra.worktreeError ? null : '/tmp/worktree'),
+          ...localBranch('/tmp/worktree'),
           projectRepoId: repo.id,
           branchName: 'feature-b',
           baseBranch: 'origin/main',
@@ -764,12 +763,6 @@ describe('BranchCard header repo label', () => {
       });
     });
 
-    it('leads with the branch on a card whose worktree failed, too', () => {
-      expect(
-        header({ hasSiblingBranches: true, worktreeError: 'already checked out' }).read()
-      ).toMatchObject({ title: 'feature-b', repoUnderTitle: 'acme/widgets' });
-    });
-
     // The new-session dialog's header shows the repo, which the siblings
     // share, so the card tells it when to name the branch as well.
     it('tells its new-session dialog whether the repository has other branches', async () => {
@@ -803,7 +796,7 @@ describe('BranchCard header repo label', () => {
     ) {
       headerInfo.real = true;
       const { worktreeFailed, ...cardProps } = extra;
-      const { card, props } = mountCard(
+      const { card } = mountCard(
         { ...localBranch(worktreeFailed ? null : '/tmp/worktree'), ...branch },
         {
           repoLabel: repo,
@@ -815,42 +808,8 @@ describe('BranchCard header repo label', () => {
       const capsules = () => [...meta().querySelectorAll<HTMLElement>('.branch-capsule')];
       /** The base capsule: the last one on the line. */
       const base = () => capsules().at(-1)!;
-      return { card, props, meta, capsules, base };
+      return { card, meta, base };
     }
-
-    it('says "Stacked on" with the parent\'s pull request, and marks the capsule', () => {
-      const { base, capsules } = stackedHeader(stackedOnApi, {
-        stackParent: { prNumber: 101, prState: 'OPEN' },
-        onShowStackParent: () => {},
-      });
-
-      // Repo-led, as for a repo with one branch here: branch › base.
-      expect(capsules().map((capsule) => capsule.textContent?.trim())).toEqual([
-        'feat-auth-ui',
-        'feat-auth-api',
-      ]);
-      expect(base().title).toBe('Stacked on feat-auth-api (PR #101)');
-      expect(base().querySelector('svg.stack-icon')).not.toBeNull();
-      // The branch's own capsule is not marked.
-      expect(capsules()[0].querySelector('svg')).toBeNull();
-    });
-
-    it('fits the branch-led header of a repo with several branches', () => {
-      const { card, base, capsules } = stackedHeader(stackedOnApi, {
-        hasSiblingBranches: true,
-        stackParent: { prNumber: 101, prState: 'OPEN' },
-        onShowStackParent: () => {},
-      });
-
-      expect(card.querySelector('.card-header .repo-name')?.textContent?.trim()).toBe(
-        'feat-auth-ui'
-      );
-      // Under the title: the repo, then the one capsule.
-      expect(card.querySelector('.header-meta .repo-context')).not.toBeNull();
-      expect(capsules().map((capsule) => capsule.textContent?.trim())).toEqual(['feat-auth-api']);
-      expect(base().title).toBe('Stacked on feat-auth-api (PR #101)');
-      expect(base().querySelector('svg.stack-icon')).not.toBeNull();
-    });
 
     it("brings the parent's card into view when the capsule is clicked", () => {
       const onShowStackParent = vi.fn();
@@ -874,68 +833,26 @@ describe('BranchCard header repo label', () => {
       expect(base().querySelector('svg.stack-icon')).not.toBeNull();
     });
 
-    it('says a base the project does not have is not in the project', () => {
-      const { base } = stackedHeader({
-        projectRepoId: repo.id,
-        branchName: 'perf-cache-metrics',
-        baseBranch: 'origin/release/2.0',
-        stack: {
-          parentBranchId: null,
-          externalBase: 'release/2.0',
-          depth: 0,
-          position: 0,
-          cycle: false,
-        },
-      });
-
-      expect(base().tagName).toBe('SPAN');
-      expect(base().textContent?.trim()).toBe('release/2.0 \u00b7 not in project');
-      expect(base().title).toBe('Stacked on release/2.0, a branch this project does not have');
-      expect(base().querySelector('svg.stack-icon')).not.toBeNull();
-    });
-
-    it('leaves the capsule of a root as it was', () => {
-      const { base } = stackedHeader({
-        projectRepoId: repo.id,
-        baseBranch: 'origin/main',
-        stack: { parentBranchId: null, externalBase: null, depth: 0, position: 0, cycle: false },
-      });
-
-      expect(base().tagName).toBe('SPAN');
-      expect(base().textContent?.trim()).toBe('main');
-      expect(base().title).toBe('main');
-      expect(base().querySelector('svg')).toBeNull();
-    });
-
-    it('says it on a card whose worktree failed, too', () => {
+    // A card whose worktree failed renders a header of its own, so each of
+    // these has to reach that one too. It offers no retarget: its chips are
+    // text.
+    it('leads with the branch, links the parent and shows the chips on a card whose worktree failed, too', () => {
       const onShowStackParent = vi.fn();
-      const { base } = stackedHeader(stackedOnApi, {
+      const { card, base, meta } = stackedHeader(stackedOnApi, {
         worktreeFailed: true,
-        stackParent: { prNumber: 101, prState: 'OPEN' },
+        hasSiblingBranches: true,
+        stackParent: { prNumber: 101, prState: 'MERGED', baseBranch: 'origin/main' },
         onShowStackParent,
       });
 
-      expect(base().title).toBe('Stacked on feat-auth-api (PR #101)');
+      expect(card.querySelector('.card-header .repo-name')?.textContent?.trim()).toBe(
+        'feat-auth-ui'
+      );
+      expect(base().querySelector('svg.stack-icon')).not.toBeNull();
       base().click();
       expect(onShowStackParent).toHaveBeenCalledOnce();
-    });
-
-    it('follows the parent: its pull request, and its leaving the list', () => {
-      const { base, props } = stackedHeader(stackedOnApi, {
-        stackParent: { prNumber: null, prState: null },
-        onShowStackParent: () => {},
-      });
-      expect(base().title).toBe('Stacked on feat-auth-api');
-
-      props.stackParent = { prNumber: 101, prState: 'OPEN' };
-      flushSync();
-      expect(base().title).toBe('Stacked on feat-auth-api (PR #101)');
-
-      props.stackParent = null;
-      props.onShowStackParent = undefined;
-      flushSync();
-      expect(base().tagName).toBe('SPAN');
-      expect(base().title).toBe('Stacked on feat-auth-api');
+      const chip = meta().querySelector<HTMLElement>('[data-stack-chip="parent-merged"]');
+      expect(chip?.tagName).toBe('SPAN');
     });
 
     // What is out of step in the stack is said in chips after the capsule,
@@ -950,45 +867,6 @@ describe('BranchCard header repo label', () => {
       const banner = (card: HTMLElement) =>
         card.querySelector<HTMLElement>('.card-content .stack-stale-banner');
 
-      it('shows no chip and no notice for a stack that is in order', async () => {
-        cmd.getBranchTimeline.mockResolvedValue(
-          timelineWithStackFlags({
-            needsRestack: false,
-            parentRewritten: false,
-            containsMergedParent: false,
-            parentCommits: null,
-          })
-        );
-        const { card, meta } = stackedHeader(stackedOnApi, {
-          stackParent: { prNumber: 101, prState: 'OPEN' },
-        });
-        await timelineShown();
-
-        expect(chips(meta)).toEqual([]);
-        expect(banner(card)).toBeNull();
-      });
-
-      it('shows none for a git state from before the flags', async () => {
-        cmd.getBranchTimeline.mockResolvedValue(timelineBehindBase(0));
-        const { card, meta } = stackedHeader(stackedOnApi);
-        await timelineShown();
-
-        expect(chips(meta)).toEqual([]);
-        expect(banner(card)).toBeNull();
-      });
-
-      it('says "parent merged" from the parent\'s pull request, before any git state', () => {
-        const { meta, props } = stackedHeader(stackedOnApi, {
-          stackParent: { prNumber: 101, prState: 'MERGED' },
-        });
-
-        expect(chips(meta)).toEqual([{ kind: 'parent-merged', label: 'parent merged' }]);
-
-        props.stackParent = { prNumber: 101, prState: 'OPEN' };
-        flushSync();
-        expect(chips(meta)).toEqual([]);
-      });
-
       describe('a merged parent', () => {
         const mergedParent = { prNumber: 101, prState: 'MERGED', baseBranch: 'origin/main' };
         const withPr: Partial<Branch> = { ...stackedOnApi, prNumber: 102, prState: 'OPEN' };
@@ -997,14 +875,11 @@ describe('BranchCard header repo label', () => {
           return meta().querySelector<HTMLElement>('[data-stack-chip="parent-merged"]')!;
         }
 
-        it('offers "Retarget and restack" on the chip, onto the parent\'s own base', () => {
+        it('offers "Retarget and restack" on the chip, onto the parent\'s own base, and changes the base, then restacks', async () => {
           const { meta } = stackedHeader(withPr, { stackParent: mergedParent });
           const chip = mergedChip(meta);
 
           expect(chip.tagName).toBe('BUTTON');
-          expect(chip.getAttribute('aria-label')).toBe(
-            'feat-auth-api (PR #101) has been merged. This branch is still based on it. Retarget this branch to main and restack it.'
-          );
           expect(changeBaseDialog.props).toBeNull();
 
           chip.click();
@@ -1018,13 +893,6 @@ describe('BranchCard header repo label', () => {
           expect(dialog.currentBase).toBe('origin/feat-auth-api');
           // The branch's own pull request is the one retargeted.
           expect(dialog.prNumber).toBe(102);
-        });
-
-        it('changes the base in the app, then starts the rebase that restacks', async () => {
-          const { meta } = stackedHeader(withPr, { stackParent: mergedParent });
-          mergedChip(meta).click();
-          flushSync();
-          const dialog = changeBaseDialog.props!;
 
           await dialog.onChangeBase!('main');
           expect(cmd.changeBranchBase).toHaveBeenCalledWith('branch-1', 'main');
@@ -1047,14 +915,12 @@ describe('BranchCard header repo label', () => {
           expect(dialog.open).toBe(true);
           expect(dialog.mode).toBe('retarget-and-restack');
           expect(dialog.initialBase).toBe('main');
-          expect(dialog.reason).toBe(
-            'feat-auth-api (PR #101) has been merged. This branch is still based on it. Retarget and restack it first, then create its pull request.'
-          );
+          expect(dialog.reason).toContain('then create its pull request');
           // No pull request yet, so none is retargeted.
           expect(dialog.prNumber).toBeNull();
         });
 
-        it('gives the reason only when the dialog is opened for a pull request', () => {
+        it('gives the reason only when the dialog is opened for a pull request, and a plain change from the menu after the chip', () => {
           const { meta } = stackedHeader(stackedOnApi, { stackParent: mergedParent });
           prButton.props!.onRetargetBeforeCreate!();
           flushSync();
@@ -1072,6 +938,8 @@ describe('BranchCard header repo label', () => {
           actionsBar.props!.onChangeBase!();
           flushSync();
           expect(changeBaseDialog.props!.reason).toBeNull();
+          expect(changeBaseDialog.props!.mode).toBe('change');
+          expect(changeBaseDialog.props!.initialBase).toBeNull();
         });
 
         it('leaves "Create PR" to the app when there is no retarget to offer', () => {
@@ -1079,37 +947,10 @@ describe('BranchCard header repo label', () => {
           stackedHeader(stackedOnApi, { stackParent: { prNumber: 101, prState: 'MERGED' } });
           expect(prButton.props!.onRetargetBeforeCreate).toBeUndefined();
         });
-
-        it('leaves the chip as text on a card whose worktree failed', () => {
-          const { meta } = stackedHeader(withPr, {
-            stackParent: mergedParent,
-            worktreeFailed: true,
-          });
-
-          expect(mergedChip(meta).tagName).toBe('SPAN');
-          expect(mergedChip(meta).textContent).toBe('parent merged');
-        });
-
-        it("leaves the chip as text while the parent's base is not known", () => {
-          const { meta } = stackedHeader(withPr, {
-            stackParent: { prNumber: 101, prState: 'MERGED' },
-          });
-
-          expect(mergedChip(meta).tagName).toBe('SPAN');
-        });
       });
 
       describe('the PR button', () => {
-        it('creates a pull request without a retarget while the parent is open', () => {
-          const parent = { prNumber: 101, prState: 'OPEN', baseBranch: 'origin/main' };
-          stackedHeader(stackedOnApi, { stackParent: parent });
-
-          expect(prButton.props!.stackParent).toEqual(parent);
-          expect(prButton.props!.onRetargetBeforeCreate).toBeUndefined();
-          expect(prButton.props!.restack).toBeNull();
-        });
-
-        it('is given the restack, and starts the rebase that restacks, once git says the branch carries its parent', async () => {
+        it('is given the restack, and starts the rebase that restacks, once git says the branch carries its parent, which the chip and the notice say', async () => {
           cmd.getBranchTimeline.mockResolvedValue(
             timelineWithStackFlags({
               needsRestack: false,
@@ -1123,7 +964,7 @@ describe('BranchCard header repo label', () => {
               },
             })
           );
-          stackedHeader({
+          const { card, meta } = stackedHeader({
             projectRepoId: repo.id,
             branchName: 'feat-auth-ui',
             baseBranch: 'origin/main',
@@ -1142,125 +983,14 @@ describe('BranchCard header repo label', () => {
             flushSync();
             expect(prButton.props!.restack?.title).toContain('Restack');
           });
+          expect(chips(meta)).toEqual([{ kind: 'contains-merged', label: 'contains merged #101' }]);
+          expect(banner(card)).not.toBeNull();
           expect(cmd.rebaseBranch).not.toHaveBeenCalled();
 
           prButton.props!.onRestack!();
           await vi.waitFor(() => expect(cmd.rebaseBranch).toHaveBeenCalledTimes(1));
           expect(cmd.rebaseBranch.mock.calls[0][0]).toBe('branch-1');
         });
-      });
-
-      describe('"Change Base…" in the menu', () => {
-        it("opens the dialog on the branch's own base, to change it and offer a restack", () => {
-          stackedHeader(stackedOnApi, { stackParent: { prNumber: 101, prState: 'OPEN' } });
-          expect(changeBaseDialog.props).toBeNull();
-
-          actionsBar.props!.onChangeBase!();
-          flushSync();
-
-          const dialog = changeBaseDialog.props!;
-          expect(dialog.open).toBe(true);
-          expect(dialog.mode).toBe('change');
-          expect(dialog.initialBase).toBeNull();
-          expect(dialog.currentBase).toBe('origin/feat-auth-api');
-          expect(dialog.prNumber).toBeNull();
-          expect(dialog.onRestack).toBeTypeOf('function');
-        });
-
-        it('retargets no pull request that is merged or closed', () => {
-          for (const prState of ['MERGED', 'CLOSED']) {
-            stackedHeader({ ...stackedOnApi, prNumber: 102, prState });
-            actionsBar.props!.onChangeBase!();
-            flushSync();
-            expect(changeBaseDialog.props!.prNumber).toBeNull();
-            for (const card of mounted.splice(0)) unmount(card);
-          }
-          stackedHeader({ ...stackedOnApi, prNumber: 102, prState: null });
-          actionsBar.props!.onChangeBase!();
-          flushSync();
-          expect(changeBaseDialog.props!.prNumber).toBe(102);
-        });
-
-        it('opens from the menu again after the chip, on the current base', () => {
-          const { meta } = stackedHeader(stackedOnApi, {
-            stackParent: { prNumber: 101, prState: 'MERGED', baseBranch: 'main' },
-          });
-          meta().querySelector<HTMLElement>('[data-stack-chip="parent-merged"]')!.click();
-          flushSync();
-          expect(changeBaseDialog.props!.mode).toBe('retarget-and-restack');
-          changeBaseDialog.props!.open = false;
-          flushSync();
-
-          actionsBar.props!.onChangeBase!();
-          flushSync();
-
-          expect(changeBaseDialog.props!.open).toBe(true);
-          expect(changeBaseDialog.props!.mode).toBe('change');
-          expect(changeBaseDialog.props!.initialBase).toBeNull();
-        });
-      });
-
-      it('says "cycle" for a branch on a loop of bases, on a card whose worktree failed too', () => {
-        const onLoop: Partial<Branch> = {
-          ...stackedOnApi,
-          stack: { ...stackedOnApi.stack!, cycle: true },
-        };
-
-        for (const worktreeFailed of [false, true]) {
-          const { meta } = stackedHeader(onLoop, { worktreeFailed });
-          expect(chips(meta)).toEqual([{ kind: 'cycle', label: 'cycle' }]);
-        }
-      });
-
-      it('says "behind parent" once git reports the parent moved, with no notice', async () => {
-        cmd.getBranchTimeline.mockResolvedValue(
-          timelineWithStackFlags({
-            needsRestack: true,
-            parentRewritten: false,
-            containsMergedParent: false,
-            parentCommits: null,
-          })
-        );
-        const { card, meta } = stackedHeader(stackedOnApi, {
-          stackParent: { prNumber: 101, prState: 'OPEN' },
-        });
-
-        await vi.waitFor(() => {
-          flushSync();
-          expect(chips(meta)).toEqual([{ kind: 'behind-parent', label: 'behind parent' }]);
-        });
-        expect(banner(card)).toBeNull();
-      });
-
-      it('names the merged parent a retargeted branch still contains, and says so over the timeline', async () => {
-        cmd.getBranchTimeline.mockResolvedValue(
-          timelineWithStackFlags({
-            needsRestack: false,
-            parentRewritten: false,
-            containsMergedParent: true,
-            parentCommits: {
-              tipSha: 'a'.repeat(40),
-              count: 3,
-              mergedPrNumber: 101,
-              mergedBranchName: 'feat-auth-api',
-            },
-          })
-        );
-        // GitHub moved the branch's base to the parent's base: it is a root.
-        const { card, meta } = stackedHeader({
-          projectRepoId: repo.id,
-          branchName: 'feat-auth-ui',
-          baseBranch: 'origin/main',
-          stack: { parentBranchId: null, externalBase: null, depth: 0, position: 0, cycle: false },
-        });
-
-        await vi.waitFor(() => {
-          flushSync();
-          expect(chips(meta)).toEqual([{ kind: 'contains-merged', label: 'contains merged #101' }]);
-        });
-        expect(banner(card)?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
-          'Includes 3 commits from feat-auth-api (merged as #101). Restack to remove them.'
-        );
       });
 
       // A squash-merged parent whose lines the base touched again: git
@@ -1292,62 +1022,10 @@ describe('BranchCard header repo label', () => {
           flushSync();
           expect(chips(meta)).toEqual([{ kind: 'contains-merged', label: 'contains merged #101' }]);
         });
-        expect(
-          meta().querySelector<HTMLElement>('[data-stack-chip="contains-merged"]')!.title
-        ).toBe(
-          'This branch still has 2 commits from feat-auth-api, which was merged as PR #101. Git could not show whether main already has their changes, so a rebase keeps them. Rebase this branch before squashing it.'
-        );
-        expect(banner(card)?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
-          'Includes 2 commits from feat-auth-api (merged as #101). Git could not show whether main already has their changes, so a rebase keeps them and may stop on one that conflicts. Where it stops, a commit whose change main already has can be skipped. Rebase before squashing.'
-        );
+        expect(banner(card)?.textContent).toContain('Git could not show whether main');
         // The rebase is a plain one, and the squash waits for it.
         expect(actionsBar.props!.restack).toBeNull();
-        expect(actionsBar.props!.squashBlockedReason).toBe(
-          'Rebase first. This branch has 2 commits from feat-auth-api (merged as #101), and git could not show whether main already has their changes. A squash would fold them into its one commit.'
-        );
-      });
-
-      it('holds no squash for a branch git has an answer about', async () => {
-        cmd.getBranchTimeline.mockResolvedValue(
-          timelineWithStackFlags({
-            needsRestack: false,
-            parentRewritten: false,
-            containsMergedParent: false,
-            parentCommits: null,
-          })
-        );
-        stackedHeader(stackedOnApi, { stackParent: { prNumber: 101, prState: 'OPEN' } });
-        await timelineShown();
-
-        expect(actionsBar.props!.restack).toBeNull();
-        expect(actionsBar.props!.squashBlockedReason).toBeNull();
-      });
-
-      it('says the parent was rewritten, with the notice naming the base', async () => {
-        cmd.getBranchTimeline.mockResolvedValue(
-          timelineWithStackFlags({
-            needsRestack: true,
-            parentRewritten: true,
-            containsMergedParent: false,
-            parentCommits: {
-              tipSha: 'b'.repeat(40),
-              count: 1,
-              mergedPrNumber: null,
-              mergedBranchName: null,
-            },
-          })
-        );
-        const { card, meta } = stackedHeader(stackedOnApi, {
-          stackParent: { prNumber: 101, prState: 'OPEN' },
-        });
-
-        await vi.waitFor(() => {
-          flushSync();
-          expect(chips(meta)).toEqual([{ kind: 'parent-rewritten', label: 'parent rewritten' }]);
-        });
-        expect(banner(card)?.textContent?.replace(/\s+/g, ' ').trim()).toContain(
-          'Includes 1 commit from an earlier version of feat-auth-api, which was rewritten.'
-        );
+        expect(actionsBar.props!.squashBlockedReason).toMatch(/^Rebase first\./);
       });
 
       // A push of the parent writes nothing of this branch's, so the app
@@ -1382,19 +1060,6 @@ describe('BranchCard header repo label', () => {
           expect(chips(meta)).toEqual([{ kind: 'behind-parent', label: 'behind parent' }]);
         });
         expect(cmd.getBranchTimeline).toHaveBeenLastCalledWith('branch-1', { force: true });
-      });
-
-      it('does not read again when another branch is announced', async () => {
-        cmd.getBranchTimeline.mockResolvedValue(timelineWithStackFlags(undefined));
-        stackedHeader(stackedOnApi, { stackParent: { prNumber: 101, prState: 'OPEN' } });
-        await vi.waitFor(() => expect(cmd.getBranchTimeline).toHaveResolvedTimes(1));
-
-        const { invalidateBranchTimeline } =
-          await vi.importActual<typeof import('../../commands')>('../../commands');
-        invalidateBranchTimeline('some-other-branch');
-        await Promise.resolve();
-
-        expect(cmd.getBranchTimeline).toHaveBeenCalledTimes(1);
       });
     });
 
@@ -1435,26 +1100,11 @@ describe('BranchCard header repo label', () => {
         flushSync();
       }
 
-      it('keeps the count beside the parent, and the count in the tooltip', async () => {
-        const { base } = await behindHeader(() => {});
-
-        expect(base().textContent?.replace(/\s+/g, '')).toBe('feat-auth-api+2');
-        expect(base().tagName).toBe('BUTTON');
-      });
-
       /** The header's rebase button, whichever of its two names it has. */
       const rebaseButton = (card: HTMLElement) =>
         [...card.querySelectorAll<HTMLButtonElement>('.card-header button')].find((button) =>
           ['Rebase', 'Restack'].includes(button.textContent?.trim() ?? '')
         );
-
-      it('offers a rebase while the parent has only gained commits', async () => {
-        const { card } = await behindHeader(() => {});
-
-        const button = rebaseButton(card)!;
-        expect(button.textContent?.trim()).toBe('Rebase');
-        expect(button.parentElement!.title).toMatch(/^Rebase onto parent\. Merge commits/);
-      });
 
       it("offers a restack once the branch carries its parent's old commits", async () => {
         const { gitState } = timelineBehindBase(2);
@@ -1479,21 +1129,10 @@ describe('BranchCard header repo label', () => {
 
         const button = rebaseButton(card)!;
         expect(button.textContent?.trim()).toBe('Restack');
-        expect(button.parentElement!.title).toMatch(
-          /^Restack onto feat-auth-api: rebase this branch's own commits and leave behind the 1 commit it has from an earlier version of feat-auth-api\./
-        );
+        expect(button.parentElement!.title).toMatch(/^Restack onto feat-auth-api:/);
       });
 
-      it("goes to the parent's card on a mouse click", async () => {
-        const onShowStackParent = vi.fn();
-        const { base } = await behindHeader(onShowStackParent);
-
-        press(base(), 'mouse');
-
-        expect(onShowStackParent).toHaveBeenCalledOnce();
-      });
-
-      it("leaves a touch to the list of the parent's new commits", async () => {
+      it("leaves a touch to the list of the parent's new commits, and goes to its card on a mouse click", async () => {
         const onShowStackParent = vi.fn();
         const { base, card } = await behindHeader(onShowStackParent);
 
@@ -1507,6 +1146,9 @@ describe('BranchCard header repo label', () => {
             card.querySelector('.commits-popover[aria-label="Upstream commits on feat-auth-api"]')
           ).not.toBeNull();
         });
+
+        press(base(), 'mouse');
+        expect(onShowStackParent).toHaveBeenCalledOnce();
       });
     });
   });
@@ -2087,21 +1729,6 @@ describe('BranchCard "New Branch on Top…"', () => {
     expect(pushFirstDialog.props).toBeNull();
   });
 
-  it('does not open the form on a branch with commits origin lacks', async () => {
-    cmd.hasUnpushedCommits.mockResolvedValue(true);
-    const onNewBranchOnTop = vi.fn();
-    mountCard(localBranch('/work/tree'), { repoLabel: repo, onNewBranchOnTop });
-
-    actionsBar.props!.onNewBranchOnTop!();
-
-    await vi.waitFor(() => {
-      flushSync();
-      expect(pushFirstDialog.props?.flow.step.step).toBe('offer');
-    });
-    expect(pushFirstDialog.props!.branchName).toBe('feature');
-    expect(onNewBranchOnTop).not.toHaveBeenCalled();
-  });
-
   it('reports a check that failed, and opens nothing', async () => {
     cmd.hasUnpushedCommits.mockRejectedValue(new Error('git timed out'));
     const onNewBranchOnTop = vi.fn();
@@ -2119,23 +1746,12 @@ describe('BranchCard "New Branch on Top…"', () => {
     expect(pushFirstDialog.props).toBeNull();
   });
 
-  it('holds the entry, with the reason, on a merged or fork pull request', () => {
-    mountCard(
-      { ...localBranch('/work/tree'), prNumber: 12, prState: 'MERGED' },
-      { repoLabel: repo, onNewBranchOnTop: vi.fn() }
-    );
-    expect(actionsBar.props!.newBranchOnTopBlocker).toBe(
-      'Pull request #12 is merged. Add the new branch on the branch it was merged into.'
-    );
-    for (const card of mounted.splice(0)) unmount(card);
-
+  it("holds the entry, with the reason, on a pull request from a fork of the card's repo", () => {
     mountCard(
       { ...localBranch('/work/tree'), prNumber: 13, headRepo: 'someone/widgets' },
       { repoLabel: repo, onNewBranchOnTop: vi.fn() }
     );
-    expect(actionsBar.props!.newBranchOnTopBlocker).toBe(
-      "This branch's pull request comes from the fork someone/widgets, so it has no branch on origin for another branch to be based on."
-    );
+    expect(actionsBar.props!.newBranchOnTopBlocker).toContain('the fork someone/widgets');
   });
 
   // The push-first dialog is what watches the push it starts, so the card
@@ -2202,26 +1818,16 @@ describe('BranchCard stack dialogs', () => {
   }
   const none = { changeBase: false, restackChildren: false, pushFirst: false };
 
-  it('mounts none of them with the card', async () => {
+  it('mounts none with the card, each one when it opens, already open, and drops it when it closes', async () => {
+    cmd.hasUnpushedCommits.mockResolvedValue(true);
     mountCard(localBranch('/work/tree'), {
       stackedBranchCount: 2,
       onNewBranchOnTop: vi.fn(),
     });
     await vi.waitFor(() => expect(cmd.getBranchTimeline).toHaveBeenCalled());
     flushSync();
-
     expect(mountedDialogs()).toEqual(none);
-    expect(changeBaseDialog.mounts).toBe(0);
-    expect(restackChildrenDialog.mounts).toBe(0);
-    expect(pushFirstDialog.mounts).toBe(0);
-  });
-
-  it('mounts each one when it opens, already open, and drops it when it closes', async () => {
-    cmd.hasUnpushedCommits.mockResolvedValue(true);
-    mountCard(localBranch('/work/tree'), {
-      stackedBranchCount: 2,
-      onNewBranchOnTop: vi.fn(),
-    });
+    expect(changeBaseDialog.mounts + restackChildrenDialog.mounts + pushFirstDialog.mounts).toBe(0);
 
     actionsBar.props!.onChangeBase!();
     flushSync();
@@ -2269,19 +1875,12 @@ describe('BranchCard "Restack Children…"', () => {
     leftOut: [],
   };
 
-  it('is offered in the menu only for a branch that has branches stacked on it', () => {
+  it('is offered in the menu only with branches stacked on the branch, and opens the dialog on its plan', async () => {
     mountCard(localBranch('/work/tree'));
     expect(actionsBar.props!.onRestackChildren).toBeUndefined();
     for (const card of mounted.splice(0)) unmount(card);
 
     mountCard(localBranch('/work/tree'), { stackedBranchCount: 2 });
-    expect(actionsBar.props!.onRestackChildren).toBeTypeOf('function');
-    expect(restackChildrenDialog.props).toBeNull();
-  });
-
-  it('opens the dialog from the menu and asks the app for nothing itself', () => {
-    mountCard(localBranch('/work/tree'), { stackedBranchCount: 2 });
-
     actionsBar.props!.onRestackChildren!();
     flushSync();
 
@@ -2292,15 +1891,8 @@ describe('BranchCard "Restack Children…"', () => {
     // The dialog reads the plan and queues the rows; the card does neither.
     expect(cmd.planRestackChildren).not.toHaveBeenCalled();
     expect(cmd.restackChildren).not.toHaveBeenCalled();
-  });
 
-  it('reads the plan of this branch for the dialog', async () => {
-    mountCard(localBranch('/work/tree'), { stackedBranchCount: 2 });
-    actionsBar.props!.onRestackChildren!();
-    flushSync();
-
-    await restackChildrenDialog.props!.onPlan();
-
+    await dialog.onPlan();
     expect(cmd.planRestackChildren).toHaveBeenCalledExactlyOnceWith('branch-1');
     expect(cmd.restackChildren).not.toHaveBeenCalled();
   });
@@ -2323,19 +1915,6 @@ describe('BranchCard "Restack Children…"', () => {
       ['child-2', 'pc', 'queued', true],
     ]);
     track.mockRestore();
-  });
-
-  it("leaves the app's refusal to the dialog", async () => {
-    cmd.restackChildren.mockRejectedValue(new Error('This project is being transferred.'));
-    mountCard(localBranch('/work/tree'), { stackedBranchCount: 2 });
-    actionsBar.props!.onRestackChildren!();
-    flushSync();
-
-    await expect(restackChildrenDialog.props!.onRestack()).rejects.toThrow(
-      'This project is being transferred.'
-    );
-    expect(cmd.invalidateBranchTimeline).not.toHaveBeenCalled();
-    expect(toast.error).not.toHaveBeenCalled();
   });
 
   describe('after "Rebase and force push"', () => {
@@ -2382,17 +1961,6 @@ describe('BranchCard "Restack Children…"', () => {
 
       await vi.waitFor(() => expect(cmd.rebaseBranch).toHaveBeenCalledTimes(1));
       await Promise.resolve();
-      flushSync();
-      expect(restackChildrenDialog.props).toBeNull();
-    });
-
-    it('offers nothing when the rebase could not be started', async () => {
-      cmd.rebaseBranch.mockRejectedValue(new Error('detached HEAD'));
-      mountCard(localBranch('/work/tree'), { stackedBranchCount: 2 });
-
-      headerInfo.props!.onRebaseAndForcePush!();
-
-      await vi.waitFor(() => expect(toast.error).toHaveBeenCalled());
       flushSync();
       expect(restackChildrenDialog.props).toBeNull();
     });

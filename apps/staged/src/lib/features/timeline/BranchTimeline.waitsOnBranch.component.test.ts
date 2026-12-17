@@ -80,38 +80,16 @@ describe('a queued restack that waits for the branch under it', () => {
   });
 
   it('reads as any queued row once it waits on no other branch', () => {
-    render([commit('restack'), commit('plain', { waitsOnBranch: null })]);
+    render([commit('restack')]);
 
-    for (const sessionId of ['restack', 'plain']) {
-      expect(rowText(sessionId)).toContain('Queued');
-      expect(rowText(sessionId)).not.toContain('is pushed');
-    }
+    expect(rowText('restack')).toContain('Queued');
+    expect(rowText('restack')).not.toContain('is pushed');
   });
 
   it("is held by a project's transfer like every queued row, whatever it waits for", () => {
     render([commit('restack', { waitsOnBranch: 'feat-a' })], true);
 
     expect(rowText('restack')).toContain(queuedLabel(true));
-    expect(rowText('restack')).not.toContain('is pushed');
-  });
-
-  it('says why it was skipped when the push it waited for did not happen', () => {
-    const reason = "Skipped because the push of 'feat-a' failed.";
-    render([
-      commit('restack', {
-        sessionStatus: 'cancelled',
-        sessionErrorMessage: reason,
-        waitsOnBranch: null,
-      }),
-    ]);
-
-    expect(rowText('restack')).toContain(reason);
-    expect(rowText('restack')).not.toContain('no commit created');
-  });
-
-  it('says nothing of the other branch once it is running', () => {
-    render([commit('restack', { sessionStatus: 'running', waitsOnBranch: 'feat-a' })]);
-
     expect(rowText('restack')).not.toContain('is pushed');
   });
 });

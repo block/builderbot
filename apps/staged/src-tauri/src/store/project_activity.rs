@@ -176,8 +176,8 @@ pub(super) mod tests {
         let other = Project::named("billing");
         store.create_project(&project).unwrap();
         store.create_project(&other).unwrap();
-        let repo = ProjectRepo::new(&project.id, "acme/widgets", "feature", None).primary();
-        store.create_project_repo(&repo).unwrap();
+        let repo = ProjectRepo::new(&project.id, "acme/widgets", None).primary();
+        store.create_project_repo(&repo, "feature").unwrap();
         let branch = Branch::new(&project.id, "feature", "origin/main").with_project_repo(&repo.id);
         store.create_branch(&branch).unwrap();
         Fixture {

@@ -13,6 +13,7 @@ function branch(overrides: Partial<Branch> = {}): Branch {
     branchName: 'feature',
     baseBranch: 'main',
     prNumber: 123,
+    headRepo: null,
     branchType: 'local',
     workspaceName: null,
     workstationId: null,

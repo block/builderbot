@@ -10,9 +10,10 @@
   the board's group (`excludeTagGroupId`), whose tag its column stands for.
 -->
 <script lang="ts">
-  import type { Project, ProjectRepo } from '../../types';
+  import type { Branch, Project, ProjectRepo } from '../../types';
   import { darkMode } from '../../stores/isDark.svelte';
   import { badgeBg, badgeFg } from '../../shared/badgeColors';
+  import { repoHeadRepo } from '../../shared/headRepo';
   import RepoLabel from '../../shared/RepoLabel.svelte';
   import { repoFullName, repoShortLabel } from '../../shared/repoShortLabel';
   import ProjectTagChips from './ProjectTagChips.svelte';
@@ -20,11 +21,14 @@
   interface Props {
     project: Project;
     repos: ProjectRepo[];
+    /** The project's branches: a repo whose branches are headed in a fork
+     *  is shown by the fork's path (repoHeadRepo). */
+    branches?: readonly Branch[];
     /** A tag group whose chip to leave out besides the icon group's. */
     excludeTagGroupId?: string | null;
   }
 
-  let { project, repos, excludeTagGroupId = null }: Props = $props();
+  let { project, repos, branches, excludeTagGroupId = null }: Props = $props();
 
   // Sorted by full path, as before the labels were shortened: the order of a
   // card's repos doesn't move with their badges' names.
@@ -34,7 +38,7 @@
           .sort((a, b) => repoFullName(a).localeCompare(repoFullName(b)))
           .map((repo) => ({
             githubRepo: repo.githubRepo,
-            shownRepo: repo.headRepo ?? repo.githubRepo,
+            shownRepo: repoHeadRepo(repo, branches) ?? repo.githubRepo,
             subpath: repo.subpath,
           }))
       : project.githubRepo

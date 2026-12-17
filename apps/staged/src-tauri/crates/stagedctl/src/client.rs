@@ -1107,6 +1107,8 @@ fn older_app_hint(command: &str) -> Option<&'static str> {
         Some("this Staged does not have tags yet; update it")
     } else if crate::projects::is_project_write_command(command) {
         Some("this Staged cannot create projects or add repos through stagedctl yet; update it")
+    } else if command == crate::projects::ADD_BRANCH_COMMAND {
+        Some("this Staged cannot add a branch to a repo a project already has yet; update it")
     } else if command == crate::open::OPEN_PROJECT_COMMAND {
         Some("this Staged cannot open a project from the command line yet; update it")
     } else if crate::notes::is_note_transfer_command(command) {
@@ -1340,6 +1342,22 @@ pub(crate) mod tests {
                 )
             );
         }
+        // `add_project_branch` came later than those two, so a Staged that
+        // has them may still lack it. Its hint says which verb is missing.
+        let err = classify(
+            "add_project_branch",
+            404,
+            serde_json::json!({
+                "error": "command not available through stagedctl: add_project_branch"
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert_eq!(
+            err.to_string(),
+            "app_error: command not available through stagedctl: add_project_branch (this \
+             Staged cannot add a branch to a repo a project already has yet; update it)"
+        );
         // A current app's refusal of the same command is passed through as
         // it is: the duplicate-name error is a 400.
         let err = classify(

@@ -39,6 +39,7 @@ function branch(overrides: Partial<Branch> = {}): Branch {
     branchName: 'feature',
     baseBranch: 'main',
     prNumber: null,
+    headRepo: null,
     branchType: 'local',
     workspaceName: null,
     workstationId: null,
@@ -68,11 +69,9 @@ function projectRepo(overrides: Partial<ProjectRepo> = {}): ProjectRepo {
     id: 'r1',
     projectId: 'p1',
     githubRepo: 'org/alpha',
-    branchName: 'feature',
     subpath: null,
     isPrimary: true,
     reason: null,
-    headRepo: null,
     createdAt: 0,
     updatedAt: 0,
     ...overrides,
@@ -863,14 +862,14 @@ describe('reads landing out of order', () => {
     // Unlike refresh(), this keeps the generation, so only the send order
     // tells the two responses apart.
     listBranchesForProject.mockResolvedValue(swr([branch({ branchName: 'fresh' })]));
-    listProjectRepos.mockResolvedValue(swr([projectRepo({ branchName: 'fresh' })]));
+    listProjectRepos.mockResolvedValue(swr([projectRepo({ reason: 'fresh' })]));
     await store.refreshProject('p1');
 
     staleBranches.resolve(swr([branch({ branchName: 'stale' })]));
-    staleRepos.resolve(swr([projectRepo({ branchName: 'stale' })]));
+    staleRepos.resolve(swr([projectRepo({ reason: 'stale' })]));
     await hydration;
     expect(store.branchesByProject.get('p1')![0].branchName).toBe('fresh');
-    expect(store.reposByProject.get('p1')![0].branchName).toBe('fresh');
+    expect(store.reposByProject.get('p1')![0].reason).toBe('fresh');
   });
 
   it('keeps the project list of a refresh over a revalidation sent before it', async () => {

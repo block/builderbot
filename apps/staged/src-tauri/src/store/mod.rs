@@ -123,6 +123,8 @@ mod tool_image_settle_tests;
 
 // Re-export all model types for backwards compatibility.
 pub use blocking::{store_blocking, store_blocking_background, StoreLane};
+#[cfg(test)]
+pub(crate) use branch_move::STALE_PLACEMENT;
 pub use branch_move::{BranchMove, RepoPlacement, WorkdirMove};
 pub use child_sessions::ChildSessionInfo;
 pub use control_grants::{renewed_expiry, ControlGrantRecord, CONTROL_GRANT_LIFETIME_MS};
@@ -133,6 +135,7 @@ pub use models::*;
 pub use note_transfer::{no_media_retargeted, ChildNoteMove, MediaRetarget};
 pub use project_activity::ProjectActivity;
 pub use project_notes::DeletedProjectNoteSessions;
+pub(crate) use project_repos::is_already_attached_refusal;
 pub use project_search::{ProjectSearchItem, ProjectSearchItemKind};
 pub use project_transfer::{BranchLanding, BranchTransfer, ProjectTransfer};
 pub use read_lane::background_reads;

@@ -20,8 +20,8 @@
 //! A PR whose head lives in a fork is never re-pointed: `origin/<stem>` would
 //! be an unrelated branch of the same name in the cloned repository, exactly
 //! as `create_and_link_worktree` leaves such checkouts tracking nothing. The
-//! `head_repo` the create-project flow stored on the project repo settles
-//! that before anything is spawned; rows that predate it (`head_repo` NULL)
+//! `head_repo` the create-project flow stored on the branch settles that
+//! before anything is spawned; branches that predate it (`head_repo` NULL)
 //! are caught by the `headRepository` the `gh` answer carries.
 //!
 //! `<stem>-<digits>` also matches ticket-suffixed names (`fix-login-1234`),
@@ -633,11 +633,11 @@ mod tests {
         assert_eq!(lookup.head("acme/widgets", 9).as_deref(), Some("feature-z"));
     }
 
-    /// The create-project flow recorded the PR head's fork on the project
-    /// repo: the walk steps over that branch without a git or `gh` call, as
+    /// The create-project flow recorded the PR head's fork on the branch:
+    /// the walk steps over that branch without a git or `gh` call, as
     /// `create_and_link_worktree` left its checkout tracking nothing on
     /// purpose. A `head_repo` naming the cloned repository itself (any
-    /// case) is not a fork, and a row without one is decided by `gh`.
+    /// case) is not a fork, and a branch without one is decided by `gh`.
     #[test]
     fn run_skips_a_branch_whose_stored_head_repo_is_a_fork() {
         let store = Arc::new(Store::in_memory().unwrap());
@@ -646,12 +646,12 @@ mod tests {
         // One repo slug per case: a repo can be attached to a project once.
         let mut dirs = Vec::new();
         let mut branch_in = |github_repo: &str, head_repo: Option<&str>, name: &str, pr: u64| {
-            let mut repo = store::ProjectRepo::new(&project.id, github_repo, "main", None);
-            repo.head_repo = head_repo.map(str::to_string);
-            store.create_project_repo(&repo).unwrap();
+            let repo = store::ProjectRepo::new(&project.id, github_repo, None);
+            store.create_project_repo(&repo, "main").unwrap();
             let branch = store::Branch::new(&project.id, name, "main")
                 .with_pr(pr)
-                .with_project_repo(&repo.id);
+                .with_project_repo(&repo.id)
+                .with_head_repo(head_repo.map(str::to_string));
             store.create_branch(&branch).unwrap();
             let dir = TempDir::new("worktree");
             let workdir = store::Workdir::new(&project.id, dir.path().to_str().unwrap())
@@ -668,7 +668,7 @@ mod tests {
             asked.borrow_mut().push(pr_number);
             Ok(match pr_number {
                 8 => pr_in(repo, "feature-y", "OPEN"),
-                // A legacy row with no `head_repo`: only `gh` knows the
+                // A legacy branch with no `head_repo`: only `gh` knows the
                 // head is in a fork.
                 9 => pr_in("fork-owner/gizmos", "feature-z", "OPEN"),
                 _ => unreachable!("PR #{pr_number} is a fork and must not reach gh"),

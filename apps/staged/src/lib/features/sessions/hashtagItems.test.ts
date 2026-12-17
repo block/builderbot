@@ -5,12 +5,15 @@ import type {
   HashtagItem,
   NoteTimelineItem,
   ProjectNote,
+  ProjectRepo,
 } from '../../types';
 import { getBranchTimeline, listProjectNotes } from '../../commands';
 import {
   buildProjectHashtagItems,
   createExtractedValueBuilder,
   findHashtagItemForReference,
+  groupHashtagSections,
+  hashtagSectionHeading,
   projectNotesToHashtagItems,
   renderHashtagTokens,
   timelineToHashtagItems,
@@ -29,6 +32,7 @@ function branch(overrides: Partial<Branch> = {}): Branch {
     branchName: 'feature',
     baseBranch: 'main',
     prNumber: null,
+    headRepo: null,
     branchType: 'local',
     workspaceName: null,
     workstationId: null,
@@ -540,5 +544,160 @@ describe('buildProjectHashtagItems', () => {
         title: 'Provided note',
       })
     );
+  });
+
+  // A project can hold several branches of one repository. Their references
+  // carry the same repo, so only the branch tells them apart.
+  describe('with several branches of one repository', () => {
+    const repoRow = (overrides: Partial<ProjectRepo> = {}): ProjectRepo => ({
+      id: 'repo-1',
+      projectId: 'project-1',
+      githubRepo: 'acme/widgets',
+      subpath: null,
+      isPrimary: true,
+      reason: null,
+      createdAt: 0,
+      updatedAt: 0,
+      ...overrides,
+    });
+    const ready = (overrides: Partial<Branch>): Branch =>
+      branch({ projectRepoId: 'repo-1', worktreePath: '/tmp/repo', ...overrides });
+    const note = (id: string, title: string, completedAt: number): NoteTimelineItem =>
+      ({
+        id,
+        title,
+        content: '',
+        sessionId: null,
+        createdAt: completedAt,
+        completedAt,
+      }) as NoteTimelineItem;
+
+    /** Answers each branch's timeline with one note named after the branch. */
+    function oneNotePerBranch(completedAtByBranch: Record<string, number>) {
+      vi.mocked(getBranchTimeline).mockImplementation(async (branchId: string) =>
+        emptyTimeline({
+          notes: [note(`note-${branchId}`, `Note on ${branchId}`, completedAtByBranch[branchId])],
+        })
+      );
+    }
+
+    /** The dropdown's sections as their heading and the titles under it. */
+    function sectionsOf(items: HashtagItem[]) {
+      return groupHashtagSections(items).map((section) => ({
+        heading: section.label ?? [section.repoSlug, section.repoSubpath, section.branch],
+        titles: section.items.map((item) => item.title),
+      }));
+    }
+
+    it("lists each branch's references under that branch", async () => {
+      oneNotePerBranch({ a: 1, b: 2, other: 3 });
+
+      const items = await buildProjectHashtagItems(
+        'project-1',
+        [
+          ready({ id: 'a', branchName: 'feature-a' }),
+          ready({ id: 'b', branchName: 'feature-b' }),
+          ready({ id: 'other', branchName: 'feature-a', projectRepoId: 'repo-2' }),
+        ],
+        new Map([
+          ['repo-1', repoRow()],
+          ['repo-2', repoRow({ id: 'repo-2', githubRepo: 'acme/gadgets', isPrimary: false })],
+        ]),
+        [projectNote({ id: 'p1', title: 'Plan' })]
+      );
+
+      // Newest first, as the items are; the other repo has one branch and
+      // keeps its repo heading, though that branch shares a sibling's name.
+      expect(sectionsOf(items)).toEqual([
+        { heading: 'Project notes', titles: ['Plan'] },
+        { heading: ['acme/gadgets', null, undefined], titles: ['Note on other'] },
+        { heading: ['acme/widgets', null, 'feature-b'], titles: ['Note on b'] },
+        { heading: ['acme/widgets', null, 'feature-a'], titles: ['Note on a'] },
+      ]);
+      // Options are numbered across the sections in that order.
+      expect(groupHashtagSections(items).map((section) => section.startIndex)).toEqual([
+        0, 1, 2, 3,
+      ]);
+    });
+
+    it('names the branch of a repo whose other branch has no timeline yet', async () => {
+      oneNotePerBranch({ a: 1 });
+
+      const items = await buildProjectHashtagItems(
+        'project-1',
+        [
+          ready({ id: 'a', branchName: 'feature-a' }),
+          ready({ id: 'b', branchName: 'feature-b', worktreePath: null }),
+        ],
+        new Map([['repo-1', repoRow()]]),
+        []
+      );
+
+      expect(getBranchTimeline).toHaveBeenCalledTimes(1);
+      expect(sectionsOf(items)).toEqual([
+        { heading: ['acme/widgets', null, 'feature-a'], titles: ['Note on a'] },
+      ]);
+    });
+
+    it('keeps the same repo under two subpaths apart, each under its repo', async () => {
+      oneNotePerBranch({ a: 1, b: 2 });
+
+      const items = await buildProjectHashtagItems(
+        'project-1',
+        [
+          ready({ id: 'a', branchName: 'feature-a' }),
+          ready({ id: 'b', branchName: 'feature-b', projectRepoId: 'repo-2' }),
+        ],
+        new Map([
+          ['repo-1', repoRow({ subpath: 'apps/one' })],
+          ['repo-2', repoRow({ id: 'repo-2', subpath: 'apps/two', isPrimary: false })],
+        ]),
+        []
+      );
+
+      expect(sectionsOf(items)).toEqual([
+        { heading: ['acme/widgets', 'apps/two', undefined], titles: ['Note on b'] },
+        { heading: ['acme/widgets', 'apps/one', undefined], titles: ['Note on a'] },
+      ]);
+    });
+  });
+});
+
+describe('hashtagSectionHeading', () => {
+  const item = (overrides: Partial<HashtagItem>): HashtagItem => ({
+    type: 'note',
+    id: 'n1',
+    title: 'Note',
+    color: '--note-color',
+    bgColor: '--note-bg',
+    ...overrides,
+  });
+
+  it('heads project notes and repo-less references in words', () => {
+    expect(hashtagSectionHeading(item({ type: 'project-note' }))).toEqual({
+      key: 'project-notes',
+      label: 'Project notes',
+    });
+    // A project note is listed with the project's notes whatever else it has.
+    expect(
+      hashtagSectionHeading(item({ type: 'project-note', repoSlug: 'acme/widgets' })).label
+    ).toBe('Project notes');
+    expect(hashtagSectionHeading(item({ branchName: 'feature-a' }))).toEqual({
+      key: 'branch-references',
+      label: 'Branch references',
+    });
+  });
+
+  it('gives every repo, subpath and branch a key of its own', () => {
+    const keys = [
+      item({ repoSlug: 'acme/widgets' }),
+      item({ repoSlug: 'acme/widgets', repoSubpath: 'feature-a' }),
+      item({ repoSlug: 'acme/widgets', sectionBranch: 'feature-a' }),
+      item({ repoSlug: 'acme/widgets', sectionBranch: 'feature-b' }),
+      item({ repoSlug: 'acme/widgets', repoSubpath: 'apps', sectionBranch: 'feature-a' }),
+      item({ repoSlug: 'acme/gadgets', sectionBranch: 'feature-a' }),
+    ].map((each) => hashtagSectionHeading(each).key);
+
+    expect(new Set(keys).size).toBe(keys.length);
   });
 });

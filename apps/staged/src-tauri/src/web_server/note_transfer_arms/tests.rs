@@ -55,8 +55,8 @@ fn fixture() -> Fixture {
         store.create_project(project).unwrap();
     }
     let branch_on = |project: &Project, github_repo: &str, subpath: Option<&str>, name: &str| {
-        let repo = ProjectRepo::new(&project.id, github_repo, name, subpath.map(str::to_owned));
-        store.create_project_repo(&repo).unwrap();
+        let repo = ProjectRepo::new(&project.id, github_repo, subpath.map(str::to_owned));
+        store.create_project_repo(&repo, name).unwrap();
         let branch = Branch::new(&project.id, name, "origin/main").with_project_repo(&repo.id);
         store.create_branch(&branch).unwrap();
         branch
@@ -149,9 +149,9 @@ impl Fixture {
 
     fn attach(&self, project_id: &str, key: RepoKey) -> Result<(), String> {
         let name = format!("landing-{}", key.github_repo.replace('/', "-"));
-        let repo = ProjectRepo::new(project_id, &key.github_repo, &name, key.subpath);
+        let repo = ProjectRepo::new(project_id, &key.github_repo, key.subpath);
         self.store
-            .create_project_repo(&repo)
+            .create_project_repo(&repo, &name)
             .map_err(|e| e.to_string())?;
         let branch = Branch::new(project_id, &name, "origin/main").with_project_repo(&repo.id);
         self.store.create_branch(&branch).map_err(|e| e.to_string())

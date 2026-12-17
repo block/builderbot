@@ -693,7 +693,11 @@
                         {#if project.location === 'remote'}
                           <RemoteProjectIcon size={14} />
                         {/if}
-                        <ProjectCardLabels {project} {repos} />
+                        <ProjectCardLabels
+                          {project}
+                          {repos}
+                          branches={projectBranches.get(project.id)}
+                        />
                       </div>
                     </button>
                   </ContextMenu.Trigger>

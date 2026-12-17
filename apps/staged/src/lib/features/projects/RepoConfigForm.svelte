@@ -29,6 +29,8 @@
   import BranchPicker, { type BranchSelection } from './BranchPicker.svelte';
   import type { RepoSelection } from '../../shared/githubUrl';
   import { viewport } from '../../shared/viewport.svelte';
+  import { projectReposLast, repoAddressKey } from './repoBranches';
+  import { repoShortcutTaken } from './repoPickerShortcut';
   import { Label } from '$lib/components/ui/label';
   import { Input } from '$lib/components/ui/input';
   import { Button } from '$lib/components/ui/button';
@@ -48,7 +50,13 @@
     // Config
     disabled?: boolean;
     excludeRepos?: Set<string>;
+    /** The repos the caller's project already has, as `repoAddressKey`s.
+     *  They are listed after the others and marked "in project". */
+    inProjectRepos?: ReadonlySet<string>;
     autofocus?: boolean;
+    /** The caller needs a branch or pull request, so the field is marked
+     *  "Required" in place of "Optional". The caller enforces it. */
+    branchRequired?: boolean;
 
     // Optional callbacks
     onBranchSelected?: (selection: BranchSelection) => void;
@@ -71,7 +79,9 @@
     defaultBranch = $bindable(null),
     disabled = false,
     excludeRepos,
+    inProjectRepos,
     autofocus = false,
+    branchRequired = false,
     onBranchSelected,
     api = $bindable<
       | {
@@ -130,6 +140,9 @@
 
   onDestroy(() => {
     if (branchPickerTimer) clearTimeout(branchPickerTimer);
+    // A parent that outlives this form (AddRepoModal) must not be left
+    // holding the api of a form that is gone.
+    api = undefined;
   });
 
   async function checkIfMonorepo(repo: string) {
@@ -199,11 +212,28 @@
     };
   });
 
+  // The chips. The repos the project lacks come first, and those are the
+  // ones ⌘1–⌘9 count: see `shortcutRepos`.
   let filteredRecentRepos = $derived(
-    excludeRepos
-      ? recentRepos.filter((r) => !excludeRepos.has(`${r.githubRepo}\x00${r.subpath ?? ''}`))
-      : recentRepos
+    projectReposLast(
+      excludeRepos
+        ? recentRepos.filter((r) => !excludeRepos.has(`${r.githubRepo}\x00${r.subpath ?? ''}`))
+        : recentRepos,
+      inProjectRepos
+    )
   );
+
+  function inProject(r: RecentRepo): boolean {
+    return !!inProjectRepos?.has(repoAddressKey(r.githubRepo, r.subpath));
+  }
+
+  // The repos ⌘1–⌘9 pick here: the ones the project lacks, which the search
+  // dropdown also lists first, so a number is the same repo in both. The
+  // project's own repos have no number as chips. The dropdown lists them
+  // after the user's repos, so a number that counted them here would pick
+  // another repo there, and the dropdown is open whenever the field has
+  // the focus.
+  let shortcutRepos = $derived(filteredRecentRepos.filter((r) => !inProject(r)));
 
   const dark = $derived(darkMode.value);
 
@@ -240,10 +270,14 @@
   function handleKeydown(e: KeyboardEvent) {
     // ⌘1-⌘9: select a recent repo
     if (e.metaKey && e.key >= '1' && e.key <= '9') {
+      // The open search dropdown has picked one of its own items for the
+      // key. It numbers the user's repos after the recent ones, so a number
+      // past the chips is a repo there and nothing here.
+      if (repoShortcutTaken(e)) return;
       const idx = parseInt(e.key) - 1;
-      if (idx < filteredRecentRepos.length) {
+      if (idx < shortcutRepos.length) {
         e.preventDefault();
-        const recent = filteredRecentRepos[idx];
+        const recent = shortcutRepos[idx];
         handleRepoSelected({
           nameWithOwner: recent.githubRepo,
           subpath: recent.subpath ?? undefined,
@@ -317,16 +351,27 @@
           </Button>
         </div>
       {:else}
-        <RepoSearchInput onSelect={handleRepoSelected} {disabled} {excludeRepos} {autofocus} />
+        <RepoSearchInput
+          onSelect={handleRepoSelected}
+          {disabled}
+          {excludeRepos}
+          {inProjectRepos}
+          {autofocus}
+        />
       {/if}
 
       {#if !selectedRepo && filteredRecentRepos.length > 0}
         <div class="recent-repos" out:slide={{ duration: SLIDE_DURATION }}>
           {#each filteredRecentRepos.slice(0, 5) as recent, i}
             {@const hue = repoHue(recent)}
+            {@const attached = inProject(recent)}
             <button
               type="button"
               class="recent-chip"
+              data-in-project={attached ? '' : undefined}
+              title={attached
+                ? 'Already in this project. Picking it adds another branch of it.'
+                : undefined}
               style="--chip-bg: {badge.badgeBg(hue, dark)}; --chip-bg-hover: {badge.badgeBgHover(
                 hue,
                 dark
@@ -346,11 +391,18 @@
                   subpath: recent.subpath ?? undefined,
                 })}
             >
-              <Plus size={13} />
+              {#if attached}
+                <GitBranch size={13} />
+              {:else}
+                <Plus size={13} />
+              {/if}
               <span class="chip-name">
                 <RepoLabel githubRepo={recent.githubRepo} subpath={recent.subpath} />
               </span>
-              {#if viewport.showShortcutHints}
+              {#if attached}
+                <span class="chip-in-project">in project</span>
+              {/if}
+              {#if viewport.showShortcutHints && !attached}
                 <span class="recent-chip-shortcut">
                   <Command size={9} />
                   {i + 1}
@@ -376,8 +428,13 @@
       <div class="form-group" transition:slide={{ duration: SLIDE_DURATION }}>
         <Label for="project-branch" class="text-muted-foreground text-xs">
           PR or Branch
-          <span class="field-badge {isNewBranch ? 'new-branch' : 'optional'}"
-            >{isNewBranch ? 'New branch' : 'Optional'}</span
+          <span
+            class="field-badge {isNewBranch
+              ? 'new-branch'
+              : branchRequired
+                ? 'required'
+                : 'optional'}"
+            >{isNewBranch ? 'New branch' : branchRequired ? 'Required' : 'Optional'}</span
           >
         </Label>
         {#if showBranchPicker}
@@ -487,7 +544,8 @@
     color: var(--bg-deepest);
   }
 
-  .field-badge.new-branch {
+  .field-badge.new-branch,
+  .field-badge.required {
     background-color: var(--ui-accent);
     color: var(--bg-deepest);
   }
@@ -586,6 +644,21 @@
 
   .chip-name :global(.repo-label-emphasis) {
     color: inherit;
+  }
+
+  /* A repo the project already has: picking it adds a branch. */
+  .chip-in-project {
+    flex-shrink: 0;
+    margin-left: 2px;
+    padding: 1px 5px;
+    border-radius: 3px;
+    background: var(--chip-shortcut-bg);
+    color: inherit;
+    opacity: 0.75;
+    font-size: 10px;
+    font-weight: 500;
+    line-height: 1.3;
+    white-space: nowrap;
   }
 
   .recent-chip-shortcut {

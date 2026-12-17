@@ -30,11 +30,13 @@
   import BranchCard from '../branches/BranchCard.svelte';
   import { isSessionActive } from '../../shared/sessionStatus';
   import { deleteSessionLinkedItem } from '../../shared/deleteSessionLinkedItem';
+  import { branchRepoLabel } from '../../shared/headRepo';
   import { LatestWins } from '../../shared/latestWins';
   import ConfirmDeleteDialog, {
     type ConfirmDeleteRequest,
   } from '../../shared/ConfirmDeleteDialog.svelte';
   import SuggestedRepos from './SuggestedRepos.svelte';
+  import { reposWithSeveralBranches } from './repoBranches';
   import type { RepoSelection as RepoPickerSelection } from '../../shared/githubUrl';
   import TimelineRow from '../timeline/TimelineRow.svelte';
   import TimelineContextMenu, {
@@ -96,6 +98,8 @@
     onDeleteBranch?: (branchId: string) => void;
     onRenameBranch?: (branchId: string, branchName: string) => void | Promise<void>;
     onMoveBranch?: (branchId: string, targetProjectId: string) => void | Promise<void>;
+    /** Add another branch of the repository `branchId` is on. */
+    onAddBranch?: (branchId: string) => void;
     onProjectTitleElement?: (element: HTMLHeadingElement | null) => void;
     onRepoSelected?: (selection: RepoPickerSelection) => void | Promise<void>;
     onRetryWorktree?: (branchId: string) => void;
@@ -117,6 +121,7 @@
     onDeleteBranch,
     onRenameBranch,
     onMoveBranch,
+    onAddBranch,
     onProjectTitleElement,
     onRepoSelected,
     onRetryWorktree,
@@ -125,6 +130,12 @@
   }: Props = $props();
 
   let sortedBranches = $derived([...branches].sort((a, b) => b.createdAt - a.createdAt));
+  // Cards of a repository with several branches here lead with the branch
+  // name: their repo labels are the same.
+  let severalBranchRepos = $derived(reposWithSeveralBranches(branches));
+  // A remote project's workspace has one checkout per repository, and a
+  // project being transferred or deleted takes no new branch.
+  let canAddBranch = $derived(project.location !== 'remote' && !transferring && !deleting);
   let projectDisplayRootCandidates = $derived(
     branches.map((branch) => branch.worktreePath).filter((path): path is string => !!path)
   );
@@ -429,7 +440,7 @@
       branchId: child?.branchId ?? null,
       projectId: project.id,
       repoDir: branch?.worktreePath ?? projectDisplayRootCandidates,
-      repoLabel: branch ? repoForBranch(branch) : null,
+      repoLabel: branch ? branchRepoLabel(repoForBranch(branch), branch) : null,
       hashtagItems,
       diffContext: referenceDiffContext,
     });
@@ -1350,6 +1361,10 @@
         onDelete={() => onDeleteBranch?.(branch.id)}
         onRename={(branchName) => onRenameBranch?.(branch.id, branchName)}
         onMove={(targetProjectId) => onMoveBranch?.(branch.id, targetProjectId)}
+        hasSiblingBranches={!!branch.projectRepoId && severalBranchRepos.has(branch.projectRepoId)}
+        onAddBranch={canAddBranch && onAddBranch && branch.projectRepoId
+          ? () => onAddBranch(branch.id)
+          : undefined}
         onRetryWorktree={() => onRetryWorktree?.(branch.id)}
         onRetryWorkspace={onRetryWorkspace ? () => onRetryWorkspace(branch.id) : undefined}
       />

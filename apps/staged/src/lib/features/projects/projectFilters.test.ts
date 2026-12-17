@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Project, ProjectRepo, TagState } from '../../types';
+import type { Branch, Project, ProjectRepo, TagState } from '../../types';
 import { indexAssignments, indexTagCatalog } from '../tags/tagState';
 import { tag, tagState } from '../tags/testStubs/tagFixtures';
 import type { TagFilterContext } from './projectFilters.svelte';
@@ -19,16 +19,19 @@ function project(overrides: Partial<Project> = {}): Project {
   };
 }
 
+/** Project `p1` with one branch on repo `r1`, headed in the fork `headRepo`. */
+function forkBranches(headRepo: string): Map<string, Branch[]> {
+  return new Map([['p1', [{ id: 'b1', projectRepoId: 'r1', headRepo } as Branch]]]);
+}
+
 function projectRepo(overrides: Partial<ProjectRepo> = {}): ProjectRepo {
   return {
     id: 'r1',
     projectId: 'p1',
     githubRepo: 'org/alpha',
-    branchName: 'feature',
     subpath: null,
     isPrimary: true,
     reason: null,
-    headRepo: null,
     createdAt: 0,
     updatedAt: 0,
     ...overrides,
@@ -180,14 +183,16 @@ describe('computeRepoFilters', () => {
     ]);
   });
 
-  it('prefers headRepo over githubRepo for display', async () => {
+  it("prefers the fork a repo's branch is headed in over githubRepo for display", async () => {
     const { computeRepoFilters } = await importHelpers();
-    const repos = new Map([
-      ['p1', [projectRepo({ githubRepo: 'org/alpha', headRepo: 'fork/alpha' })]],
-    ]);
+    const repos = new Map([['p1', [projectRepo({ githubRepo: 'org/alpha' })]]]);
 
-    expect(computeRepoFilters([project()], repos)).toEqual([
+    expect(computeRepoFilters([project()], repos, forkBranches('fork/alpha'))).toEqual([
       { repo: 'fork/alpha', subpath: '', count: 1 },
+    ]);
+    // Without the project's branches the fork isn't known.
+    expect(computeRepoFilters([project()], repos)).toEqual([
+      { repo: 'org/alpha', subpath: '', count: 1 },
     ]);
   });
 
@@ -275,19 +280,16 @@ describe('filterProjects', () => {
     ).toEqual(['p2']);
   });
 
-  it('matches repo filters against headRepo when present', async () => {
+  it("matches repo filters against the fork a repo's branch is headed in", async () => {
     const { filterProjects } = await importHelpers();
     const projects = [project({ id: 'p1' })];
-    const repos = new Map([
-      ['p1', [projectRepo({ githubRepo: 'org/alpha', headRepo: 'fork/alpha' })]],
-    ]);
+    const repos = new Map([['p1', [projectRepo({ githubRepo: 'org/alpha' })]]]);
+    const branches = forkBranches('fork/alpha');
+    const matching = (key: string) =>
+      filterProjects(projects, new Set([key]), repos, never, never, undefined, branches);
 
-    expect(
-      filterProjects(projects, new Set(['repo:fork/alpha:']), repos, never, never)
-    ).toHaveLength(1);
-    expect(
-      filterProjects(projects, new Set(['repo:org/alpha:']), repos, never, never)
-    ).toHaveLength(0);
+    expect(matching('repo:fork/alpha:')).toHaveLength(1);
+    expect(matching('repo:org/alpha:')).toHaveLength(0);
   });
 
   it('falls back to the legacy project.githubRepo when the repos list is empty', async () => {

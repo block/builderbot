@@ -9,8 +9,8 @@
  *
  * The $derived fields read the global data stores directly; the underlying
  * computations are exported as plain functions taking data as arguments so
- * the repo-fallback rules (repos list vs. legacy project.githubRepo,
- * headRepo ?? githubRepo) and the tag rules (TagFilterContext) stay
+ * the repo-fallback rules (repos list vs. legacy project.githubRepo, a
+ * fork's head repo ?? githubRepo) and the tag rules (TagFilterContext) stay
  * unit-testable without store plumbing.
  *
  * Tag filter keys name a tag id and nothing else. Which group a tag is in is
@@ -21,7 +21,8 @@
  * this store.
  */
 
-import type { Project, ProjectRepo, Tag, TagGroup } from '../../types';
+import type { Branch, Project, ProjectRepo, Tag, TagGroup } from '../../types';
+import { repoHeadRepo } from '../../shared/headRepo';
 import { projectsDataStore } from '../../stores/projectsData.svelte';
 import { projectStateStore } from '../../stores/projectState.svelte';
 import { tagsStore } from '../../stores/tags.svelte';
@@ -91,12 +92,14 @@ export function parseTagFilterKey(key: string): TagFilterRef | null {
 /**
  * Unique repo+subpath entries with project counts, sorted alphabetically by
  * full display string. Projects with a hydrated repos list contribute every
- * repo (displayed as headRepo ?? githubRepo); projects without one fall back
- * to the legacy project.githubRepo field.
+ * repo (displayed as the fork its branches are headed in, else githubRepo;
+ * see repoHeadRepo); projects without one fall back to the legacy
+ * project.githubRepo field.
  */
 export function computeRepoFilters(
   projects: Project[],
-  reposByProject: Map<string, ProjectRepo[]>
+  reposByProject: Map<string, ProjectRepo[]>,
+  branchesByProject: BranchesByProject = NO_BRANCHES
 ): RepoFilter[] {
   const counts = new Map<string, RepoFilter>();
   const add = (repo: string, subpath: string) => {
@@ -111,8 +114,9 @@ export function computeRepoFilters(
   for (const project of projects) {
     const repos = reposByProject.get(project.id) ?? [];
     if (repos.length > 0) {
+      const branches = branchesByProject.get(project.id);
       for (const r of repos) {
-        add(r.headRepo ?? r.githubRepo, r.subpath ?? '');
+        add(repoHeadRepo(r, branches) ?? r.githubRepo, r.subpath ?? '');
       }
     } else if (project.githubRepo) {
       add(project.githubRepo, project.subpath ?? '');
@@ -150,6 +154,12 @@ export interface TagFilterContext {
 }
 
 const NO_TAG_IDS: ReadonlySet<string> = new Set();
+
+/** Each project's branches, read for the forks its repos are shown by. */
+type BranchesByProject = ReadonlyMap<string, readonly Branch[]>;
+
+/** No branches known: every repo is shown by its own name. */
+const NO_BRANCHES: BranchesByProject = new Map();
 
 /** No catalog: every tag key is unknown, so none of them filters. */
 const NO_TAGS: TagFilterContext = {
@@ -197,12 +207,16 @@ export function tagFilterClauses(
 function matchesRepoFilters(
   project: Project,
   activeFilters: ReadonlySet<string>,
-  reposByProject: Map<string, ProjectRepo[]>
+  reposByProject: Map<string, ProjectRepo[]>,
+  branchesByProject: BranchesByProject
 ): boolean {
   const repos = reposByProject.get(project.id) ?? [];
   if (repos.length > 0) {
+    const branches = branchesByProject.get(project.id);
     return repos.some((r) =>
-      activeFilters.has(filterKey({ repo: r.headRepo ?? r.githubRepo, subpath: r.subpath ?? '' }))
+      activeFilters.has(
+        filterKey({ repo: repoHeadRepo(r, branches) ?? r.githubRepo, subpath: r.subpath ?? '' })
+      )
     );
   }
   if (project.githubRepo) {
@@ -226,7 +240,8 @@ export function filterProjects(
   reposByProject: Map<string, ProjectRepo[]>,
   isUnread: (projectId: string) => boolean,
   isRunning: (projectId: string) => boolean,
-  tags: TagFilterContext = NO_TAGS
+  tags: TagFilterContext = NO_TAGS,
+  branchesByProject: BranchesByProject = NO_BRANCHES
 ): Project[] {
   if (activeFilters.size === 0) return projects;
   const unread = activeFilters.has('unread');
@@ -241,7 +256,9 @@ export function filterProjects(
       const tagIds = tags.tagIdsFor(p.id);
       if (!tagClauses.every((clause) => clause.some((id) => tagIds.has(id)))) return false;
     }
-    return !hasRepoFilters || matchesRepoFilters(p, activeFilters, reposByProject);
+    return (
+      !hasRepoFilters || matchesRepoFilters(p, activeFilters, reposByProject, branchesByProject)
+    );
   });
 }
 
@@ -374,7 +391,11 @@ class ProjectFiltersStore {
   hasActiveFilters = $derived(this.effectiveActiveFilters.size > 0);
 
   repoFilters: RepoFilter[] = $derived.by(() =>
-    computeRepoFilters(projectsDataStore.liveProjects, projectsDataStore.reposByProject)
+    computeRepoFilters(
+      projectsDataStore.liveProjects,
+      projectsDataStore.reposByProject,
+      projectsDataStore.branchesByProject
+    )
   );
 
   /** The active repo filters, parsed from their keys. Kept independent of
@@ -406,7 +427,8 @@ class ProjectFiltersStore {
       projectsDataStore.reposByProject,
       (projectId) => projectStateStore.isUnread(projectId),
       (projectId) => this.isProjectRunning(projectId),
-      this.tagContext
+      this.tagContext,
+      projectsDataStore.branchesByProject
     )
   );
 

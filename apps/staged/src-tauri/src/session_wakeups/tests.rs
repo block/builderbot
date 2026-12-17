@@ -52,8 +52,8 @@ fn fixture() -> Fixture {
     let mut project = store::Project::new("owner/widgets");
     project.name = "Widgets".to_string();
     store.create_project(&project).unwrap();
-    let repo = store::ProjectRepo::new(&project.id, "owner/widgets", "fix-login", None).primary();
-    store.create_project_repo(&repo).unwrap();
+    let repo = store::ProjectRepo::new(&project.id, "owner/widgets", None).primary();
+    store.create_project_repo(&repo, "fix-login").unwrap();
     let branch = store::Branch::new(&project.id, "fix-login", "main").with_project_repo(&repo.id);
     store.create_branch(&branch).unwrap();
     let workdir = store::Workdir::new(&project.id, "/tmp").with_branch(&branch.id);

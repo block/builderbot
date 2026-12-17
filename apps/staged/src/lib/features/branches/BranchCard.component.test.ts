@@ -6,6 +6,7 @@ import type {
   BranchTimeline,
   CommitTimelineItem,
   NoteTimelineItem,
+  ProjectRepo,
   WorkspaceStatus,
 } from '../../types';
 import type { ParentBranchCommit } from '../../commands';
@@ -33,59 +34,74 @@ interface SessionModalProps {
   sessionId: string;
 }
 
-const { subscribeDragDrop, toast, cmd, emptyTimeline, noteModal, sessionModal, headerInfo } =
-  vi.hoisted(() => {
-    const emptyTimeline: BranchTimeline = {
-      commits: [],
-      notes: [],
-      reviews: [],
-      images: [],
-      gitState: null,
-    };
-    return {
-      emptyTimeline,
-      noteModal: { props: null as NoteModalProps | null },
-      sessionModal: { props: null as SessionModalProps | null },
-      headerInfo: { real: false },
-      subscribeDragDrop: vi.fn((_sub: DragDropSubscription) => () => {}),
-      toast: { success: vi.fn(), error: vi.fn() },
-      cmd: {
-        readTextFile: vi.fn(async (_filePath: string) => '# Dropped\n\nbody'),
-        createNote: vi.fn(async (_branchId: string, _title: string, _content: string) => ({})),
-        createImage: vi.fn(
-          async (_branchId: string | null, _projectId: string, _filePath: string) => ({
-            id: 'image-1',
-          })
-        ),
-        createImageFromData: vi.fn(
-          async (
-            _branchId: string | null,
-            _projectId: string,
-            _filename: string,
-            _mimeType: string,
-            _data: string
-          ) => ({ id: 'image-2' })
-        ),
-        getBranchTimeline: vi.fn(
-          async (_branchId: string, _options?: { force?: boolean }) => emptyTimeline
-        ),
-        startOrQueueBranchSession: vi.fn(
-          async (
-            _branchId: string,
-            _prompt: string,
-            _sessionType: string,
-            _provider?: string,
-            _imageIds?: string[]
-          ) => ({ sessionId: 'session-new', sessionStatus: 'running' })
-        ),
-        startQueuedSessionInParallel: vi.fn(async (_branchId: string, _sessionId: string) => {}),
-        // What the header's upstream commits hover lists once it opens.
-        listParentBranchCommits: vi.fn(
-          async (_branchId: string): Promise<ParentBranchCommit[]> => []
-        ),
-      },
-    };
-  });
+/** The props the card hands its new-session dialog, which is stubbed out. */
+interface NewSessionModalProps {
+  branch?: Branch;
+  hasSiblingBranches?: boolean;
+}
+
+const {
+  subscribeDragDrop,
+  toast,
+  cmd,
+  emptyTimeline,
+  noteModal,
+  sessionModal,
+  newSessionModal,
+  headerInfo,
+} = vi.hoisted(() => {
+  const emptyTimeline: BranchTimeline = {
+    commits: [],
+    notes: [],
+    reviews: [],
+    images: [],
+    gitState: null,
+  };
+  return {
+    emptyTimeline,
+    noteModal: { props: null as NoteModalProps | null },
+    sessionModal: { props: null as SessionModalProps | null },
+    newSessionModal: { props: null as NewSessionModalProps | null },
+    headerInfo: { real: false },
+    subscribeDragDrop: vi.fn((_sub: DragDropSubscription) => () => {}),
+    toast: { success: vi.fn(), error: vi.fn() },
+    cmd: {
+      readTextFile: vi.fn(async (_filePath: string) => '# Dropped\n\nbody'),
+      createNote: vi.fn(async (_branchId: string, _title: string, _content: string) => ({})),
+      createImage: vi.fn(
+        async (_branchId: string | null, _projectId: string, _filePath: string) => ({
+          id: 'image-1',
+        })
+      ),
+      createImageFromData: vi.fn(
+        async (
+          _branchId: string | null,
+          _projectId: string,
+          _filename: string,
+          _mimeType: string,
+          _data: string
+        ) => ({ id: 'image-2' })
+      ),
+      getBranchTimeline: vi.fn(
+        async (_branchId: string, _options?: { force?: boolean }) => emptyTimeline
+      ),
+      startOrQueueBranchSession: vi.fn(
+        async (
+          _branchId: string,
+          _prompt: string,
+          _sessionType: string,
+          _provider?: string,
+          _imageIds?: string[]
+        ) => ({ sessionId: 'session-new', sessionStatus: 'running' })
+      ),
+      startQueuedSessionInParallel: vi.fn(async (_branchId: string, _sessionId: string) => {}),
+      // What the header's upstream commits hover lists once it opens.
+      listParentBranchCommits: vi.fn(
+        async (_branchId: string): Promise<ParentBranchCommit[]> => []
+      ),
+    },
+  };
+});
 
 vi.mock('./dragDrop', () => ({ subscribeDragDrop }));
 vi.mock('svelte-sonner', () => ({ toast }));
@@ -117,10 +133,12 @@ vi.mock('../sessions/SessionModal.svelte', () => ({
     sessionModal.props = props;
   },
 }));
-vi.mock(
-  '../sessions/NewSessionModal.svelte',
-  () => import('../sessions/testStubs/EmptyStub.svelte')
-);
+// The new-session dialog renders nothing and records the props the card gave it.
+vi.mock('../sessions/NewSessionModal.svelte', () => ({
+  default: (_anchor: unknown, props: NewSessionModalProps) => {
+    newSessionModal.props = props;
+  },
+}));
 // The note dialog renders nothing and records the props the card gave it.
 vi.mock('../notes/NoteModal.svelte', () => ({
   default: (_anchor: unknown, props: NoteModalProps) => {
@@ -155,7 +173,10 @@ import { addPendingSession, removePendingSession } from './branchSessionLaunch.s
 const mounted: ReturnType<typeof mount>[] = [];
 
 /** Mounts a card. Set `props.deleting` afterwards to flip its delete state. */
-function mountCard(branch: Branch, extra: { worktreeError?: string } = {}) {
+function mountCard(
+  branch: Branch,
+  extra: { worktreeError?: string; repoLabel?: ProjectRepo; hasSiblingBranches?: boolean } = {}
+) {
   const target = document.createElement('div');
   document.body.appendChild(target);
   const props = reactiveProps({ branch, deleting: false, ...extra });
@@ -172,6 +193,7 @@ function remoteBranch(workspaceStatus: WorkspaceStatus): Branch {
     branchName: 'feature',
     baseBranch: 'main',
     prNumber: null,
+    headRepo: null,
     branchType: 'remote',
     workspaceName: 'ws-1',
     workstationId: 1,
@@ -287,6 +309,7 @@ afterEach(() => {
   document.body.innerHTML = '';
   noteModal.props = null;
   sessionModal.props = null;
+  newSessionModal.props = null;
   headerInfo.real = false;
   subscribeDragDrop.mockClear();
   toast.success.mockClear();
@@ -480,6 +503,105 @@ describe('BranchCard header parent pill', () => {
 
     // Not in the text, and not in a tooltip or an aria-label either.
     expect(header.outerHTML).not.toContain('feature-cdb498');
+  });
+});
+
+// The fork a pull request is headed in is recorded on the branch, so two
+// branches of one project repo label that repo differently.
+describe('BranchCard header repo label', () => {
+  const repo: ProjectRepo = {
+    id: 'repo-1',
+    projectId: 'project-1',
+    githubRepo: 'acme/widgets',
+    subpath: null,
+    isPrimary: true,
+    reason: null,
+    createdAt: 0,
+    updatedAt: 0,
+  };
+
+  /** The repo the header of a card for `branch` on `repo` names. */
+  function headerRepo(branch: Partial<Branch>): string | undefined {
+    headerInfo.real = true;
+    const { card } = mountCard(
+      { ...localBranch('/tmp/worktree'), projectRepoId: repo.id, ...branch },
+      { repoLabel: repo }
+    );
+    return card.querySelector<HTMLElement>('.card-header .repo-name .repo-label')?.title;
+  }
+
+  it("names the fork on the branch imported from the fork's pull request", () => {
+    expect(headerRepo({ prNumber: 12, headRepo: 'forker/widgets' })).toBe('forker/widgets');
+  });
+
+  // Several branches of one repository carry the same repo label, so their
+  // cards lead with the branch name. A repo with one branch reads as before.
+  describe('with and without another branch of the repository in the project', () => {
+    /** What the header of a card on `repo` shows, line by line. */
+    function header(extra: { hasSiblingBranches?: boolean; worktreeError?: string } = {}) {
+      headerInfo.real = true;
+      const { card } = mountCard(
+        {
+          ...localBranch(extra.worktreeError ? null : '/tmp/worktree'),
+          projectRepoId: repo.id,
+          branchName: 'feature-b',
+          baseBranch: 'origin/main',
+        },
+        { repoLabel: repo, ...extra }
+      );
+      const read = () => {
+        const el = card.querySelector<HTMLElement>('.card-header .header-left')!;
+        return {
+          title: el.querySelector('.repo-name')?.textContent?.trim(),
+          titleIsRepo: el.querySelector('.repo-name .repo-label') !== null,
+          capsules: [...el.querySelectorAll('.header-meta .branch-capsule')].map((capsule) =>
+            capsule.textContent?.trim()
+          ),
+          repoUnderTitle:
+            el.querySelector<HTMLElement>('.header-meta .repo-context .repo-label')?.title ?? null,
+        };
+      };
+      return { read };
+    }
+
+    it('leads with the repo, then branch › base, for a repo with one branch', () => {
+      expect(header().read()).toEqual({
+        title: 'acme/widgets',
+        titleIsRepo: true,
+        capsules: ['feature-b', 'main'],
+        repoUnderTitle: null,
+      });
+    });
+
+    it('leads with the branch, then the repo and the base, for a repo with several', () => {
+      expect(header({ hasSiblingBranches: true }).read()).toEqual({
+        title: 'feature-b',
+        titleIsRepo: false,
+        capsules: ['main'],
+        repoUnderTitle: 'acme/widgets',
+      });
+    });
+
+    it('leads with the branch on a card whose worktree failed, too', () => {
+      expect(
+        header({ hasSiblingBranches: true, worktreeError: 'already checked out' }).read()
+      ).toMatchObject({ title: 'feature-b', repoUnderTitle: 'acme/widgets' });
+    });
+
+    // The new-session dialog's header shows the repo, which the siblings
+    // share, so the card tells it when to name the branch as well.
+    it('tells its new-session dialog whether the repository has other branches', async () => {
+      const { card } = mountCard(
+        { ...localBranch('/tmp/worktree'), projectRepoId: repo.id, branchName: 'feature-b' },
+        { repoLabel: repo, hasSiblingBranches: true }
+      );
+      await vi.waitFor(() => expect(card.querySelector('[data-testid="new-note"]')).not.toBeNull());
+      card.querySelector<HTMLButtonElement>('[data-testid="new-note"]')!.click();
+      flushSync();
+
+      expect(newSessionModal.props?.branch?.branchName).toBe('feature-b');
+      expect(newSessionModal.props?.hasSiblingBranches).toBe(true);
+    });
   });
 });
 

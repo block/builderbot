@@ -12,7 +12,7 @@
   import { getBitsConfig } from 'bits-ui';
   import type { Attachment } from 'svelte/attachments';
   import type { HashtagClickInfo } from '../references/referenceHistory.svelte';
-  import type { HashtagItem, ProjectRepo, Session } from '../../types';
+  import type { HashtagItem, BranchRepoLabel, Session } from '../../types';
   import { assertBitsConfigContext, bitsConfigContextEntries } from './bitsConfigContext';
   import type { ComposerNewSessionDraft, ComposerNewSessionKind } from './composerSendControl';
   import { reuseHashtagItems } from './hashtagItemsIdentity';
@@ -31,7 +31,7 @@
     repoDir?: DisplayRootInput;
     branchId?: string | null;
     projectId?: string | null;
-    repoLabel?: Pick<ProjectRepo, 'githubRepo' | 'subpath' | 'headRepo'> | null;
+    repoLabel?: BranchRepoLabel | null;
     hashtagItems?: HashtagItem[];
     noteInfo?: LinkedNoteContext | null;
     onOpenSession?: (sessionId: string) => void;

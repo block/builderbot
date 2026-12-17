@@ -19,7 +19,7 @@
   import { viewport } from '../../shared/viewport.svelte';
   import ReferenceNavControls from '../references/ReferenceNavControls.svelte';
   import type { HashtagClickInfo, ReferenceNavState } from '../references/referenceHistory.svelte';
-  import type { HashtagItem, ProjectRepo, Session } from '../../types';
+  import type { HashtagItem, BranchRepoLabel, Session } from '../../types';
   import type { LinkedNoteContext } from './noteFreshness';
   import type { DisplayRootInput } from './pathDisplayRoots';
   import PooledSessionChatPane from './PooledSessionChatPane.svelte';
@@ -37,7 +37,7 @@
     /** Project ID — when provided, enables image attachment on replies. */
     projectId?: string | null;
     /** Repo label for grouping branch-scoped hashtag suggestions. */
-    repoLabel?: Pick<ProjectRepo, 'githubRepo' | 'subpath' | 'headRepo'> | null;
+    repoLabel?: BranchRepoLabel | null;
     /** Precomputed hashtag reference items for the session context. */
     hashtagItems?: HashtagItem[];
     /** When set, shows a button to open the associated note. */

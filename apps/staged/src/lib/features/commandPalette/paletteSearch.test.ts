@@ -40,6 +40,7 @@ function branch(overrides: Partial<Branch> = {}): Branch {
     branchName: 'main-work',
     baseBranch: 'main',
     prNumber: null,
+    headRepo: null,
     branchType: 'local',
     workspaceName: null,
     workstationId: null,
@@ -67,11 +68,9 @@ function repo(overrides: Partial<ProjectRepo> = {}): ProjectRepo {
     id: 'r1',
     projectId: 'p1',
     githubRepo: 'org/alpha',
-    branchName: 'main',
     subpath: null,
     isPrimary: true,
     reason: null,
-    headRepo: null,
     createdAt: 0,
     updatedAt: 0,
     ...overrides,
@@ -221,11 +220,15 @@ describe('projectRepoPaths', () => {
   it('lists hydrated repos primary first, with subpaths and fork heads', () => {
     const p = project({ githubRepo: 'org/legacy' });
     expect(
-      projectRepoPaths(p, [
-        repo({ id: 'r2', githubRepo: 'org/tools', isPrimary: false }),
-        repo({ id: 'r1', githubRepo: 'org/mono', subpath: 'apps/web' }),
-        repo({ id: 'r3', githubRepo: 'org/base', headRepo: 'me/fork', isPrimary: false }),
-      ])
+      projectRepoPaths(
+        p,
+        [
+          repo({ id: 'r2', githubRepo: 'org/tools', isPrimary: false }),
+          repo({ id: 'r1', githubRepo: 'org/mono', subpath: 'apps/web' }),
+          repo({ id: 'r3', githubRepo: 'org/base', isPrimary: false }),
+        ],
+        [branch({ projectRepoId: 'r3', headRepo: 'me/fork' })]
+      )
     ).toEqual(['org/mono/apps/web', 'org/tools', 'me/fork']);
   });
 
@@ -247,9 +250,10 @@ describe('projectRepos', () => {
         project(),
         [
           repo({ id: 'r1', githubRepo: 'org/mono', subpath: 'apps/web' }),
-          repo({ id: 'r2', githubRepo: 'org/base', headRepo: 'me/fork', isPrimary: false }),
+          repo({ id: 'r2', githubRepo: 'org/base', isPrimary: false }),
         ],
-        shortName
+        shortName,
+        [branch({ projectRepoId: 'r2', headRepo: 'me/fork' })]
       )
     ).toEqual([
       { path: 'org/mono/apps/web', basePath: null, shortName: null },
@@ -377,10 +381,18 @@ describe('paletteResults with a query', () => {
     const badged = project({ id: 'badged', name: 'Ledger export' });
     const labels: World = {
       projects: [forked, badged],
-      repos: {
+      branches: {
         forked: [
-          repo({ projectId: 'forked', githubRepo: 'block/payments', headRepo: 'matt/pay-fork' }),
+          branch({
+            projectId: 'forked',
+            projectRepoId: 'r1',
+            branchName: 'jitter',
+            headRepo: 'matt/pay-fork',
+          }),
         ],
+      },
+      repos: {
+        forked: [repo({ projectId: 'forked', githubRepo: 'block/payments' })],
         badged: [
           repo({ projectId: 'badged', githubRepo: 'block/ledger', subpath: 'tools/export' }),
           repo({ id: 'r2', projectId: 'badged', githubRepo: 'block/infra', isPrimary: false }),

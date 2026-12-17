@@ -27,6 +27,13 @@ use crate::open;
 use crate::projects;
 use crate::tags;
 
+mod repo_rows;
+mod session_filter;
+
+use repo_rows::repo_at_address;
+pub(crate) use repo_rows::{find_repo_row, normalize_subpath};
+use session_filter::session_branch_filter;
+
 /// One command's result: the value `--json` prints, and the human rendering.
 #[derive(Debug)]
 pub struct CmdOutput {
@@ -156,6 +163,17 @@ pub fn run(cli: Cli) -> Result<CmdOutput, CtlError> {
             )?;
             projects::project_add_repo(&client, &project, &repo, reason.as_deref())
         }
+        Noun::Project(ProjectVerb::AddBranch {
+            project,
+            repo,
+            branch,
+            pr,
+            base,
+        }) => {
+            let request =
+                projects::BranchRequest::from_flags(&repo, branch.as_deref(), pr, base.as_deref())?;
+            projects::project_add_branch(&client, &project, &request)
+        }
         Noun::Project(ProjectVerb::Tags { project }) => tags::project_tags(&client, &project),
         Noun::Project(ProjectVerb::Tag {
             project,
@@ -239,9 +257,16 @@ pub fn run(cli: Cli) -> Result<CmdOutput, CtlError> {
             timeout,
         }) => session_wait(&client, &session_id, timeout),
         Noun::Session(SessionVerb::Cancel { session_id }) => session_cancel(&client, &session_id),
-        Noun::Session(SessionVerb::List { project, repo }) => {
-            session_list(&client, project.as_deref(), repo.as_deref())
-        }
+        Noun::Session(SessionVerb::List {
+            project,
+            repo,
+            branch,
+        }) => session_list(
+            &client,
+            project.as_deref(),
+            repo.as_deref(),
+            branch.as_deref(),
+        ),
         Noun::Image(ImageVerb::Add {
             project,
             repo,
@@ -309,10 +334,15 @@ fn validate(command: &Noun) -> Result<(), CtlError> {
                 _ => Ok(()),
             }
         }
-        Noun::Session(SessionVerb::List { project, repo })
+        Noun::Session(SessionVerb::List { project, repo, .. })
             if repo.is_some() && project.is_none() =>
         {
             invalid("--repo requires --project (repo addresses are project-scoped)")
+        }
+        Noun::Session(SessionVerb::List { repo, branch, .. })
+            if branch.is_some() && repo.is_none() =>
+        {
+            invalid("--branch only applies together with --repo")
         }
         Noun::Project(ProjectVerb::Create {
             name,
@@ -350,6 +380,14 @@ fn validate(command: &Noun) -> Result<(), CtlError> {
             *allow_monorepo_root,
         )
         .map(|_| ()),
+        Noun::Project(ProjectVerb::AddBranch {
+            repo,
+            branch,
+            pr,
+            base,
+            ..
+        }) => projects::BranchRequest::from_flags(repo, branch.as_deref(), *pr, base.as_deref())
+            .map(|_| ()),
         Noun::Project(ProjectVerb::Untag { tags, group, .. }) => match (tags.is_empty(), group) {
             (false, Some(_)) => invalid(
                 "--group clears the project's whole choice in that group and takes no <tag> \
@@ -589,9 +627,6 @@ pub(crate) struct RepoRow {
     pub(crate) subpath: Option<String>,
     #[serde(default)]
     pub(crate) is_primary: bool,
-    /// The branch the repo was attached with.
-    #[serde(default)]
-    pub(crate) branch_name: String,
     /// Why the repo was added, when the caller that added it said.
     #[serde(default)]
     pub(crate) reason: Option<String>,
@@ -618,6 +653,9 @@ pub(crate) struct BranchRow {
     pub(crate) worktree_path: Option<String>,
     #[serde(default)]
     pub(crate) workspace_name: Option<String>,
+    /// When the branch was created (milliseconds since epoch).
+    #[serde(default)]
+    pub(crate) created_at: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -945,31 +983,7 @@ fn resolve_branch(
 
     let repos_raw = client.invoke("list_project_repos", json!({"projectId": project.id}))?;
     let repos: Vec<RepoRow> = parse(&repos_raw, "project repo list")?;
-    let repo = repos
-        .iter()
-        .find(|r| {
-            r.github_repo.eq_ignore_ascii_case(&address.github_repo)
-                && r.subpath.as_deref() == address.subpath.as_deref()
-        })
-        .ok_or_else(|| {
-            let attached: Vec<String> = repos
-                .iter()
-                .map(|r| repo_address(&r.github_repo, r.subpath.as_deref()))
-                .collect();
-            CtlError::command(
-                "not_found",
-                format!(
-                    "project {:?} has no repo {}. Attached repos: {}",
-                    project.name,
-                    repo_address(&address.github_repo, address.subpath.as_deref()),
-                    if attached.is_empty() {
-                        "none".to_string()
-                    } else {
-                        attached.join(", ")
-                    }
-                ),
-            )
-        })?;
+    let repo = repo_at_address(project, &repos, &address)?;
 
     let branches_raw = client.invoke(
         "list_branches_for_project",
@@ -1761,6 +1775,7 @@ fn session_list(
     client: &Client,
     project_flag: Option<&str>,
     repo_flag: Option<&str>,
+    branch_flag: Option<&str>,
 ) -> Result<CmdOutput, CtlError> {
     let raw = client.invoke("get_active_sessions", json!({}))?;
     let sessions: Vec<ActiveSessionRow> = parse(&raw, "active session list")?;
@@ -1786,33 +1801,16 @@ fn session_list(
             branch_names.insert(branch.id.clone(), branch.branch_name.clone());
         }
         if let Some(repo_flag) = repo_flag {
-            let address = RepoAddress::parse(repo_flag)?;
             let repos_raw =
                 client.invoke("list_project_repos", json!({"projectId": project.id}))?;
             let repos: Vec<RepoRow> = parse(&repos_raw, "project repo list")?;
-            let repo = repos
-                .iter()
-                .find(|r| {
-                    r.github_repo.eq_ignore_ascii_case(&address.github_repo)
-                        && r.subpath.as_deref() == address.subpath.as_deref()
-                })
-                .ok_or_else(|| {
-                    CtlError::command(
-                        "not_found",
-                        format!(
-                            "project {:?} has no repo {}",
-                            project.name,
-                            repo_address(&address.github_repo, address.subpath.as_deref())
-                        ),
-                    )
-                })?;
-            branch_filter = Some(
-                branches
-                    .iter()
-                    .filter(|b| b.project_repo_id.as_deref() == Some(repo.id.as_str()))
-                    .map(|b| b.id.clone())
-                    .collect(),
-            );
+            branch_filter = Some(session_branch_filter(
+                &project,
+                &repos,
+                &branches,
+                repo_flag,
+                branch_flag,
+            )?);
         }
         project_filter = Some(project.id);
     }
@@ -2471,6 +2469,65 @@ mod tests {
             (
                 &[
                     "stagedctl",
+                    "session",
+                    "list",
+                    "--project",
+                    "p",
+                    "--branch",
+                    "b",
+                ],
+                "--branch only applies together with --repo",
+            ),
+            (
+                &["stagedctl", "project", "add-branch", "p", "--repo", "o/r"],
+                "give --branch <name> or --pr <number>",
+            ),
+            (
+                &[
+                    "stagedctl",
+                    "project",
+                    "add-branch",
+                    "p",
+                    "--repo",
+                    "o/r",
+                    "--branch",
+                    "b",
+                    "--pr",
+                    "4",
+                ],
+                "--branch and --pr cannot be combined",
+            ),
+            (
+                &[
+                    "stagedctl",
+                    "project",
+                    "add-branch",
+                    "p",
+                    "--repo",
+                    "o/r",
+                    "--pr",
+                    "4",
+                    "--base",
+                    "main",
+                ],
+                "--base and --pr cannot be combined",
+            ),
+            (
+                &[
+                    "stagedctl",
+                    "project",
+                    "add-branch",
+                    "p",
+                    "--repo",
+                    "widgets",
+                    "--branch",
+                    "b",
+                ],
+                "--repo must look like <owner>/<repo>[:<subpath>]",
+            ),
+            (
+                &[
+                    "stagedctl",
                     "project",
                     "untag",
                     "p",
@@ -2938,6 +2995,39 @@ mod tests {
                 "b",
                 "--base",
                 "develop",
+            ],
+            &[
+                "stagedctl",
+                "project",
+                "add-branch",
+                "p",
+                "--repo",
+                "o/r:sub",
+                "--branch",
+                "b",
+                "--base",
+                "develop",
+            ],
+            &[
+                "stagedctl",
+                "project",
+                "add-branch",
+                "p",
+                "--repo",
+                "o/r",
+                "--pr",
+                "4",
+            ],
+            &[
+                "stagedctl",
+                "session",
+                "list",
+                "--project",
+                "p",
+                "--repo",
+                "o/r",
+                "--branch",
+                "b",
             ],
             &["stagedctl", "tag", "edit", "Status/Done", "--no-icon"],
             &["stagedctl", "tag", "edit", "Status/Done", "--color", "red"],

@@ -135,6 +135,9 @@ pub struct BranchWithWorkdir {
     pub branch_name: String,
     pub base_branch: String,
     pub pr_number: Option<u64>,
+    /// The fork the branch's pull request is headed in; `None` when the head
+    /// is in the branch's own repository. See `store::Branch::head_repo`.
+    pub head_repo: Option<String>,
     pub branch_type: store::BranchType,
     pub workspace_name: Option<String>,
     pub workstation_id: Option<u64>,
@@ -779,6 +782,40 @@ async fn add_project_repo(
     .await
 }
 
+/// Add a branch to a repository the project already has: the branch row,
+/// then its worktree and the repo's setup actions in the background. See
+/// [`project_commands::add_project_branch_and_setup`]. It reads and writes
+/// the store and may ask `gh` for the default branch, so it runs on the
+/// blocking pool.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(rename_all = "camelCase")]
+async fn add_project_branch(
+    store: tauri::State<'_, Mutex<Option<Arc<Store>>>>,
+    app_handle: tauri::AppHandle,
+    project_id: String,
+    project_repo_id: String,
+    branch_name: String,
+    pr_number: Option<u64>,
+    default_branch: Option<String>,
+    head_repo: Option<String>,
+) -> Result<BranchWithWorkdir, String> {
+    let store = get_store(&store)?;
+    let request = project_commands::AddProjectBranchRequest {
+        project_repo_id,
+        branch_name,
+        pr_number,
+        default_branch,
+        head_repo,
+        // The form writes the pull request note itself.
+        pr_note: None,
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        project_commands::add_project_branch_and_setup(app_handle, store, project_id, request)
+    })
+    .await
+    .map_err(|e| format!("add_project_branch task failed: {e}"))?
+}
+
 #[tauri::command(rename_all = "camelCase")]
 async fn clear_project_repo_reason(
     store: tauri::State<'_, Mutex<Option<Arc<Store>>>>,
@@ -845,27 +882,6 @@ async fn set_primary_project_repo(
     })
     .await
     .map_err(|e| format!("set_primary_project_repo task failed: {e}"))?
-}
-
-#[tauri::command(rename_all = "camelCase")]
-async fn update_project_repo_branch_name(
-    store: tauri::State<'_, Mutex<Option<Arc<Store>>>>,
-    project_id: String,
-    project_repo_id: String,
-    branch_name: String,
-) -> Result<(), String> {
-    let store = get_store(&store)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let trimmed = branch_name.trim();
-        if trimmed.is_empty() {
-            return Err("Branch name is required".to_string());
-        }
-        store
-            .update_project_repo_branch_name(&project_id, &project_repo_id, trimmed)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| format!("update_project_repo_branch_name task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -2613,7 +2629,7 @@ pub fn run() {
             list_recent_repos,
             get_suggested_repos,
             add_project_repo,
-            update_project_repo_branch_name,
+            add_project_branch,
             clear_project_repo_reason,
             remove_project_repo,
             set_primary_project_repo,

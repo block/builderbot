@@ -60,8 +60,8 @@ mod tests {
         let store = Arc::new(Store::in_memory().unwrap());
         let project = store::Project::new("owner/widgets");
         store.create_project(&project).unwrap();
-        let repo = store::ProjectRepo::new(&project.id, "owner/widgets", "main", None);
-        store.create_project_repo(&repo).unwrap();
+        let repo = store::ProjectRepo::new(&project.id, "owner/widgets", None);
+        store.create_project_repo(&repo, "main").unwrap();
         let branch = store::Branch::new(&project.id, "feature", "main").with_project_repo(&repo.id);
         store.create_branch(&branch).unwrap();
 

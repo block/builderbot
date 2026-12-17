@@ -1401,20 +1401,44 @@ pub(crate) async fn dispatch(
             .await?;
             Ok(serde_json::to_value(repo).unwrap())
         }
-        "update_project_repo_branch_name" => {
+        "add_project_branch" => {
             let store = get_store(store_mutex)?;
-            let project_id: String = arg(&args, "projectId")?;
-            let project_repo_id: String = arg(&args, "projectRepoId")?;
-            let branch_name: String = arg(&args, "branchName")?;
-            blocking_json(move || -> Result<_, String> {
-                let trimmed = branch_name.trim();
-                if trimmed.is_empty() {
-                    return Err("Branch name is required".to_string());
+            let (project_id, request) = match &caller {
+                // As for `add_project_repo`: a control caller's branch is
+                // resolved against the repository here, since no form
+                // checked it.
+                DispatchCaller::Control(_) => {
+                    let (project_id, ask) = control_project_args::add_project_branch(&args)?;
+                    let request = crate::project_commands::control_add_branch_request(
+                        Arc::clone(&store),
+                        project_id.clone(),
+                        ask,
+                    )
+                    .await?;
+                    (project_id, request)
                 }
-                store
-                    .update_project_repo_branch_name(&project_id, &project_repo_id, trimmed)
-                    .map_err(|e| e.to_string())?;
-                Ok(())
+                DispatchCaller::Web => (
+                    arg(&args, "projectId")?,
+                    crate::project_commands::AddProjectBranchRequest {
+                        project_repo_id: arg(&args, "projectRepoId")?,
+                        branch_name: arg(&args, "branchName")?,
+                        pr_number: opt_arg(&args, "prNumber")?,
+                        default_branch: opt_arg(&args, "defaultBranch")?,
+                        head_repo: opt_arg(&args, "headRepo")?,
+                        // The form writes the pull request note itself.
+                        pr_note: None,
+                    },
+                ),
+            };
+
+            // The desktop command's body: the branch row, then the worktree
+            // and setup actions in the background. Blocking (the store and
+            // `gh`), so it goes to the blocking pool.
+            let app_handle = app_handle.clone();
+            blocking_json(move || {
+                crate::project_commands::add_project_branch_and_setup(
+                    app_handle, store, project_id, request,
+                )
             })
             .await
         }
@@ -5674,9 +5698,9 @@ mod tests {
     /// The web rename arm has no git to run, so the checkout's upstream —
     /// and with it where the branch pushes — is untouched by construction.
     /// What it must still do is record the name through the shared helper,
-    /// which also renames the project-repo row the old bare
-    /// `update_branch_name` write skipped. Source-level like the other arm
-    /// checks (see `dispatch_arm_body`).
+    /// which refuses a branch that is mid-transfer; a bare
+    /// `update_branch_name` write would skip that. Source-level like the
+    /// other arm checks (see `dispatch_arm_body`).
     #[test]
     fn web_rename_branch_records_the_name_through_the_shared_helper() {
         let arm = dispatch_arm_body(include_str!("web_server.rs"), "rename_branch");
@@ -5690,10 +5714,11 @@ mod tests {
         );
     }
 
-    /// The store sequence the web arm runs: the branch and the project-repo
-    /// row the old arm never updated are renamed together.
+    /// The store sequence the web arm runs: the branch takes the new name
+    /// and its project-repo row, which can hold other branches, is not
+    /// written.
     #[test]
-    fn web_rename_sequence_renames_the_branch_and_its_repo_row() {
+    fn web_rename_sequence_renames_the_branch_and_leaves_its_repo_row_alone() {
         use crate::branches::record_branch_rename;
         use crate::store::{self, Store};
         use std::sync::Arc;
@@ -5701,8 +5726,10 @@ mod tests {
         let store = Arc::new(Store::in_memory().unwrap());
         let project = store::Project::new("acme/widgets");
         store.create_project(&project).unwrap();
-        let repo = store::ProjectRepo::new(&project.id, "acme/widgets", "feature-x", None);
-        store.create_project_repo(&repo).unwrap();
+        let mut repo = store::ProjectRepo::new(&project.id, "acme/widgets", None);
+        // Any write to the row would move this off 1.
+        repo.updated_at = 1;
+        store.create_project_repo(&repo, "feature-x").unwrap();
         let branch = store::Branch::new(&project.id, "feature-x", "main")
             .with_pr(7)
             .with_project_repo(&repo.id);
@@ -5712,8 +5739,12 @@ mod tests {
 
         let stored = store.get_branch(&branch.id).unwrap().unwrap();
         assert_eq!(stored.branch_name, "feature-y");
+        assert_eq!(
+            store.project_repo_first_branch_name(&repo.id).as_deref(),
+            Some("feature-x")
+        );
         let repo = store.get_project_repo(&repo.id).unwrap().unwrap();
-        assert_eq!(repo.branch_name, "feature-y");
+        assert_eq!(repo.updated_at, 1, "the repo row is not written");
     }
 
     /// The source of one `dispatch` arm, from its `"command" =>` pattern to the

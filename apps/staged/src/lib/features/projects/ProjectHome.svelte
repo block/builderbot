@@ -33,9 +33,7 @@
   import NewProjectModal from './NewProjectModal.svelte';
   import SplashScreen from './SplashScreen.svelte';
   import Spinner from '../../shared/Spinner.svelte';
-  import * as AlertDialog from '$lib/components/ui/alert-dialog';
   import { Button } from '$lib/components/ui/button';
-  import { toast } from 'svelte-sonner';
   import { workspaceLifecycle } from './workspaceLifecycle.svelte';
   import { projectActions } from './projectActions.svelte';
   import ProjectTransferBanner from './ProjectTransferBanner.svelte';
@@ -49,6 +47,9 @@
     computeSafeToDeleteSignature,
   } from './projectDeleteSafety';
   import { addRepoBlocker } from './addRepoBlocker';
+  import { addBranchToProject, addRepoToProject } from './projectAdds';
+  import { BranchDeletion } from '../branches/branchDeletion.svelte';
+  import DeleteBranchDialog from '../branches/DeleteBranchDialog.svelte';
   import { repoSeedFromNewProjectEvent } from './newProjectEvent';
 
   interface Props {
@@ -103,23 +104,28 @@
   let showNewProjectModal = $state(false);
   let newProjectInitialRepo = $state<RepoPickerSelection | null>(null);
   let showAddRepoModal = $state(false);
+  // The project the Add Repository dialog adds to, and the repo it opens on:
+  // the selected project from the top bar, or a card's project and repo from
+  // the card's "Add Branch".
+  let addRepoProjectId = $state<string | null>(null);
+  let addRepoInitialRepo = $state<RepoPickerSelection | null>(null);
 
   // Project-detail top-bar title handoff.
   let mainPanelEl = $state<HTMLDivElement | null>(null);
   let projectTitleElement = $state<HTMLHeadingElement | null>(null);
   let showTopBarProjectName = $state(false);
 
-  // Delete confirmation state (remove-project confirmation lives in the
-  // shared projectActions module + App-level ProjectDeleteDialog)
-  let branchToDelete = $state<{ branch: Branch; project: Project } | null>(null);
-  let deletingBranches = $state<Set<string>>(new Set());
+  // Branch delete confirmation and the deletes in flight (remove-project
+  // confirmation lives in the shared projectActions module + App-level
+  // ProjectDeleteDialog)
+  const branchDeletion = new BranchDeletion();
 
   // Off screen (home shown over this project, or parked under settings / the
   // diff view), these would stay open on top.
   onViewHidden(() => {
     showNewProjectModal = false;
     showAddRepoModal = false;
-    branchToDelete = null;
+    branchDeletion.cancel();
   });
 
   // The workspace's project layer (App.svelte); the home grid stays mounted
@@ -379,15 +385,10 @@
       selectedProjectTransferring ||
       selectedProjectAddRepoBlocker !== null
   );
-  let selectedProjectExcludeRepos = $derived(
-    selectedProject
-      ? new Set(
-          (reposByProject.get(selectedProject.id) ?? []).map(
-            (repo) => `${repo.githubRepo}\x00${repo.subpath ?? ''}`
-          )
-        )
-      : new Set<string>()
+  let addRepoProject = $derived(
+    addRepoProjectId ? projects.find((project) => project.id === addRepoProjectId) || null : null
   );
+  let addRepoModalOpen = $derived(showAddRepoModal && !!addRepoProject);
 
   // Update safe-to-delete status when branches change.
   // Only check visible projects — calling hasUnpushedCommits for every
@@ -552,9 +553,9 @@
       selectedProjectTransferring ||
       projectActions.pendingDelete ||
       projectActions.pendingTransfer ||
-      branchToDelete ||
+      branchDeletion.pending ||
       showNewProjectModal ||
-      showAddRepoModal
+      addRepoModalOpen
     ) {
       return;
     }
@@ -578,9 +579,9 @@
       selectedProjectDeleting ||
       projectActions.pendingDelete ||
       projectActions.pendingTransfer ||
-      branchToDelete ||
+      branchDeletion.pending ||
       showNewProjectModal ||
-      showAddRepoModal ||
+      addRepoModalOpen ||
       document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]')
     ) {
       return;
@@ -592,31 +593,25 @@
 
   // ── Branch actions ──
 
-  async function handleRepoSelected(projectId: string, selection: RepoPickerSelection) {
-    try {
-      await commands.addProjectRepo(
-        projectId,
-        selection.nameWithOwner,
-        selection.branchName,
-        selection.subpath,
-        undefined,
-        selection.prNumber,
-        selection.defaultBranch ?? undefined,
-        selection.headRepo ?? undefined
-      );
-      if (selection.prNumber != null && selection.prTitle) {
-        const noteTitle = `PR #${selection.prNumber}: ${selection.prTitle}`;
-        await commands.createProjectNote(projectId, noteTitle, selection.prBody ?? '');
-      }
-      await projectsDataStore.refreshProject(projectId);
-    } catch (e) {
-      console.error('Failed to add repo:', e);
-      const message = e instanceof Error ? e.message : String(e);
-      toast.error('Unable to add repository', {
-        description: message,
-        duration: Infinity,
-      });
-    }
+  /** Open the Add Repository dialog for `projectId`, on `initialRepo` if given. */
+  function openAddRepoModal(projectId: string, initialRepo: RepoPickerSelection | null = null) {
+    addRepoProjectId = projectId;
+    addRepoInitialRepo = initialRepo;
+    showAddRepoModal = true;
+  }
+
+  /**
+   * A card's "Add Branch": the dialog, opened on the card's repository. The
+   * project has that repo + subpath, so the dialog adds a branch to it.
+   */
+  function handleAddBranchRequest(branchId: string, project: Project) {
+    const branch = (branchesByProject.get(project.id) || []).find((b) => b.id === branchId);
+    const repo = branch?.projectRepoId ? reposById.get(branch.projectRepoId) : undefined;
+    if (!repo) return;
+    openAddRepoModal(project.id, {
+      nameWithOwner: repo.githubRepo,
+      subpath: repo.subpath ?? undefined,
+    });
   }
 
   function getRemoteWorkspaceStatus(project: Project | null): WorkspaceStatus | null {
@@ -651,11 +646,18 @@
     }
   }
 
-  async function handleTopBarRepoSelected(selection: RepoPickerSelection) {
-    const project = selectedProject;
+  async function handleModalRepoSelected(selection: RepoPickerSelection) {
+    const project = addRepoProject;
     if (!project) return;
     showAddRepoModal = false;
-    await handleRepoSelected(project.id, selection);
+    await addRepoToProject(project.id, selection);
+  }
+
+  async function handleModalBranchSelected(repo: ProjectRepo, selection: RepoPickerSelection) {
+    const project = addRepoProject;
+    if (!project) return;
+    showAddRepoModal = false;
+    await addBranchToProject(project.id, repo.id, selection);
   }
 
   $effect(() => {
@@ -691,40 +693,7 @@
     const branches = branchesByProject.get(project.id) || [];
     const branch = branches.find((b) => b.id === branchId);
     if (branch) {
-      branchToDelete = { branch, project };
-    }
-  }
-
-  async function confirmDeleteBranch() {
-    if (!branchToDelete) return;
-    const { branch } = branchToDelete;
-    branchToDelete = null;
-
-    // Show "Deleting…" state on the card immediately
-    deletingBranches = new Set([...deletingBranches, branch.id]);
-
-    try {
-      if (branch.projectRepoId) {
-        await commands.removeProjectRepo(branch.projectId, branch.projectRepoId);
-        await projectsDataStore.refreshProject(branch.projectId);
-      } else {
-        await commands.deleteBranch(branch.id);
-        // Fallback for legacy branches without repo linkage
-        const existing = branchesByProject.get(branch.projectId) || [];
-        projectsDataStore.setBranchesByProject(
-          new Map(branchesByProject).set(
-            branch.projectId,
-            existing.filter((b) => b.id !== branch.id)
-          )
-        );
-      }
-    } catch (e) {
-      console.error('Failed to delete branch:', e);
-    } finally {
-      const next = new Set(deletingBranches);
-      next.delete(branch.id);
-      deletingBranches = next;
-      workspaceLifecycle.clearBranchState(branch.id);
+      branchDeletion.request(branch, branches, reposByProject.get(project.id) || []);
     }
   }
 
@@ -839,9 +808,7 @@
         size="sm"
         class="top-bar-action group h-[28px] gap-1.5 text-foreground hover:bg-[var(--ui-selection)] hover:text-foreground"
         aria-label="Add Repo"
-        onclick={() => {
-          showAddRepoModal = true;
-        }}
+        onclick={() => selectedProject && openAddRepoModal(selectedProject.id)}
         disabled={selectedProjectAddRepoDisabled}
       >
         <span
@@ -984,7 +951,7 @@
             {reposById}
             deleting={deletingProjectNames.has(project.id)}
             transferring={projectsDataStore.isProjectTransferring(project.id)}
-            {deletingBranches}
+            deletingBranches={branchDeletion.deleting}
             {worktreeErrors}
             {workspaceErrors}
             onRenameProject={handleRenameProject}
@@ -994,7 +961,8 @@
             onMoveBranch={(branchId, targetProjectId) =>
               handleMoveBranch(branchId, project.id, targetProjectId)}
             onProjectTitleElement={selectedProjectId ? setProjectTitleElement : undefined}
-            onRepoSelected={(selection) => handleRepoSelected(project.id, selection)}
+            onAddBranch={(branchId) => handleAddBranchRequest(branchId, project)}
+            onRepoSelected={(selection) => addRepoToProject(project.id, selection)}
             onRetryWorktree={(branchId) => setupBranchWorktree(branchId, project.id)}
             onRetryWorkspace={(branchId) => workspaceLifecycle.retryWorkspace(project.id, branchId)}
             {tagPickerRequest}
@@ -1014,36 +982,19 @@
 />
 
 <AddRepoModal
-  open={showAddRepoModal && !!selectedProject}
-  excludeRepos={selectedProjectExcludeRepos}
-  onAdded={handleTopBarRepoSelected}
+  open={addRepoModalOpen}
+  attachedRepos={addRepoProject ? (reposByProject.get(addRepoProject.id) ?? []) : []}
+  branches={addRepoProject ? (branchesByProject.get(addRepoProject.id) ?? []) : []}
+  canAddBranch={addRepoProject?.location !== 'remote'}
+  initialRepo={addRepoInitialRepo}
+  onAdded={handleModalRepoSelected}
+  onBranchAdded={handleModalBranchSelected}
   onClose={() => {
     showAddRepoModal = false;
   }}
 />
 
-<!-- Delete branch confirmation -->
-<AlertDialog.Root
-  open={branchToDelete !== null}
-  onOpenChange={(v) => !v && (branchToDelete = null)}
->
-  <AlertDialog.Content>
-    {#if branchToDelete}
-      <AlertDialog.Header>
-        <AlertDialog.Title>Delete Repo</AlertDialog.Title>
-        <AlertDialog.Description>
-          {`Delete repo for branch "${branchToDelete.branch.branchName}"? This removes its tracked branch and local worktree/remote workspace.`}
-        </AlertDialog.Description>
-      </AlertDialog.Header>
-      <AlertDialog.Footer>
-        <AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
-        <AlertDialog.Action variant="destructive" onclick={confirmDeleteBranch}>
-          Delete
-        </AlertDialog.Action>
-      </AlertDialog.Footer>
-    {/if}
-  </AlertDialog.Content>
-</AlertDialog.Root>
+<DeleteBranchDialog deletion={branchDeletion} />
 
 <style>
   .project-home {

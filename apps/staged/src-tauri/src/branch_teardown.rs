@@ -7,6 +7,11 @@
 //! delete. All three tear a branch down in the same order: stop its actions,
 //! stop its sessions ([`stop_branch_sessions`]), remove its worktree or
 //! workspace, then delete the row, which cascades to everything on it.
+//!
+//! A repo row can hold several branches. `delete_branch` takes one and
+//! leaves the rest, `remove_project_repo` takes them all, and either way the
+//! row goes once it has no branch left (see
+//! [`Store::remove_unused_project_repo`]).
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -61,6 +66,25 @@ pub(crate) async fn delete_branch_impl<R: tauri::Runtime>(
     services: TeardownServices<R>,
     branch_id: String,
 ) -> Result<(), String> {
+    delete_branch_with(services, branch_id, branches::cleanup_branch_resources).await
+}
+
+/// [`delete_branch_impl`], with the removal of the branch's worktree or
+/// workspace passed in as `cleanup`.
+///
+/// The branch's siblings on its repo row are left alone. The last branch on
+/// a row takes the row with it, so the repository leaves the project and
+/// can be added again, and the project's primary repo is re-elected when
+/// that was it.
+async fn delete_branch_with<R, C>(
+    services: TeardownServices<R>,
+    branch_id: String,
+    cleanup: C,
+) -> Result<(), String>
+where
+    R: tauri::Runtime,
+    C: FnOnce(&Arc<Store>, &store::Branch) -> Result<(), String> + Send + 'static,
+{
     crate::project_transfer::ensure_branch_not_transferring(&branch_id)?;
     let store = Arc::clone(&services.store);
     let branch = store
@@ -73,13 +97,16 @@ pub(crate) async fn delete_branch_impl<R: tauri::Runtime>(
     tauri::async_runtime::spawn_blocking({
         let store = Arc::clone(&store);
         let branch = branch.clone();
-        move || branches::cleanup_branch_resources(&store, &branch)
+        move || cleanup(&store, &branch)
     })
     .await
     .map_err(|e| format!("Failed to clean up branch resources: {e}"))??;
 
     // Delete the branch record (cascades to commits, notes, reviews, sessions)
-    store.delete_branch(&branch_id).map_err(|e| e.to_string())
+    store
+        .delete_branch_and_unused_repo(&branch_id)
+        .map(|_repo_removed| ())
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) async fn remove_project_repo_impl<R: tauri::Runtime>(
@@ -87,9 +114,41 @@ pub(crate) async fn remove_project_repo_impl<R: tauri::Runtime>(
     project_id: String,
     project_repo_id: String,
 ) -> Result<(), String> {
+    remove_project_repo_with(
+        services,
+        project_id,
+        project_repo_id,
+        branches::cleanup_branch_resources,
+    )
+    .await
+}
+
+/// [`remove_project_repo_impl`], with the removal of each branch's worktree
+/// or workspace passed in as `cleanup`.
+///
+/// Every branch on the repo row goes, then the row, as it goes when
+/// [`delete_branch_impl`] deletes its last branch.
+///
+/// Each branch is all-or-nothing, as it is for [`delete_branch_impl`]: its
+/// row is deleted as soon as its own worktree or workspace is gone, and not
+/// once every branch's is. A cleanup that fails stops the removal there. The
+/// branches before it are gone with their rows, and the failed one and the
+/// ones after it are as they were, each still with its checkout, so no
+/// branch is left in the project without one. Removing the repository again
+/// carries on from the failed branch.
+async fn remove_project_repo_with<R, C>(
+    services: TeardownServices<R>,
+    project_id: String,
+    project_repo_id: String,
+    cleanup: C,
+) -> Result<(), String>
+where
+    R: tauri::Runtime,
+    C: Fn(&Arc<Store>, &store::Branch) -> Result<(), String> + Send + 'static,
+{
     crate::project_transfer::ensure_project_not_transferring(&project_id)?;
     let store = Arc::clone(&services.store);
-    let removed = store
+    let repo = store
         .get_project_repo(&project_repo_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Project repo not found: {project_repo_id}"))?;
@@ -103,13 +162,15 @@ pub(crate) async fn remove_project_repo_impl<R: tauri::Runtime>(
     services.stop_work(&branches).await?;
 
     // Run heavy cleanup (worktree removal, remote workspace deletion) off the
-    // main thread so the UI stays responsive for large repos.
+    // main thread so the UI stays responsive for large repos. A branch's row
+    // goes with its own resources (the delete cascades to its commits,
+    // notes, reviews and sessions), before the next branch is touched.
     tauri::async_runtime::spawn_blocking({
         let store = Arc::clone(&store);
-        let branches = branches.clone();
         move || -> Result<(), String> {
             for branch in &branches {
-                branches::cleanup_branch_resources(&store, branch)?;
+                cleanup(&store, branch)?;
+                store.delete_branch(&branch.id).map_err(|e| e.to_string())?;
             }
             Ok(())
         }
@@ -117,43 +178,20 @@ pub(crate) async fn remove_project_repo_impl<R: tauri::Runtime>(
     .await
     .map_err(|e| format!("Failed to clean up branch resources: {e}"))??;
 
-    for branch in &branches {
-        store.delete_branch(&branch.id).map_err(|e| e.to_string())?;
+    // The row is removed only once no branch is on it. One added while the
+    // branches listed above were torn down has had none of that teardown,
+    // so it keeps its row instead of losing its repository.
+    if store
+        .remove_unused_project_repo(&project_repo_id)
+        .map_err(|e| e.to_string())?
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "A branch was added to '{}' while it was being removed, so it is still in the project.",
+            repo.github_repo
+        ))
     }
-    store
-        .delete_project_repo(&project_repo_id)
-        .map_err(|e| e.to_string())?;
-
-    if removed.is_primary {
-        let next_primary = store
-            .list_project_repos(&project_id)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .next();
-        let project = store
-            .get_project(&project_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("Project not found: {project_id}"))?;
-        if let Some(next) = next_primary {
-            store
-                .set_primary_project_repo(&project_id, &next.id)
-                .map_err(|e| e.to_string())?;
-            store
-                .update_project(
-                    &project_id,
-                    &project.name,
-                    Some(&next.github_repo),
-                    &project.location,
-                    next.subpath.as_deref(),
-                )
-                .map_err(|e| e.to_string())?;
-        } else {
-            store
-                .update_project(&project_id, &project.name, None, &project.location, None)
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
 }
 
 pub(crate) async fn delete_project_impl<R: tauri::Runtime>(

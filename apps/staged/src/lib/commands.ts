@@ -407,12 +407,38 @@ export async function addProjectRepo(
   return repo;
 }
 
-export function updateProjectRepoBranchName(
+/**
+ * Add another branch to a repository the project already has. The app writes
+ * the branch on the repo row and starts its setup (the worktree, then the
+ * repo's prerun actions) in the background, so the branch comes back with no
+ * worktree path yet.
+ *
+ * `defaultBranch` is the branch the new one starts from, named as
+ * `addProjectRepo` names it: a branch on origin or a pull request's base.
+ * Left out, the app uses the repository's default branch.
+ *
+ * Refused for a remote project, whose workspace has one checkout per
+ * repository, and for a branch or pull request the repository already has in
+ * the project.
+ */
+export async function addProjectBranch(
   projectId: string,
   projectRepoId: string,
-  branchName: string
-): Promise<void> {
-  return invokeCommand('update_project_repo_branch_name', { projectId, projectRepoId, branchName });
+  branchName: string,
+  prNumber?: number,
+  defaultBranch?: string,
+  headRepo?: string
+): Promise<Branch> {
+  const branch = await invokeCommand<Branch>('add_project_branch', {
+    projectId,
+    projectRepoId,
+    branchName,
+    prNumber: prNumber ?? null,
+    defaultBranch: defaultBranch ?? null,
+    headRepo: headRepo ?? null,
+  });
+  await invalidateCache('list_branches_for_project', { projectId });
+  return branch;
 }
 
 export async function removeProjectRepo(projectId: string, projectRepoId: string): Promise<void> {
@@ -823,10 +849,16 @@ export function resumeWorkspace(workspaceName: string): Promise<string[]> {
   return invokeCommand('resume_workspace', { workspaceName });
 }
 
+/**
+ * Delete one branch. Its siblings on the same project repo stay. The last
+ * branch on a repo takes the repo out of the project with it, so the repo
+ * lists are dropped as well as the branch lists.
+ */
 export async function deleteBranch(branchId: string): Promise<void> {
   await invokeCommand('delete_branch', { branchId });
   await Promise.all([
     invalidateCacheByCommand('list_branches_for_project'),
+    invalidateCacheByCommand('list_project_repos'),
     invalidateCache('get_branch_timeline', { branchId }),
   ]);
 }
@@ -2082,9 +2114,10 @@ export function getNoteRepo(noteId: string): Promise<ProjectRepo | null> {
 
 /**
  * Move a branch note into another project. The note lands on that project's
- * branch for the same repo + subpath; when the project doesn't track the repo
- * yet it is added first, through the regular add-repo path. Rejects a move
- * into the note's current project.
+ * branch for the same repo + subpath: the one named like the note's branch
+ * when the project has several, else the oldest. When the project doesn't
+ * track the repo yet it is added first, through the regular add-repo path.
+ * Rejects a move into the note's current project.
  *
  * The backend publishes `notes-changed` for both branches (and a project
  * change when a repo was added), so timelines and the sidebar refresh on

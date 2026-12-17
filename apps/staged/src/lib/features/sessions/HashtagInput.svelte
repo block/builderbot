@@ -30,7 +30,12 @@
   import GitCommitVertical from '@lucide/svelte/icons/git-commit-vertical';
   import FileSearch from '@lucide/svelte/icons/file-search';
   import ImageLucide from '@lucide/svelte/icons/image';
-  import { HASHTAG_TOKEN_RE, createExtractedValueBuilder } from './hashtagItems';
+  import {
+    HASHTAG_TOKEN_RE,
+    createExtractedValueBuilder,
+    groupHashtagSections,
+    type HashtagSection,
+  } from './hashtagItems';
   import {
     createBadgeElement,
     hashtagContentFragment,
@@ -103,15 +108,6 @@
   let dropdownStyle = $state('');
   let pendingInsert: { textNode: Text; hashPos: number; cursorPos: number } | null = null;
 
-  type HashtagSection = {
-    key: string;
-    label?: string;
-    repoSlug?: string;
-    repoSubpath?: string | null;
-    items: HashtagItem[];
-    startIndex: number;
-  };
-
   // Sync editorEl to the textareaEl binding
   $effect(() => {
     textareaEl = editorEl ?? null;
@@ -138,35 +134,12 @@
   let filteredSections = $derived.by((): HashtagSection[] => {
     if (!showDropdown) return [];
     const terms = queryTerms(filterText);
-    const sectionsByKey = new Map<string, Omit<HashtagSection, 'startIndex'>>();
-
-    for (const item of items) {
-      if (selectedTokenKeys.has(`${item.type}:${item.id}`)) continue;
-      if (!matchesAllTerms(terms, item.title)) continue;
-
-      const sectionKey = hashtagSectionKey(item);
-      const section = sectionsByKey.get(sectionKey);
-      if (section) {
-        section.items.push(item);
-      } else {
-        sectionsByKey.set(sectionKey, {
-          key: sectionKey,
-          ...hashtagSectionLabel(item),
-          items: [item],
-        });
-      }
-    }
-
-    const sections: HashtagSection[] = [];
-    let startIndex = 0;
-    for (const section of sectionsByKey.values()) {
-      sections.push({
-        ...section,
-        startIndex,
-      });
-      startIndex += section.items.length;
-    }
-    return sections;
+    return groupHashtagSections(
+      items.filter(
+        (item) =>
+          !selectedTokenKeys.has(`${item.type}:${item.id}`) && matchesAllTerms(terms, item.title)
+      )
+    );
   });
 
   let filteredItems = $derived.by(() => filteredSections.flatMap((section) => section.items));
@@ -188,20 +161,6 @@
       selectedIndex,
     })
   );
-
-  function hashtagSectionKey(item: HashtagItem): string {
-    if (item.type === 'project-note') return 'project-notes';
-    if (item.repoSlug) return `repo:${item.repoSlug}\u0000${item.repoSubpath ?? ''}`;
-    return 'branch-references';
-  }
-
-  function hashtagSectionLabel(
-    item: HashtagItem
-  ): Pick<HashtagSection, 'label' | 'repoSlug' | 'repoSubpath'> {
-    if (item.type === 'project-note') return { label: 'Project notes' };
-    if (item.repoSlug) return { repoSlug: item.repoSlug, repoSubpath: item.repoSubpath };
-    return { label: 'Branch references' };
-  }
 
   $effect(() => {
     const itemCount = filteredItems.length;
@@ -672,6 +631,10 @@
                 <span class="hashtag-section-repo"
                   ><RepoLabel githubRepo={section.repoSlug} subpath={section.repoSubpath} /></span
                 >
+                {#if section.branch}
+                  <span class="hashtag-section-branch" title={section.branch}>{section.branch}</span
+                  >
+                {/if}
               {:else}
                 <span class="hashtag-section-label">{section.label}</span>
               {/if}
@@ -796,6 +759,8 @@
 
   .hashtag-section-header {
     display: flex;
+    align-items: baseline;
+    gap: 6px;
     min-width: 0;
     padding: 6px 10px 3px;
     font-size: var(--size-xs);
@@ -815,6 +780,28 @@
     display: block;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  /* Beside a branch the repo gives way first, down to its first letters: the
+     branch is what tells two sections of one repo apart. */
+  .hashtag-section-repo:not(:last-child) {
+    flex: 0 1000 auto;
+    min-width: 4ch;
+  }
+
+  /* Kept within the header's line, so a section header is the height it is
+     without a branch. */
+  .hashtag-section-branch {
+    flex: 0 1 auto;
+    min-width: 3ch;
+    padding: 0 6px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 999px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+    line-height: 1.3;
   }
 
   .hashtag-dropdown-item {

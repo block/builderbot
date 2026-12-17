@@ -184,17 +184,17 @@ fn seed(store: &Store, n: usize) -> Seeded {
 
         let slug = format!("bench-{}", i + 1);
         let mut primary =
-            ProjectRepo::new(&project.id, repo, &slug, subpath.map(str::to_string)).primary();
+            ProjectRepo::new(&project.id, repo, subpath.map(str::to_string)).primary();
         primary.created_at = project.created_at;
-        store.create_project_repo(&primary).unwrap();
+        store.create_project_repo(&primary, &slug).unwrap();
         rows += 1;
         let mut repo_ids = vec![primary.id.clone()];
         if i % 4 == 0 {
             let (other, other_subpath) = REPOS[(i + 5) % REPOS.len()];
             let mut second =
-                ProjectRepo::new(&project.id, other, &slug, other_subpath.map(str::to_string));
+                ProjectRepo::new(&project.id, other, other_subpath.map(str::to_string));
             second.created_at = project.created_at + 1;
-            store.create_project_repo(&second).unwrap();
+            store.create_project_repo(&second, &slug).unwrap();
             rows += 1;
             repo_ids.push(second.id.clone());
         }

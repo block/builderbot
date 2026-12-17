@@ -1,0 +1,150 @@
+// The branch card's "more" menu, for the entries that act on the branch's
+// place in the project. A project can hold several branches of one
+// repository: "Add Branch…" asks for another one of this card's repository,
+// and "Delete Branch" takes this branch only. The menu is flattened (root,
+// trigger and content pass their children through, an item is a plain
+// button) so the entries can be read and picked under jsdom; the action
+// runner and the dialogs the other entries open are stubbed.
+import { flushSync, mount, unmount, type ComponentProps } from 'svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Branch } from '../../types';
+
+vi.mock('$lib/components/ui/dropdown-menu', async () => {
+  const { default: Passthrough } = await import('../sessions/testStubs/PassthroughStub.svelte');
+  const { default: MenuItem } = await import('../sessions/testStubs/MenuItemStub.svelte');
+  const { default: Empty } = await import('../sessions/testStubs/EmptyStub.svelte');
+  return {
+    Root: Passthrough,
+    Trigger: Empty,
+    Content: Passthrough,
+    Item: MenuItem,
+    Separator: Empty,
+    Sub: Empty,
+    SubTrigger: Empty,
+    SubContent: Empty,
+  };
+});
+vi.mock('../actions/actionRunner.svelte', () => ({
+  ActionRunner: class {
+    pinnedActions = [];
+    outputModal = null;
+    subscribe = () => () => {};
+    loadActions = () => {};
+    loadRunningActions = () => {};
+    closeOutputModal = () => {};
+    runAgain = () => {};
+  },
+}));
+vi.mock('../actions/actions', () => ({
+  runBranchAction: vi.fn(),
+  listenToRepoActionsDetection: () => () => {},
+}));
+vi.mock(
+  '../actions/ActionOutputModal.svelte',
+  () => import('../sessions/testStubs/EmptyStub.svelte')
+);
+vi.mock('../actions/ActionsSubmenu.svelte', () => import('../sessions/testStubs/EmptyStub.svelte'));
+vi.mock(
+  '../actions/RunningActionPills.svelte',
+  () => import('../sessions/testStubs/EmptyStub.svelte')
+);
+vi.mock('./RenameBranchDialog.svelte', () => import('../sessions/testStubs/EmptyStub.svelte'));
+vi.mock('./MoveBranchDialog.svelte', () => import('../sessions/testStubs/EmptyStub.svelte'));
+vi.mock('../../api/commands', () => ({ listProjectActions: vi.fn(async () => []) }));
+vi.mock('./branch', () => ({
+  getAvailableOpeners: async () => [],
+  openInApp: vi.fn(),
+  copyPathToClipboard: vi.fn(),
+}));
+vi.mock('../../stores/bloxEnv.svelte', () => ({ bloxEnv: { value: 'production' } }));
+vi.mock('../settings/preferences.svelte', () => ({ getPreferredAgent: () => undefined }));
+vi.mock('../agents/agent.svelte', () => ({ agentState: { providers: [] } }));
+vi.mock('../layout/navigation.svelte', () => ({ onViewHidden: () => {} }));
+
+import BranchCardActionsBar from './BranchCardActionsBar.svelte';
+
+const branch = {
+  id: 'b1',
+  projectId: 'p1',
+  projectRepoId: 'r1',
+  branchName: 'feature-a',
+  baseBranch: 'origin/main',
+  branchType: 'local',
+  worktreePath: '/wt/b1',
+} as Branch;
+
+let component: ReturnType<typeof mount> | null = null;
+
+function mountBar(extra: Partial<ComponentProps<typeof BranchCardActionsBar>> = {}) {
+  const target = document.createElement('div');
+  document.body.appendChild(target);
+  component = mount(BranchCardActionsBar, {
+    target,
+    props: {
+      branch,
+      isLocal: true,
+      isRemote: false,
+      isSettingUp: false,
+      remoteWorkspaceStatus: null,
+      ...extra,
+    },
+  });
+  flushSync();
+}
+
+function items(): HTMLButtonElement[] {
+  return [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+}
+
+function item(label: string): HTMLButtonElement | undefined {
+  return items().find((entry) => entry.textContent?.trim() === label);
+}
+
+afterEach(() => {
+  if (component) unmount(component);
+  component = null;
+  document.body.innerHTML = '';
+});
+
+describe('BranchCardActionsBar menu', () => {
+  it('asks for another branch of the repository from "Add Branch…"', () => {
+    const onAddBranch = vi.fn();
+    const onDelete = vi.fn();
+    mountBar({ onAddBranch, onDelete });
+
+    item('Add Branch…')!.click();
+
+    expect(onAddBranch).toHaveBeenCalledTimes(1);
+    expect(onDelete).not.toHaveBeenCalled();
+  });
+
+  it('leaves "Add Branch…" out where the project cannot take another branch', () => {
+    mountBar({ onDelete: vi.fn() });
+
+    expect(item('Add Branch…')).toBeUndefined();
+    // The rest of the branch's entries are as they were.
+    expect(items().map((entry) => entry.textContent?.trim())).toEqual([
+      'Copy Worktree Path',
+      'Rename Branch',
+      'Move to Project…',
+      'Rebase Branch',
+      'Delete Branch',
+    ]);
+  });
+
+  it('deletes the branch, not the repository, from "Delete Branch"', () => {
+    const onDelete = vi.fn();
+    mountBar({ onDelete, onAddBranch: vi.fn() });
+
+    expect(item('Delete Repo')).toBeUndefined();
+    item('Delete Branch')!.click();
+
+    expect(onDelete).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps "Add Branch…" out of the menu of a branch still being set up', () => {
+    mountBar({ isSettingUp: true, onAddBranch: vi.fn(), onDelete: vi.fn() });
+
+    expect(items().map((entry) => entry.textContent?.trim())).toEqual(['Delete Branch']);
+  });
+});

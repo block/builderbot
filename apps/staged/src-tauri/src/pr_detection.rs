@@ -258,18 +258,11 @@ fn branch_pr_expectations(
     // Staged clones and pushes to `repo_slug` even for a fork setup, so a PR
     // the user opened from a branch created here has its head there. The
     // branch imported from the fork PR is the exception: its head lives in
-    // the fork's `head_repo`, so accept that as well when configured.
-    let fork_head_repo = match &branch.project_repo_id {
-        Some(repo_id) => store
-            .get_project_repo(repo_id)
-            .map_err(|e| e.to_string())?
-            .and_then(|repo| repo.head_repo),
-        None => None,
-    };
+    // the fork its own `head_repo` names, so accept that as well when set.
     let mut head_repos = vec![repo_slug.clone()];
-    if let Some(fork) = fork_head_repo {
+    if let Some(fork) = &branch.head_repo {
         if !fork.eq_ignore_ascii_case(&repo_slug) {
-            head_repos.push(fork);
+            head_repos.push(fork.clone());
         }
     }
 
@@ -647,9 +640,8 @@ mod tests {
         let store = Arc::new(Store::in_memory().unwrap());
         let project = store::Project::new("acme/widgets");
         store.create_project(&project).unwrap();
-        let repo =
-            store::ProjectRepo::new(&project.id, "acme/widgets", "fix-login", None).primary();
-        store.create_project_repo(&repo).unwrap();
+        let repo = store::ProjectRepo::new(&project.id, "acme/widgets", None).primary();
+        store.create_project_repo(&repo, "fix-login").unwrap();
         let branch =
             store::Branch::new(&project.id, "fix-login", "main").with_project_repo(&repo.id);
         store.create_branch(&branch).unwrap();

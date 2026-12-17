@@ -143,6 +143,7 @@ jobs:
           private-key: ${{ secrets.BLOCK_HOMEBREW_TAP_PRIVATE_KEY }}
           owner: block
           repositories: homebrew-tap
+          permission-actions: write
 
       # Trigger cask bump on block/homebrew-tap.
       - name: Trigger Homebrew cask bump

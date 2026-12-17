@@ -92,8 +92,11 @@ async function cdpMetrics(cdp) {
  * Wait until every reply is in and frames have run freely for `quiet` ms.
  * `hydrated` also waits until that many projects have been given their
  * branch list, by whichever command the app reads it with, and `needCards`
- * until every card is in the document. Nothing here depends on how many
- * calls the app makes, so the harness runs unchanged against a fix.
+ * until the view is showing its cards (mock-tauri.js, `cardsReady`): every
+ * card is in the document, or the board has left the ones out of sight
+ * unmounted and filled in what the window shows. Nothing here depends on
+ * how many calls the app makes or how many cards it mounts, so the harness
+ * runs unchanged against a fix.
  */
 async function settle(page, { hydrated = 0, needCards = false, since = 0, quiet = QUIET_MS } = {}) {
   const deadline = Date.now() + SETTLE_TIMEOUT_MS;
@@ -108,7 +111,12 @@ async function settle(page, { hydrated = 0, needCards = false, since = 0, quiet 
     ) {
       return snap;
     }
-    if (Date.now() > deadline) throw new Error(`not settled: ${JSON.stringify(snap.counts)}`);
+    if (Date.now() > deadline) {
+      const cards = await page.evaluate(() => window.__boardPerf.cardCounts());
+      throw new Error(
+        `not settled: ${JSON.stringify({ pending: snap.pending, hydrated: snap.hydrated, allCardsAt: snap.allCardsAt, cards })} after ${JSON.stringify(snap.counts)}`
+      );
+    }
     await sleep(100);
   }
 }
@@ -218,6 +226,9 @@ async function runOnce(browser, n, view) {
   const loadCdp = await cdpMetrics(cdp);
   await stopProfile(cdp, label('load'));
   const load = {
+    // How many of the `n` cards the view mounted: all of them, or the ones
+    // near the window.
+    cardsMounted: await page.evaluate(() => window.__boardPerf.cardCounts().mounted),
     firstCardMs: loaded.firstCardAt,
     allCardsMs: loaded.allCardsAt,
     quietMs: Math.max(loaded.lastReplyAt, loaded.lastBusyEnd, loaded.allCardsAt),
@@ -233,12 +244,23 @@ async function runOnce(browser, n, view) {
 
   const project = fixture.projects[0];
   const branch = fixture.branches[project.id][0];
-  const boardCards = (count) =>
-    page.waitForFunction(
-      (count) => document.querySelectorAll('[data-board-card]').length >= count,
-      count,
-      { polling: 'raf', timeout: SETTLE_TIMEOUT_MS }
-    );
+  // A board that was just opened is showing its cards: see `cardsReady`.
+  const boardCards = async (count) => {
+    try {
+      await page.waitForFunction(
+        (count) => window.__boardPerf.cardsReady('[data-board-card]', count),
+        count,
+        { polling: 'raf', timeout: SETTLE_TIMEOUT_MS }
+      );
+    } catch (error) {
+      const cards = await page.evaluate(() => window.__boardPerf.cardCounts('[data-board-card]'));
+      throw new Error(`the board never showed its ${count} cards: ${JSON.stringify(cards)}`, {
+        cause: error,
+      });
+    }
+  };
+  const boardCardsMounted = () =>
+    page.evaluate(() => window.__boardPerf.cardCounts('[data-board-card]').mounted);
 
   if (view === 'pinned-board') {
     // The home grid stays mounted under the project layer, as in the app.
@@ -256,6 +278,7 @@ async function runOnce(browser, n, view) {
         return Date.now() - start;
       }
     );
+    result.cardsMounted = await boardCardsMounted();
   } else {
     result.load = load;
   }
@@ -348,7 +371,14 @@ async function runOnce(browser, n, view) {
 
   if (view !== 'home-grid') {
     // A card moved the keyboard way: its context menu, Move to, a column.
+    // The fixture's first project is the top card of its column, which a
+    // board that mounts only the cards near the window mounts all the same.
     const card = page.locator(`[data-board-card="${project.id}"]`);
+    if ((await card.count()) === 0) {
+      throw new Error(
+        `the board has not mounted a card for ${project.name}: is it still first in its column?`
+      );
+    }
     await card.scrollIntoViewIfNeeded();
     updates['open a card menu'] = await measure(page, cdp, label('open a card menu'), async () => {
       const start = Date.now();
@@ -408,8 +438,8 @@ for (const n of sizes) {
       run.load1 = loadavg()[0];
       runs.push(run);
       const head = run.load
-        ? `first card ${run.load.firstCardMs.toFixed(0)} ms, quiet ${run.load.quietMs.toFixed(0)} ms, ${run.load.calls} calls`
-        : `open ${run.updates['open pinned board'].paintMs.toFixed(0)} ms`;
+        ? `${run.load.cardsMounted} cards mounted, first card ${run.load.firstCardMs.toFixed(0)} ms, quiet ${run.load.quietMs.toFixed(0)} ms, ${run.load.calls} calls`
+        : `open ${run.updates['open pinned board'].paintMs.toFixed(0)} ms, ${run.cardsMounted} cards mounted`;
       console.error(
         `[${browserName}] n=${n} ${view} round ${round}: ${head}; ${Date.now() - started} ms total; load ${run.load1.toFixed(1)}; misses ${JSON.stringify(run.misses)}; errors ${run.errors.length}`
       );
@@ -429,16 +459,16 @@ const perProject = (counts) =>
 
 console.log(`\n### Load (${browserName}, median of ${rounds})\n`);
 console.log(
-  '| projects | view | backend calls | per-project calls | first card ms | all cards ms | quiet ms | frames blocked ms | longest frame ms | main thread ms | script ms | style+layout ms |'
+  '| projects | view | cards mounted | backend calls | per-project calls | first card ms | all cards ms | quiet ms | frames blocked ms | longest frame ms | main thread ms | script ms | style+layout ms |'
 );
-console.log('|---|---|---|---|---|---|---|---|---|---|---|---|');
+console.log('|---|---|---|---|---|---|---|---|---|---|---|---|---|');
 for (const n of sizes) {
   for (const view of views) {
     const set = group(n, view).filter((run) => run.load);
     if (!set.length) continue;
     const m = (key) => fmt(med(set, (run) => run.load[key]));
     console.log(
-      `| ${n} | ${view} | ${m('calls')} | ${fmt(med(set, (run) => perProject(run.load.counts)))} | ${m('firstCardMs')} | ${m('allCardsMs')} | ${m('quietMs')} | ${m('blockedMs')} | ${m('longestFrameMs')} | ${m('mainThreadMs')} | ${m('scriptMs')} | ${m('styleLayoutMs')} |`
+      `| ${n} | ${view} | ${m('cardsMounted')} | ${m('calls')} | ${fmt(med(set, (run) => perProject(run.load.counts)))} | ${m('firstCardMs')} | ${m('allCardsMs')} | ${m('quietMs')} | ${m('blockedMs')} | ${m('longestFrameMs')} | ${m('mainThreadMs')} | ${m('scriptMs')} | ${m('styleLayoutMs')} |`
     );
   }
 }

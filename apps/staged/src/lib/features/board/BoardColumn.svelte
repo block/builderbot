@@ -23,6 +23,12 @@
   does not drag
   while its name is being edited, so the pointer can select text in the
   field, and "No ‹group›" does not drag at all.
+
+  Only the cards near the part of the column in view are mounted, with the
+  few the board keeps wherever they are (boardWindow says which); the rest
+  stand as gaps of their height, so the column is as tall as it would be and
+  every card sits where it would. The cards a search rules out are not
+  mounted at all. The count in the header is the column's, mounted or not.
 -->
 <script module lang="ts">
   import type { PointerDragPoint, PointerDragScroll } from '../../shared/pointerDrag';
@@ -60,12 +66,16 @@
   import BoardCard, { type BoardCardHandlers } from './BoardCard.svelte';
   import BoardColumnMenu from './BoardColumnMenu.svelte';
   import type { BoardColumn } from './boardColumns';
+  import { CARD_GAP, isCardGap, windowRows } from './boardWindow';
+  import type { BoardWindow } from './boardWindow.svelte';
 
   interface Props {
     column: BoardColumn;
     group: TagGroup;
     handlers: BoardCardHandlers;
     columnDrag: BoardColumnDragHandlers;
+    /** Which of the column's cards to mount. */
+    cardWindow: BoardWindow;
     isVisible: (projectId: string) => boolean;
     /** A dragged card is over this column. */
     dropTarget: boolean;
@@ -87,6 +97,7 @@
     group,
     handlers,
     columnDrag,
+    cardWindow,
     isVisible,
     dropTarget,
     paged,
@@ -103,6 +114,15 @@
   let nameInput = $state<HTMLInputElement | null>(null);
   let draggable = $derived(columnDrag.enabled && column.tag !== null && !renaming);
   let dropPlace = $derived(columnDrag.placeFor(column.key));
+
+  // The cards a search leaves showing, then the ones of those to mount: the
+  // stretch of the column near the window, and the cards the board keeps
+  // (the focused one, the one in hand, …).
+  let shown = $derived(column.projects.filter((project) => isVisible(project.id)));
+  let span = $derived(cardWindow.spanOf(column.key));
+  let rows = $derived(
+    windowRows(shown, cardWindow.heightOf, span, [...cardWindow.kept, handlers.draggingId])
+  );
 
   // What the header and the strip hand the drag action. The board resolves
   // every point, so the column only says which one is being dragged, and
@@ -216,9 +236,23 @@
         onRename={() => void startRename()}
       />
     </header>
-    <div class="board-column-cards">
-      {#each column.projects as project (project.id)}
-        <BoardCard {project} {group} visible={isVisible(project.id)} {handlers} />
+    <div
+      class="board-column-cards"
+      data-board-column-cards={column.key}
+      style:gap="{CARD_GAP}px"
+      style:--board-card-gap="{CARD_GAP}px"
+    >
+      {#each rows as row (isCardGap(row) ? row.gap : row.id)}
+        {#if isCardGap(row)}
+          <div
+            class="board-card-gap"
+            data-board-card-gap={row.count}
+            style:height="{row.height}px"
+            style:--board-card-pitch="{(row.height + CARD_GAP) / row.count}px"
+          ></div>
+        {:else}
+          <BoardCard project={row} {group} {handlers} />
+        {/if}
       {/each}
       {#if column.count === 0}
         <p class="column-empty">No projects</p>
@@ -413,10 +447,30 @@
     font-variant-numeric: tabular-nums;
   }
 
+  /* The gap between cards is set from script (CARD_GAP), which also counts
+     it into the room unmounted cards take. */
   .board-column-cards {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+  }
+
+  /* The room of a run of cards that are not mounted, painted as the cards
+     it stands for: a box in the cards' colour for each, at their average
+     height. It is never in view at rest. A scroll fast enough to run past
+     the window's overscan before the page has mounted the cards it reached
+     shows a few frames of it, and they should be of cards that have yet to
+     fill in, not of an empty column. A background only: it takes no part in
+     layout. */
+  .board-card-gap {
+    flex: none;
+    border-radius: 8px;
+    background: repeating-linear-gradient(
+      to bottom,
+      var(--bg-primary) 0,
+      var(--bg-primary) calc(var(--board-card-pitch) - var(--board-card-gap)),
+      transparent calc(var(--board-card-pitch) - var(--board-card-gap)),
+      transparent var(--board-card-pitch)
+    );
   }
 
   .column-empty {

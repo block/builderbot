@@ -248,9 +248,12 @@
 
       mainPanelEl.scrollTop = projectsListViewState.scrollTop;
       const targetProjectId = projectsListViewState.returnTargetProjectId;
+      // The board mounts only the cards near its window, so the target's
+      // may have to be mounted first.
       const targetEl = targetProjectId
-        ? (projectCardElements.get(targetProjectId) ?? board?.cardFor(targetProjectId))
+        ? (projectCardElements.get(targetProjectId) ?? (await board?.cardFor(targetProjectId)))
         : null;
+      if (token !== restoreToken) return;
       targetEl?.scrollIntoView({ block: 'nearest' });
       restored = true;
     } finally {
@@ -651,7 +654,7 @@
                 style:order={cardOrder.orderOf(project.id)}
                 use:trackProjectCard={project.id}
               >
-                <ContextMenu.Root>
+                <ContextMenu.Root lazy>
                   <ContextMenu.Trigger class="contents">
                     <button
                       class="project-card"

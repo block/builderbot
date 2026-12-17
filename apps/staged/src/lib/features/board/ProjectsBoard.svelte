@@ -5,9 +5,9 @@
 
   It shows the grid's projects (the filter chips, tag chips included, narrow
   them) in the grid's order, which is the window's sort (projectOrder) and
-  newest first by default, and a search hides cards rather than unmounting
-  them, as in the grid. A sort key for this board's own group ties inside
-  every column, so the next key orders the cards. Moving a card between columns changes
+  newest first by default, less the ones a search rules out. A sort key for
+  this board's own group ties inside every column, so the next key orders
+  the cards. Moving a card between columns changes
   the project's tag in the group: by dragging it with a fine pointer on
   desktop, else by "Move to" in the card's context menu. Both are the same
   optimistic write (tagActions.setProjectGroupTag), so the card moves at
@@ -19,6 +19,19 @@
   off the board (the chips), and focus is kept the same way. So is the focus
   of a card that a re-sort nobody picked moves, as its project's activity or
   tags change.
+
+  Each column mounts only the cards near the part of it in view, and the
+  columns out of sight sideways mount next to none (boardWindow): opening
+  the board, and leaving it for a project, cost what is on screen, not every
+  project on it. The cards left out keep their room, so the page is as long
+  and each card sits where it would with all of them mounted. A card with
+  focus, one that was pressed (its menu, a drag) and one the board is about
+  to focus or scroll to stay mounted wherever they are, with the card either
+  side, and so do each column's first and last card: Tab and Shift+Tab move
+  through the cards as they would through all of them, and whatever takes
+  focus scrolls into view, which mounts what is around it. Anything here
+  that looks a card up by its element (`cardElement`) finds only a mounted
+  one, so it holds the card first (`cardWindow.hold`) when it may not be.
 
   The columns are all as tall as the board, which is at least as tall as the
   tallest of them and reaches the bottom of the page it is on: a column with
@@ -109,6 +122,7 @@
   import { columnPrefsFor } from './boardPrefs';
   import { revealOffset, SCROLL_FADE_WIDTH } from './boardScroll';
   import { boardViewPrefs, setBoardColumnFlag } from './boardViewPrefs.svelte';
+  import { createBoardWindow } from './boardWindow.svelte';
 
   interface Props {
     /** The group the board is by; null when there are no groups. */
@@ -177,6 +191,28 @@
   });
   let activeKey = $derived(layout?.columns[activeIndex]?.key ?? null);
 
+  // Which cards each column mounts (boardWindow).
+  const cardWindow = createBoardWindow({
+    scroller: () => columnsEl,
+    board: () => `${group?.id ?? ''}:${paged ? 'paged' : 'row'}`,
+    paged: () => paged,
+  });
+
+  // The columns lie somewhere else without the board having scrolled: one
+  // came or went, was moved, collapsed or expanded, or the row turned into
+  // the phone's pager. Read after the render that put them there.
+  let columnsShape = $derived(
+    layout
+      ? layout.columns.map((column) => `${column.key}:${column.collapsed ? 1 : 0}`).join(' ')
+      : ''
+  );
+  $effect(() => {
+    void columnsEl;
+    void columnsShape;
+    void paged;
+    untrack(() => cardWindow.measure());
+  });
+
   // The column the dragged card is in now, and what letting go of it would
   // do: both read live, so a tag deleted or a card moved mid-drag (another
   // window, an agent) changes the answer before the drop, not after.
@@ -215,6 +251,9 @@
    */
   async function focusCard(projectId: string) {
     const neighbour = neighbourAfterRemove(renderedCardIds, projectId, cardElement);
+    // Mounted wherever the move puts it, down its new column or in one out
+    // of sight: the scroll that follows brings the window to it.
+    cardWindow.hold(projectId);
     await tick();
     const card = cardElement(projectId);
     if (card) {
@@ -249,6 +288,16 @@
   function focusedCardId(): string | null {
     const card = document.activeElement?.closest<HTMLElement>('[data-board-card]');
     return card && boardEl?.contains(card) ? (card.dataset.boardCard ?? null) : null;
+  }
+
+  // The card with focus stays mounted, with the card either side of it,
+  // until another takes focus: the next Tab stop is there before the key is
+  // pressed, and a re-sort or a scroll that takes the card out of view
+  // leaves it in the document, holding focus or there to be given it back.
+  function handleFocusIn(event: FocusEvent) {
+    const card = (event.target as Element | null)?.closest<HTMLElement>('[data-board-card]');
+    const projectId = card?.dataset.boardCard;
+    if (projectId) cardWindow.focused(projectId);
   }
 
   // A card reached from the keyboard keeps focus when the cards re-sort
@@ -371,6 +420,11 @@
     },
     open: (projectId) => onOpen(projectId),
     press(projectId, event) {
+      // Whatever the press becomes (a drag, the card's menu by a right
+      // click or a long press), the card outlasts a scroll or a re-sort
+      // under it: it is what stays behind dimmed, and what the menu hands
+      // focus back to.
+      cardWindow.hold(projectId);
       if (dragEnabled) cardDrag.press(projectId, event);
     },
     remove(project) {
@@ -378,8 +432,13 @@
       void projectActions.requestRemoveProject(project, focusAfterRemove);
     },
     moved: (projectId) => void focusCard(projectId),
-    groupTagChanging: (projectId) => movedCardFocus.moving(shownCardIds(), projectId),
+    groupTagChanging(projectId) {
+      // The menu may have been opened from the keyboard, with no press.
+      cardWindow.hold(projectId);
+      movedCardFocus.moving(shownCardIds(), projectId);
+    },
     menuClosed: () => movedCardFocus.menuClosed(),
+    sized: (node, projectId) => cardWindow.sized(node, projectId),
   };
 
   /**
@@ -565,8 +624,16 @@
     columnElement(key)?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'start' });
   }
 
-  /** The card element for a project, for the home page's scroll restore. */
-  export function cardFor(projectId: string): HTMLElement | null {
+  /**
+   * The card element for a project, for the home page's scroll restore. A
+   * card out of the window is mounted first, so the restore can scroll to
+   * it; null for a project the board isn't showing.
+   */
+  export async function cardFor(projectId: string): Promise<HTMLElement | null> {
+    const card = cardElement(projectId);
+    if (card || !shownCardIds().includes(projectId)) return card;
+    cardWindow.hold(projectId);
+    await tick();
     return cardElement(projectId);
   }
 </script>
@@ -577,6 +644,7 @@
   class:dragging={draggingId !== null}
   class:drag-refused={refused}
   bind:this={boardEl}
+  onfocusin={handleFocusIn}
   use:springLoadTargets={springLoadCardAt}
 >
   {#if !tagsStore.loaded}
@@ -618,6 +686,7 @@
             {group}
             {handlers}
             columnDrag={columnDragHandlers}
+            {cardWindow}
             {isVisible}
             {paged}
             first={i === 0}

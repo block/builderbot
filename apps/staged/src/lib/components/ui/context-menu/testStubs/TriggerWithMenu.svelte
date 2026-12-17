@@ -6,19 +6,23 @@
   let {
     open = $bindable(false),
     disabled = false,
+    lazy = false,
     onpointerdown,
+    onCloseAutoFocus,
   }: {
     open?: boolean;
     disabled?: boolean;
+    lazy?: boolean;
     onpointerdown?: (event: PointerEvent) => void;
+    onCloseAutoFocus?: (event: Event) => void;
   } = $props();
 </script>
 
-<ContextMenu.Root bind:open>
+<ContextMenu.Root bind:open {lazy}>
   <ContextMenu.Trigger {disabled} {onpointerdown}>
     <div data-testid="row"><span data-testid="label">Row</span></div>
   </ContextMenu.Trigger>
-  <ContextMenu.Content>
+  <ContextMenu.Content {onCloseAutoFocus}>
     <ContextMenu.Item>Remove</ContextMenu.Item>
   </ContextMenu.Content>
 </ContextMenu.Root>

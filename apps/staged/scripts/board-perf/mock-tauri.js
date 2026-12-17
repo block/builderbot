@@ -111,6 +111,10 @@
     set_foreground_project: () => null,
     set_focus: () => null,
     note_window_revealed: () => null,
+    // The session stream: an interest is taken and no frame ever follows, so
+    // the stream is always as the app last saw it.
+    set_session_stream_interest: () => null,
+    check_session_stream: () => true,
     set_project_group_tag: ({ projectId, groupId, tagId }) => {
       const inGroup = new Set(
         fixture.tagState.tags.filter((tag) => tag.groupId === groupId).map((tag) => tag.id)
@@ -195,9 +199,48 @@
     unregisterListener: (_event, id) => void callbacks.delete(id),
   };
 
+  const cardSelector = '[data-board-card], .project-card';
+  // A board may mount only the cards near the window. A run it leaves out
+  // stands as one element as tall as the cards were, carrying their number.
+  const gapSelector = '[data-board-card-gap]';
+
+  /** Whether any of a gap shows: in the window, and in what the row of columns shows of itself. */
+  function showsInWindow(gap) {
+    const box = gap.getBoundingClientRect();
+    if (box.height <= 0 || box.bottom <= 0 || box.top >= window.innerHeight) return false;
+    // The row scrolls sideways and clips the columns past its edges.
+    const row = gap.closest('[data-board-column]')?.parentElement?.getBoundingClientRect();
+    const left = Math.max(row?.left ?? 0, 0);
+    const right = Math.min(row?.right ?? window.innerWidth, window.innerWidth);
+    return box.right > left && box.left < right;
+  }
+
+  /** How many of the view's cards are mounted, and how many stand in gaps. */
+  function cardCounts(selector = cardSelector) {
+    let inGaps = 0;
+    for (const gap of document.querySelectorAll(gapSelector)) {
+      inGaps += Number(gap.dataset.boardCardGap) || 0;
+    }
+    return { mounted: document.querySelectorAll(selector).length, inGaps };
+  }
+
+  /**
+   * Whether the view is showing its `expected` cards: every one is in the
+   * document, or the ones that are not stand in gaps and no gap shows. For a
+   * view that mounts every card this is the count alone, and nothing is
+   * laid out to answer it. For a board that mounts only the cards near the
+   * window it is the frame in which what the window shows is filled in.
+   */
+  function cardsReady(selector, expected) {
+    const mounted = document.querySelectorAll(selector).length;
+    if (mounted >= expected) return true;
+    const gaps = [...document.querySelectorAll(gapSelector)];
+    const inGaps = gaps.reduce((sum, gap) => sum + (Number(gap.dataset.boardCardGap) || 0), 0);
+    return mounted + inGaps >= expected && !gaps.some(showsInWindow);
+  }
+
   // Frame watcher: when the cards first show, when they are all there, and
   // how long the main thread kept frames from running.
-  const cardSelector = '[data-board-card], .project-card';
   let lastFrame = performance.now();
   function frame(now) {
     const gap = now - lastFrame;
@@ -209,9 +252,10 @@
       if (gap > state.longestFrameMs) state.longestFrameMs = gap;
     }
     if (state.allCardsAt === null) {
-      const count = document.querySelectorAll(cardSelector).length;
-      if (count > 0 && state.firstCardAt === null) state.firstCardAt = now;
-      if (count >= input.expectedCards) state.allCardsAt = now;
+      if (state.firstCardAt === null && document.querySelector(cardSelector)) {
+        state.firstCardAt = now;
+      }
+      if (cardsReady(cardSelector, input.expectedCards)) state.allCardsAt = now;
     }
     requestAnimationFrame(frame);
   }
@@ -240,6 +284,9 @@
       return performance.now();
     },
     snapshot: () => ({ ...state, counts: { ...state.counts }, now: performance.now() }),
+    /** See above: run.mjs waits on this for a board it has just opened. */
+    cardsReady,
+    cardCounts,
   };
   window.__boardPerf = api;
 })();

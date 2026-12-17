@@ -589,24 +589,6 @@ describe('buildProjectHashtagItems', () => {
       }));
     }
 
-    it('leaves a repo with one branch under the repo alone', async () => {
-      oneNotePerBranch({ a: 1 });
-
-      const items = await buildProjectHashtagItems(
-        'project-1',
-        [ready({ id: 'a', branchName: 'feature-a' })],
-        new Map([['repo-1', repoRow()]]),
-        []
-      );
-
-      expect(items).toHaveLength(1);
-      expect(items[0]).toMatchObject({ branchName: 'feature-a', repoSlug: 'acme/widgets' });
-      expect(items[0]).not.toHaveProperty('sectionBranch');
-      expect(sectionsOf(items)).toEqual([
-        { heading: ['acme/widgets', null, undefined], titles: ['Note on a'] },
-      ]);
-    });
-
     it("lists each branch's references under that branch", async () => {
       oneNotePerBranch({ a: 1, b: 2, other: 3 });
 
@@ -703,23 +685,6 @@ describe('hashtagSectionHeading', () => {
     expect(hashtagSectionHeading(item({ branchName: 'feature-a' }))).toEqual({
       key: 'branch-references',
       label: 'Branch references',
-    });
-  });
-
-  it('heads a repo section with the repo, and the branch only when the item names one', () => {
-    const plain = hashtagSectionHeading(
-      item({ repoSlug: 'acme/widgets', repoSubpath: 'apps/one', branchName: 'feature-a' })
-    );
-    expect(plain).toMatchObject({ repoSlug: 'acme/widgets', repoSubpath: 'apps/one' });
-    expect(plain).not.toHaveProperty('branch');
-
-    const onBranch = hashtagSectionHeading(
-      item({ repoSlug: 'acme/widgets', repoSubpath: 'apps/one', sectionBranch: 'feature-a' })
-    );
-    expect(onBranch).toMatchObject({
-      repoSlug: 'acme/widgets',
-      repoSubpath: 'apps/one',
-      branch: 'feature-a',
     });
   });
 

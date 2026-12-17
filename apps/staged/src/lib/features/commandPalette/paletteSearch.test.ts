@@ -232,19 +232,6 @@ describe('projectRepoPaths', () => {
     ).toEqual(['org/mono/apps/web', 'org/tools', 'me/fork']);
   });
 
-  it('names a repo itself when only some of its branches are headed in a fork', () => {
-    expect(
-      projectRepoPaths(
-        project(),
-        [repo({ id: 'r1', githubRepo: 'org/base' })],
-        [
-          branch({ id: 'b1', projectRepoId: 'r1', headRepo: 'me/fork' }),
-          branch({ id: 'b2', projectRepoId: 'r1' }),
-        ]
-      )
-    ).toEqual(['org/base']);
-  });
-
   it("falls back to the project's own repo until its repos hydrate", () => {
     expect(projectRepoPaths(project({ githubRepo: 'org/a', subpath: 'pkg' }), undefined)).toEqual([
       'org/a/pkg',

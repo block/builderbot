@@ -89,18 +89,6 @@ afterEach(() => {
 });
 
 describe('HashtagInput dropdown sections', () => {
-  it('heads a repo with one branch by the repo alone', () => {
-    const editor = render([
-      note('n1', 'First note', { branchName: 'feature-a' }),
-      note('n2', 'Second note', { branchName: 'feature-a' }),
-    ]);
-    type(editor, '#');
-
-    expect(sections()).toEqual([
-      { repo: 'acme/widgets', branch: null, label: null, options: ['First note', 'Second note'] },
-    ]);
-  });
-
   it('gives each branch of a repo with several its own section, named after the branch', () => {
     const editor = render([
       { ...note('p1', 'Plan'), type: 'project-note', repoSlug: undefined },

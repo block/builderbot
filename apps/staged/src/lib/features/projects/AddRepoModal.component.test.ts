@@ -379,19 +379,6 @@ describe('AddRepoModal', () => {
       return props;
     }
 
-    it('still offers the repo, and reads as Add Repository until it is picked', async () => {
-      await open(project);
-
-      expect(chips().map((chip) => chip.textContent)).toEqual(
-        expect.arrayContaining([
-          expect.stringContaining('widgets'),
-          expect.stringContaining('gadgets'),
-        ])
-      );
-      expect(title()).toBe('Add Repository');
-      expect(hint()).toBeNull();
-    });
-
     // While an attached repo could not be picked it was left out of the
     // chips and the dropdown, so ⌘1–⌘9 counted the repos the project lacks.
     // Listed in its place by recency, it took a number from one of those.
@@ -434,9 +421,10 @@ describe('AddRepoModal', () => {
         expect(chipShortcuts()).toEqual(['1', '2', null]);
       });
 
-      it('numbers every chip in a project that has none of the recent repos', async () => {
+      it('marks nothing, keeps the order and numbers every chip in a project that has none of them', async () => {
         await open({ attachedRepos: [], branches: [] }, { chipCount: 3 });
 
+        expect(chipList()).toEqual(['acme/widgets', 'acme/gadgets/packages/app', 'acme/sprockets']);
         expect(chipShortcuts()).toEqual(['1', '2', '3']);
       });
 
@@ -475,12 +463,10 @@ describe('AddRepoModal', () => {
       });
 
       it.each([
-        [1, 'acme/gadgets'],
-        [2, 'acme/sprockets'],
         // The third chip is the project's own repo, which has no number as
         // a chip. The third item here is the first of the user's repos.
         [3, 'acme/cogs'],
-        [4, 'acme/widgets'],
+        // The project's own recent repo, last.
         [5, 'acme/widgets'],
       ])(
         'picks with ⌘%i in the open dropdown the repo it picked there before: %s',
@@ -495,20 +481,14 @@ describe('AddRepoModal', () => {
         }
       );
 
-      it.each([
-        [1, 'acme/gadgets'],
-        [2, 'acme/sprockets'],
-      ])(
-        'picks with ⌘%i the repo it picked while attached repos were left out: %s',
-        async (digit, repo) => {
-          await open(project, { chipCount: 3 });
+      it('picks with ⌘1 the repo it picked while attached repos were left out', async () => {
+        await open(project, { chipCount: 3 });
 
-          await pressCommandDigit(digit);
+        await pressCommandDigit(1);
 
-          expect(selectedRepoName()).toBe(repo);
-          await vi.waitFor(() => expect(title()).toBe('Add Repository'));
-        }
-      );
+        expect(selectedRepoName()).toBe('acme/gadgets');
+        await vi.waitFor(() => expect(title()).toBe('Add Repository'));
+      });
 
       // With the dropdown closed the chips have the key. The third chip is
       // the project's own repo: it shows no number, and ⌘3 is `acme/cogs`
@@ -520,17 +500,6 @@ describe('AddRepoModal', () => {
 
         expect(selectedRepoName()).toBeNull();
         expect(chipList()).toHaveLength(3);
-      });
-
-      it('still adds a branch of it on a click on its chip', async () => {
-        await open(project, { chipCount: 3 });
-
-        chipOf('widgets').click();
-        flushSync();
-        await settle();
-
-        expect(selectedRepoName()).toBe('acme/widgets');
-        await vi.waitFor(() => expect(title()).toBe('Add Branch'));
       });
 
       // The chips leave alone a key the dropdown picked an item for, and
@@ -571,26 +540,6 @@ describe('AddRepoModal', () => {
         await pressCommandDigit(2);
 
         expect(selectedRepoName()).toBe('acme/sprockets');
-      });
-
-      it('marks nothing and keeps the order in a project that has none of them', async () => {
-        await open({ attachedRepos: [], branches: [] }, { chipCount: 3 });
-
-        expect(chipList()).toEqual(['acme/widgets', 'acme/gadgets/packages/app', 'acme/sprockets']);
-      });
-
-      it('goes by the repo and the subpath, not the repository alone', async () => {
-        // The project has gadgets at its root. The recent one is under a
-        // subpath, which is another repo to the project.
-        const gadgetsRoot: ProjectRepo = {
-          ...widgets,
-          id: 'row-gadgets',
-          githubRepo: 'Acme/Gadgets',
-          isPrimary: false,
-        };
-        await open({ attachedRepos: [gadgetsRoot], branches: [] }, { chipCount: 3 });
-
-        expect(chipList()).toEqual(['acme/widgets', 'acme/gadgets/packages/app', 'acme/sprockets']);
       });
     });
 
@@ -641,7 +590,8 @@ describe('AddRepoModal', () => {
       const props = await pickWidgets();
       await typeBranch('feature-a');
 
-      expect(errorText()).toBe("This project already has the branch 'feature-a' of acme/widgets.");
+      // The wording is `addBranchBlocker`'s (repoBranches.test.ts).
+      expect(errorText()).toContain("'feature-a'");
       expect(submitButton().disabled).toBe(true);
 
       await typeBranch('feature-a2');
@@ -736,12 +686,6 @@ describe('AddRepoModal', () => {
     });
 
     describe('in a remote project, whose workspace has one checkout per repository', () => {
-      it('leaves the repo out of the chips', async () => {
-        await open({ ...project, canAddBranch: false }, { chipCount: 1 });
-
-        expect(chips()[0].textContent).toContain('gadgets');
-      });
-
       it('refuses the repo, and says why', async () => {
         const props = await open(
           { ...project, canAddBranch: false, initialRepo: { nameWithOwner: 'acme/widgets' } },

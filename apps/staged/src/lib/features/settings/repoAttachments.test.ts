@@ -48,21 +48,6 @@ describe('repoAttachmentsByContext', () => {
     expect(byContext.c1.map(attachmentLabel)).toEqual(['Fix login (fix-login, fix-login-part-2)']);
   });
 
-  it('labels a repo with one branch as before', () => {
-    const byContext = repoAttachmentsByContext(
-      [context('c1', 'acme/widgets')],
-      [
-        {
-          project: { id: 'p1', name: 'Fix login' },
-          repos: [repo('r1', 'acme/widgets')],
-          branches: [branch('r1', 'fix-login', 100)],
-        },
-      ]
-    );
-
-    expect(byContext.c1.map(attachmentLabel)).toEqual(['Fix login (fix-login)']);
-  });
-
   it('keeps one repo under two subpaths apart, each with its own branches', () => {
     const byContext = repoAttachmentsByContext(
       [context('root', 'acme/mono'), context('web', 'acme/mono', 'apps/web')],

@@ -155,17 +155,12 @@ describe('DeleteBranchDialog', () => {
   });
 
   it('says the repository leaves the project with its last branch', async () => {
-    await requestDelete(
-      [first, branch({ id: 'b3', projectRepoId: 'r2' })],
-      [
-        repo({ subpath: 'apps/web' }),
-        repo({ id: 'r2', githubRepo: 'acme/gadgets', isPrimary: false }),
-      ]
-    );
+    // Which repository goes is repoRemovedWithBranch's, tested below.
+    await requestDelete([first]);
 
     expect(dialogText()).toContain('Delete branch "feature-a"?');
     expect(dialogText()).toContain(
-      'It is the only branch of acme/widgets/apps/web in this project, so the repository is removed from the project too.'
+      'It is the only branch of acme/widgets in this project, so the repository is removed from the project too.'
     );
   });
 

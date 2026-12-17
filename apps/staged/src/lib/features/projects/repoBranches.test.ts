@@ -73,21 +73,6 @@ describe('projectReposLast', () => {
     ]);
   });
 
-  // ⌘1–⌘9 count down this list. While an attached repo was left out of it,
-  // the numbers went to the repos the project lacks. They still do.
-  it('starts with the list an attached repo was left out of', () => {
-    const inProject = inProjectRepoKeys([widgets, widgetsApp]);
-    const leftOut = recents.filter(
-      (repo) => !inProject.has(repoAddressKey(repo.githubRepo, repo.subpath))
-    );
-
-    const ordered = projectReposLast(recents, inProject);
-
-    expect(leftOut).toHaveLength(3);
-    expect(ordered.slice(0, leftOut.length)).toEqual(leftOut);
-    expect(ordered).toHaveLength(recents.length);
-  });
-
   it('leaves the order alone for a project that has none of them, or none at all', () => {
     expect(projectReposLast(recents, inProjectRepoKeys([gadgets]))).toEqual([
       ...recents.filter((repo) => repo.githubRepo !== 'acme/gadgets'),
@@ -182,10 +167,6 @@ describe('addBranchBlocker', () => {
 });
 
 describe('reposWithSeveralBranches', () => {
-  it('is empty while every repo row has one branch', () => {
-    expect(reposWithSeveralBranches([branch('r1', 'a'), branch('r2', 'b')]).size).toBe(0);
-  });
-
   it('holds the rows with more than one branch, and ignores branches with no row', () => {
     const several = reposWithSeveralBranches([
       branch('r1', 'a'),

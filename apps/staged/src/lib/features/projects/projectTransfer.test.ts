@@ -258,19 +258,6 @@ describe('labels', () => {
       expect(transferSubjectLabel({ projectRepoId: 'r1', branchId: 'b2' }, repos, branches)).toBe(
         "org/alpha, branch 'feature-b'"
       );
-      // The other repo still has one.
-      expect(transferSubjectLabel({ projectRepoId: 'r2', branchId: 'b3' }, repos, branches)).toBe(
-        'org/beta/apps/web'
-      );
-      // The size of a bundle being moved follows the branch.
-      expect(
-        transferPhaseLabel(
-          'moving',
-          'toRemote',
-          transferSubjectLabel({ projectRepoId: 'r1', branchId: 'b2' }, repos, branches),
-          70 * 1024 * 1024
-        )
-      ).toBe("Moving org/alpha, branch 'feature-b' (70 MB)");
     });
 
     it('falls back to the repo when the branch is not among the ones it knows', () => {

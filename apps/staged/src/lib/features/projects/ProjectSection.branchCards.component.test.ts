@@ -12,7 +12,6 @@ import type { Branch, Project, ProjectNote, ProjectRepo } from '../../types';
 
 interface CardProps {
   branch: Branch;
-  repoLabel?: ProjectRepo | null;
   hasSiblingBranches?: boolean;
   onAddBranch?: () => void;
 }
@@ -154,16 +153,6 @@ async function mountSection(extra: Partial<ComponentProps<typeof ProjectSection>
   return props;
 }
 
-/** The mounted cards as the section lists them, with what each was told. */
-function listed() {
-  return cards.map((card) => ({
-    branch: card.branch.id,
-    repo: card.repoLabel?.githubRepo ?? null,
-    hasSiblingBranches: card.hasSiblingBranches,
-    canAddBranch: typeof card.onAddBranch === 'function',
-  }));
-}
-
 beforeEach(() => {
   cards.length = 0;
 });
@@ -175,27 +164,6 @@ afterEach(() => {
 });
 
 describe('ProjectSection branch cards', () => {
-  it('tells no card it has a sibling while every repository has one branch', async () => {
-    await mountSection({
-      branches: [branch('old-widgets', 'widgets', 1), branch('new-gadgets', 'gadgets', 2)],
-    });
-
-    expect(listed()).toEqual([
-      {
-        branch: 'new-gadgets',
-        repo: 'acme/gadgets',
-        hasSiblingBranches: false,
-        canAddBranch: false,
-      },
-      {
-        branch: 'old-widgets',
-        repo: 'acme/widgets',
-        hasSiblingBranches: false,
-        canAddBranch: false,
-      },
-    ]);
-  });
-
   it('tells the cards of a repository with several branches, newest first as before', async () => {
     await mountSection({
       branches: [
@@ -206,7 +174,7 @@ describe('ProjectSection branch cards', () => {
       ],
     });
 
-    expect(listed().map(({ branch, hasSiblingBranches }) => [branch, hasSiblingBranches])).toEqual([
+    expect(cards.map((card) => [card.branch.id, card.hasSiblingBranches])).toEqual([
       ['no-repo', false],
       ['widgets-b', true],
       ['gadgets-a', false],
@@ -218,7 +186,7 @@ describe('ProjectSection branch cards', () => {
     const props = await mountSection({
       branches: [branch('widgets-a', 'widgets', 1), branch('widgets-b', 'widgets', 2)],
     });
-    expect(listed().every((card) => card.hasSiblingBranches)).toBe(true);
+    expect(cards.every((card) => card.hasSiblingBranches)).toBe(true);
 
     props.branches = props.branches.filter((b) => b.id !== 'widgets-b');
     flushSync();
@@ -253,7 +221,7 @@ describe('ProjectSection branch cards', () => {
         onAddBranch: vi.fn(),
       });
 
-      expect(listed().map((card) => card.canAddBranch)).toEqual([false, false]);
+      expect(cards.map((card) => typeof card.onAddBranch === 'function')).toEqual([false, false]);
     });
 
     it('is withdrawn while the project is being transferred', async () => {

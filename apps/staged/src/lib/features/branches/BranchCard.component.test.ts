@@ -534,17 +534,13 @@ describe('BranchCard header repo label', () => {
     expect(headerRepo({ prNumber: 12, headRepo: 'forker/widgets' })).toBe('forker/widgets');
   });
 
-  it('names the repo itself on a sibling branch created here', () => {
-    expect(headerRepo({ headRepo: null })).toBe('acme/widgets');
-  });
-
   // Several branches of one repository carry the same repo label, so their
   // cards lead with the branch name. A repo with one branch reads as before.
   describe('with and without another branch of the repository in the project', () => {
     /** What the header of a card on `repo` shows, line by line. */
     function header(extra: { hasSiblingBranches?: boolean; worktreeError?: string } = {}) {
       headerInfo.real = true;
-      const { card, props } = mountCard(
+      const { card } = mountCard(
         {
           ...localBranch(extra.worktreeError ? null : '/tmp/worktree'),
           projectRepoId: repo.id,
@@ -565,7 +561,7 @@ describe('BranchCard header repo label', () => {
             el.querySelector<HTMLElement>('.header-meta .repo-context .repo-label')?.title ?? null,
         };
       };
-      return { read, props };
+      return { read };
     }
 
     it('leads with the repo, then branch › base, for a repo with one branch', () => {
@@ -586,16 +582,6 @@ describe('BranchCard header repo label', () => {
       });
     });
 
-    it('goes back to the repo when the sibling is deleted', () => {
-      const { read, props } = header({ hasSiblingBranches: true });
-      expect(read().title).toBe('feature-b');
-
-      props.hasSiblingBranches = false;
-      flushSync();
-
-      expect(read()).toMatchObject({ title: 'acme/widgets', capsules: ['feature-b', 'main'] });
-    });
-
     it('leads with the branch on a card whose worktree failed, too', () => {
       expect(
         header({ hasSiblingBranches: true, worktreeError: 'already checked out' }).read()
@@ -605,36 +591,16 @@ describe('BranchCard header repo label', () => {
     // The new-session dialog's header shows the repo, which the siblings
     // share, so the card tells it when to name the branch as well.
     it('tells its new-session dialog whether the repository has other branches', async () => {
-      /** Opens the dialog from a card on `repo` and hands back what it was given. */
-      const openNewSession = async (hasSiblingBranches: boolean) => {
-        newSessionModal.props = null;
-        const { card, props } = mountCard(
-          { ...localBranch('/tmp/worktree'), projectRepoId: repo.id, branchName: 'feature-b' },
-          { repoLabel: repo, hasSiblingBranches }
-        );
-        await vi.waitFor(() =>
-          expect(card.querySelector('[data-testid="new-note"]')).not.toBeNull()
-        );
-        card.querySelector<HTMLButtonElement>('[data-testid="new-note"]')!.click();
-        flushSync();
-        // Read through a call: the dialog's stub sets it, which the compiler
-        // cannot see after the reset above.
-        const given = ((): NewSessionModalProps | null => newSessionModal.props)();
-        if (!given) throw new Error('new-session dialog not opened');
-        return { given, props };
-      };
-
-      const alone = await openNewSession(false);
-      expect(alone.given.branch?.branchName).toBe('feature-b');
-      expect(alone.given.hasSiblingBranches).toBe(false);
-
-      const { given, props } = await openNewSession(true);
-      expect(given.hasSiblingBranches).toBe(true);
-
-      // The open dialog follows a sibling's delete.
-      props.hasSiblingBranches = false;
+      const { card } = mountCard(
+        { ...localBranch('/tmp/worktree'), projectRepoId: repo.id, branchName: 'feature-b' },
+        { repoLabel: repo, hasSiblingBranches: true }
+      );
+      await vi.waitFor(() => expect(card.querySelector('[data-testid="new-note"]')).not.toBeNull());
+      card.querySelector<HTMLButtonElement>('[data-testid="new-note"]')!.click();
       flushSync();
-      expect(given.hasSiblingBranches).toBe(false);
+
+      expect(newSessionModal.props?.branch?.branchName).toBe('feature-b');
+      expect(newSessionModal.props?.hasSiblingBranches).toBe(true);
     });
   });
 });

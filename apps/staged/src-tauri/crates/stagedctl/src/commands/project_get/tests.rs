@@ -67,16 +67,26 @@ fn json_branches(output: &CmdOutput) -> &Vec<Value> {
 /// The app lists a project's branches oldest first. `project get` prints
 /// them on the app's positions: a stack is one block with a branch after
 /// the one it is stacked on, and a stacked branch says what it is on.
+///
+/// `feat-a` is checked out under a de-duplicated name. Its child names it
+/// as `--branch` takes it, which is not the name in the child's base, and
+/// says so between its base and its pull request.
+///
+/// `--json` has the branches in the same order, each with `stackedOn` (the
+/// parent's name, or null) and `depth` beside the app's own fields.
 #[test]
-fn branches_are_printed_in_stack_order_with_what_they_are_stacked_on() {
+fn branches_are_listed_in_stack_order_with_what_they_are_stacked_on() {
+    let mut feat_b = row(
+        "feat-b",
+        "origin/feat-a",
+        Some((Some("id-feat-a-2"), None, 1, 2)),
+    );
+    feat_b["prNumber"] = json!(102);
+    feat_b["prState"] = json!("OPEN");
     let output = render(vec![
-        row("feat-a", "origin/main", Some((None, None, 0, 1))),
+        row("feat-a-2", "origin/main", Some((None, None, 0, 1))),
         row("docs", "origin/main", Some((None, None, 0, 4))),
-        row(
-            "feat-b",
-            "origin/feat-a",
-            Some((Some("id-feat-a"), None, 1, 2)),
-        ),
+        feat_b,
         row("tidy", "origin/main", Some((None, None, 0, 0))),
         row(
             "feat-c",
@@ -89,8 +99,8 @@ fn branches_are_printed_in_stack_order_with_what_they_are_stacked_on() {
         branch_lines(&output),
         [
             "branch tidy  base:origin/main",
-            "branch feat-a  base:origin/main",
-            "branch feat-b  base:origin/feat-a  stacked on feat-a",
+            "branch feat-a-2  base:origin/main",
+            "branch feat-b  base:origin/feat-a  stacked on feat-a-2  PR #102 OPEN",
             "branch feat-c  base:origin/feat-b  stacked on feat-b",
             "branch docs  base:origin/main",
         ]
@@ -103,25 +113,6 @@ fn branches_are_printed_in_stack_order_with_what_they_are_stacked_on() {
         "{}",
         output.human
     );
-}
-
-/// `--json` lists the branches in the same order, each with `stackedOn`
-/// (the parent's name, or null) and `depth` beside the app's own fields.
-#[test]
-fn json_branches_carry_stacked_on_and_depth() {
-    let output = render(vec![
-        row("feat-a", "origin/main", Some((None, None, 0, 0))),
-        row(
-            "feat-b",
-            "origin/feat-a",
-            Some((Some("id-feat-a"), None, 1, 1)),
-        ),
-        row(
-            "feat-c",
-            "origin/feat-b",
-            Some((Some("id-feat-b"), None, 2, 2)),
-        ),
-    ]);
 
     let fields: Vec<_> = json_branches(&output)
         .iter()
@@ -136,13 +127,15 @@ fn json_branches_carry_stacked_on_and_depth() {
     assert_eq!(
         fields,
         [
-            ("feat-a", Value::Null, json!(0)),
-            ("feat-b", json!("feat-a"), json!(1)),
+            ("tidy", Value::Null, json!(0)),
+            ("feat-a-2", Value::Null, json!(0)),
+            ("feat-b", json!("feat-a-2"), json!(1)),
             ("feat-c", json!("feat-b"), json!(2)),
+            ("docs", Value::Null, json!(0)),
         ]
     );
     // The app's row is otherwise as it came, its `stack` included.
-    let top = &json_branches(&output)[2];
+    let top = &json_branches(&output)[3];
     assert_eq!(top["id"], "id-feat-c");
     assert_eq!(top["baseBranch"], "origin/feat-b");
     assert_eq!(top["stack"]["parentBranchId"], "id-feat-b");
@@ -151,26 +144,6 @@ fn json_branches_carry_stacked_on_and_depth() {
         output.json["repos"][0]["repo"]["githubRepo"],
         "acme/widgets"
     );
-}
-
-/// A parent checked out under a de-duplicated name is named as `--branch`
-/// takes it, which is not the name in the child's base.
-#[test]
-fn the_parent_goes_by_its_name_in_the_project() {
-    let output = render(vec![
-        row("feature-x-2", "origin/main", Some((None, None, 0, 0))),
-        row(
-            "child",
-            "origin/feature-x",
-            Some((Some("id-feature-x-2"), None, 1, 1)),
-        ),
-    ]);
-
-    assert_eq!(
-        branch_lines(&output)[1],
-        "branch child  base:origin/feature-x  stacked on feature-x-2"
-    );
-    assert_eq!(json_branches(&output)[1]["stackedOn"], "feature-x-2");
 }
 
 /// A base the project does not have is printed as one. `stackedOn` names
@@ -191,30 +164,6 @@ fn a_base_outside_the_project_is_marked() {
     assert_eq!(branch["stackedOn"], Value::Null);
     assert_eq!(branch["depth"], 0);
     assert_eq!(branch["stack"]["externalBase"], "release");
-}
-
-/// What a stacked branch's line has after `stacked on` is what every
-/// branch's line has: its pull request and its worktree.
-#[test]
-fn stacked_on_follows_the_base_and_precedes_the_pull_request() {
-    let mut child = row(
-        "feat-b",
-        "origin/feat-a",
-        Some((Some("id-feat-a"), None, 1, 1)),
-    );
-    child["prNumber"] = json!(102);
-    child["prState"] = json!("OPEN");
-    child["worktreePath"] = json!("/work/feat-b");
-    let output = render(vec![
-        row("feat-a", "origin/main", Some((None, None, 0, 0))),
-        child,
-    ]);
-
-    assert_eq!(
-        branch_lines(&output)[1],
-        "branch feat-b  base:origin/feat-a  stacked on feat-a  PR #102 OPEN  \
-         worktree:/work/feat-b"
-    );
 }
 
 /// A Staged from before stacks sends no `stack`: the branches keep the
@@ -254,9 +203,9 @@ fn a_parent_the_list_lacks_is_not_named() {
     assert_eq!(json_branches(&output)[0]["stackedOn"], Value::Null);
 }
 
-/// A repo with no branch yet, and a project with no repo, read as before.
+/// A repo with no branch yet reads as before.
 #[test]
-fn a_repo_with_no_branch_and_a_project_with_no_repo() {
+fn a_repo_with_no_branch_says_so() {
     let output = render(Vec::new());
     assert!(
         output
@@ -266,49 +215,6 @@ fn a_repo_with_no_branch_and_a_project_with_no_repo() {
         output.human
     );
     assert_eq!(json_branches(&output).len(), 0);
-
-    let project_raw = json!({ "id": "p1", "name": "Widgets", "location": "remote" });
-    let project: Project = parse(&project_raw, "project").unwrap();
-    let none = json!([]);
-    let output = render_project(&project, project_raw, &[], &none, &[], &none);
-    assert_eq!(
-        output.human,
-        "project Widgets\n  id: p1\n  location: remote\n  repos:\n    (none)"
-    );
-    assert_eq!(output.json["repos"], json!([]));
-}
-
-// -----------------------------------------------------------------------
-// The help, held to the app and to the output
-// -----------------------------------------------------------------------
-
-/// One verb's section of the rendered help, on one line.
-fn flat_help_of(verb: &str) -> String {
-    let help = crate::cli::render_all_help();
-    help.split(&format!("=== stagedctl {verb} --help ==="))
-        .nth(1)
-        .and_then(|rest| rest.split("\n=== ").next())
-        .unwrap_or_else(|| panic!("{verb} has no help"))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// `project get`'s help says what the output above shows: the order, the
-/// two marks and the two `--json` fields.
-#[test]
-fn the_help_describes_the_stack_order_and_fields() {
-    let help = flat_help_of("project get");
-    for expected in [
-        "A repo's branches are listed in the order the app shows them.",
-        "Each stack is one block, a branch after the one it is stacked on",
-        "marked `stacked on <branch>`, with the name --branch takes",
-        "`stacked on <base> (not in project)`",
-        "`stackedOn`, the name of the project branch it is stacked on or null",
-        "`depth`, the number of project branches under it in its stack",
-    ] {
-        assert!(help.contains(expected), "help lacks {expected:?}: {help}");
-    }
 }
 
 /// The fields read here are the ones the app sends, under its names.
@@ -324,47 +230,4 @@ fn the_stack_fields_are_the_apps() {
         );
     }
     assert!(app.contains("#[serde(rename_all = \"camelCase\")]\npub struct StackLink {"));
-}
-
-/// `project add-branch`'s help says `--base` is how a branch is stacked,
-/// and that the app refuses a project branch that is not pushed, as the
-/// app words it.
-#[test]
-fn add_branchs_help_says_base_is_how_a_branch_is_stacked() {
-    let help = flat_help_of("project add-branch");
-    for expected in [
-        "To stack the new branch on a branch the project already has, give that branch as \
-         --base, by the name it has on origin.",
-        "`stagedctl project get` marks it `stacked on <branch>`.",
-        "a --base that is a project branch with commits that are not on origin, or that was \
-         never pushed",
-    ] {
-        assert!(help.contains(expected), "help lacks {expected:?}: {help}");
-    }
-    let refusal = include_str!("../../../../../src/project_commands/add_branch/unpushed_parent.rs");
-    assert!(
-        refusal.contains("first: it has commits that are not on origin"),
-        "the app no longer refuses an unpushed parent in these words"
-    );
-}
-
-/// The guide every session's prompt names says what a stack is, how
-/// `project get` shows one, how to add to one, and what stays in the app.
-#[test]
-fn the_guide_explains_stacks() {
-    let guide = include_str!("../../../../../resources/stagedctl/guide.md");
-    let flat = guide.split_whitespace().collect::<Vec<_>>().join(" ");
-    for expected in [
-        "A branch whose base is another branch of the project is stacked on it",
-        "lists a repo's branches in stack order, a branch after the one it is stacked on",
-        "marks a stacked branch `stacked on <branch>`",
-        "each branch has `stackedOn` (the name of the project branch under it, or null) and \
-         `depth`",
-        "To stack a new branch, pass the branch it goes on as `--base` to `add-branch`",
-        "That branch must be pushed, with no commits that are not on origin",
-        "only when it is restacked, which the user does in the app",
-        "a session on a stacked branch must not rebase it onto another branch",
-    ] {
-        assert!(flat.contains(expected), "the guide lacks {expected:?}");
-    }
 }

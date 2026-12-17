@@ -7,6 +7,9 @@
   project that already has this branch's repo + subpath attached, which the
   backend's unique index would reject. Both are surfaced as a disabled Move
   button with the reason next to it rather than as a failed round-trip.
+
+  A move takes the one branch. When it is in a stack, the dialog says which
+  branches stay behind (`moveStackWarning`); the move is still offered.
 -->
 <script lang="ts" module>
   let inputCounter = 0;
@@ -14,6 +17,7 @@
 
 <script lang="ts">
   import { tick } from 'svelte';
+  import Layers from '@lucide/svelte/icons/layers';
   import Search from '@lucide/svelte/icons/search';
   import X from '@lucide/svelte/icons/x';
   import * as Dialog from '$lib/components/ui/dialog';
@@ -27,9 +31,11 @@
     branchRepoIdentity,
     filterMoveTargets,
     isMoveTargetChecking,
+    moveStackWarning,
     moveTargetInvalidReason,
     nextMoveTargetIndex,
   } from './moveBranchTarget';
+  import { projectDisplayName } from '../../shared/utils';
   import type { Branch, Project, ProjectRepo } from '../../types';
 
   interface Props {
@@ -68,6 +74,14 @@
     projectsDataStore.projects.find((p) => p.id === branch.projectId) ?? null
   );
   let branchRepo = $derived(branchRepoIdentity(repoLabel, sourceProject));
+  // The stack the move splits, read off the list the project view shows.
+  let stackWarning = $derived(
+    moveStackWarning(
+      branch,
+      projectsDataStore.branchesByProject.get(branch.projectId) ?? [],
+      sourceProject ? projectDisplayName(sourceProject) : null
+    )
+  );
 
   // Live projects only: one being deleted is no destination.
   let candidates = $derived(
@@ -154,6 +168,13 @@
       <Dialog.Description class="text-[var(--size-sm)]">
         {branch.branchName} moves with its notes, commits, reviews and sessions.
       </Dialog.Description>
+
+      {#if stackWarning}
+        <p class="stack-warning" role="note" data-move-stack-warning>
+          <Layers size={13} />
+          <span>{stackWarning}</span>
+        </p>
+      {/if}
 
       <div class="search-field">
         <Search size={14} class="search-icon" />
@@ -249,6 +270,27 @@
     gap: 14px;
     flex: 1;
     min-height: 0;
+  }
+
+  .stack-warning {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin: 0;
+    padding: 8px 10px;
+    border: 1px solid color-mix(in srgb, var(--ui-warning, var(--status-modified)) 35%, transparent);
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--ui-warning, var(--status-modified)) 8%, transparent);
+    color: var(--text-secondary);
+    font-size: var(--size-xs);
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
+
+  .stack-warning :global(svg) {
+    flex-shrink: 0;
+    margin-top: 2px;
+    color: var(--ui-warning, var(--status-modified));
   }
 
   .search-field {

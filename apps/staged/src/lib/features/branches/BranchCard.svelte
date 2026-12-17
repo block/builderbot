@@ -80,6 +80,7 @@
     divergedPushTargetRef,
     fileNameFromPath,
     formatBaseBranch,
+    stackBaseCapsule,
     countGitActionsInFlight,
     isImageAttachmentFile,
     isMaybeTextFile,
@@ -87,6 +88,20 @@
     renamePushTargetRef,
   } from './branchCardHelpers';
   import BranchCardHeaderInfo from './BranchCardHeaderInfo.svelte';
+  import StackStaleBanner from './StackStaleBanner.svelte';
+  import {
+    restackAction,
+    stackChips,
+    unshownSquashBlock,
+    type StackChip,
+    type StackParent,
+  } from './stackFlags';
+  import ChangeBaseDialog from './ChangeBaseDialog.svelte';
+  import RestackChildrenDialog from './RestackChildrenDialog.svelte';
+  import PushParentFirstDialog from './PushParentFirstDialog.svelte';
+  import { NewBranchOnTop } from './newBranchOnTop.svelte';
+  import { newBranchOnTopBlocker } from '../projects/addRepoBlocker';
+  import { retargetBeforePrReason, retargetedPrNumber, type ChangeBaseMode } from './changeBase';
   import BranchCardActionsBar from './BranchCardActionsBar.svelte';
   import BranchCardPrButton from './BranchCardPrButton.svelte';
   import BranchImagePicker from './BranchImagePicker.svelte';
@@ -153,9 +168,24 @@
     /** The project has another branch of this card's repository, so the
      *  header leads with the branch name instead of the repo label. */
     hasSiblingBranches?: boolean;
+    /** The project branch this one is stacked on, when the project's list
+     *  has it. The base capsule then names it with its pull request, and
+     *  once it is merged its own base is where "Retarget and restack" moves
+     *  this branch. */
+    stackParent?: StackParent | null;
+    /** Bring the card of that branch into view. */
+    onShowStackParent?: () => void;
+    /** How many project branches are stacked on this one, at any depth.
+     *  With any, the menu offers "Restack Children…", and "Rebase and force
+     *  push" offers it once the rebase is queued. */
+    stackedBranchCount?: number;
     /** Add another branch of this card's repository to the project. Left
      *  out where the project can't take one. */
     onAddBranch?: () => void;
+    /** Open the add-branch form for a new branch stacked on this one, with
+     *  `base` (this branch's name on origin) as its base. Left out where
+     *  the project can't take another branch. */
+    onNewBranchOnTop?: (base: string) => void;
     onRetryWorktree?: () => void;
     onRetryWorkspace?: () => void;
   }
@@ -171,7 +201,11 @@
     onRename,
     onMove,
     hasSiblingBranches = false,
+    stackParent = null,
+    onShowStackParent,
+    stackedBranchCount = 0,
     onAddBranch,
+    onNewBranchOnTop,
     onRetryWorktree,
     onRetryWorkspace,
   }: Props = $props();
@@ -181,6 +215,8 @@
   // refresh of the branch, since panes hold the label by reference.
   const headRepo = $derived(branch.headRepo);
   const repoLabel = $derived(branchRepoLabel(projectRepo, { headRepo }));
+  // What the base capsule says when the branch is stacked on another one.
+  const stackBase = $derived(stackBaseCapsule(branch, stackParent));
 
   // Determine if this is a local or remote branch
   const isLocal = $derived(branch.branchType === 'local');
@@ -498,6 +534,12 @@
         secondaryMeta: queued ? queuedSessionMeta(timeline) : undefined,
         sessionId: result.sessionId,
       });
+      // The force push rewrites what the branches stacked on this one
+      // carry. Offer their restack; nothing is queued for them unless the
+      // dialog is confirmed.
+      if (result.followUpSessionId && stackedBranchCount > 0) {
+        openRestackChildren(true);
+      }
       await loadTimeline();
     } catch (e) {
       notifyError(kind === 'rebase' ? 'Rebase failed' : 'Squash failed', e);
@@ -665,6 +707,9 @@
     if (sessionMgr.openSessionId) void handleSessionModalClose();
     showForcePushDialog = false;
     showResetToOriginDialog = false;
+    changeBaseOpen = false;
+    restackChildrenOpen = false;
+    newBranchOnTop.cancel();
     confirmDelete = null;
   });
 
@@ -838,6 +883,86 @@
     return null;
   }
 
+  // What is out of step between this branch and the branch it is stacked
+  // on. The flags from git arrive with the timeline.
+  const stackStateChips = $derived(
+    stackChips(branch, stackParent, timeline?.gitState?.stack, formatBaseBranch(branch.baseBranch))
+  );
+
+  // Set while git says the branch carries commits of its parent: Rebase is
+  // then a restack and Squash waits for it. The pipelines look again in the
+  // checkout, so this only decides what the controls say.
+  const restack = $derived(
+    restackAction(timeline?.gitState?.stack, formatBaseBranch(branch.baseBranch))
+  );
+
+  // Set while the branch has a merged pull request's commits and git could
+  // not show whether its base has their changes. Rebase stays a rebase, and
+  // Squash waits for it. The squash's own guard refuses in the checkout too.
+  const squashHeldReason = $derived(
+    unshownSquashBlock(timeline?.gitState?.stack, formatBaseBranch(branch.baseBranch))
+  );
+
+  // "Change base": from the card's menu on any base, or from the "parent
+  // merged" chip on the parent's own base, which also restacks. "Create PR"
+  // on a branch with that chip opens it the same way, and says why.
+  let changeBaseOpen = $state(false);
+  let changeBaseMode = $state<ChangeBaseMode>('change');
+  let changeBaseInitial = $state<string | null>(null);
+  let changeBaseReason = $state<string | null>(null);
+
+  function openChangeBase(
+    mode: ChangeBaseMode,
+    initialBase: string | null = null,
+    reason: string | null = null
+  ) {
+    changeBaseMode = mode;
+    changeBaseInitial = initialBase;
+    changeBaseReason = reason;
+    changeBaseOpen = true;
+  }
+
+  // "Restack children": offered from the menu, and after "Rebase and force
+  // push" on this branch. The dialog reads the plan and queues nothing
+  // until it is confirmed.
+  let restackChildrenOpen = $state(false);
+  let restackChildrenAfterRewrite = $state(false);
+
+  function openRestackChildren(afterRewrite = false) {
+    restackChildrenAfterRewrite = afterRewrite;
+    restackChildrenOpen = true;
+  }
+
+  async function queueRestackOfChildren() {
+    const agents = isRemote ? REMOTE_AGENTS : agentState.providers;
+    const provider = getPreferredAgent(agents) ?? undefined;
+    const response = await commands.restackChildren(branch.id, provider);
+    // The rows are on other branches' queues, and queueing a session
+    // publishes nothing. Their cards read their timelines again, and their
+    // push chips follow the queued force push.
+    for (const step of response.queued) {
+      pushStateStore.trackPushIfIdle(step.branchId, step.pushSessionId, 'queued', true);
+      commands.invalidateBranchTimeline(step.branchId);
+    }
+    return response;
+  }
+
+  function handleStackChipAction(chip: StackChip) {
+    if (chip.action) openChangeBase('retarget-and-restack', chip.action.base);
+  }
+
+  // The retarget a merged parent's chip offers, when it offers one. A pull
+  // request is not created onto a merged parent: the PR button opens this
+  // instead.
+  const parentMergedRetarget = $derived(
+    stackStateChips.find((chip) => chip.kind === 'parent-merged' && chip.action) ?? null
+  );
+
+  function retargetBeforePr(chip: StackChip) {
+    if (!chip.action) return;
+    openChangeBase('retarget-and-restack', chip.action.base, retargetBeforePrReason(chip.title));
+  }
+
   let branchIdentityWarning = $derived(gitIdentityWarning(timeline?.gitState));
   let gitUnsafeActionsDisabled = $derived(!!branchIdentityWarning);
   /**
@@ -856,6 +981,11 @@
    * timeline reload that surfaces the pipeline's pending row.
    */
   let rebaseAlreadyInFlight = $derived(rebaseInFlight(timeline?.commits));
+  /** Why a base change cannot be followed by a restack right now. */
+  let restackUnavailableReason = $derived(
+    branchCommandDisabledReason ??
+      (rebaseAlreadyInFlight ? 'A rebase is already queued or running' : null)
+  );
   /**
    * Gate for reset to origin, which still executes immediately: it is validated
    * against a point-in-time preview of what would be discarded, so a busy branch
@@ -1415,6 +1545,19 @@
       notifyError('Push failed', e);
     }
   }
+
+  // "New Branch on Top…": the form opens on a pushed branch. One with
+  // commits origin lacks is pushed first, from PushParentFirstDialog.
+  const newBranchOnTop = new NewBranchOnTop({
+    branch: () => branch,
+    gitState: () => timeline?.gitState,
+    hasUnpushedCommits: (branchId) => commands.hasUnpushedCommits(branchId),
+    push: handlePushOrigin,
+    pushState: () => storePushState,
+    open: (base) => onNewBranchOnTop?.(base),
+    onError: notifyError,
+  });
+  const onTopBlocker = $derived(newBranchOnTopBlocker(branch, projectRepo?.githubRepo));
 
   /**
    * Drop a push that is still waiting on the branch queue.
@@ -2186,6 +2329,9 @@
         {repoLabel}
         leadWithBranch={hasSiblingBranches}
         baseBranch={formatBaseBranch(branch.baseBranch)}
+        {stackBase}
+        {onShowStackParent}
+        stackChips={stackStateChips}
       />
       <div class="header-actions">
         <Button
@@ -2235,11 +2381,16 @@
         {repoLabel}
         leadWithBranch={hasSiblingBranches}
         baseBranch={formatBaseBranch(branch.baseBranch)}
+        {stackBase}
+        {onShowStackParent}
+        stackChips={stackStateChips}
+        onStackChipAction={handleStackChipAction}
         parentAheadCount={timeline?.gitState?.base.commitsSinceFork ?? 0}
         onRebase={rebaseAlreadyInFlight ? undefined : () => startBranchCommandPipeline('rebase')}
         onRebaseAndForcePush={() =>
           startBranchCommandPipeline('rebase', undefined, { thenForcePush: true })}
         rebaseDisabledReason={branchCommandDisabledReason}
+        {restack}
         warning={branchIdentityWarning}
         {refreshingGitState}
         fetchError={timeline?.gitState?.fetch.error ?? null}
@@ -2259,12 +2410,18 @@
           {onRename}
           {renameRemoteRef}
           {onMove}
+          onChangeBase={() => openChangeBase('change')}
           {onAddBranch}
+          onNewBranchOnTop={onNewBranchOnTop ? () => void newBranchOnTop.request() : undefined}
+          newBranchOnTopBlocker={onTopBlocker}
           onNoteCreated={() => loadTimeline()}
           onRebaseBranch={() => startBranchCommandPipeline('rebase')}
           onSquashCommits={() => startBranchCommandPipeline('squash')}
           rebaseSquashDisabled={!!branchCommandDisabledReason}
           {rebaseAlreadyInFlight}
+          {restack}
+          squashBlockedReason={squashHeldReason}
+          onRestackChildren={stackedBranchCount > 0 ? () => openRestackChildren() : undefined}
           {commitCount}
         />
       </div>
@@ -2279,6 +2436,12 @@
       {timeline}
       showButton={false}
       {workInFlight}
+      {stackParent}
+      {restack}
+      onRestack={restackUnavailableReason ? undefined : () => startBranchCommandPipeline('rebase')}
+      onRetargetBeforeCreate={parentMergedRetarget
+        ? () => retargetBeforePr(parentMergedRetarget)
+        : undefined}
       onOpenSession={(sid) => {
         sessionMgr.openSessionId = sid;
       }}
@@ -2303,6 +2466,11 @@
           <Button variant="outline" size="xs" onclick={() => loadTimeline()}>Retry</Button>
         </div>
       {:else if timeline || isSettingUp}
+        <StackStaleBanner
+          commits={timeline?.gitState?.stack?.parentCommits}
+          unshown={timeline?.gitState?.stack?.unshownMergedParent}
+          baseBranch={formatBaseBranch(branch.baseBranch)}
+        />
         {#if shouldMountInterior}
           <div class="timeline-interior" bind:this={interiorEl}>
             <BranchTimeline
@@ -2613,6 +2781,45 @@
     onClose={handleSessionModalClose}
     onOpenSession={handleOpenInnerSession}
     onHashtagClick={handleHashtagClick}
+  />
+{/if}
+
+<!-- Mounted only while open, like the dialogs after them: a card that never
+     opens one, which is every card of a project with one branch per
+     repository, pays for no dialog root. Each resets itself on the rising
+     edge of `open`, which a mount that is already open is. -->
+{#if changeBaseOpen}
+  <ChangeBaseDialog
+    bind:open={changeBaseOpen}
+    mode={changeBaseMode}
+    branchName={branch.branchName}
+    currentBase={branch.baseBranch}
+    initialBase={changeBaseInitial}
+    reason={changeBaseReason}
+    prNumber={retargetedPrNumber(branch)}
+    onChangeBase={(baseBranch) => commands.changeBranchBase(branch.id, baseBranch)}
+    onRestack={restackUnavailableReason ? undefined : () => startBranchCommandPipeline('rebase')}
+    {restackUnavailableReason}
+  />
+{/if}
+
+{#if restackChildrenOpen}
+  <RestackChildrenDialog
+    bind:open={restackChildrenOpen}
+    branchName={branch.branchName}
+    afterRewrite={restackChildrenAfterRewrite}
+    onPlan={() => commands.planRestackChildren(branch.id)}
+    onRestack={queueRestackOfChildren}
+  />
+{/if}
+
+<!-- There from the offer to the end of the push it starts: the dialog is
+     what watches that push for the flow. -->
+{#if newBranchOnTop.showsDialog}
+  <PushParentFirstDialog
+    flow={newBranchOnTop}
+    branchName={branch.branchName}
+    pushState={storePushState}
   />
 {/if}
 

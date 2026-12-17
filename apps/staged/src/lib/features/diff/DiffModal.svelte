@@ -62,6 +62,7 @@
   import { getSession } from '../../commands';
   import * as commands from '../../api/commands';
   import { startOrQueueBranchSessionWithPending } from '../branches/branchSessionLaunch.svelte';
+  import { formatBaseBranch } from '../branches/branchCardHelpers';
   import { buildBranchHashtagItems } from '../sessions/hashtagItems';
   import {
     buildFileEntries,
@@ -152,8 +153,16 @@
   // State
   // ==========================================================================
 
+  // The viewer state watches the branch. When its base changes, a diff
+  // against the base (the branch scope) is read again, so the file list and
+  // the files on screen are never from two bases. A comment being written
+  // is saved first: its file may not be in the new diff.
   // svelte-ignore state_referenced_locally
-  const diffViewer = createDiffViewerState(branchId, scope, commitSha);
+  const diffViewer = createDiffViewerState(branchId, scope, commitSha, {
+    beforeBaseReload: () => flushActiveCommentEditors(),
+    onBaseChanged: followBaseLabel,
+  });
+  onDestroy(() => diffViewer.dispose());
 
   // svelte-ignore state_referenced_locally
   const searchState = createSearchState();
@@ -246,7 +255,7 @@
 
     // Update labels
     if (newScope === 'branch') {
-      activeBeforeLabel = baseBranchLabel ?? 'base';
+      activeBeforeLabel = currentBaseBranchLabel ?? 'base';
       activeAfterLabel = branchLabel ?? 'head';
     } else {
       activeBeforeLabel = 'parent';
@@ -426,17 +435,28 @@
   // Branch data (for PR info and session launching)
   // ==========================================================================
 
-  let branch = $state<Branch | null>(null);
+  // Read by the viewer state when it opens, and again whenever the branch
+  // changes.
+  let branch = $derived<Branch | null>(diffViewer.state.branch);
   let hashtagItems = $state<HashtagItem[]>([]);
 
-  onMount(() => {
-    commands
-      .getBranch(branchId)
-      .then((b) => {
-        if (b) branch = b;
-      })
-      .catch((e) => console.warn('Failed to load branch:', e));
-  });
+  /**
+   * The base's name for labels: the branch's base as it is now, and the one
+   * the route was opened with until the branch is read.
+   */
+  let currentBaseBranchLabel = $derived(
+    branch ? formatBaseBranch(branch.baseBranch) : baseBranchLabel
+  );
+
+  /**
+   * The "before" label of a branch-scope diff is the base's name. Follow the
+   * base when the label was that name; a label the opener chose is kept.
+   */
+  function followBaseLabel(changed: Branch, previousBase: string) {
+    if (activeScope === 'branch' && activeBeforeLabel === previousBase) {
+      activeBeforeLabel = formatBaseBranch(changed.baseBranch);
+    }
+  }
 
   let isRemote = $derived(branch?.branchType === 'remote');
   let hasPr = $derived(branch?.prNumber != null);
@@ -444,7 +464,7 @@
     branchId,
     projectId,
     commits,
-    baseBranchLabel,
+    baseBranchLabel: currentBaseBranchLabel,
     branchLabel,
     projectName,
     githubRepo,

@@ -36,6 +36,7 @@
 //! - All write paths in the background thread use `let _ =` or
 //!   `log::error!`, so FK failures are swallowed gracefully.
 
+mod aborted_pipeline;
 pub(crate) mod attachments;
 mod auth_resume;
 mod connection_turn;
@@ -5550,17 +5551,16 @@ pub fn start_pipeline_session(
                 // the frontend can inspect the pipeline steps for the failure —
                 // except for a pull, which has no such affordance and, when it
                 // was drained off the branch queue, no one watching it. See
-                // `aborted_pipeline_error`.
-                resolve_pipeline_artifacts_without_ai(&config, &store_for_status, false);
-                let error = aborted_pipeline_error(&config, &store_for_status, step_index);
+                // `aborted_pipeline_error`. A rebase or a squash keeps its
+                // row on the timeline, which then carries the error.
+                let (status_enum, error) = aborted_pipeline::aborted_pipeline_ending(
+                    &config,
+                    &store_for_status,
+                    step_index,
+                );
                 // The pipeline ran to its conclusion either way; only the
                 // outcome differs, so the completion reason stays the same.
                 let reason = CompletionReason::TurnComplete;
-                let status_enum = if error.is_some() {
-                    SessionStatus::Error
-                } else {
-                    SessionStatus::Completed
-                };
                 let status_str = status_enum.as_str();
                 registry.mark_finished(&session_id, registration);
                 let transitioned = store_for_status

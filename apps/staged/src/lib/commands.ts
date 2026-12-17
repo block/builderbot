@@ -58,6 +58,8 @@ import type {
   PullRequest,
   QueuedSessionMessage,
   RecentRepo,
+  RestackChildrenPlan,
+  RestackChildrenResponse,
   Review,
   Session,
   SessionBackgroundHoldSnapshot,
@@ -2434,6 +2436,49 @@ export function detectBranchPr(branchId: string): Promise<PrDetectionResult> {
  *  closed, merged or whose head lives in another repository. */
 export function linkBranchPr(branchId: string, prNumber: number): Promise<LinkedBranchPr> {
   return invokeCommand('link_branch_pr', { branchId, prNumber });
+}
+
+/**
+ * "Change base": give a branch another base. An open pull request is
+ * retargeted on GitHub first, and the base is written only once GitHub has
+ * accepted, so a refusal leaves the branch as it was. Resolves to the base
+ * as stored (`origin/<name>`); `baseBranch` is taken with or without
+ * `origin/`.
+ *
+ * Nothing is dropped from the cache here: the app publishes the branch
+ * change, which refetches the branch list, the timeline and the diff like
+ * any other branch write.
+ */
+export function changeBranchBase(branchId: string, baseBranch: string): Promise<string> {
+  return invokeCommand('change_branch_base', { branchId, baseBranch });
+}
+
+/**
+ * What "Restack children" would queue for `branchId`: the branches stacked
+ * on it in the order their restacks run, and the ones left out with the
+ * reason. Queues nothing. Rejects, in words for the user, when nothing is
+ * stacked on the branch, when it is merged, and when it has commits origin
+ * lacks and no push on the way.
+ */
+export function planRestackChildren(branchId: string): Promise<RestackChildrenPlan> {
+  return invokeCommand('plan_restack_children', { branchId });
+}
+
+/**
+ * Queue a restack and a force push for every branch stacked on `branchId`.
+ * Each restack waits for the push of the branch under it, and `branchId`
+ * itself is neither rebased nor pushed.
+ *
+ * Every row is queued, never started here, so the answer is the rows and
+ * not a status. The rows are session-family writes, which publish nothing:
+ * the caller refreshes the timelines of the branches in `queued`
+ * ({@link invalidateBranchTimeline}).
+ */
+export function restackChildren(
+  branchId: string,
+  provider?: string
+): Promise<RestackChildrenResponse> {
+  return invokeCommand('restack_children', { branchId, provider: provider ?? null });
 }
 
 /** Check whether a branch has local commits not yet pushed to the remote. */

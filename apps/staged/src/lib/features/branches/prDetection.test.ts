@@ -1,5 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import { describePrRejectionReason } from './prDetection';
+import {
+  describeLinkAnywayBaseChange,
+  describePrRejectionReason,
+  linkAnywayTitle,
+} from './prDetection';
+import type { PrRejectionReason, RejectedPrCandidate } from '../../types';
+
+function candidate(reasons: PrRejectionReason[], linkable: boolean): RejectedPrCandidate {
+  return {
+    prNumber: 12,
+    prUrl: 'https://github.com/acme/widgets/pull/12',
+    author: 'octocat',
+    draft: false,
+    reasons,
+    linkable,
+  };
+}
 
 describe('describePrRejectionReason', () => {
   it('explains a closed or merged PR', () => {
@@ -40,5 +56,42 @@ describe('describePrRejectionReason', () => {
     expect(
       describePrRejectionReason({ kind: 'wrongHeadRepo', expected: ['acme/widgets'], actual: null })
     ).toBe('Its head repository no longer exists (this branch pushes to acme/widgets).');
+  });
+});
+
+describe('describeLinkAnywayBaseChange', () => {
+  it('says linking moves the branch onto the base the PR targets', () => {
+    expect(
+      describeLinkAnywayBaseChange(
+        candidate([{ kind: 'wrongBase', expected: 'main', actual: 'feat-a' }], true)
+      )
+    ).toBe("This PR targets feat-a. Linking it changes this branch's base to feat-a.");
+  });
+
+  it('says nothing for a PR that cannot be linked', () => {
+    // A closed PR on another base has no "Link anyway" to explain.
+    expect(
+      describeLinkAnywayBaseChange(
+        candidate(
+          [
+            { kind: 'notOpen', state: 'closed' },
+            { kind: 'wrongBase', expected: 'main', actual: 'feat-a' },
+          ],
+          false
+        )
+      )
+    ).toBeNull();
+  });
+});
+
+describe('linkAnywayTitle', () => {
+  it('names the PR and both bases', () => {
+    expect(
+      linkAnywayTitle(candidate([{ kind: 'wrongBase', expected: 'main', actual: 'feat-a' }], true))
+    ).toBe("Link PR #12 and change this branch's base from main to feat-a.");
+  });
+
+  it('falls back to the link alone when no base differs', () => {
+    expect(linkAnywayTitle(candidate([], true))).toBe('Link PR #12 to this branch.');
   });
 });

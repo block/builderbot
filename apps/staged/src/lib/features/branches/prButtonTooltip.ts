@@ -12,6 +12,11 @@ export interface PrButtonTooltipInput {
   hasUnpushed: boolean;
   failedChecks: PrFailedCheck[];
   statusCleared: boolean;
+  /**
+   * What "Blocked by #N" beside the status abbreviates (`prBlockedBy`), for
+   * a stacked pull request whose parent's pull request may be open.
+   */
+  blockedBy?: string | null;
   nowMs?: number;
 }
 
@@ -43,6 +48,10 @@ export function buildPrButtonTitle(input: PrButtonTooltipInput): string {
   const lines = [input.actionTitle];
 
   if (!input.prNumber) return lines.join('\n');
+
+  // Second, under whatever the first line says the button does: it holds
+  // while the button offers a push or a restack too.
+  if (input.blockedBy) lines.push(input.blockedBy);
 
   lines.push(`Latest PR SHA: ${formatSha(input.prHeadSha)}`);
 

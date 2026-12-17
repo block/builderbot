@@ -80,6 +80,7 @@ describe('sessionStatusListener busy-state hydration', () => {
   let refreshPrStatus: ReturnType<typeof vi.fn>;
   let clearBranchPrStatus: ReturnType<typeof vi.fn>;
   let toastError: ReturnType<typeof vi.fn>;
+  let toastDismiss: ReturnType<typeof vi.fn>;
   let listenToEvent: ReturnType<typeof vi.fn>;
   let unlistenEvents: ReturnType<typeof vi.fn>;
   let eventCallbacks: Map<string, (payload: unknown) => void>;
@@ -123,7 +124,9 @@ describe('sessionStatusListener busy-state hydration', () => {
     updateBranchPr = vi.fn().mockResolvedValue(undefined);
     refreshPrStatus = vi.fn().mockResolvedValue(undefined);
     clearBranchPrStatus = vi.fn().mockResolvedValue(undefined);
-    toastError = vi.fn();
+    // Each toast gets an id, as sonner gives one.
+    toastError = vi.fn(() => `toast-${toastError.mock.calls.length}`);
+    toastDismiss = vi.fn();
     unlistenEvents = vi.fn();
     eventCallbacks = new Map();
     listenToEvent = vi.fn(
@@ -191,7 +194,7 @@ describe('sessionStatusListener busy-state hydration', () => {
         clearPullState: vi.fn(),
       },
     }));
-    vi.doMock('svelte-sonner', () => ({ toast: { error: toastError } }));
+    vi.doMock('svelte-sonner', () => ({ toast: { error: toastError, dismiss: toastDismiss } }));
     vi.doMock('../stores/sessionRegistry.svelte', () => ({ sessionRegistry }));
   });
 
@@ -1739,6 +1742,112 @@ describe('sessionStatusListener busy-state hydration', () => {
     });
   });
 
+  // A branch card puts up a placeholder row for a session it started, and
+  // drops it when a loaded timeline has the session's row. A rebase or a
+  // squash that is stopped leaves no row, so the session's end is what ends
+  // the placeholder. The store is the real one (`$state` is stubbed as
+  // identity above).
+  describe('a placeholder row for a session that ended', () => {
+    async function listenWithPlaceholders() {
+      const { listenForSessionStatus } = await import('./sessionStatusListener');
+      listenForSessionStatus();
+      await vi.waitFor(() => expect(getActiveSessions).toHaveBeenCalledTimes(1));
+      return import('../features/branches/branchSessionLaunch.svelte');
+    }
+    const squashing = {
+      key: 'pipeline-squash-1',
+      type: 'pending-commit' as const,
+      title: 'Squashing…',
+      sessionId: 'squash-1',
+    };
+
+    it.each(['error', 'cancelled', 'completed', 'paused'] as const)(
+      'is dropped when its session ends as %s, before the card is told to reload',
+      async (status) => {
+        const pending = await listenWithPlaceholders();
+        pending.addPendingSession('branch-1', squashing);
+        pending.addPendingSession('branch-1', { ...squashing, key: 'other', sessionId: 'other-1' });
+        const leftAtReload: string[][] = [];
+        invalidateBranchTimeline.mockImplementation((branchId: string) => {
+          leftAtReload.push(pending.getPendingSessionItems(branchId).map((item) => item.key));
+        });
+
+        eventCallbacks.get('session-status-changed')?.({
+          sessionId: 'squash-1',
+          status,
+          branchId: 'branch-1',
+        });
+
+        // Another session's placeholder stays.
+        expect(leftAtReload).toEqual([['other']]);
+        expect(pending.getPendingSessionItems('branch-1').map((item) => item.key)).toEqual([
+          'other',
+        ]);
+      }
+    );
+
+    it('is dropped when the event names no branch', async () => {
+      const pending = await listenWithPlaceholders();
+      pending.addPendingSession('branch-1', squashing);
+
+      eventCallbacks.get('session-status-changed')?.({ sessionId: 'squash-1', status: 'error' });
+
+      expect(pending.getPendingSessionItems('branch-1')).toEqual([]);
+    });
+
+    it('stays while its session is queued, running or disconnected', async () => {
+      const pending = await listenWithPlaceholders();
+      pending.addPendingSession('branch-1', squashing);
+
+      for (const status of ['queued', 'running', 'disconnected']) {
+        eventCallbacks.get('session-status-changed')?.({
+          sessionId: 'squash-1',
+          status,
+          branchId: 'branch-1',
+          projectId: 'project-1',
+        });
+      }
+
+      expect(pending.getPendingSessionItems('branch-1')).toEqual([squashing]);
+    });
+
+    // The start's answer can come after the session's terminal event.
+    it('is not put up for a session that has already ended', async () => {
+      const pending = await listenWithPlaceholders();
+      eventCallbacks.get('session-status-changed')?.({
+        sessionId: 'squash-1',
+        status: 'error',
+        branchId: 'branch-1',
+      });
+
+      pending.addPendingSession('branch-1', squashing);
+      expect(pending.getPendingSessionItems('branch-1')).toEqual([]);
+
+      // Nor is a placeholder that is waiting for its session's id given it.
+      pending.addPendingSession('branch-1', {
+        key: 'session-start-1',
+        type: 'pending-commit',
+        title: 'New commit',
+      });
+      pending.updatePendingSession('branch-1', 'session-start-1', 'squash-1', 'running');
+      expect(pending.getPendingSessionItems('branch-1')).toEqual([]);
+    });
+
+    it('is put up again for a session that runs again', async () => {
+      const pending = await listenWithPlaceholders();
+      for (const status of ['paused', 'running']) {
+        eventCallbacks.get('session-status-changed')?.({
+          sessionId: 'squash-1',
+          status,
+          branchId: 'branch-1',
+        });
+      }
+
+      pending.addPendingSession('branch-1', squashing);
+      expect(pending.getPendingSessionItems('branch-1')).toEqual([squashing]);
+    });
+  });
+
   describe('skipped dependent force push', () => {
     async function listen() {
       const { listenForSessionStatus } = await import('./sessionStatusListener');
@@ -1761,7 +1870,10 @@ describe('sessionStatusListener busy-state hydration', () => {
         dependencySkipped: true,
       });
 
-      expect(toastError).toHaveBeenCalledWith('Force push skipped', { description: skipReason });
+      expect(toastError).toHaveBeenCalledWith('Force push skipped', {
+        description: skipReason,
+        duration: 8_000,
+      });
       expect(pushStateStore.clearPushState).toHaveBeenCalledWith('branch-1');
     });
 
@@ -1778,8 +1890,35 @@ describe('sessionStatusListener busy-state hydration', () => {
         dependencySkipped: true,
       });
 
-      expect(toastError).toHaveBeenCalledWith('Force push skipped', { description: skipReason });
+      expect(toastError).toHaveBeenCalledWith('Force push skipped', {
+        description: skipReason,
+        duration: 8_000,
+      });
       expect(pushStateStore.clearPushState).not.toHaveBeenCalled();
+    });
+
+    // The toaster stops a toast's clock while the pointer is over the toast
+    // list, which is over the card's Resume button. Each skip's toast is
+    // taken down when its time is up, whatever the pointer is doing.
+    it('takes each toast down when its time is up, and not before', async () => {
+      await listen();
+      for (const sessionId of ['push-1', 'push-2']) {
+        eventCallbacks.get('session-status-changed')?.({
+          sessionId,
+          status: 'cancelled',
+          errorMessage: skipReason,
+          branchId: `branch-of-${sessionId}`,
+          sessionType: 'push',
+          dependencySkipped: true,
+        });
+      }
+      expect(toastError).toHaveBeenCalledTimes(2);
+
+      vi.advanceTimersByTime(7_999);
+      expect(toastDismiss).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(1);
+      expect(toastDismiss.mock.calls).toEqual([['toast-1'], ['toast-2']]);
     });
 
     it('invalidates the timeline without treating the never-run row as an unknown session', async () => {

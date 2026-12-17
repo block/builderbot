@@ -75,6 +75,13 @@ describe('buildPrMenu', () => {
     ['PR open, in sync (the button opens the PR)', {}, ['Copy PR URL']],
     ['PR open, in sync, Option held', { altHeld: true }, ['Copy PR URL']],
     ['PR merged', { prStatusState: 'MERGED' }, ['Copy PR URL']],
+    // "Needs restack": a click on the button restacks the branch, so the
+    // pull request is opened from here.
+    [
+      'PR open, in sync, the button offers a restack',
+      { offersRestack: true },
+      ['View PR #42', 'Copy PR URL'],
+    ],
     [
       'PR merged while git state still reports unpushed commits',
       { prStatusState: 'MERGED', pushAction: 'push' },
@@ -373,6 +380,8 @@ describe('primaryOpensPr', () => {
     [{ pushState: 'error' }, false],
     [{ prState: 'idle' }, false],
     [{ prState: 'creating' }, false],
+    // The button reads "Needs restack" and a click restacks.
+    [{ offersRestack: true }, false],
   ])('%o → %s', (overrides, expected) => {
     expect(primaryOpensPr(input(overrides))).toBe(expected);
   });

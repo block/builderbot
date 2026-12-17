@@ -22,7 +22,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::branches::project_branches_with_workdirs;
+use crate::branches::project_branches_with_workdirs_given;
+use crate::stack::inputs::stored_default_branches;
 use crate::store::{ProjectRepo, Store};
 use crate::BranchWithWorkdir;
 
@@ -34,10 +35,13 @@ pub(crate) fn list_branches_by_project_impl(
     store: &Store,
 ) -> Result<BTreeMap<String, Vec<BranchWithWorkdir>>, String> {
     let projects = store.list_projects().map_err(|e| e.to_string())?;
+    // The stack links read each repository's default branch. One read
+    // serves every project.
+    let default_branches = stored_default_branches(store);
     Ok(lists_by_project(
         projects.into_iter().map(|project| project.id),
         "branches",
-        |project_id| project_branches_with_workdirs(store, project_id),
+        |project_id| project_branches_with_workdirs_given(store, project_id, &default_branches),
     ))
 }
 

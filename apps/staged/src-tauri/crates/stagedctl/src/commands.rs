@@ -27,6 +27,7 @@ use crate::open;
 use crate::projects;
 use crate::tags;
 
+mod project_get;
 mod repo_rows;
 mod session_filter;
 
@@ -656,6 +657,32 @@ pub(crate) struct BranchRow {
     /// When the branch was created (milliseconds since epoch).
     #[serde(default)]
     pub(crate) created_at: i64,
+    /// The branch's place in its project's stacks. Only a project's branch
+    /// list carries it: a branch the app returns on its own has none, and
+    /// neither has any branch of a Staged from before stacks.
+    #[serde(default)]
+    pub(crate) stack: Option<StackRow>,
+}
+
+/// A branch's place in its project's stacks, as the app derives it from
+/// the branches' bases on every read of the branch list.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StackRow {
+    /// The project branch this one is stacked on.
+    #[serde(default)]
+    pub(crate) parent_branch_id: Option<String>,
+    /// The branch's base, when it is neither a project branch nor the
+    /// repo's default branch.
+    #[serde(default)]
+    pub(crate) external_base: Option<String>,
+    /// How many project branches are under this one in its stack.
+    #[serde(default)]
+    pub(crate) depth: u32,
+    /// The branch's index in the order the app shows the project's
+    /// branches in.
+    #[serde(default)]
+    pub(crate) position: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1102,45 +1129,14 @@ fn project_get(client: &Client, needle: &str) -> Result<CmdOutput, CtlError> {
     )?;
     let branches: Vec<BranchRow> = parse(&branches_raw, "branch list")?;
 
-    let mut joined = Vec::new();
-    let mut human = vec![
-        format!("project {}", project.name),
-        format!("  id: {}", project.id),
-        format!(
-            "  location: {}",
-            project.location.as_deref().unwrap_or("local")
-        ),
-        "  repos:".to_string(),
-    ];
-    if repos.is_empty() {
-        human.push("    (none)".to_string());
-    }
-    for (i, repo) in repos.iter().enumerate() {
-        let address = repo_address(&repo.github_repo, repo.subpath.as_deref());
-        human.push(format!(
-            "    {address}{}",
-            if repo.is_primary { "  (primary)" } else { "" }
-        ));
-        let repo_branches: Vec<&BranchRow> = branches
-            .iter()
-            .filter(|b| b.project_repo_id.as_deref() == Some(repo.id.as_str()))
-            .collect();
-        if repo_branches.is_empty() {
-            human.push("      (no branch yet)".to_string());
-        }
-        for branch in &repo_branches {
-            human.push(format!("      {}", branch_summary(branch)));
-        }
-        joined.push(json!({
-            "repo": repos_raw.get(i).cloned().unwrap_or(Value::Null),
-            "branches": raw_branches_of_repo(&branches_raw, &repo.id),
-        }));
-    }
-
-    Ok(CmdOutput {
-        json: json!({ "project": project_raw, "repos": joined }),
-        human: human.join("\n"),
-    })
+    Ok(project_get::render_project(
+        &project,
+        project_raw,
+        &repos,
+        &repos_raw,
+        &branches,
+        &branches_raw,
+    ))
 }
 
 /// The app's branch rows that belong to one attached repo, as they came.
@@ -1157,9 +1153,18 @@ pub(crate) fn raw_branches_of_repo(branches_raw: &Value, repo_id: &str) -> Vec<V
 }
 
 pub(crate) fn branch_summary(branch: &BranchRow) -> String {
+    branch_summary_with(branch, None)
+}
+
+/// [`branch_summary`] with what the branch is stacked on after its base,
+/// for a listing that knows the project's other branches.
+pub(crate) fn branch_summary_with(branch: &BranchRow, stacked_on: Option<&str>) -> String {
     let mut parts = vec![format!("branch {}", branch.branch_name)];
     if !branch.base_branch.is_empty() {
         parts.push(format!("base:{}", branch.base_branch));
+    }
+    if let Some(stacked_on) = stacked_on {
+        parts.push(format!("stacked on {stacked_on}"));
     }
     if let Some(n) = branch.pr_number {
         let mut pr = format!("PR #{n}");

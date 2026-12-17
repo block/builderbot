@@ -57,6 +57,7 @@ import * as commands from '../commands';
 import { repoBadgeStore } from './repoBadges.svelte';
 import { LatestWins } from '../shared/latestWins';
 import { reuseUnchangedRows } from '../shared/reuseUnchangedRows';
+import { keepStackLinks } from '../features/projects/stackOrder';
 import type { SwrResult } from '../cache';
 import type {
   Branch,
@@ -735,12 +736,19 @@ class ProjectsDataStore {
     // read is not applied over it (see offerProjectBranches). Only lists that
     // really differ count: callers rebuild the array even when no branch in
     // it matched, and such a call must not turn a first hydration away.
+    //
+    // A branch a command returned on its own carries no stack link, which
+    // only the branch list has. Such a row keeps the link the list shown has
+    // for it, so it stays where it is listed until the list is read again.
+    let linked: Map<string, Branch[]> | null = null;
     for (const [projectId, branches] of next) {
-      if (!sameBranchList(this._branchesByProject.get(projectId), branches)) {
-        this.readOrder.wrote(`branch-writes:${projectId}`);
-      }
+      const shown = this._branchesByProject.get(projectId);
+      if (sameBranchList(shown, branches)) continue;
+      this.readOrder.wrote(`branch-writes:${projectId}`);
+      const withLinks = keepStackLinks(shown ?? [], branches);
+      if (withLinks !== branches) (linked ??= new Map(next)).set(projectId, withLinks);
     }
-    this._branchesByProject = next;
+    this._branchesByProject = linked ?? next;
   }
 
   /**

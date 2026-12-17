@@ -198,6 +198,11 @@ pub enum StoreChange {
     /// A branch or anything on its timeline (commits, workdir assignment,
     /// branch-attached images) changed.
     ///
+    /// One publisher is outside the store: `stack::moved_on_origin` names
+    /// the branches stacked on a branch that was just pushed. No row of
+    /// theirs is written, but their timelines are read against where that
+    /// branch is on origin.
+    ///
     /// `project_id` means "this project's branch list is affected", not "this
     /// branch's current parent", so a mutation touching more than one project's
     /// list publishes once per project: a move names both the target and the

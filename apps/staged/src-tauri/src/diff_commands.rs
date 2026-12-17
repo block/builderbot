@@ -550,6 +550,7 @@ pub(crate) fn get_diff_files_impl(
                     ctx.project_location,
                     &ctx.project_id,
                     &branch_id,
+                    &ctx.base_branch,
                     sha,
                 ) {
                     return Ok(DiffFilesResponse {
@@ -667,6 +668,7 @@ pub(crate) fn get_file_diff_impl(
             ctx.project_location,
             &ctx.project_id,
             &branch_id,
+            &ctx.base_branch,
             &commit_sha,
             &path,
         ) {

@@ -125,6 +125,45 @@ impl Store {
         Ok(())
     }
 
+    /// Move a branch's base to the one its pull request has on GitHub, if
+    /// the branch is still as the caller read it: it links `pr_number` and
+    /// its base is `seen_base`, the stored value the caller compared against.
+    /// Returns whether the base was written.
+    ///
+    /// The caller read the branch, then asked GitHub, and writes here. In
+    /// between, the branch can have been linked to another pull request,
+    /// whose base this is not, or had its base changed in Staged, which is
+    /// newer than what GitHub answered. Either leaves the row alone: nothing
+    /// is written and nothing is published, and the next poll reads the
+    /// branch as it is now.
+    pub fn update_branch_base_for_pr(
+        &self,
+        id: &str,
+        pr_number: u64,
+        seen_base: &str,
+        base_branch: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE branches SET base_branch = ?1, updated_at = ?2
+             WHERE id = ?3 AND pr_number = ?4 AND base_branch = ?5 AND base_branch <> ?1",
+            params![
+                base_branch,
+                now_timestamp(),
+                id,
+                pr_number as i64,
+                seen_base
+            ],
+        )?;
+        if rows > 0 {
+            self.publish_with(|| StoreChange::Branch {
+                branch_id: id.to_string(),
+                project_id: Self::branch_project_id(&conn, id),
+            });
+        }
+        Ok(rows > 0)
+    }
+
     /// Arm (`Some`) or clear (`None`) the branch's deferred push.
     ///
     /// Publishes `Branch`, like the other branch setters: clients refetch the

@@ -7,7 +7,9 @@
 import { searchTerms } from '../../shared/repoSearch';
 import { matchesAllTerms, queryTerms } from '../../shared/textSearch';
 import { projectDisplayName } from '../../shared/utils';
-import type { Project, ProjectRepo } from '../../types';
+import type { Branch, Project, ProjectRepo } from '../../types';
+import { formatBaseBranch } from './branchCardHelpers';
+import { stackChildren, stackDescendants, stackParentOf } from './stackChildren';
 
 /** The repo a branch travels with: `githubRepo` plus its optional subpath. */
 export interface BranchRepo {
@@ -102,6 +104,55 @@ export function moveTargetInvalidReason(
     return `${projectDisplayName(target)} already has ${describeBranchRepo(branchRepo)} attached.`;
   }
   return null;
+}
+
+function quotedList(names: string[]): string {
+  const quoted = names.map((name) => `'${name}'`);
+  if (quoted.length <= 2) return quoted.join(' and ');
+  return `${quoted.slice(0, -1).join(', ')} and ${quoted[quoted.length - 1]}`;
+}
+
+/**
+ * What moving `branch` out of its project does to the stack it is in, or
+ * `null` when it is in none. A move takes the one branch: the branch it is
+ * stacked on and the branches stacked on it stay behind, so each half is
+ * left with a base that is not in its project.
+ *
+ * `projectBranches` is the branch list of the project it leaves and
+ * `sourceProjectName` that project's name, when it is known. The parent goes
+ * by the branch's base, which is its name on origin. A base the project
+ * never had is no stack to split, so it warns of nothing.
+ */
+export function moveStackWarning(
+  branch: Pick<Branch, 'id' | 'baseBranch' | 'stack'>,
+  projectBranches: readonly Pick<Branch, 'id' | 'branchName' | 'createdAt' | 'stack'>[],
+  sourceProjectName: string | null = null
+): string | null {
+  const parent = stackParentOf(branch, projectBranches);
+  const children = stackChildren(branch, projectBranches);
+  if (!parent && children.length === 0) return null;
+
+  const project = sourceProjectName?.trim() || 'this project';
+  const baseName = formatBaseBranch(branch.baseBranch.trim());
+  const sentences: string[] = [];
+  if (parent) {
+    sentences.push(`This branch is stacked on '${baseName}', which stays in ${project}.`);
+  }
+  if (children.length > 0) {
+    const above = stackDescendants(branch, projectBranches).length - children.length;
+    const onTop = above > 0 ? `, with ${above} more on top` : '';
+    const stay = children.length + above === 1 ? 'It stays' : 'They stay';
+    sentences.push(
+      `${quotedList(children.map((child) => child.branchName))} ${children.length === 1 ? 'is' : 'are'} stacked on this branch${onTop}.`,
+      `${stay} in ${project}, stacked on a branch that project no longer has.`
+    );
+  }
+  sentences.push(
+    parent
+      ? `Only this branch moves, and it keeps '${baseName}' as its base.`
+      : 'Only this branch moves.'
+  );
+  return sentences.join(' ');
 }
 
 /**

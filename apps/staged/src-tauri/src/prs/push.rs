@@ -60,6 +60,12 @@ impl PushVariant {
     }
 }
 
+/// The label of the step that pushes, in a push pipeline and in Create PR.
+/// A session's stored pipeline keeps each step's label and status, so this
+/// is how a session that ended without completing is asked whether it had
+/// pushed by then (`session_completion`).
+pub(crate) const PUSH_STEP_LABEL: &str = "Push to remote";
+
 /// Build the single step that pushes the branch to its remote.
 ///
 /// Rebuilt from the persisted `push_force` / `push_no_verify` flags on dequeue
@@ -115,7 +121,7 @@ pub(crate) fn build_push_pipeline_steps(
     };
 
     vec![PipelineStep::Command {
-        label: "Push to remote".to_string(),
+        label: PUSH_STEP_LABEL.to_string(),
         command: push_command,
         on_failure,
     }]
@@ -307,14 +313,58 @@ pub(crate) async fn has_unpushed_commits_impl(
     // The store reads and the git (or SSH) calls share one trip to the
     // blocking pool: neither a slow store nor a slow cold `git` may hold a
     // runtime worker, and with it every other command's timers and sockets.
-    store::store_blocking(move || has_unpushed_commits_blocking(&store, &branch_id))
+    store::store_blocking(move || branch_has_unpushed_commits(&store, &branch_id))
         .await
         .map_err(|e| format!("has_unpushed_commits task failed: {e}"))?
 }
 
-/// [`has_unpushed_commits_impl`]'s work. Reads the store and waits on git,
-/// so not for a runtime worker.
-fn has_unpushed_commits_blocking(store: &Arc<Store>, branch_id: &str) -> Result<bool, String> {
+/// Whether `local_branch` of a clone several branches may share has commits
+/// that `origin/<remote_branch>` lacks, by the clone's remote-tracking ref.
+/// A branch that is not on origin has. `run_git` runs git in the clone.
+///
+/// The branch's own ref is compared, not HEAD. A workspace has one clone
+/// per repository, and two branches of the repository (two subpaths) share
+/// it, so HEAD is whichever of them was checked out last. A push names its
+/// local branch in a refspec and runs from any HEAD; asking HEAD whether
+/// that push landed would answer for the sibling. With HEAD on a branch
+/// stacked on this one the answer was "unpushed" for a pushed branch, and
+/// with HEAD on a branch origin already has it was "pushed" for one with
+/// commits still to push.
+///
+/// A clone that has no such local branch cannot say, which is an error.
+pub(super) fn clone_branch_has_unpushed_commits<F>(
+    run_git: F,
+    local_branch: &str,
+    remote_branch: &str,
+) -> Result<bool, String>
+where
+    F: Fn(&[&str]) -> Result<String, String>,
+{
+    let remote_ref = format!("origin/{remote_branch}");
+    // Remote tracking branch doesn't exist — all commits are unpushed
+    if run_git(&["rev-parse", "--verify", &remote_ref]).is_err() {
+        return Ok(true);
+    }
+    let rev_range = format!("{remote_ref}..refs/heads/{local_branch}");
+    let output = run_git(&["rev-list", &rev_range])?;
+    Ok(!output.trim().is_empty())
+}
+
+/// [`has_unpushed_commits_impl`]'s work: whether the branch has commits its
+/// branch on origin lacks, by the clone's remote-tracking ref. Nothing is
+/// fetched. A branch that is not on origin has. A local branch is read in
+/// its own worktree, whose HEAD it is. A remote one is read by its ref in
+/// the workspace's clone ([`clone_branch_has_unpushed_commits`]).
+///
+/// Reads the store and waits on git, so not for a runtime worker. Besides
+/// the command, this is what says whether a push that ended `completed`
+/// did push (see `pipeline_dependency`), and whether a branch is ready to
+/// have the branches stacked on it restacked (see
+/// [`super::restack_children`]).
+pub(crate) fn branch_has_unpushed_commits(
+    store: &Arc<Store>,
+    branch_id: &str,
+) -> Result<bool, String> {
     let branch = store
         .get_branch(branch_id)
         .map_err(|e| e.to_string())?
@@ -332,25 +382,14 @@ fn has_unpushed_commits_blocking(store: &Arc<Store>, branch_id: &str) -> Result<
             &branch.branch_name,
             &branch.base_branch,
         );
-        let remote_ref = format!("origin/{remote_branch}");
-        // Remote tracking branch doesn't exist — all commits are unpushed
-        if crate::branches::run_workspace_git(
-            workspace_name,
-            repo_subpath.as_deref(),
-            &["rev-parse", "--verify", &remote_ref],
-        )
-        .is_err()
-        {
-            return Ok(true);
-        }
-        let rev_range = format!("{remote_ref}..HEAD");
-        let output = crate::branches::run_workspace_git(
-            workspace_name,
-            repo_subpath.as_deref(),
-            &["rev-list", &rev_range],
-        )
-        .map_err(|e| e.to_string())?;
-        return Ok(!output.trim().is_empty());
+        return clone_branch_has_unpushed_commits(
+            |args| {
+                crate::branches::run_workspace_git(workspace_name, repo_subpath.as_deref(), args)
+                    .map_err(|e| e.to_string())
+            },
+            &branch.branch_name,
+            &remote_branch,
+        );
     }
 
     let workdir = store

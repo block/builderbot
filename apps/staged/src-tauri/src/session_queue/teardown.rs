@@ -110,6 +110,7 @@ pub(super) fn signal_branch_sessions_with<R: tauri::Runtime>(
                 .map_err(|e| e.to_string())?;
             if cancelled {
                 emit_cancelled(app_handle, &session.id, branch);
+                skip_rows_waiting_on(store, app_handle, &session.id);
             }
         }
 
@@ -135,11 +136,40 @@ pub(super) fn signal_branch_sessions_with<R: tauri::Runtime>(
                     )
                     .map_err(|e| e.to_string())?;
                 emit_cancelled(app_handle, &session.id, branch);
+                skip_rows_waiting_on(store, app_handle, &session.id);
             }
         }
     }
 
     Ok(owned)
+}
+
+/// Skip the queued rows of other branches that wait on `session_id`, a
+/// session this teardown just ended: the restack of a branch stacked on
+/// this one waits for this one's push ("Restack children").
+///
+/// Nothing else would. The rows of this branch are cancelled above, and no
+/// drain follows a teardown, so a row on another branch would wait on a
+/// session that is about to be deleted with its branch. A session ended
+/// through its own thread is not covered here: its terminal state kicks the
+/// branch, and the wake-up after that drain finds the rows.
+///
+/// A failure is logged and does not stop the teardown. The row is then
+/// skipped by the next drain of its branch, which finds its dependency
+/// cancelled or gone.
+fn skip_rows_waiting_on<R: tauri::Runtime>(
+    store: &Store,
+    app_handle: &tauri::AppHandle<R>,
+    session_id: &str,
+) {
+    if let Err(e) =
+        crate::pipeline_dependency::skip_dependents_of_cancelled(store, app_handle, session_id)
+    {
+        log::warn!(
+            "[session_queue] branch teardown: could not skip the rows waiting on session \
+             {session_id}: {e}"
+        );
+    }
 }
 
 fn emit_cancelled<R: tauri::Runtime>(

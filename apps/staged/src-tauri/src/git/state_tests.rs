@@ -1,4 +1,5 @@
 use super::cli::{self, run_bounded_while_capturing, BoundedRead, EnvSource, GitError};
+use super::stack_flags::StackFlagsQuery;
 use super::state::{
     compute_branch_git_state_settled, compute_branch_git_state_with,
     compute_local_branch_git_state, compute_local_branch_git_state_bounded, BoundedGitState,
@@ -153,6 +154,7 @@ fn bounded_build_still_fetches() {
         "main",
         FetchMode::Force,
         WorktreeStatusScope::Full,
+        StackFlagsQuery::default(),
     )
     .expect("nothing pending in the test build");
     assert!(!state.provisional, "the test build reads with the lite env");
@@ -177,6 +179,7 @@ fn settled_state(
             base_branch: "main",
             fetch_mode: FetchMode::Never,
             worktree_scope: WorktreeStatusScope::Full,
+            stack: StackFlagsQuery::default(),
         },
     )
 }
@@ -309,7 +312,7 @@ fn bounded_build_declines_a_status_whose_capture_timed_out_while_it_waited() {
     let bound = Duration::from_secs(30);
     let status_waited = Mutex::new(None);
     let error = settled_state(repo.path(), |args| {
-        if args.first() != Some(&"status") {
+        if !args.contains(&"status") {
             return lite_read(repo.path(), args);
         }
         let started = Instant::now();
@@ -625,6 +628,7 @@ fn recorded_state(
             base_branch: "main",
             fetch_mode,
             worktree_scope: WorktreeStatusScope::Full,
+            stack: StackFlagsQuery::default(),
         },
         |merge_base| merge_base.map(str::to_string),
     );
@@ -634,7 +638,8 @@ fn recorded_state(
 fn subcommands(calls: &[String]) -> Vec<&str> {
     let mut names: Vec<&str> = calls
         .iter()
-        .map(|call| call.split(' ').next().unwrap())
+        // The subcommand, past a global option (`--no-optional-locks`).
+        .map(|call| call.split(' ').find(|word| !word.starts_with('-')).unwrap())
         .collect();
     names.sort_unstable();
     names
@@ -759,6 +764,7 @@ fn failed_upstream_count_asks_git_for_the_upstream_merge_base() {
             base_branch: "main",
             fetch_mode: FetchMode::Never,
             worktree_scope: WorktreeStatusScope::Full,
+            stack: StackFlagsQuery::default(),
         },
         |merge_base| merge_base.map(str::to_string),
     );

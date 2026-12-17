@@ -48,6 +48,7 @@
   } from './projectDeleteSafety';
   import { addRepoBlocker } from './addRepoBlocker';
   import { addBranchToProject, addRepoToProject } from './projectAdds';
+  import type { StackOn } from './repoBranches';
   import { BranchDeletion } from '../branches/branchDeletion.svelte';
   import DeleteBranchDialog from '../branches/DeleteBranchDialog.svelte';
   import { repoSeedFromNewProjectEvent } from './newProjectEvent';
@@ -109,6 +110,8 @@
   // the card's "Add Branch".
   let addRepoProjectId = $state<string | null>(null);
   let addRepoInitialRepo = $state<RepoPickerSelection | null>(null);
+  // The branch a card's "New Branch on Top" adds the new branch on.
+  let addRepoStackOn = $state<StackOn | null>(null);
 
   // Project-detail top-bar title handoff.
   let mainPanelEl = $state<HTMLDivElement | null>(null);
@@ -593,10 +596,18 @@
 
   // ── Branch actions ──
 
-  /** Open the Add Repository dialog for `projectId`, on `initialRepo` if given. */
-  function openAddRepoModal(projectId: string, initialRepo: RepoPickerSelection | null = null) {
+  /**
+   * Open the Add Repository dialog for `projectId`, on `initialRepo` if
+   * given, and with `stackOn` as the parent of a branch added to its repo.
+   */
+  function openAddRepoModal(
+    projectId: string,
+    initialRepo: RepoPickerSelection | null = null,
+    stackOn: StackOn | null = null
+  ) {
     addRepoProjectId = projectId;
     addRepoInitialRepo = initialRepo;
+    addRepoStackOn = stackOn;
     showAddRepoModal = true;
   }
 
@@ -612,6 +623,23 @@
       nameWithOwner: repo.githubRepo,
       subpath: repo.subpath ?? undefined,
     });
+  }
+
+  /**
+   * A card's "New Branch on Top": the dialog, opened on the card's
+   * repository with the card's branch as the new branch's base. `base` is
+   * that branch's name on origin, and the card has seen to it that the
+   * branch is pushed.
+   */
+  function handleNewBranchOnTopRequest(branchId: string, base: string, project: Project) {
+    const branch = (branchesByProject.get(project.id) || []).find((b) => b.id === branchId);
+    const repo = branch?.projectRepoId ? reposById.get(branch.projectRepoId) : undefined;
+    if (!branch || !repo) return;
+    openAddRepoModal(
+      project.id,
+      { nameWithOwner: repo.githubRepo, subpath: repo.subpath ?? undefined },
+      { projectRepoId: repo.id, branchName: branch.branchName, base }
+    );
   }
 
   function getRemoteWorkspaceStatus(project: Project | null): WorkspaceStatus | null {
@@ -962,6 +990,8 @@
               handleMoveBranch(branchId, project.id, targetProjectId)}
             onProjectTitleElement={selectedProjectId ? setProjectTitleElement : undefined}
             onAddBranch={(branchId) => handleAddBranchRequest(branchId, project)}
+            onNewBranchOnTop={(branchId, base) =>
+              handleNewBranchOnTopRequest(branchId, base, project)}
             onRepoSelected={(selection) => addRepoToProject(project.id, selection)}
             onRetryWorktree={(branchId) => setupBranchWorktree(branchId, project.id)}
             onRetryWorkspace={(branchId) => workspaceLifecycle.retryWorkspace(project.id, branchId)}
@@ -987,6 +1017,7 @@
   branches={addRepoProject ? (branchesByProject.get(addRepoProject.id) ?? []) : []}
   canAddBranch={addRepoProject?.location !== 'remote'}
   initialRepo={addRepoInitialRepo}
+  stackOn={addRepoStackOn}
   onAdded={handleModalRepoSelected}
   onBranchAdded={handleModalBranchSelected}
   onClose={() => {

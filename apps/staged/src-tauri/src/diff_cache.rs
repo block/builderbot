@@ -3,14 +3,19 @@
 //! Each branch gets a directory under the project's data directory:
 //! `~/.staged/workspaces/<local|remote>/projects/<project_id>/diff-cache/<branch_id>/`
 //!
-//! Branch-level diffs live under `branch/<head_sha>/`:
+//! Branch-level diffs live under `branch/<head_sha>-<base_key>/`:
 //! ```text
-//! branch/<head_sha>/
+//! branch/<head_sha>-<base_key>/
 //! ├── index.json           # CachedBranchIndex (file list + metadata)
 //! └── diffs/
 //!     ├── <path_hash>.json # FileDiff for one file
 //!     └── ...
 //! ```
+//!
+//! A branch diff is `merge-base(origin/<base>, head)..head`, so the same head
+//! has another diff under another base. `<base_key>` is the hash of the base's
+//! `origin/` ref (see [`branch_entry_name`]), which keeps an entry collected
+//! against one base from being served after the branch's base changes.
 //!
 //! Commit-level diffs live under `commits/<commit_sha>/`:
 //! ```text
@@ -27,7 +32,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Result of collecting diffs for a branch: the branch index, branch-level
 /// file diffs, and per-commit indices with their file diffs.
@@ -139,65 +144,74 @@ fn write_cache_dir(
     Ok(())
 }
 
-/// Persist a branch cache entry to disk under `<cache_dir>/branch/<head_sha>/`.
-pub fn save_cache(
-    location: ProjectLocation,
-    project_id: &str,
+/// Name of the directory under `branch/` that holds the diff of `head_sha`
+/// against `base_branch`.
+///
+/// The base is in the name because the head alone does not decide the diff:
+/// a branch whose base changes keeps its head and gets another merge-base.
+/// The base goes in as the hash of its `origin/` ref, which is the ref the
+/// diff is taken against. So `main` and `origin/main` name one entry, and a
+/// base with a `/` in it is still one path component.
+///
+/// An entry written before the base was part of the name is a directory
+/// called `<head_sha>` alone. No name built here equals it, so it is never
+/// read, and the next collection removes it with the other stale entries.
+fn branch_entry_name(base_branch: &str, head_sha: &str) -> String {
+    let base_ref = crate::git::origin_ref_for_branch(base_branch);
+    format!("{head_sha}-{}", path_to_cache_key(&base_ref))
+}
+
+/// Write a branch entry under `branch_dir`, for the head in `index` against
+/// `base_branch`.
+fn save_branch_entry(
+    branch_dir: &Path,
+    base_branch: &str,
     index: &CachedBranchIndex,
     file_diffs: &HashMap<String, git_diff::FileDiff>,
 ) -> Result<()> {
-    let sha_dir = branch_cache_dir(location, project_id, &index.branch_id)
-        .ok_or_else(|| anyhow::anyhow!("could not determine cache directory"))?
-        .join(&index.head_sha);
-    write_cache_dir(&sha_dir, &serde_json::to_string(index)?, file_diffs)
+    let entry_dir = branch_dir.join(branch_entry_name(base_branch, &index.head_sha));
+    write_cache_dir(&entry_dir, &serde_json::to_string(index)?, file_diffs)
 }
 
-/// Load the cache index for a branch at a given head SHA.
-/// Returns `None` if the index file is missing or unreadable.
-pub fn load_cache_index(
-    location: ProjectLocation,
-    project_id: &str,
-    branch_id: &str,
+/// Read the index of the branch entry under `branch_dir` for `head_sha`
+/// against `base_branch`.
+fn load_branch_entry_index(
+    branch_dir: &Path,
+    base_branch: &str,
     head_sha: &str,
 ) -> Option<CachedBranchIndex> {
-    let path = branch_cache_dir(location, project_id, branch_id)?
-        .join(head_sha)
+    let path = branch_dir
+        .join(branch_entry_name(base_branch, head_sha))
         .join("index.json");
     let data = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&data).ok()
 }
 
-/// Load a single cached file diff by path.
-/// Returns `None` if the diff file is missing or unreadable.
-pub fn load_cached_file_diff(
-    location: ProjectLocation,
-    project_id: &str,
-    branch_id: &str,
+/// Read one file's diff from the branch entry under `branch_dir` for
+/// `head_sha` against `base_branch`.
+fn load_branch_entry_file_diff(
+    branch_dir: &Path,
+    base_branch: &str,
     head_sha: &str,
     file_path: &str,
 ) -> Option<git_diff::FileDiff> {
     let key = path_to_cache_key(file_path);
-    let path = branch_cache_dir(location, project_id, branch_id)?
-        .join(head_sha)
+    let path = branch_dir
+        .join(branch_entry_name(base_branch, head_sha))
         .join("diffs")
         .join(format!("{key}.json"));
     let data = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&data).ok()
 }
 
-/// Remove all cached SHA directories for a branch except the one for `keep_sha`.
-pub fn cleanup_old_caches(
-    location: ProjectLocation,
-    project_id: &str,
-    branch_id: &str,
-    keep_sha: &str,
-) -> Result<()> {
-    let dir = branch_cache_dir(location, project_id, branch_id)
-        .ok_or_else(|| anyhow::anyhow!("could not determine cache directory"))?;
-    if !dir.exists() {
+/// Remove every branch entry under `branch_dir` except the one for
+/// `keep_sha` against `base_branch`.
+fn remove_other_branch_entries(branch_dir: &Path, base_branch: &str, keep_sha: &str) -> Result<()> {
+    if !branch_dir.exists() {
         return Ok(());
     }
-    for entry in std::fs::read_dir(&dir)? {
+    let keep = branch_entry_name(base_branch, keep_sha);
+    for entry in std::fs::read_dir(branch_dir)? {
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
@@ -215,7 +229,7 @@ pub fn cleanup_old_caches(
                 continue;
             }
         };
-        if is_dir && entry.file_name() != *keep_sha {
+        if is_dir && entry.file_name() != *keep {
             if let Err(e) = std::fs::remove_dir_all(entry.path()) {
                 log::warn!(
                     "Diff cache: failed to remove stale cache {:?}: {e}",
@@ -225,6 +239,66 @@ pub fn cleanup_old_caches(
         }
     }
     Ok(())
+}
+
+/// Persist a branch cache entry to disk under
+/// `<cache_dir>/branch/<head_sha>-<base_key>/`, for the diff of the head in
+/// `index` against `base_branch`.
+pub fn save_cache(
+    location: ProjectLocation,
+    project_id: &str,
+    base_branch: &str,
+    index: &CachedBranchIndex,
+    file_diffs: &HashMap<String, git_diff::FileDiff>,
+) -> Result<()> {
+    let branch_dir = branch_cache_dir(location, project_id, &index.branch_id)
+        .ok_or_else(|| anyhow::anyhow!("could not determine cache directory"))?;
+    save_branch_entry(&branch_dir, base_branch, index, file_diffs)
+}
+
+/// Load the cache index for a branch at a given head SHA, as diffed against
+/// `base_branch`.
+/// Returns `None` if the index file is missing or unreadable. An entry
+/// collected against another base is missing under this one.
+pub fn load_cache_index(
+    location: ProjectLocation,
+    project_id: &str,
+    branch_id: &str,
+    base_branch: &str,
+    head_sha: &str,
+) -> Option<CachedBranchIndex> {
+    let branch_dir = branch_cache_dir(location, project_id, branch_id)?;
+    load_branch_entry_index(&branch_dir, base_branch, head_sha)
+}
+
+/// Load a single cached file diff by path, from the entry for `head_sha` as
+/// diffed against `base_branch`.
+/// Returns `None` if the diff file is missing or unreadable.
+pub fn load_cached_file_diff(
+    location: ProjectLocation,
+    project_id: &str,
+    branch_id: &str,
+    base_branch: &str,
+    head_sha: &str,
+    file_path: &str,
+) -> Option<git_diff::FileDiff> {
+    let branch_dir = branch_cache_dir(location, project_id, branch_id)?;
+    load_branch_entry_file_diff(&branch_dir, base_branch, head_sha, file_path)
+}
+
+/// Remove all cached branch entries for a branch except the one for
+/// `keep_sha` against `base_branch`. That takes the entries of other heads,
+/// of the same head under another base, and of the layout that had no base.
+pub fn cleanup_old_caches(
+    location: ProjectLocation,
+    project_id: &str,
+    branch_id: &str,
+    base_branch: &str,
+    keep_sha: &str,
+) -> Result<()> {
+    let dir = branch_cache_dir(location, project_id, branch_id)
+        .ok_or_else(|| anyhow::anyhow!("could not determine cache directory"))?;
+    remove_other_branch_entries(&dir, base_branch, keep_sha)
 }
 
 /// Delete the entire cache directory for a branch.
@@ -684,6 +758,9 @@ pub fn collect_branch_diff(
 /// Executes the collection script, saves branch and commit caches to disk,
 /// cleans up stale entries, and returns the results so the caller can serve
 /// them immediately.
+///
+/// The branch entry is stored under `base_branch` as well as the head, so a
+/// reader must name the base this was collected against to be served it.
 #[allow(clippy::too_many_arguments)]
 pub fn collect_and_cache(
     location: ProjectLocation,
@@ -713,9 +790,9 @@ pub fn collect_and_cache(
 
     let sha = index.head_sha.clone();
     let num_diffs = file_diffs.len();
-    save_cache(location, project_id, &index, &file_diffs)?;
+    save_cache(location, project_id, base_branch, &index, &file_diffs)?;
 
-    if let Err(e) = cleanup_old_caches(location, project_id, branch_id, &sha) {
+    if let Err(e) = cleanup_old_caches(location, project_id, branch_id, base_branch, &sha) {
         log::warn!("Diff cache: cleanup failed: {e}");
     }
 
@@ -811,59 +888,4 @@ fn cache_branch_diff_background(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cached_branch_index_deserializes_summaries_without_line_stats() {
-        let json = r#"{
-            "branch_id": "branch-1",
-            "base_sha": "base",
-            "head_sha": "head",
-            "files": [
-                { "before": "src/old.ts", "after": "src/new.ts" }
-            ],
-            "cached_at": 0
-        }"#;
-
-        let index: CachedBranchIndex = serde_json::from_str(json).unwrap();
-        assert_eq!(index.files.len(), 1);
-        assert_eq!(index.files[0].added_lines, None);
-        assert_eq!(index.files[0].deleted_lines, None);
-    }
-
-    #[test]
-    fn line_stats_from_patch_counts_text_changes() {
-        let patch = "\
-diff --git a/file.txt b/file.txt
---- a/file.txt
-+++ b/file.txt
-@@ -1,2 +1,3 @@
--old
-+new
-+added
- unchanged";
-
-        let before = Some(git_diff::File {
-            path: "file.txt".to_string(),
-            content: git_diff::FileContent::Text { lines: vec![] },
-        });
-        let after = before.clone();
-
-        assert_eq!(
-            line_stats_from_patch(patch, &before, &after),
-            (Some(2), Some(1))
-        );
-    }
-
-    #[test]
-    fn line_stats_from_patch_skips_binary_content() {
-        let before = Some(git_diff::File {
-            path: "image.png".to_string(),
-            content: git_diff::FileContent::Binary,
-        });
-        let after = before.clone();
-
-        assert_eq!(line_stats_from_patch("", &before, &after), (None, None));
-    }
-}
+mod tests;

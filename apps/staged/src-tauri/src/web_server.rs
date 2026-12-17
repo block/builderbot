@@ -1892,6 +1892,7 @@ pub(crate) async fn dispatch(
                             independent_phase: None,
                             session_provider: None,
                             resumes_conversation: false,
+                            waits_on_branch: None,
                             rate_limit_resets_at: None,
                             rate_limit_kind: None,
                             will_auto_resume: false,
@@ -2136,14 +2137,18 @@ pub(crate) async fn dispatch(
             blocking_json(move || -> Result<_, String> {
                 crate::project_transfer::ensure_project_not_transferring(&project_id)?;
 
-                let mut branch = crate::store::Branch::new(&project_id, &branch_name, &base_branch);
-                if let Some(pr) = pr_number {
-                    branch = branch.with_pr(pr);
-                }
-                if let Some(ref repo_id) = project_repo_id {
-                    branch = branch.with_project_repo(repo_id);
-                }
-                store.create_branch(&branch).map_err(|e| e.to_string())?;
+                // The one write the desktop command makes, so a base is
+                // stored as `origin/<name>` whichever way it was sent.
+                let branch = crate::branches::create_row::create_branch_row(
+                    &store,
+                    crate::branches::create_row::NewBranchRow {
+                        project_id: &project_id,
+                        branch_name: &branch_name,
+                        base_branch: &base_branch,
+                        pr_number,
+                        project_repo_id: project_repo_id.as_deref(),
+                    },
+                )?;
                 let workdir = store.get_workdir_for_branch(&branch.id).ok().flatten();
                 let enriched =
                     crate::branches::to_branch_with_workdir_public(branch, workdir.map(|w| w.path));
@@ -4056,6 +4061,41 @@ pub(crate) async fn dispatch(
                 crate::pr_detection::link_branch_pr_impl(store, branch_id, pr_number).await?;
             Ok(serde_json::to_value(linked).unwrap())
         }
+        "change_branch_base" => {
+            let store = get_store(store_mutex)?;
+            let branch_id: String = arg(&args, "branchId")?;
+            let base_branch: String = arg(&args, "baseBranch")?;
+            // One handoff to the blocking pool, which runs to its end: a
+            // browser that goes away after GitHub was retargeted still
+            // leaves the base written.
+            blocking_json(move || {
+                crate::prs::change_base_of_branch(&store, &branch_id, &base_branch)
+            })
+            .await
+        }
+        "plan_restack_children" => {
+            let store = get_store(store_mutex)?;
+            let branch_id: String = arg(&args, "branchId")?;
+            blocking_json(move || crate::prs::plan_restack_of_children(&store, &branch_id)).await
+        }
+        "restack_children" => {
+            let store = get_store(store_mutex)?;
+            let branch_id: String = arg(&args, "branchId")?;
+            let provider: Option<String> = opt_arg(&args, "provider")?;
+            let app_handle = app_handle.clone();
+            // One handoff to the blocking pool, which runs to its end: every
+            // row is queued and every branch kicked whether or not the
+            // browser is still there for the answer.
+            blocking_json(move || {
+                crate::prs::queue_restack_of_children(
+                    &store,
+                    &app_handle,
+                    &branch_id,
+                    provider.as_deref(),
+                )
+            })
+            .await
+        }
         "refresh_pr_status" => {
             let store = get_store(store_mutex)?;
             let branch_id: String = arg(&args, "branchId")?;
@@ -4083,6 +4123,7 @@ pub(crate) async fn dispatch(
                 branch_id,
                 pr_number,
                 github_repo,
+                base_branch,
             } in branches_with_prs
             {
                 let pr_result = {
@@ -4104,6 +4145,7 @@ pub(crate) async fn dispatch(
                             app_handle,
                             &branch_id,
                             pr_number,
+                            &base_branch,
                             pr_status,
                             store::StoreLane::Foreground,
                         )

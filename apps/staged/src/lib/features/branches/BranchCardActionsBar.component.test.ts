@@ -118,11 +118,12 @@ describe('BranchCardActionsBar menu', () => {
     expect(onDelete).not.toHaveBeenCalled();
   });
 
-  it('leaves "Add Branch…" out where the project cannot take another branch', () => {
+  it('leaves "Add Branch…" and the stack entries out without their callbacks', () => {
     mountBar({ onDelete: vi.fn() });
 
     expect(item('Add Branch…')).toBeUndefined();
-    // The rest of the branch's entries are as they were.
+    // No "New Branch on Top…", "Restack Children…" or "Change Base…" either,
+    // and the rest of the branch's entries are as they were.
     expect(items().map((entry) => entry.textContent?.trim())).toEqual([
       'Copy Worktree Path',
       'Rename Branch',
@@ -130,6 +131,31 @@ describe('BranchCardActionsBar menu', () => {
       'Rebase Branch',
       'Delete Branch',
     ]);
+  });
+
+  it('opens "Change Base…" for the branch, after "Move to Project…"', () => {
+    const onChangeBase = vi.fn();
+    const onDelete = vi.fn();
+    mountBar({ onChangeBase, onDelete });
+
+    expect(items().map((entry) => entry.textContent?.trim())).toEqual([
+      'Copy Worktree Path',
+      'Rename Branch',
+      'Move to Project…',
+      'Change Base…',
+      'Rebase Branch',
+      'Delete Branch',
+    ]);
+    item('Change Base…')!.click();
+
+    expect(onChangeBase).toHaveBeenCalledTimes(1);
+    expect(onDelete).not.toHaveBeenCalled();
+  });
+
+  it('offers "Change Base…" and "Restack Children…" for a remote branch too', () => {
+    mountBar({ onChangeBase: vi.fn(), onRestackChildren: vi.fn(), isLocal: false, isRemote: true });
+    expect(item('Change Base…')).toBeDefined();
+    expect(item('Restack Children…')).toBeDefined();
   });
 
   it('deletes the branch, not the repository, from "Delete Branch"', () => {
@@ -142,8 +168,158 @@ describe('BranchCardActionsBar menu', () => {
     expect(onDelete).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps "Add Branch…" out of the menu of a branch still being set up', () => {
-    mountBar({ isSettingUp: true, onAddBranch: vi.fn(), onDelete: vi.fn() });
+  // A branch that carries commits of its parent is restacked by its
+  // rebase, and cannot be squashed until it has been.
+  describe('for a branch that carries commits of its parent', () => {
+    const restack = {
+      title: 'Restack onto main: what stays behind.',
+      squashBlockedReason: 'Restack first. Why.',
+    };
+
+    it('calls the rebase a restack and says what stays behind', () => {
+      const onRebaseBranch = vi.fn();
+      mountBar({ onDelete: vi.fn(), onRebaseBranch, restack });
+
+      expect(item('Rebase Branch')).toBeUndefined();
+      const entry = item('Restack Branch')!;
+      expect(entry.title).toBe(restack.title);
+      expect(entry.disabled).toBe(false);
+      entry.click();
+
+      expect(onRebaseBranch).toHaveBeenCalledTimes(1);
+    });
+
+    it('holds the squash until the restack, with the reason', () => {
+      const onSquashCommits = vi.fn();
+      mountBar({ onDelete: vi.fn(), onSquashCommits, restack, commitCount: 3 });
+
+      const entry = item('Squash Commits')!;
+      expect(entry.disabled).toBe(true);
+      expect(entry.title).toBe(restack.squashBlockedReason);
+      entry.click();
+
+      expect(onSquashCommits).not.toHaveBeenCalled();
+    });
+
+    // A merged pull request's commits that git could not place: the rebase
+    // is a plain one, and the squash waits for it.
+    it('holds the squash for a rebase when git shows nothing about a merged head', () => {
+      const onSquashCommits = vi.fn();
+      const onRebaseBranch = vi.fn();
+      mountBar({
+        onDelete: vi.fn(),
+        onSquashCommits,
+        onRebaseBranch,
+        squashBlockedReason: 'Rebase first. Why.',
+        commitCount: 3,
+      });
+
+      const squash = item('Squash Commits')!;
+      expect(squash.disabled).toBe(true);
+      expect(squash.title).toBe('Rebase first. Why.');
+      squash.click();
+      expect(onSquashCommits).not.toHaveBeenCalled();
+
+      expect(item('Restack Branch')).toBeUndefined();
+      const rebase = item('Rebase Branch')!;
+      expect(rebase.disabled).toBe(false);
+      expect(rebase.title).toMatch(/^Rebase onto the base branch\. Merge commits/);
+      rebase.click();
+      expect(onRebaseBranch).toHaveBeenCalledTimes(1);
+    });
+
+    it("says the restack's reason when the branch has both", () => {
+      mountBar({
+        onDelete: vi.fn(),
+        restack,
+        squashBlockedReason: 'Rebase first. Why.',
+        commitCount: 3,
+      });
+
+      expect(item('Squash Commits')!.title).toBe(restack.squashBlockedReason);
+    });
+
+    it('leaves both as they were for any other branch', () => {
+      const onSquashCommits = vi.fn();
+      mountBar({ onDelete: vi.fn(), onSquashCommits, commitCount: 3 });
+
+      expect(item('Restack Branch')).toBeUndefined();
+      expect(item('Rebase Branch')!.title).toMatch(/^Rebase onto the base branch\. Merge commits/);
+      const squash = item('Squash Commits')!;
+      expect(squash.disabled).toBe(false);
+      expect(squash.title).toBe('');
+      squash.click();
+
+      expect(onSquashCommits).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // "New Branch on Top…" starts a branch stacked on this card's branch.
+  describe('"New Branch on Top…"', () => {
+    it('asks for a branch on top of this one, after "Add Branch…"', () => {
+      const onAddBranch = vi.fn();
+      const onNewBranchOnTop = vi.fn();
+      mountBar({ onAddBranch, onNewBranchOnTop, onDelete: vi.fn() });
+
+      const labels = items().map((entry) => entry.textContent?.trim());
+      expect(labels.indexOf('New Branch on Top…')).toBe(labels.indexOf('Add Branch…') + 1);
+      const entry = item('New Branch on Top…')!;
+      expect(entry.disabled).toBe(false);
+      expect(entry.title).toBe(
+        'Add a branch stacked on this one: it starts from this branch on origin, in its own worktree.'
+      );
+      entry.click();
+
+      expect(onNewBranchOnTop).toHaveBeenCalledTimes(1);
+      expect(onAddBranch).not.toHaveBeenCalled();
+    });
+
+    it('is held, with the reason, on a branch nothing can be stacked on', () => {
+      const onNewBranchOnTop = vi.fn();
+      const reason =
+        'Pull request #7 is merged. Add the new branch on the branch it was merged into.';
+      mountBar({ onNewBranchOnTop, newBranchOnTopBlocker: reason, onDelete: vi.fn() });
+
+      const entry = item('New Branch on Top…')!;
+      expect(entry.disabled).toBe(true);
+      expect(entry.title).toBe(reason);
+      entry.click();
+
+      expect(onNewBranchOnTop).not.toHaveBeenCalled();
+    });
+  });
+
+  // "Restack Children…" opens the offer to restack and force-push the
+  // branches stacked on this card's branch. It queues nothing itself.
+  describe('"Restack Children…"', () => {
+    it('opens the offer for a branch that has branches stacked on it, after its own rebase', () => {
+      const onRestackChildren = vi.fn();
+      const onRebaseBranch = vi.fn();
+      mountBar({ onRestackChildren, onRebaseBranch, onDelete: vi.fn() });
+
+      const labels = items().map((entry) => entry.textContent?.trim());
+      expect(labels.indexOf('Restack Children…')).toBe(labels.indexOf('Rebase Branch') + 1);
+      const entry = item('Restack Children…')!;
+      expect(entry.disabled).toBe(false);
+      expect(entry.title).toBe(
+        'Restack and force-push the branches stacked on this one, each once the branch under it has been pushed. Nothing is queued until you confirm.'
+      );
+      entry.click();
+
+      expect(onRestackChildren).toHaveBeenCalledTimes(1);
+      expect(onRebaseBranch).not.toHaveBeenCalled();
+    });
+  });
+
+  it('keeps "Add Branch…" and the stack entries out of the menu of a branch still being set up', () => {
+    mountBar({
+      isSettingUp: true,
+      onAddBranch: vi.fn(),
+      onChangeBase: vi.fn(),
+      onNewBranchOnTop: vi.fn(),
+      onRestackChildren: vi.fn(),
+      onDelete: vi.fn(),
+    });
 
     expect(items().map((entry) => entry.textContent?.trim())).toEqual(['Delete Branch']);
   });

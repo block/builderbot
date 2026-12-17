@@ -5,6 +5,12 @@ use uuid::Uuid;
 
 use crate::git::strip_git_env;
 
+pub mod default_branch_checkout;
+pub mod stack_chain;
+pub mod stack_project;
+pub mod stack_repos;
+pub mod stack_worktrees;
+
 /// A temporary git repository for use in tests.
 ///
 /// Creates a fresh git repo in a temp directory and cleans it up on drop.

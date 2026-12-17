@@ -685,6 +685,140 @@ describe('AddRepoModal', () => {
       expect(dialog().querySelector('.repo-name')).toBeNull();
     });
 
+    // A card's "New Branch on Top…": the dialog opens on the card's
+    // repository with the card's branch as the base. The form has no base
+    // field, so the base is said under the form and sent with the branch.
+    describe('opened for a new branch on top of a project branch', () => {
+      const onFeatureA = {
+        ...project,
+        initialRepo: { nameWithOwner: 'acme/widgets' },
+        stackOn: { projectRepoId: widgets.id, branchName: 'feature-a', base: 'feature-a' },
+      };
+
+      it('opens on the repo with the parent as the base, and sends it', async () => {
+        const props = await open(onFeatureA, { chipCount: 0 });
+
+        expect(title()).toBe('New Branch on Top');
+        expect(dialog().querySelector('.repo-name')?.textContent).toBe('acme/widgets');
+        // The wording is `stackOnBase`'s (repoBranches.test.ts).
+        expect(hint()).toContain("Stacked on 'feature-a'");
+        expect(branchBadge()).toBe('Required');
+        expect(submitButton().disabled).toBe(true);
+
+        await typeBranch('feature-b');
+        expect(submitButton().textContent?.trim()).toBe('Add Branch');
+        submitButton().click();
+
+        await vi.waitFor(() => expect(props.onBranchAdded).toHaveBeenCalledTimes(1));
+        const [repo, selection] = props.onBranchAdded.mock.calls[0];
+        expect(repo.id).toBe(widgets.id);
+        expect(selection).toMatchObject({
+          nameWithOwner: 'acme/widgets',
+          branchName: 'feature-b',
+          // Not the repository's default branch, which the form looked up.
+          defaultBranch: 'feature-a',
+        });
+        expect(commands.detectDefaultBranch).toHaveBeenCalledWith('acme/widgets');
+        expect(props.onAdded).not.toHaveBeenCalled();
+      });
+
+      it('keeps the base GitHub has for a pull request, and says so', async () => {
+        commands.getPrForRepo.mockResolvedValue({
+          number: 9,
+          title: 'Sprockets',
+          body: '',
+          author: 'someone',
+          baseRef: 'main',
+          headRef: 'feature-c',
+          headRepo: 'acme/widgets',
+          draft: false,
+          updatedAt: '2026-01-01T00:00:00Z',
+        });
+        const props = await open(
+          { ...onFeatureA, initialRepo: { nameWithOwner: 'acme/widgets', prNumber: 9 } },
+          { chipCount: 0 }
+        );
+
+        await vi.waitFor(() => expect(hint()).toContain('Pull request #9 targets main'));
+        // The title follows the base the branch gets. It read "New Branch
+        // on Top" over a line that said the branch is not on top.
+        expect(title()).toBe('Add Branch');
+        await vi.waitFor(() => expect(submitButton().disabled).toBe(false));
+        submitButton().click();
+
+        await vi.waitFor(() => expect(props.onBranchAdded).toHaveBeenCalledTimes(1));
+        expect(props.onBranchAdded.mock.calls[0][1]).toMatchObject({
+          branchName: 'feature-c',
+          prNumber: 9,
+          defaultBranch: 'main',
+        });
+      });
+
+      it('is still titled New Branch on Top for a pull request that targets the parent', async () => {
+        commands.getPrForRepo.mockResolvedValue({
+          number: 9,
+          title: 'Sprockets',
+          body: '',
+          author: 'someone',
+          baseRef: 'feature-a',
+          headRef: 'feature-c',
+          headRepo: 'acme/widgets',
+          draft: false,
+          updatedAt: '2026-01-01T00:00:00Z',
+        });
+        await open(
+          { ...onFeatureA, initialRepo: { nameWithOwner: 'acme/widgets', prNumber: 9 } },
+          { chipCount: 0 }
+        );
+
+        await vi.waitFor(() => expect(hint()).toContain('Pull request #9 targets feature-a'));
+        expect(title()).toBe('New Branch on Top');
+      });
+
+      it('drops the base when the form leaves the repo row the parent is on', async () => {
+        commands.validateSubpath.mockResolvedValue(true);
+        const props = await open(onFeatureA, { chipCount: 0 });
+        expect(title()).toBe('New Branch on Top');
+
+        await typeSubpath('packages/app');
+
+        expect(title()).toBe('Add Repository');
+        expect(hint()).toBeNull();
+        addButton().click();
+
+        await vi.waitFor(() => expect(props.onAdded).toHaveBeenCalledTimes(1));
+        expect(props.onAdded.mock.calls[0][0]).toMatchObject({
+          nameWithOwner: 'acme/widgets',
+          subpath: 'packages/app',
+          defaultBranch: 'main',
+        });
+        expect(props.onBranchAdded).not.toHaveBeenCalled();
+      });
+
+      it('opens as a plain Add Branch when the next card asks for one', async () => {
+        const props = await open(onFeatureA, { chipCount: 0 });
+        expect(title()).toBe('New Branch on Top');
+
+        props.open = false;
+        flushSync();
+        await settle();
+        await vi.waitFor(() =>
+          expect(document.querySelector('[data-slot="dialog-content"]')).toBeNull()
+        );
+
+        props.stackOn = null;
+        props.open = true;
+        flushSync();
+        await settle();
+
+        await vi.waitFor(() => expect(title()).toBe('Add Branch'));
+        await typeBranch('feature-b');
+        submitButton().click();
+        await vi.waitFor(() => expect(props.onBranchAdded).toHaveBeenCalledTimes(1));
+        expect(props.onBranchAdded.mock.calls[0][1].defaultBranch).toBe('main');
+      });
+    });
+
     describe('in a remote project, whose workspace has one checkout per repository', () => {
       it('refuses the repo, and says why', async () => {
         const props = await open(

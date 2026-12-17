@@ -21,8 +21,9 @@ import {
   isMaybeTextFile,
   isPushRejectedNonFastForward,
   MAX_CONSECUTIVE_POLL_FAILURES,
+  stackBaseCapsule,
 } from './branchCardHelpers';
-import type { PipelineExecution } from '../../types';
+import type { BranchStack, PipelineExecution } from '../../types';
 
 describe('extractPrUrl', () => {
   it('returns the canonical GitHub PR URL from a PR_URL marker', () => {
@@ -468,6 +469,62 @@ describe('headerBranchLabel / headerBranchTitle', () => {
     expect(headerBranchTitle('feature-x-2', 'origin/feature-x')).toBe(
       'feature-x-2 → origin/feature-x (pushes to origin/feature-x)'
     );
+  });
+});
+
+describe('stackBaseCapsule', () => {
+  function stack(extra: Partial<BranchStack> = {}): BranchStack {
+    return {
+      parentBranchId: null,
+      externalBase: null,
+      depth: 0,
+      position: 0,
+      cycle: false,
+      ...extra,
+    };
+  }
+
+  it('leaves the capsule of a root, or of a branch read without a stack link, as the plain base', () => {
+    expect(stackBaseCapsule({ baseBranch: 'origin/main', stack: stack() }, null)).toBeNull();
+    expect(stackBaseCapsule({ baseBranch: 'origin/feat-auth-api' }, null)).toBeNull();
+  });
+
+  it('names the project branch a branch is stacked on, with its pull request', () => {
+    const child = {
+      baseBranch: 'origin/feat-auth-api',
+      stack: stack({ parentBranchId: 'api', depth: 1 }),
+    };
+    expect(stackBaseCapsule(child, { prNumber: 101 })).toEqual({
+      kind: 'parent',
+      label: 'feat-auth-api',
+      title: 'Stacked on feat-auth-api (PR #101)',
+    });
+  });
+
+  it('leaves the pull request out for a parent that has none', () => {
+    const child = {
+      baseBranch: 'origin/feat-auth-api',
+      stack: stack({ parentBranchId: 'api', depth: 1 }),
+    };
+    expect(stackBaseCapsule(child, { prNumber: null })).toEqual({
+      kind: 'parent',
+      label: 'feat-auth-api',
+      title: 'Stacked on feat-auth-api',
+    });
+    // The parent is not in the list for the moment: still stacked, by name.
+    expect(stackBaseCapsule(child, null)?.title).toBe('Stacked on feat-auth-api');
+  });
+
+  it('says a base the project does not have is not in the project', () => {
+    const child = {
+      baseBranch: 'origin/release/2.0',
+      stack: stack({ externalBase: 'release/2.0' }),
+    };
+    expect(stackBaseCapsule(child, null)).toEqual({
+      kind: 'external',
+      label: 'release/2.0 · not in project',
+      title: 'Stacked on release/2.0, a branch this project does not have',
+    });
   });
 });
 

@@ -5,10 +5,13 @@ import type { Branch, ProjectRepo } from '../../types';
 // The card's delete, from the confirmation to the backend call, with the
 // real alert dialog chrome. A project can hold several branches of one
 // repository: the delete takes the one branch, and the dialog says when the
-// repository goes with it.
+// repository goes with it. The branches stacked on the branch stay as well:
+// the dialog lists them, and offers to retarget them first when the branch's
+// pull request is merged.
 
 const mocks = vi.hoisted(() => ({
   deleteBranch: vi.fn<(branchId: string) => Promise<void>>(),
+  changeBranchBase: vi.fn<(branchId: string, baseBranch: string) => Promise<string>>(),
   removeProjectRepo: vi.fn<(projectId: string, projectRepoId: string) => Promise<void>>(),
   refreshProject: vi.fn<(projectId: string) => Promise<boolean>>(),
   clearBranchState: vi.fn<(branchId: string) => void>(),
@@ -16,6 +19,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../../api/commands', () => ({
   deleteBranch: mocks.deleteBranch,
+  changeBranchBase: mocks.changeBranchBase,
   removeProjectRepo: mocks.removeProjectRepo,
 }));
 vi.mock('../../stores/projectsData.svelte', () => ({
@@ -122,6 +126,7 @@ beforeEach(() => {
     }
   );
   mocks.deleteBranch.mockReset().mockResolvedValue(undefined);
+  mocks.changeBranchBase.mockReset().mockResolvedValue('origin/main');
   mocks.removeProjectRepo.mockReset().mockResolvedValue(undefined);
   mocks.refreshProject.mockReset().mockResolvedValue(true);
   mocks.clearBranchState.mockReset();
@@ -229,6 +234,201 @@ describe('DeleteBranchDialog', () => {
     expect(mocks.refreshProject).not.toHaveBeenCalled();
     expect(mocks.clearBranchState).toHaveBeenCalledExactlyOnceWith('b1');
     expect(logged).toHaveBeenCalled();
+  });
+});
+
+describe('DeleteBranchDialog, for a branch other branches are stacked on', () => {
+  function stackedOn(
+    id: string,
+    parentBranchId: string | null,
+    position: number,
+    overrides: Partial<Branch> = {}
+  ): Branch {
+    return branch({
+      id,
+      branchName: id,
+      baseBranch: parentBranchId ? `origin/${parentBranchId}` : 'origin/main',
+      createdAt: position,
+      worktreePath: `/wt/${id}`,
+      stack: { parentBranchId, externalBase: null, depth: 0, position, cycle: false },
+      ...overrides,
+    });
+  }
+
+  // main ← feat-a ← feat-b ← feat-d
+  //               ← feat-c
+  const parent = stackedOn('feat-a', null, 0, { prNumber: 101, prState: 'OPEN' });
+  const mergedParent = { ...parent, prState: 'MERGED' };
+  const childB = stackedOn('feat-b', 'feat-a', 1, { prNumber: 102, prState: 'OPEN' });
+  const grandchild = stackedOn('feat-d', 'feat-b', 2);
+  const childC = stackedOn('feat-c', 'feat-a', 3);
+
+  async function requestDeleteOf(target: Branch, others: Branch[]) {
+    deletion.request(target, [target, ...others], [repo()]);
+    flushSync();
+    await settle();
+  }
+
+  function notice(): HTMLElement | null {
+    return document.querySelector<HTMLElement>('[data-delete-stack-notice]');
+  }
+
+  function noticeText(): string {
+    return (notice()?.textContent ?? '').replace(/\s+/g, ' ').trim();
+  }
+
+  function childRows(): string[] {
+    return [...document.querySelectorAll<HTMLElement>('[data-stacked-child]')].map((row) =>
+      (row.textContent ?? '').replace(/\s+/g, ' ').trim()
+    );
+  }
+
+  function retargetButton(): HTMLButtonElement | null {
+    return notice()?.querySelector<HTMLButtonElement>('button') ?? null;
+  }
+
+  it('has no stack notice for a branch nothing is stacked on', async () => {
+    await requestDeleteOf(childC, [parent, childB]);
+
+    expect(dialogText()).toContain('Delete branch "feat-c"?');
+    expect(notice()).toBeNull();
+  });
+
+  it('lists the branches stacked on it, and deletes it with them left as they are', async () => {
+    await requestDeleteOf(parent, [grandchild, childC, childB]);
+
+    // The wording is deletedParentCopy's, tested in stackChildren.test.ts.
+    expect(noticeText()).toContain('2 branches are stacked on this branch:');
+    // Its children, oldest first. The branch stacked on a child is not one.
+    expect(childRows()).toEqual(['feat-b PR #102', 'feat-c']);
+    expect(noticeText()).toContain('They stay based on feat-a');
+    // Its pull request is open: there is nothing to retarget them to.
+    expect(retargetButton()).toBeNull();
+
+    buttonNamed('Delete').click();
+    flushSync();
+    await settle();
+
+    expect(mocks.deleteBranch).toHaveBeenCalledExactlyOnceWith('feat-a');
+    expect(mocks.changeBranchBase).not.toHaveBeenCalled();
+  });
+
+  it('offers a retarget once its pull request is merged, one child at a time, with the dialog held open', async () => {
+    const finish: (() => void)[] = [];
+    mocks.changeBranchBase.mockImplementation(
+      () => new Promise<string>((resolve) => finish.push(() => resolve('origin/main')))
+    );
+    await requestDeleteOf(mergedParent, [childB, childC]);
+
+    expect(noticeText()).toContain('can be retargeted to main first');
+    expect(retargetButton()?.textContent?.trim()).toBe('Retarget to main');
+    // The delete is never held back by the offer.
+    expect(buttonNamed('Delete').disabled).toBe(false);
+    expect(mocks.changeBranchBase).not.toHaveBeenCalled();
+
+    retargetButton()!.click();
+    flushSync();
+    await settle();
+
+    // One at a time. Nothing is deleted or dismissed while it runs.
+    expect(mocks.changeBranchBase.mock.calls).toEqual([['feat-b', 'main']]);
+    expect(retargetButton()?.disabled).toBe(true);
+    expect(retargetButton()?.textContent?.trim()).toBe('Retargeting...');
+    expect(buttonNamed('Delete').disabled).toBe(true);
+    expect(buttonNamed('Cancel').disabled).toBe(true);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    flushSync();
+    await settle();
+    expect(dialog()).not.toBeNull();
+
+    finish[0]();
+    await settle();
+    expect(mocks.changeBranchBase.mock.calls).toEqual([
+      ['feat-b', 'main'],
+      ['feat-c', 'main'],
+    ]);
+    finish[1]();
+    await settle();
+
+    expect(childRows()).toEqual(['feat-b PR #102 now based on main', 'feat-c now based on main']);
+    expect(noticeText()).toContain('They are now based on main.');
+    expect(noticeText()).toContain('A card that then shows "contains merged #101"');
+    expect(retargetButton()).toBeNull();
+    expect(mocks.deleteBranch).not.toHaveBeenCalled();
+
+    // The delete is still the user's to make.
+    buttonNamed('Delete').click();
+    flushSync();
+    await settle();
+    expect(mocks.deleteBranch).toHaveBeenCalledExactlyOnceWith('feat-a');
+  });
+
+  it('shows a refusal beside its branch, goes on to the next, and retries only it', async () => {
+    mocks.changeBranchBase.mockImplementation(async (branchId) => {
+      if (branchId === 'feat-b') throw new Error('GitHub refused to retarget PR #102');
+      return 'origin/main';
+    });
+    await requestDeleteOf(mergedParent, [childB, childC]);
+
+    retargetButton()!.click();
+    flushSync();
+    await settle();
+
+    expect(childRows()).toEqual([
+      'feat-b PR #102 GitHub refused to retarget PR #102',
+      'feat-c now based on main',
+    ]);
+    expect(noticeText()).toContain('1 of 2 could not be retargeted.');
+    expect(retargetButton()?.textContent?.trim()).toBe('Retry');
+    expect(buttonNamed('Delete').disabled).toBe(false);
+
+    mocks.changeBranchBase.mockReset().mockResolvedValue('origin/main');
+    retargetButton()!.click();
+    flushSync();
+    await settle();
+
+    expect(mocks.changeBranchBase.mock.calls).toEqual([['feat-b', 'main']]);
+    expect(childRows()).toEqual(['feat-b PR #102 now based on main', 'feat-c now based on main']);
+    expect(retargetButton()).toBeNull();
+  });
+
+  it('forgets the results when the dialog is opened again', async () => {
+    await requestDeleteOf(mergedParent, [childB]);
+    retargetButton()!.click();
+    flushSync();
+    await settle();
+    expect(childRows()).toEqual(['feat-b PR #102 now based on main']);
+
+    buttonNamed('Cancel').click();
+    flushSync();
+    await settle();
+    expect(dialog()).toBeNull();
+
+    await requestDeleteOf(mergedParent, [childB]);
+    expect(childRows()).toEqual(['feat-b PR #102']);
+    expect(retargetButton()?.textContent?.trim()).toBe('Retarget to main');
+  });
+
+  it('stops retargeting when the view closes the dialog under it', async () => {
+    let finishFirst!: () => void;
+    mocks.changeBranchBase.mockImplementationOnce(
+      () => new Promise<string>((resolve) => (finishFirst = () => resolve('origin/main')))
+    );
+    await requestDeleteOf(mergedParent, [childB, childC]);
+    retargetButton()!.click();
+    flushSync();
+    await settle();
+
+    // The project view going off screen cancels the confirmation.
+    deletion.cancel();
+    flushSync();
+    finishFirst();
+    await settle();
+
+    expect(dialog()).toBeNull();
+    expect(mocks.changeBranchBase).toHaveBeenCalledExactlyOnceWith('feat-b', 'main');
+    expect(deletion.retargeting).toBe(false);
+    expect(deletion.retargetOutcomes.size).toBe(0);
   });
 });
 

@@ -15,8 +15,30 @@
 //! back on the branch, and the branch has to contain the ref it was rebased
 //! onto.
 //!
+//!
+//! "Restack children" uses the same edge across branches. A branch's restack
+//! waits for the push of the branch it is stacked on, since it is restacked
+//! onto that branch as origin has it. Three things differ for a dependency
+//! on another branch:
+//!
+//! - **What a `completed` push proves.** A push that failed for a reason
+//!   other than a rejection is handed to the agent, and that turn ends
+//!   `completed` whether or not the agent pushed. So the pushed branch's
+//!   checkout is asked: it must have no commits origin lacks.
+//! - **Who starts the row.** The end of the dependency drains the
+//!   dependency's branch, not the one the row waits on. The queue kicker
+//!   looks for such rows after every drain and kicks their branches
+//!   (`BranchQueueKicker::wake_rows_with_ended_dependency`).
+//! - **Who skips the rows behind a skipped row.** On one branch the drain
+//!   that skips a row goes on to the next. Here the rows behind are on other
+//!   branches, so a skip settles everything queued behind the row at once
+//!   ([`skip_dependent_session`]), down the whole stack, and kicks the
+//!   branches it touched. A sibling's rows wait on another session and are
+//!   left alone.
+//!
 //! [`PipelineExecution::depends_on_session_id`]: crate::store::PipelineExecution::depends_on_session_id
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::session_runner::SessionStatusEvent;
@@ -38,34 +60,106 @@ fn dependency_session_id(session: &store::Session) -> Option<&str> {
     session.pipeline.as_ref()?.depends_on_session_id.as_deref()
 }
 
-fn is_rebase(session: &store::Session) -> bool {
+fn pipeline_kind(session: &store::Session) -> Option<&PipelineKind> {
     session
         .pipeline
         .as_ref()
         .and_then(|pipeline| pipeline.kind.as_ref())
-        == Some(&PipelineKind::Rebase)
 }
 
-/// How the skip reason names the dependency.
-fn dependency_noun(dependency: &store::Session) -> &'static str {
-    if is_rebase(dependency) {
-        "rebase"
+fn is_rebase(session: &store::Session) -> bool {
+    pipeline_kind(session) == Some(&PipelineKind::Rebase)
+}
+
+fn is_push(session: &store::Session) -> bool {
+    pipeline_kind(session) == Some(&PipelineKind::Push)
+}
+
+/// Every reason a row is skipped for starts with this, which is how a
+/// dependency that was itself skipped is told from one the user cancelled
+/// (see [`skipped_dependency_reason`]).
+const SKIPPED_BECAUSE: &str = "Skipped because";
+
+/// How a reason names the dependency, for a row on `branch_id`.
+struct DependencyName {
+    /// "rebase", "push of 'feat-a'", or "session it was waiting on".
+    noun: String,
+    /// The dependency is a session of another branch.
+    elsewhere: bool,
+}
+
+impl DependencyName {
+    /// The name for a dependency that no longer exists.
+    fn unknown() -> Self {
+        Self {
+            noun: "session it was waiting on".to_string(),
+            elsewhere: false,
+        }
+    }
+
+    fn of(store: &Store, branch_id: &str, dependency: &store::Session) -> Self {
+        // Its branch, when that is not the row's own. A dependency with no
+        // branch, or one whose branch cannot be read, is named as if it
+        // were on the row's.
+        let other_branch = dependency
+            .branch_id
+            .as_deref()
+            .filter(|dependency_branch| *dependency_branch != branch_id)
+            .map(|dependency_branch| {
+                store
+                    .get_branch(dependency_branch)
+                    .ok()
+                    .flatten()
+                    .map(|branch| branch.branch_name)
+            });
+        let elsewhere = other_branch.is_some();
+        let noun = if is_rebase(dependency) {
+            "rebase"
+        } else if is_push(dependency) {
+            "push"
+        } else {
+            "session it was waiting on"
+        };
+        let noun = match other_branch.flatten() {
+            Some(branch_name) if noun != "session it was waiting on" => {
+                format!("{noun} of '{branch_name}'")
+            }
+            _ => noun.to_string(),
+        };
+        Self { noun, elsewhere }
+    }
+}
+
+/// Why a row is skipped when the session it waits on was itself skipped
+/// with `reason`.
+///
+/// On the dependency's own branch the row is part of the same request (the
+/// force push behind a rebase), so it carries the reason as it is. On
+/// another branch the reason would be about a session the reader cannot
+/// see, so the row says which branch's session did not happen. That branch
+/// has the cause.
+fn skipped_dependency_reason(name: &DependencyName, reason: &str) -> String {
+    if name.elsewhere {
+        format!("{SKIPPED_BECAUSE} the {} was skipped.", name.noun)
     } else {
-        "session it was waiting on"
+        reason.to_string()
     }
 }
 
 /// The gate as far as the dependency's status alone can answer it.
 ///
-/// `Ok(None)` means the dependency completed and its outcome still has to be
-/// checked against the worktree (see [`evaluate_dependency_gate`]).
-fn status_gate(dependency: Option<&store::Session>) -> Option<DependencyGate> {
+/// `None` means the dependency completed and its outcome still has to be
+/// checked against a checkout (see [`evaluate_dependency_gate`]).
+fn status_gate(
+    dependency: Option<&store::Session>,
+    name: &DependencyName,
+) -> Option<DependencyGate> {
     let Some(dependency) = dependency else {
-        return Some(DependencyGate::Unmet(
-            "Skipped because the session it was waiting on no longer exists.".to_string(),
-        ));
+        return Some(DependencyGate::Unmet(format!(
+            "{SKIPPED_BECAUSE} the session it was waiting on no longer exists."
+        )));
     };
-    let noun = dependency_noun(dependency);
+    let noun = &name.noun;
     match dependency.status {
         // A disconnected dependency may still be running on its workstation,
         // and a paused one resumes on its own, whether it hit a provider
@@ -78,20 +172,28 @@ fn status_gate(dependency: Option<&store::Session>) -> Option<DependencyGate> {
             "This waits for the {noun} to finish first."
         ))),
         SessionStatus::Error => Some(DependencyGate::Unmet(format!(
-            "Skipped because the {noun} failed."
+            "{SKIPPED_BECAUSE} the {noun} failed."
         ))),
-        SessionStatus::Cancelled => Some(DependencyGate::Unmet(format!(
-            "Skipped because the {noun} was cancelled."
-        ))),
+        SessionStatus::Cancelled => Some(DependencyGate::Unmet(
+            match dependency.error_message.as_deref() {
+                // Skipped for its own dependency, not stopped by the user.
+                Some(reason) if reason.starts_with(SKIPPED_BECAUSE) => {
+                    skipped_dependency_reason(name, reason)
+                }
+                _ => format!("{SKIPPED_BECAUSE} the {noun} was cancelled."),
+            },
+        )),
         SessionStatus::Completed => None,
     }
 }
 
 /// Decide whether a queued row's dependency lets it start.
 ///
-/// Rows without a dependency are always `Ready`. A completed rebase dependency
-/// is checked against the branch's checkout, which on a remote branch is a
-/// workspace round trip, so this runs the git reads on a blocking thread.
+/// Rows without a dependency are always `Ready`. A completed rebase
+/// dependency is checked against the branch's checkout, and a completed
+/// push against the checkout of the branch it pushed. On a remote branch
+/// either is a workspace round trip, so the git reads run on a blocking
+/// thread.
 pub(crate) async fn evaluate_dependency_gate(
     store: &Arc<Store>,
     branch_id: &str,
@@ -103,30 +205,107 @@ pub(crate) async fn evaluate_dependency_gate(
     let dependency = store
         .get_session(dependency_id)
         .map_err(|e| e.to_string())?;
-    if let Some(gate) = status_gate(dependency.as_ref()) {
+    let name = dependency
+        .as_ref()
+        .map_or_else(DependencyName::unknown, |dependency| {
+            DependencyName::of(store, branch_id, dependency)
+        });
+    if let Some(gate) = status_gate(dependency.as_ref(), &name) {
         return Ok(gate);
     }
     let dependency = dependency.expect("status_gate answers for a missing dependency");
-    if !is_rebase(&dependency) {
-        return Ok(DependencyGate::Ready);
-    }
 
-    let rebase_target = dependency
-        .pipeline
-        .as_ref()
-        .and_then(|pipeline| pipeline.rebase_target.clone());
-    let store = Arc::clone(store);
-    let branch_id = branch_id.to_string();
-    let outcome = tauri::async_runtime::spawn_blocking(move || {
-        check_rebase_landed(&store, &branch_id, rebase_target.as_deref())
-    })
-    .await
-    .map_err(|e| format!("Rebase outcome check failed: {e}"))?;
+    let outcome = if is_rebase(&dependency) {
+        let rebase_target = dependency
+            .pipeline
+            .as_ref()
+            .and_then(|pipeline| pipeline.rebase_target.clone());
+        let store = Arc::clone(store);
+        let branch_id = branch_id.to_string();
+        tauri::async_runtime::spawn_blocking(move || {
+            check_rebase_landed(&store, &branch_id, rebase_target.as_deref())
+        })
+        .await
+        .map_err(|e| format!("Rebase outcome check failed: {e}"))?
+    } else if is_push(&dependency) {
+        // The branch the push was of: the row's own when the session names
+        // none.
+        let pushed_branch_id = dependency
+            .branch_id
+            .clone()
+            .unwrap_or_else(|| branch_id.to_string());
+        let store = Arc::clone(store);
+        tauri::async_runtime::spawn_blocking(move || {
+            check_push_landed(&store, &pushed_branch_id, &name.noun)
+        })
+        .await
+        .map_err(|e| format!("Push outcome check failed: {e}"))?
+    } else {
+        Ok(())
+    };
 
     Ok(match outcome {
         Ok(()) => DependencyGate::Ready,
         Err(reason) => DependencyGate::Unmet(reason),
     })
+}
+
+/// The other branch whose session a queued row is waiting on, by name, for
+/// the row's label in the timeline: "Restack children" queues a restack
+/// that starts once the branch it is stacked on has been pushed.
+///
+/// `None` for a row that is not queued, has no dependency, or waits on a
+/// session of its own branch, and once the dependency has ended: the row
+/// is then about to start or to be skipped.
+pub(crate) fn waits_on_branch(
+    store: &Store,
+    branch_id: &str,
+    session: &store::Session,
+) -> Option<String> {
+    if session.status != SessionStatus::Queued {
+        return None;
+    }
+    let dependency = store
+        .get_session(dependency_session_id(session)?)
+        .ok()
+        .flatten()?;
+    let name = DependencyName::of(store, branch_id, &dependency);
+    if !name.elsewhere
+        || !matches!(
+            status_gate(Some(&dependency), &name),
+            Some(DependencyGate::Waiting(_))
+        )
+    {
+        return None;
+    }
+    store
+        .get_branch(dependency.branch_id.as_deref()?)
+        .ok()
+        .flatten()
+        .map(|branch| branch.branch_name)
+}
+
+/// Check that the branch a completed push was of has nothing left to push.
+///
+/// A push that was rejected ends in `error`. One that failed for another
+/// reason is handed to the agent, and that turn ends `completed` whatever
+/// the agent did, so the status does not say the push happened. What is
+/// waiting on it is a restack onto this branch as origin has it, which
+/// would otherwise go ahead on the commits the push was meant to replace.
+///
+/// The read is of the clone's remote-tracking ref, which the push itself
+/// moves. Nothing is fetched. `Err` carries the user-facing skip reason,
+/// and a check that cannot run reads as not pushed, as for a rebase.
+fn check_push_landed(store: &Arc<Store>, branch_id: &str, noun: &str) -> Result<(), String> {
+    match crate::prs::branch_has_unpushed_commits(store, branch_id) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(format!(
+            "{SKIPPED_BECAUSE} the {noun} did not finish: the branch still has commits that are not on origin."
+        )),
+        Err(e) => Err(format!(
+            "{SKIPPED_BECAUSE} the {noun} could not be confirmed: {e}"
+        )),
+    }
 }
 
 /// Check the branch's own checkout for a finished rebase onto
@@ -189,24 +368,57 @@ where
 /// The `sessionType` a skipped row's status event carries, matching what its
 /// running event would have said.
 fn session_type_for(session: &store::Session) -> &'static str {
-    match session
-        .pipeline
-        .as_ref()
-        .and_then(|pipeline| pipeline.kind.as_ref())
-    {
+    match pipeline_kind(session) {
         Some(PipelineKind::Push) => "push",
         Some(PipelineKind::Pull) => "pull",
         Some(PipelineKind::Rebase | PipelineKind::Squash) | None => "commit",
     }
 }
 
-/// Cancel a queued row whose dependency is unmet, recording `reason`, and tell
-/// every client.
+/// Cancel a queued row whose dependency is unmet, recording `reason`, tell
+/// every client, and skip what is queued behind it.
 ///
 /// Returns whether this call cancelled it. `false` means the row already left
 /// the queue (a concurrent start or cancel won), which the caller treats like
-/// any other row that moved under it.
+/// any other row that moved under it. Nothing behind it is touched then: the
+/// row may be running, and what waits on it waits for how it ends.
+///
+/// The rows behind it are every queued row that waits on it, and on those,
+/// on any branch: a skipped restack takes its force push with it, and the
+/// restacks of the branches stacked on that branch, and theirs. Each is
+/// cancelled with its own reason (see [`skipped_dependency_reason`]). A
+/// branch one of them was on is kicked, since the row may have been all
+/// that held the rows queued behind it there.
 pub(crate) fn skip_dependent_session<R: tauri::Runtime>(
+    store: &Store,
+    app_handle: &tauri::AppHandle<R>,
+    session: &store::Session,
+    branch_id: &str,
+    reason: &str,
+) -> Result<bool, String> {
+    if !skip_queued_row(store, app_handle, session, branch_id, reason)? {
+        return Ok(false);
+    }
+    let behind = skip_rows_waiting_on(store, app_handle, session, branch_id, reason)?;
+    kick_branches_that_lost_a_row(app_handle, behind);
+    Ok(true)
+}
+
+fn kick_branches_that_lost_a_row<R: tauri::Runtime>(
+    app_handle: &tauri::AppHandle<R>,
+    branches: BTreeSet<String>,
+) {
+    for branch_id in branches {
+        crate::session_queue::kick(
+            app_handle,
+            &branch_id,
+            crate::session_queue::KickSource::DependentsSkipped,
+        );
+    }
+}
+
+/// [`skip_dependent_session`] for the one row: the write and the event.
+fn skip_queued_row<R: tauri::Runtime>(
     store: &Store,
     app_handle: &tauri::AppHandle<R>,
     session: &store::Session,
@@ -248,8 +460,53 @@ pub(crate) fn skip_dependent_session<R: tauri::Runtime>(
     Ok(true)
 }
 
+/// Skip every queued row that waits on `skipped`, a row on `branch_id` that
+/// was just skipped with `reason`, and the rows that wait on those. Returns
+/// the branches those rows were on, for the caller to kick.
+///
+/// A worklist and not a recursion: a stack can be deep, and each skip takes
+/// a row out of `queued`, so the walk ends.
+fn skip_rows_waiting_on<R: tauri::Runtime>(
+    store: &Store,
+    app_handle: &tauri::AppHandle<R>,
+    skipped: &store::Session,
+    branch_id: &str,
+    reason: &str,
+) -> Result<BTreeSet<String>, String> {
+    let mut pending = vec![(skipped.clone(), branch_id.to_string(), reason.to_string())];
+    let mut touched = BTreeSet::new();
+    while let Some((dependency, dependency_branch, dependency_reason)) = pending.pop() {
+        let dependents = store
+            .get_queued_sessions_depending_on(&dependency.id)
+            .map_err(|e| e.to_string())?;
+        for dependent in dependents {
+            // Every row on the branch queue names its branch. One that
+            // names none is on no queue this module settles.
+            let Some(dependent_branch) = dependent.branch_id.clone() else {
+                continue;
+            };
+            let name = DependencyName::of(
+                store,
+                &dependent_branch,
+                // The skip did not change which branch the row is on.
+                &store::Session {
+                    branch_id: Some(dependency_branch.clone()),
+                    ..dependency.clone()
+                },
+            );
+            let reason = skipped_dependency_reason(&name, &dependency_reason);
+            if skip_queued_row(store, app_handle, &dependent, &dependent_branch, &reason)? {
+                touched.insert(dependent_branch.clone());
+                pending.push((dependent, dependent_branch, reason));
+            }
+        }
+    }
+    Ok(touched)
+}
+
 /// Skip the queued rows waiting on a dependency that was just cancelled while
-/// still queued.
+/// still queued, on any branch, and what waits on them. A branch other than
+/// the dependency's that lost a row is kicked.
 ///
 /// Cancelling a queued row writes its status without draining the branch, so
 /// without this the dependent row would sit until some unrelated session on
@@ -260,300 +517,41 @@ pub(crate) fn skip_dependents_of_cancelled<R: tauri::Runtime>(
     app_handle: &tauri::AppHandle<R>,
     dependency_id: &str,
 ) -> Result<(), String> {
-    let Some(branch_id) = store
-        .get_branch_id_for_session(dependency_id)
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(());
-    };
     let dependency = store
         .get_session(dependency_id)
         .map_err(|e| e.to_string())?;
-    let Some(DependencyGate::Unmet(reason)) = status_gate(dependency.as_ref()) else {
+    let Some(dependency) = dependency else {
         return Ok(());
     };
 
-    let queued = store
-        .get_queued_sessions_for_branch(&branch_id)
+    let dependents = store
+        .get_queued_sessions_depending_on(dependency_id)
         .map_err(|e| e.to_string())?;
-    for dependent in queued
-        .iter()
-        .filter(|session| dependency_session_id(session) == Some(dependency_id))
-    {
-        skip_dependent_session(store, app_handle, dependent, &branch_id, &reason)?;
+    let mut lost_a_row = BTreeSet::new();
+    for dependent in &dependents {
+        let Some(branch_id) = dependent.branch_id.as_deref() else {
+            continue;
+        };
+        let name = DependencyName::of(store, branch_id, &dependency);
+        let Some(DependencyGate::Unmet(reason)) = status_gate(Some(&dependency), &name) else {
+            continue;
+        };
+        if !skip_queued_row(store, app_handle, dependent, branch_id, &reason)? {
+            continue;
+        }
+        // The caller kicks the branch of the session it cancelled. A row of
+        // another branch may have been all that held its own branch's
+        // queue, and nothing else says so there.
+        if dependency.branch_id.as_deref() != Some(branch_id) {
+            lost_a_row.insert(branch_id.to_string());
+        }
+        lost_a_row.extend(skip_rows_waiting_on(
+            store, app_handle, dependent, branch_id, &reason,
+        )?);
     }
+    kick_branches_that_lost_a_row(app_handle, lost_a_row);
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::Path;
-
-    fn rebase_session(status: SessionStatus) -> store::Session {
-        let mut session = store::Session::new_running("Rebase branch", Path::new("/tmp"));
-        session.status = status;
-        session.pipeline =
-            Some(store::PipelineExecution::from_steps(&[]).with_kind(PipelineKind::Rebase));
-        session
-    }
-
-    #[test]
-    fn status_gate_waits_on_active_and_refuses_failed_dependencies() {
-        assert!(matches!(
-            status_gate(Some(&rebase_session(SessionStatus::Queued))),
-            Some(DependencyGate::Waiting(_))
-        ));
-        assert!(matches!(
-            status_gate(Some(&rebase_session(SessionStatus::Running))),
-            Some(DependencyGate::Waiting(_))
-        ));
-        assert_eq!(
-            status_gate(Some(&rebase_session(SessionStatus::Error))),
-            Some(DependencyGate::Unmet(
-                "Skipped because the rebase failed.".to_string()
-            ))
-        );
-        assert_eq!(
-            status_gate(Some(&rebase_session(SessionStatus::Cancelled))),
-            Some(DependencyGate::Unmet(
-                "Skipped because the rebase was cancelled.".to_string()
-            ))
-        );
-        assert!(matches!(status_gate(None), Some(DependencyGate::Unmet(_))));
-        // Completed still needs the worktree check.
-        assert_eq!(
-            status_gate(Some(&rebase_session(SessionStatus::Completed))),
-            None
-        );
-    }
-
-    /// A scripted git runner: `symbolic-ref` answers `head` (or fails when
-    /// `None`, as it does on a detached HEAD), and `rev-list --count` answers
-    /// `missing`.
-    fn git(
-        head: Option<&'static str>,
-        missing: &'static str,
-    ) -> impl Fn(&[&str]) -> Result<String, String> {
-        move |args: &[&str]| match args.first().copied() {
-            Some("symbolic-ref") => head
-                .map(|h| format!("{h}\n"))
-                .ok_or_else(|| "fatal: ref HEAD is not a symbolic ref".to_string()),
-            Some("rev-list") => {
-                assert_eq!(args, ["rev-list", "--count", "HEAD..origin/main"]);
-                Ok(format!("{missing}\n"))
-            }
-            other => panic!("unexpected git call {other:?}"),
-        }
-    }
-
-    #[test]
-    fn finished_rebase_is_on_the_branch_and_contains_the_target() {
-        assert_eq!(
-            rebase_outcome(&git(Some("feature"), "0"), "feature", "origin/main"),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn rebase_left_in_progress_is_refused() {
-        let reason = rebase_outcome(&git(None, "0"), "feature", "origin/main").unwrap_err();
-        assert!(reason.contains("still in progress"), "{reason}");
-        // HEAD attached to some other branch is just as unsafe to push from.
-        assert!(rebase_outcome(&git(Some("main"), "0"), "feature", "origin/main").is_err());
-    }
-
-    #[test]
-    fn aborted_or_unfetched_rebase_is_refused() {
-        // `git rebase --abort` puts HEAD back on the branch, unmoved, so only
-        // the missing target commits give it away.
-        let reason =
-            rebase_outcome(&git(Some("feature"), "3"), "feature", "origin/main").unwrap_err();
-        assert!(reason.contains("not on top of origin/main"), "{reason}");
-    }
-
-    #[test]
-    fn unreadable_rebase_outcome_is_refused() {
-        let failing = |args: &[&str]| match args.first().copied() {
-            Some("symbolic-ref") => Ok("feature\n".to_string()),
-            _ => Err("fatal: bad revision".to_string()),
-        };
-        assert!(rebase_outcome(&failing, "feature", "origin/main").is_err());
-    }
-
-    struct GatedPush {
-        store: Arc<Store>,
-        branch: store::Branch,
-        rebase: store::Session,
-        push: store::Session,
-        repo: crate::test_utils::TempGitRepo,
-    }
-
-    /// A local branch `feature` on a real repo, a rebase session linked to it
-    /// through its pending commit, and a queued force push gated on that rebase.
-    fn gated_push(rebase_status: SessionStatus) -> GatedPush {
-        let repo = crate::test_utils::TempGitRepo::new();
-        repo.write_file("base.txt", "base\n");
-        let base = repo.commit("chore: base");
-        repo.run_git(&["update-ref", "refs/remotes/origin/main", &base]);
-        repo.run_git(&["checkout", "-b", "feature"]);
-        repo.write_file("feature.txt", "feature\n");
-        repo.commit("feat: feature");
-
-        let store = Arc::new(Store::in_memory().unwrap());
-        let project = store::Project::new("test-owner/test-repo");
-        store.create_project(&project).unwrap();
-        let branch = store::Branch::new(&project.id, "feature", "main");
-        store.create_branch(&branch).unwrap();
-        let workdir = store::Workdir::new(&project.id, &repo.path().to_string_lossy())
-            .with_branch(&branch.id);
-        store.create_workdir(&workdir).unwrap();
-
-        let rebase = rebase_session(rebase_status).with_branch(&branch.id);
-        store.create_session(&rebase).unwrap();
-        store
-            .create_commit(&store::Commit::new_pending(&branch.id).with_session(&rebase.id))
-            .unwrap();
-
-        let mut push = store::Session::new_queued("Force push the current branch to the remote")
-            .with_branch(&branch.id);
-        push.pipeline = Some(
-            store::PipelineExecution::from_steps(&[])
-                .with_kind(PipelineKind::Push)
-                .with_push_force(true)
-                .with_depends_on_session_id(Some(rebase.id.clone())),
-        );
-        store.create_session(&push).unwrap();
-
-        GatedPush {
-            store,
-            branch,
-            rebase,
-            push,
-            repo,
-        }
-    }
-
-    fn gate(fixture: &GatedPush) -> DependencyGate {
-        tauri::async_runtime::block_on(evaluate_dependency_gate(
-            &fixture.store,
-            &fixture.branch.id,
-            &fixture.push,
-        ))
-        .unwrap()
-    }
-
-    #[test]
-    fn rows_without_a_dependency_are_ready() {
-        let fixture = gated_push(SessionStatus::Running);
-        let plain = store::Session::new_queued("Push").with_branch(&fixture.branch.id);
-        assert_eq!(
-            tauri::async_runtime::block_on(evaluate_dependency_gate(
-                &fixture.store,
-                &fixture.branch.id,
-                &plain,
-            ))
-            .unwrap(),
-            DependencyGate::Ready
-        );
-    }
-
-    #[test]
-    fn push_waits_while_its_rebase_is_running() {
-        assert!(matches!(
-            gate(&gated_push(SessionStatus::Running)),
-            DependencyGate::Waiting(_)
-        ));
-    }
-
-    #[test]
-    fn completed_rebase_that_landed_releases_the_push() {
-        assert_eq!(
-            gate(&gated_push(SessionStatus::Completed)),
-            DependencyGate::Ready
-        );
-    }
-
-    /// The case a status-only gate gets wrong: the rebase session ended
-    /// `completed`, but the branch never made it onto the new base.
-    #[test]
-    fn completed_rebase_that_did_not_land_skips_the_push() {
-        let fixture = gated_push(SessionStatus::Completed);
-        let repo = &fixture.repo;
-        repo.run_git(&["checkout", "main"]);
-        repo.write_file("upstream.txt", "upstream\n");
-        let upstream = repo.commit("feat: upstream");
-        repo.run_git(&["update-ref", "refs/remotes/origin/main", &upstream]);
-        repo.run_git(&["checkout", "feature"]);
-
-        let DependencyGate::Unmet(reason) = gate(&fixture) else {
-            panic!("a branch behind its rebase target must not be force pushed");
-        };
-        assert!(reason.contains("not on top of origin/main"), "{reason}");
-
-        // Detached mid-rebase is refused before the target is even consulted.
-        repo.run_git(&["checkout", "--detach", "HEAD"]);
-        let DependencyGate::Unmet(reason) = gate(&fixture) else {
-            panic!("a detached HEAD must not be force pushed");
-        };
-        assert!(reason.contains("still in progress"), "{reason}");
-    }
-
-    fn mock_app() -> tauri::App<tauri::test::MockRuntime> {
-        tauri::test::mock_builder()
-            .build(tauri::test::mock_context(tauri::test::noop_assets()))
-            .expect("failed to build mock app")
-    }
-
-    #[test]
-    fn cancelling_a_queued_rebase_skips_the_push_waiting_on_it() {
-        let fixture = gated_push(SessionStatus::Cancelled);
-        let app = mock_app();
-
-        skip_dependents_of_cancelled(&fixture.store, app.handle(), &fixture.rebase.id).unwrap();
-
-        let push = fixture
-            .store
-            .get_session(&fixture.push.id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(push.status, SessionStatus::Cancelled);
-        assert_eq!(
-            push.error_message.as_deref(),
-            Some("Skipped because the rebase was cancelled.")
-        );
-        assert!(fixture
-            .store
-            .get_queued_sessions_for_branch(&fixture.branch.id)
-            .unwrap()
-            .is_empty());
-    }
-
-    #[test]
-    fn skipping_a_row_that_already_left_the_queue_is_a_no_op() {
-        let fixture = gated_push(SessionStatus::Error);
-        let app = mock_app();
-        assert!(fixture
-            .store
-            .transition_queued_to_running(&fixture.push.id)
-            .unwrap());
-
-        assert!(!skip_dependent_session(
-            &fixture.store,
-            app.handle(),
-            &fixture.push,
-            &fixture.branch.id,
-            "Skipped because the rebase failed.",
-        )
-        .unwrap());
-        assert_eq!(
-            fixture
-                .store
-                .get_session(&fixture.push.id)
-                .unwrap()
-                .unwrap()
-                .status,
-            SessionStatus::Running
-        );
-    }
-}
+mod tests;

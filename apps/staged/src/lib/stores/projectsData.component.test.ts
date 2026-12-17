@@ -1078,6 +1078,37 @@ describe('setBranchesByProject', () => {
     expect(store.branchesByProject.get('p1')).toEqual([renamed]);
   });
 
+  // Only the project's branch list carries a branch's stack link, and the
+  // project view lists a branch without one first. A branch a command
+  // returned on its own must not move to the top of the list for that.
+  it('keeps the stack link of a branch written without one', async () => {
+    const parent = {
+      parentBranchId: null,
+      externalBase: null,
+      depth: 0,
+      position: 0,
+      cycle: false,
+    };
+    const child = { parentBranchId: 'b1', externalBase: null, depth: 1, position: 1, cycle: false };
+    const store = await importStore();
+    listBranchesForProject.mockResolvedValue(
+      swr([branch({ stack: parent }), branch({ id: 'b2', branchName: 'child', stack: child })])
+    );
+    await store.ensureLoaded();
+    await store.ensureProjectsHydrated();
+    const [listedParent] = store.branchesByProject.get('p1')!;
+
+    // The rename's answer is the branch alone: no `stack`.
+    const renamed = branch({ id: 'b2', branchName: 'renamed' });
+    store.setBranchesByProject(new Map(store.branchesByProject).set('p1', [listedParent, renamed]));
+
+    const written = store.branchesByProject.get('p1')!;
+    expect(written.map((b) => [b.branchName, b.stack])).toEqual([
+      ['feature', parent],
+      ['renamed', child],
+    ]);
+  });
+
   function deferred<T>() {
     let resolve!: (value: T) => void;
     const promise = new Promise<T>((r) => {

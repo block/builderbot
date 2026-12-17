@@ -19,8 +19,11 @@ use super::branch_name::check_branch_name;
 use super::pr_note::PrNote;
 use super::repo_spec::invalid_branch_name;
 use super::setup::spawn_project_repo_setup;
+use crate::stack::inputs::NewBranch;
 use crate::store::{self, Store};
 use crate::{branches, git, BranchWithWorkdir};
+
+mod unpushed_parent;
 
 /// What a caller asks for when adding a branch to a repository the project
 /// already has. Not persisted: it is the argument list of the
@@ -130,7 +133,10 @@ pub(crate) fn add_project_branch_impl(
 /// - a remote project;
 /// - a branch the repository already has in the project, by name or by pull
 ///   request, on this repo row or on another attachment of the same
-///   repository (see `branch_in_use`).
+///   repository (see `branch_in_use`);
+/// - a branch on top of a project branch that has commits origin lacks (see
+///   `unpushed_parent`). A pull request is exempt: its branch exists, on the
+///   base GitHub has for it.
 ///
 /// The project and the repo row are read again after the wait on GitHub,
 /// since either can change during it. The branch is judged free there too,
@@ -173,6 +179,18 @@ pub(super) fn add_project_branch_with(
     // already finished made the project remote. The repo row can have gone
     // too, with its last branch.
     crate::project_transfer::ensure_project_not_transferring(project_id)?;
+    if pr_number.is_none() {
+        // Ahead of the claim, which other adds wait on: this spawns git.
+        unpushed_parent::refuse_unpushed_parent(
+            store,
+            project_id,
+            &NewBranch {
+                github_repo: &github_repo,
+                branch_name,
+                base: &base,
+            },
+        )?;
+    }
     let adding = branch_in_use::claim_free_branch(
         store,
         project_id,

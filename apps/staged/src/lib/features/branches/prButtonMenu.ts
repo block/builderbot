@@ -67,6 +67,11 @@ export interface PrMenuInput {
    * immediate pushes.
    */
   deferPushPending: boolean;
+  /**
+   * A click on the button restacks the branch (`prOffersRestack`), so the
+   * menu is where its pull request is opened from.
+   */
+  offersRestack?: boolean;
 }
 
 export function buildPrMenu(input: PrMenuInput): PrMenuEntry[] {
@@ -88,14 +93,16 @@ export function buildPrMenu(input: PrMenuInput): PrMenuEntry[] {
 /**
  * Whether a click on the PR button itself opens the PR, mirroring its click
  * handler: with a PR, it does unless a push is queued, running or failed, or
- * it is offering one.
+ * it is offering one, or it is offering to restack the branch.
  */
 export function primaryOpensPr({
   prState,
   pushState,
   pushAction,
-}: Pick<PrMenuInput, 'prState' | 'pushState' | 'pushAction'>): boolean {
+  offersRestack,
+}: Pick<PrMenuInput, 'prState' | 'pushState' | 'pushAction' | 'offersRestack'>): boolean {
   if (prState !== 'created') return false;
+  if (offersRestack) return false;
   if (pushState === 'done') return true;
   return pushState === 'idle' && pushAction === 'none';
 }

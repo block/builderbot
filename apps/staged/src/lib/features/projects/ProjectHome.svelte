@@ -1142,13 +1142,16 @@
     /* Reserve the scrollbar gutter so the centered column never re-centers
        when the vertical scrollbar appears/disappears (avoids a ~4px jog). */
     scrollbar-gutter: stable;
-    /* Needed, though nothing here shows why: with WebKit's scroll anchoring
-       on, the page cannot be scrolled up past a branch card above the view.
-       Each time such a card swaps its placeholder for the real timeline
-       (BranchCard's `shouldMountInterior`), anchoring adds the timeline's
-       height to `scrollTop` although the card's height has not changed,
-       which unmounts the card again. Cost: content in view shifts when
-       something above it really changes height. */
+    /* Without this, the page cannot be scrolled up past a branch card whose
+       timeline is unmounted (over 1.5 viewports above the view). The
+       timeline root is an inline-size query container (`.timeline` in
+       BranchTimeline.svelte), which WebKit lays out 0px tall in its first
+       pass. So when the card mounts it in place of the placeholder, scroll
+       anchoring adds the timeline's height, less 48px, to `scrollTop`, and
+       the card goes out of range and unmounts again.
+       Try removing this if `.timeline` stops being a query container, or the
+       element the timeline mounts in reserves its height. Cost: content in
+       view shifts when something above it really changes height. */
     overflow-anchor: none;
     display: flex;
     flex-direction: column;

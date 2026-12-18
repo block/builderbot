@@ -21,7 +21,7 @@ describe('the project page scroller', () => {
     return style.slice(start, style.indexOf('\n  }', start));
   }
 
-  it('is the element the branch cards scroll in', () => {
+  it('has a `main-panel` div in its markup, the class the rule styles', () => {
     expect(homeSource).toMatch(/<div\s[^>]*class="main-panel"/);
   });
 

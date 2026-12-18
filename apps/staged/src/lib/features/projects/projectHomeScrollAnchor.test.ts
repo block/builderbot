@@ -6,11 +6,12 @@ import homeSource from './ProjectHome.svelte?raw';
 // timeline, and swaps the real timeline in as it comes near. The timeline is
 // a size query container, which WebKit lays out in two passes, with no height
 // in the first. Its scroll anchoring answers that by adding the timeline's
-// height to the scroll position, though the card ends up the height it was.
-// That puts the card out of range, so it goes back to a placeholder, and the
-// next scroll up does it again: the page could not be scrolled up past a card
-// above the view. The fix is one CSS declaration, which jsdom, having no
-// layout, cannot show the effect of. So the source is checked for it.
+// height, less 48px, to the scroll position, though the card ends up the
+// height it was. That puts the card out of range, so it goes back to a
+// placeholder, and the next scroll up does it again: the page could not be
+// scrolled up past a card above the view. The fix is one CSS declaration,
+// which jsdom, having no layout, cannot show the effect of. So the source is
+// checked for it.
 
 describe('the project page scroller', () => {
   /** The declarations of a rule in the page's style block. */

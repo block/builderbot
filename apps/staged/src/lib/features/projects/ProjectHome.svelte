@@ -1143,15 +1143,15 @@
        when the vertical scrollbar appears/disappears (avoids a ~4px jog). */
     scrollbar-gutter: stable;
     /* Without this, the page cannot be scrolled up past a branch card whose
-       timeline is unmounted (over 1.5 viewports above the view). The
-       timeline root is an inline-size query container (`.timeline` in
-       BranchTimeline.svelte), which WebKit lays out 0px tall in its first
-       pass. So when the card mounts it in place of the placeholder, scroll
-       anchoring adds the timeline's height, less 48px, to `scrollTop`, and
-       the card goes out of range and unmounts again.
-       Try removing this if `.timeline` stops being a query container, or the
-       element the timeline mounts in reserves its height. Cost: content in
-       view shifts when something above it really changes height. */
+       timeline is unmounted (over 1.5 viewports above the view). The timeline
+       root is an inline-size query container (`.timeline` in
+       BranchTimeline.svelte), which WebKit first lays out 0px tall. So when
+       the card mounts it, scroll anchoring adds the timeline's height, less
+       48px, to `scrollTop`, and the card goes out of range and unmounts again.
+       Try removing this if the timeline is no longer a query container or
+       inside one (`container-type` on `.timeline-interior` or `.card-content`
+       still jumps), or the element it mounts in reserves its height. Cost: the
+       view shifts when content above it really changes height. */
     overflow-anchor: none;
     display: flex;
     flex-direction: column;

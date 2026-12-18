@@ -80,7 +80,7 @@ time = "0.3"
 # Usage-limit resets printed in an IANA zone ("resets 4:10pm
 # (Australia/Melbourne)"). Already in the lock; the system tzdb is read on
 # macOS and Linux, and a bundled copy is used on Windows.
-jiff = "0.2"
+jiff = "1.0"
 pikchr = "0.1.4"
 
 # Pikchr preview MCP tool: render Pikchr source to SVG (same C engine as the

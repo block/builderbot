@@ -527,6 +527,7 @@ pub fn check_git_lfs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::write_executable;
     use std::path::PathBuf;
 
     #[test]
@@ -536,7 +537,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let git = dir.join("git");
-        std::fs::write(
+        write_executable(
             &git,
             "#!/bin/sh\n\
              if [ \"$DOCTOR_CHECK_MARKER\" = yes ]; then\n\
@@ -545,13 +546,7 @@ mod tests {
              fi\n\
              echo 'missing marker' >&2\n\
              exit 42\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
 
         let resolved = ResolvedBinary {
             path: Some(PathBuf::from(&git)),

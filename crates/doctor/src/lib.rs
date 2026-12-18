@@ -11,6 +11,8 @@ mod environment;
 pub(crate) mod freshness;
 pub(crate) mod package_ids;
 pub mod resolve;
+#[cfg(test)]
+mod test_support;
 mod timeout_check;
 pub mod types;
 
@@ -2101,6 +2103,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::write_executable;
 
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -2122,20 +2125,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    fn write_executable(path: &Path, contents: &str) {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        std::fs::write(path, contents).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).unwrap();
-        }
     }
 
     fn shell_quote(value: &str) -> String {
@@ -3573,8 +3562,6 @@ mod tests {
     /// PATH-shadowing fix in miniature.
     #[tokio::test]
     async fn exec_command_with_path_prefix_finds_command_in_prefix_dir() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = std::env::temp_dir().join(format!(
             "doctor-pathprefix-{}-{}",
             std::process::id(),
@@ -3588,10 +3575,7 @@ mod tests {
         // Distinct, unguessable name so no real PATH entry could shadow it.
         let script_name = "doctor-pathprefix-probe-abcdef";
         let script = tmp.join(script_name);
-        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
+        write_executable(&script, "#!/bin/sh\nexit 0\n");
 
         let prefix = vec![tmp.clone()];
         let outcome = tokio::task::spawn_blocking(move || {

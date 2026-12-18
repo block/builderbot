@@ -27,7 +27,7 @@
     "@tsconfig/svelte": "^5.0.8",
     "@types/d3-selection": "3.0.12",
     "@types/d3-zoom": "3.0.9",
-    "@types/node": "^24.19.0",
+    "@types/node": "^26.0.0",
     "bits-ui": "^2.19.3",
     "clsx": "^2.1.1",
     "fake-indexeddb": "^6.2.5",

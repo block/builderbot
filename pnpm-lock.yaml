@@ -15,7 +15,7 @@ importers:
         version: link:../../packages/diff-viewer
       '@lucide/svelte':
         specifier: ^1.22.0
-        version: 1.22.0(svelte@5.57.3)
+        version: 1.92.0(svelte@5.57.3)
       '@tauri-apps/api':
         specifier: ^2.10.0
         version: 2.11.1
@@ -234,7 +234,7 @@ importers:
         version: 3.12.4
       '@lucide/svelte':
         specifier: ^1.48.0
-        version: 1.49.0(svelte@5.57.3)
+        version: 1.92.0(svelte@5.57.3)
       '@sveltejs/vite-plugin-svelte':
         specifier: ^7.3.1
         version: 7.3.1(svelte@5.57.3)(vite@8.3.6(@types/node@24.19.2)(esbuild@0.27.3)(jiti@2.7.0))
@@ -907,8 +907,8 @@ packages:
     peerDependencies:
       svelte: ^5
 
-  '@lucide/svelte@1.49.0':
-    resolution: {integrity: sha512-RFH6Vx7dj6hshcBa1qJ0nKAWwkh385jJbDwF1WVg7yflC89310BsA55SEmJnaSRfr03dAyZMMLUC1EMGBu0Z0Q==}
+  '@lucide/svelte@1.92.0':
+    resolution: {integrity: sha512-dcz3GF3CRZ16nEGV4wp8XwZNvoJLr8ccqKu3+XSn2DlYbWU6AL7C1CfCGfz9txtKX/REC9D+M5fBby5piY/Big==}
     peerDependencies:
       svelte: ^5
 
@@ -4599,7 +4599,7 @@ snapshots:
     dependencies:
       svelte: 5.57.3
 
-  '@lucide/svelte@1.49.0(svelte@5.57.3)':
+  '@lucide/svelte@1.92.0(svelte@5.57.3)':
     dependencies:
       svelte: 5.57.3
 

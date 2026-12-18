@@ -1142,6 +1142,14 @@
     /* Reserve the scrollbar gutter so the centered column never re-centers
        when the vertical scrollbar appears/disappears (avoids a ~4px jog). */
     scrollbar-gutter: stable;
+    /* Needed, though nothing here shows why: with WebKit's scroll anchoring
+       on, the page cannot be scrolled up past a branch card above the view.
+       Each time such a card swaps its placeholder for the real timeline
+       (BranchCard's `shouldMountInterior`), anchoring adds the timeline's
+       height to `scrollTop` although the card's height has not changed,
+       which unmounts the card again. Cost: content in view shifts when
+       something above it really changes height. */
+    overflow-anchor: none;
     display: flex;
     flex-direction: column;
   }

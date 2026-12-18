@@ -10,7 +10,6 @@ use super::super::pass::{run_pass, PassEnv, PassReport};
 use super::{end, fixture, Fixture, Resumes, GUIDANCE};
 use crate::launch_resume::AnswerGate;
 use crate::project_mcp::wakeup_target::handle_for_target;
-use crate::session_commands::ClaimedResume;
 use crate::store::{
     self, CompletionReason, MessageRole, Session, SessionStatus, WakeupArtifactKind, WakeupMode,
 };
@@ -527,7 +526,6 @@ async fn a_session_that_cannot_be_resumed_loses_its_wake_up() {
     // No agent conversation to load: nothing a later attempt could resume.
     let unresumable = Session::new_running("No conversation", std::path::Path::new("/tmp"));
     f.store.create_session(&unresumable).unwrap();
-    f.complete(&unresumable.id);
     let (child, target) = f.child_of(&unresumable.id, WakeupArtifactKind::Note);
     arm(
         &f.store,
@@ -541,15 +539,51 @@ async fn a_session_that_cannot_be_resumed_loses_its_wake_up() {
         store::now_timestamp(),
     )
     .unwrap();
+    // It ends its turn to wait, which is not a finish.
+    f.complete(&unresumable.id);
+    assert_eq!(f.finished_at(&unresumable.id), None);
     f.complete(&child.id);
     let resumes = Resumes::default();
 
+    let before = store::now_timestamp();
     let report = f.pass(&resumes).await;
     assert_eq!(report.dropped, vec![unresumable.id.clone()]);
     assert!(report.delivered.is_empty());
     assert!(resumes.sessions().is_empty());
     assert_eq!(f.store.get_session_wakeup(&unresumable.id).unwrap(), None);
     assert_eq!(f.status(&unresumable.id), SessionStatus::Completed);
+    // Nothing will wake it, so that turn was its last: it finished when the
+    // wake-up was given up on.
+    let finished_at = f.finished_at(&unresumable.id).expect("finished");
+    assert!(finished_at >= before);
+}
+
+/// A wake-up whose targets this build cannot read names nothing to wait on,
+/// and is dropped. Its session ended its turn to wait and will not be woken:
+/// that turn was its last, and the drop records it as finished.
+#[tokio::test]
+async fn a_wake_up_that_names_nothing_is_dropped_and_its_session_has_finished() {
+    let f = fixture();
+    let (_child, target) = f.note_child();
+    f.arm(WakeupMode::All, &[&target]);
+    f.set_finished_at(&f.parent.id, None);
+    f.store
+        .hold_connection()
+        .execute(
+            "UPDATE session_wakeups SET targets = 'not a list' WHERE session_id = ?1",
+            rusqlite::params![f.parent.id],
+        )
+        .unwrap();
+    let resumes = Resumes::default();
+
+    let before = store::now_timestamp();
+    assert_eq!(f.pass(&resumes).await, dropped_for(&f));
+
+    assert_eq!(f.armed(), None);
+    assert!(resumes.sessions().is_empty());
+    assert_eq!(f.status(&f.parent.id), SessionStatus::Completed);
+    let finished_at = f.finished_at(&f.parent.id).expect("finished");
+    assert!(finished_at >= before);
 }
 
 /// One row this build cannot decode is one session that is not woken. It
@@ -820,7 +854,7 @@ async fn a_wake_up_that_is_still_due_at_the_claim_is_delivered() {
 
 /// A delivery whose decision still stands at the claim, whatever the rows
 /// say by then: these tests are about the claim's own conditions.
-fn as_decided(_: &store::WakeupSnapshot) -> bool {
+pub(super) fn as_decided(_: &store::WakeupSnapshot) -> bool {
     true
 }
 
@@ -955,84 +989,4 @@ async fn stop_waiting_after_the_decision_wins_over_the_delivery() {
     assert!(matches!(delivery, Delivery::Deferred(_)), "{delivery:?}");
     assert!(resumes.sessions().is_empty());
     assert!(f.armed().is_some());
-}
-
-#[tokio::test]
-async fn a_resume_that_fails_takes_the_wake_up_with_it() {
-    let f = fixture();
-    let (child, target) = f.note_child();
-    let wakeup = f.arm(WakeupMode::All, &[&target]);
-    f.complete(&child.id);
-    let session = f.store.get_session(&f.parent.id).unwrap().unwrap();
-
-    let store = f.store.clone();
-    let delivery = deliver(
-        &f.store,
-        &f.registry,
-        &wakeup,
-        session,
-        "wake up".to_string(),
-        as_decided,
-        |claim: ClaimedResume, _message| async move {
-            // What the real resume does when it cannot prepare or launch:
-            // the failure is recorded on the row.
-            end(
-                &store,
-                &claim.session.id,
-                SessionStatus::Error,
-                CompletionReason::Crashed,
-            );
-            Err("the agent could not be started".to_string())
-        },
-    )
-    .await;
-
-    assert_eq!(
-        delivery,
-        Delivery::Failed("the agent could not be started".to_string())
-    );
-    assert_eq!(f.armed(), None);
-    assert_eq!(f.status(&f.parent.id), SessionStatus::Error);
-}
-
-/// The woken turn can arm a new wake-up before the delivery has removed the
-/// old row. The removal is by arming, so the new one survives.
-#[tokio::test]
-async fn a_wake_up_armed_by_the_woken_turn_survives_the_delivery() {
-    let f = fixture();
-    let (child, target) = f.note_child();
-    let (_next_child, next_target) = f.note_child();
-    let wakeup = f.arm(WakeupMode::All, &[&target]);
-    f.complete(&child.id);
-    let session = f.store.get_session(&f.parent.id).unwrap().unwrap();
-
-    let delivery = deliver(
-        &f.store,
-        &f.registry,
-        &wakeup,
-        session,
-        "wake up".to_string(),
-        as_decided,
-        |_claim: ClaimedResume, _message| {
-            let rearmed = arm(
-                &f.store,
-                &AnswerGate::all_answered(),
-                super::WakeupRequest {
-                    session_id: f.parent.id.clone(),
-                    mode: WakeupMode::Any,
-                    targets: vec![next_target.clone()],
-                    check_in_after_minutes: None,
-                },
-                wakeup.created_at + 1,
-            );
-            assert!(matches!(rearmed, Ok(ArmOutcome::Armed { .. })));
-            std::future::ready(Ok(()))
-        },
-    )
-    .await;
-
-    assert_eq!(delivery, Delivery::Delivered);
-    let armed = f.armed().expect("the new wake-up");
-    assert_eq!(armed.mode, WakeupMode::Any);
-    assert_eq!(armed.targets, vec![next_target]);
 }

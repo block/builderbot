@@ -112,6 +112,7 @@ function branch(overrides: Partial<Branch> = {}): Branch {
     branchName: 'main-work',
     baseBranch: 'main',
     prNumber: null,
+    headRepo: null,
     branchType: 'local',
     workspaceName: null,
     workstationId: null,
@@ -141,11 +142,9 @@ function projectRepo(overrides: Partial<ProjectRepo> = {}): ProjectRepo {
     id: 'r1',
     projectId: 'p1',
     githubRepo: 'org/alpha',
-    branchName: 'main',
     subpath: null,
     isPrimary: true,
     reason: null,
-    headRepo: null,
     createdAt: 0,
     updatedAt: 0,
     ...overrides,
@@ -190,10 +189,12 @@ describe('the matching rule', () => {
 
   describe('identity: name and repo labels', () => {
     const ctx = context({
+      // The fork is recorded on the branch imported from its pull request.
+      branches: { p1: [branch({ projectRepoId: 'r2', headRepo: 'fork/widgets' })] },
       repos: {
         p1: [
           projectRepo({ githubRepo: 'block/builderbot', subpath: 'apps/staged' }),
-          projectRepo({ id: 'r2', githubRepo: 'upstream/widgets', headRepo: 'fork/widgets' }),
+          projectRepo({ id: 'r2', githubRepo: 'upstream/widgets' }),
         ],
       },
       shortNames: { 'block/builderbot/apps/staged': 'stg' },
@@ -1127,7 +1128,12 @@ describe('buildSearchSnapshot', () => {
       ],
       ['a badge short name', { repoShortName: () => 'alp' }],
       ['a tag', { tagNames: (id: string) => (id === 'p1' ? ['q4-launch'] : []) }],
-      ['a repo', { reposByProject: new Map([['p1', [projectRepo({ headRepo: 'fork/x' })]]]) }],
+      ['a repo', { reposByProject: new Map([['p1', [projectRepo({ githubRepo: 'org/beta' })]]]) }],
+
+      [
+        "a branch's fork",
+        { branchesByProject: branchesWith({ projectRepoId: 'r1', headRepo: 'fork/x' }) },
+      ],
     ];
     for (const [what, change] of changes) {
       expect(buildSearchSnapshot(all, { ...base(), ...change }, first), what).not.toBe(first);

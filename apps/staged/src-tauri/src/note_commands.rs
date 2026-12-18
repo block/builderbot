@@ -467,12 +467,13 @@ pub async fn set_project_note_read(
 pub async fn delete_project_note(
     registry: tauri::State<'_, Arc<crate::session_runner::SessionRegistry>>,
     store: tauri::State<'_, Mutex<Option<Arc<Store>>>>,
+    app_handle: tauri::AppHandle,
     note_id: String,
 ) -> Result<(), String> {
     let store = crate::get_store(&store)?;
     let registry = Arc::clone(&registry);
     tauri::async_runtime::spawn_blocking(move || {
-        delete_project_note_impl(&store, &registry, &note_id)
+        delete_project_note_impl(&store, &registry, &app_handle, &note_id)
     })
     .await
     .map_err(|e| format!("delete_project_note task failed: {e}"))?
@@ -490,12 +491,26 @@ pub async fn delete_project_note(
 /// outlived its note would keep running with nowhere to write its result. So
 /// each orphaned session (the project note's own plus every child's) is
 /// cancelled in the registry and then deleted.
-pub(crate) fn delete_project_note_impl(
+///
+/// The project note's session may have started repo sessions that are not
+/// child notes: commits, reviews and notes in a repo. Those are not
+/// deleted with the family, and are found only through the session's row
+/// (`sessions.parent_session_id`, cleared when the row goes). So before
+/// anything is deleted, a session the user stopped, or one this delete is
+/// stopping, has the ones that have not ended cancelled, as a Stop of it
+/// cancels them (see `session_commands::stop_children`). The Stop the
+/// window sends ahead of the delete does that from a task of its own,
+/// which the delete can outrun. A session that ended by itself keeps
+/// them. `app_handle` is for that cancel: each child's status event, and
+/// the kick of its branch's queue.
+pub(crate) fn delete_project_note_impl<R: tauri::Runtime>(
     store: &Store,
     registry: &crate::session_runner::SessionRegistry,
+    app_handle: &tauri::AppHandle<R>,
     note_id: &str,
 ) -> Result<(), String> {
     let media_ids = crate::note_media::project_note_media_ids(store, note_id)?;
+    stop_repo_sessions_of_deleted_project_note(store, registry, app_handle, note_id);
     let orphaned = store
         .delete_project_note(note_id)
         .map_err(|e| e.to_string())?;
@@ -508,14 +523,71 @@ pub(crate) fn delete_project_note_impl(
     Ok(())
 }
 
+/// Stop the session of the project note `note_id` ahead of the note's
+/// delete, and cancel the repo sessions it started if that makes, or
+/// follows, a user's Stop of it.
+///
+/// Ahead of the delete because the note's delete can take the session's
+/// row with it (`trg_cleanup_session_after_project_note_delete` removes
+/// one that is not running), and the repo sessions are found through that
+/// row. The session's turn is cancelled here, before the list is read,
+/// for the reason a Stop cancels first: a repo session the turn starts
+/// after the list was read is cancelled by the tool that starts it, which
+/// asks whether the turn was stopped.
+///
+/// A note that is not there, or has no session, has nothing to stop. A
+/// note that cannot be read is logged and deleted all the same.
+fn stop_repo_sessions_of_deleted_project_note<R: tauri::Runtime>(
+    store: &Store,
+    registry: &crate::session_runner::SessionRegistry,
+    app_handle: &tauri::AppHandle<R>,
+    note_id: &str,
+) {
+    let session_id = match store.get_project_note(note_id) {
+        Ok(note) => note.and_then(|note| note.session_id),
+        Err(e) => {
+            log::warn!(
+                "Failed to read project note {note_id} ahead of its delete; the repo sessions \
+                 its session started are left as they are: {e}"
+            );
+            return;
+        }
+    };
+    let Some(session_id) = session_id else {
+        return;
+    };
+    // The row as it was before this delete stopped anything, then the
+    // stop: what the row says is how an earlier Stop is told from an
+    // ending of the session's own.
+    let row = store.get_session(&session_id).ok().flatten();
+    let stopped_live_turn = registry.cancel(&session_id);
+    crate::session_commands::stop_children::cancel_children_of_deleted_session(
+        store,
+        registry,
+        app_handle,
+        &session_id,
+        row.as_ref(),
+        stopped_live_turn,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::note_media::files::store_media_file;
     use crate::note_media::tests::{Fixture, PNG};
+    use crate::project_mcp::cancel::tests::Fixture as RepoSessions;
     use crate::store::images::image_file_path;
     use crate::store::models::{Branch, Project};
     use crate::store::{Image, NOTE_MEDIA_SESSION_ID};
+
+    /// An app for the bodies that take a handle: nothing managed, so the
+    /// events they emit and the queue kicks they ask for go nowhere.
+    fn mock_app() -> tauri::App<tauri::test::MockRuntime> {
+        tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("failed to build mock app")
+    }
 
     fn embed(image: &Image) -> String {
         format!("![{}](staged-media://{}.png)", image.filename, image.id)
@@ -615,9 +687,7 @@ mod tests {
         let mut other = Note::new_standalone(&f.branch.id, "Other", &embed(&images[0]))
             .with_subtype(Note::SUBTYPE_WRITTEN);
         f.store.create_note_with_unique_title(&mut other).unwrap();
-        let app = tauri::test::mock_builder()
-            .build(tauri::test::mock_context(tauri::test::noop_assets()))
-            .expect("failed to build mock app");
+        let app = mock_app();
 
         take_reference_passes();
         delete_note_impl(&f.store, app.handle(), &note.id, false).unwrap();
@@ -645,6 +715,7 @@ mod tests {
         use crate::store::{MessageRole, SessionStatus};
 
         let f = Fixture::new();
+        let app = mock_app();
         let images = stored_media(&f, 8);
         let registry = Arc::new(SessionRegistry::new());
         let running_session = |prompt: &str| {
@@ -702,7 +773,7 @@ mod tests {
         let kept = [0, 3, 5];
 
         take_reference_passes();
-        delete_project_note_impl(&f.store, &registry, &parent.id).unwrap();
+        delete_project_note_impl(&f.store, &registry, app.handle(), &parent.id).unwrap();
         assert_eq!(
             take_reference_passes(),
             ReferencePasses { notes: 1, chat: 1 }
@@ -736,7 +807,7 @@ mod tests {
         assert!(f.store.get_session(&f.session.id).unwrap().is_some());
 
         // A note that is already gone: nothing to delete and nothing to check.
-        delete_project_note_impl(&f.store, &registry, &parent.id).unwrap();
+        delete_project_note_impl(&f.store, &registry, app.handle(), &parent.id).unwrap();
         assert_eq!(take_reference_passes(), ReferencePasses::default());
     }
 
@@ -778,11 +849,159 @@ mod tests {
             .with_session(&f.session.id);
         f.store.create_project_note(&note).unwrap();
         let registry = crate::session_runner::SessionRegistry::new();
+        let app = mock_app();
 
-        delete_project_note_impl(&f.store, &registry, &note.id).unwrap();
+        delete_project_note_impl(&f.store, &registry, app.handle(), &note.id).unwrap();
 
         assert!(f.store.get_project_note(&note.id).unwrap().is_none());
         assert!(f.store.get_session(&f.session.id).unwrap().is_none());
+    }
+
+    /// The project note of the repo-session fixture's project session.
+    fn project_note_of_parent(f: &RepoSessions) -> crate::store::ProjectNote {
+        let note = crate::store::ProjectNote::new(&f.project.id, "Plan", "body")
+            .with_session(&f.parent.id);
+        f.store.create_project_note(&note).unwrap();
+        note
+    }
+
+    fn delete_project_note_of_parent(f: &RepoSessions, note: &crate::store::ProjectNote) {
+        delete_project_note_impl(&f.store, &f.registry, f.app.handle(), &note.id).unwrap();
+        assert!(f.store.get_project_note(&note.id).unwrap().is_none());
+        assert!(f.store.get_session(&f.parent.id).unwrap().is_none());
+    }
+
+    /// The window stops a project note's session and then deletes the note,
+    /// and the Stop returns before its task has read the list of repo
+    /// sessions the session started. The note's delete takes the session's
+    /// row, and with it the link those are found by, so a delete that gets
+    /// there first cancels them itself: here the Stop has ended the turn
+    /// and its task has not run.
+    #[test]
+    fn deleting_a_project_note_after_a_stop_cancels_the_repo_sessions_the_stop_had_not_reached() {
+        use crate::store::{CompletionReason, SessionStatus};
+
+        let f = RepoSessions::new();
+        let note = project_note_of_parent(&f);
+        let turn = f.registry.register_external(&f.parent.id);
+        let queued = f.queued_child(&f.parent.id, "review");
+        let (running, running_turn) = f.running_child(&f.parent.id, "commit");
+        let paused = f.paused_child(&f.parent.id, "note");
+
+        // The Stop, as far as the session itself: the turn is told to
+        // stop, its runner writes the row and deregisters.
+        assert!(f.registry.cancel(&f.parent.id));
+        assert!(f
+            .store
+            .transition_from_running(
+                &f.parent.id,
+                SessionStatus::Cancelled,
+                None,
+                Some(&CompletionReason::Interrupted),
+            )
+            .unwrap());
+        drop(turn);
+        assert_eq!(f.row(&queued.id).status, SessionStatus::Queued);
+        assert!(!running_turn.token().is_cancelled());
+
+        delete_project_note_of_parent(&f, &note);
+
+        f.assert_cancelled(&queued.id);
+        f.assert_cancelled(&paused.id);
+        f.assert_turn_cancelled(&running.id, &running_turn);
+        assert_eq!(f.row(&queued.id).parent_session_id, None);
+    }
+
+    /// A delete of a project note whose session is live, with no Stop
+    /// before it, is the Stop: the turn is cancelled and so are the repo
+    /// sessions it started. The turn is cancelled before they are looked
+    /// up, so that a repo session it starts after that is cancelled by the
+    /// tool that starts it.
+    #[test]
+    fn deleting_a_project_note_with_a_live_session_cancels_its_repo_sessions() {
+        use crate::store::SessionStatus;
+
+        let f = RepoSessions::new();
+        let note = project_note_of_parent(&f);
+        let turn = f.registry.register_external(&f.parent.id);
+        let stop = turn.turn_cancellation();
+        let queued = f.queued_child(&f.parent.id, "note");
+        let (running, running_turn) = f.running_child(&f.parent.id, "commit");
+        // A repo session of another project session is not this one's.
+        let other_parent = f.another_parent();
+        let others = f.queued_child(&other_parent.id, "commit");
+
+        delete_project_note_of_parent(&f, &note);
+
+        assert!(turn.token().is_cancelled());
+        assert!(stop.user_stop_requested());
+        f.assert_cancelled(&queued.id);
+        f.assert_turn_cancelled(&running.id, &running_turn);
+        assert_eq!(f.row(&others.id).status, SessionStatus::Queued);
+    }
+
+    /// A project session that ended its turn by itself left its repo
+    /// sessions running on purpose, and deleting its note does not stop
+    /// them: they lose their link to it and nothing else.
+    #[test]
+    fn deleting_a_project_note_whose_session_completed_leaves_its_repo_sessions_running() {
+        use crate::store::{CompletionReason, SessionStatus};
+
+        let f = RepoSessions::new();
+        let note = project_note_of_parent(&f);
+        let queued = f.queued_child(&f.parent.id, "note");
+        let (running, running_turn) = f.running_child(&f.parent.id, "commit");
+        assert!(f
+            .store
+            .transition_from_running(
+                &f.parent.id,
+                SessionStatus::Completed,
+                None,
+                Some(&CompletionReason::TurnComplete),
+            )
+            .unwrap());
+
+        delete_project_note_of_parent(&f, &note);
+
+        for (child, was) in [
+            (&queued, SessionStatus::Queued),
+            (&running, SessionStatus::Running),
+        ] {
+            let row = f.row(&child.id);
+            assert_eq!(row.status, was, "{}", child.prompt);
+            assert_eq!(row.parent_session_id, None);
+            assert!(f.events_for(&child.id).is_empty());
+        }
+        assert!(!running_turn.token().is_cancelled());
+        assert!(f.kicker.kicked().is_empty());
+    }
+
+    /// The cascade has to run before the note's delete, which can take the
+    /// session's row with it, and the session's turn has to be cancelled
+    /// before the cascade reads its list.
+    #[test]
+    fn the_project_note_delete_cancels_repo_sessions_before_it_deletes_anything() {
+        let source = include_str!("note_commands.rs");
+        let between = |from: &str, to: &str| {
+            let rest = &source[source.find(from).expect(from)..];
+            &rest[..rest.find(to).expect(to)]
+        };
+        let position = |body: &str, needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("no `{needle}` in {body}"))
+        };
+
+        let body = between("pub(crate) fn delete_project_note_impl<", "\n}\n");
+        assert!(
+            position(body, "stop_repo_sessions_of_deleted_project_note(")
+                < position(body, ".delete_project_note(note_id)")
+        );
+
+        let stop = between("fn stop_repo_sessions_of_deleted_project_note<", "\n}\n");
+        let row = position(stop, "store.get_session(&session_id)");
+        let cancel = position(stop, "registry.cancel(&session_id)");
+        let cascade = position(stop, "stop_children::cancel_children_of_deleted_session(");
+        assert!(row < cancel && cancel < cascade, "{stop}");
     }
 
     #[test]

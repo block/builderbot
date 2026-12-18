@@ -630,11 +630,11 @@ impl Fixture {
         store.create_project(&project).unwrap();
         let mut branches = Vec::new();
         for (i, (repo, name)) in repos.iter().enumerate() {
-            let mut repo_row = ProjectRepo::new(&project.id, repo, name, None);
+            let mut repo_row = ProjectRepo::new(&project.id, repo, None);
             if i == 0 {
                 repo_row = repo_row.primary();
             }
-            store.create_project_repo(&repo_row).unwrap();
+            store.create_project_repo(&repo_row, name).unwrap();
             let branch =
                 Branch::new(&project.id, name, "origin/main").with_project_repo(&repo_row.id);
             store.create_branch(&branch).unwrap();
@@ -804,8 +804,14 @@ impl Fixture {
                 branch.setup_complete,
             ));
         }
+        // A transfer writes no repo row, so any write to one shows here.
         for repo in self.store.list_project_repos(&self.project.id).unwrap() {
-            state.push_str(&format!("repo {} {}\n", repo.github_repo, repo.branch_name));
+            state.push_str(&format!(
+                "repo {} {:?} updated_at={}\n",
+                repo.github_repo,
+                self.store.project_repo_first_branch_name(&repo.id),
+                repo.updated_at
+            ));
         }
         state
     }
@@ -1228,8 +1234,12 @@ fn a_taken_local_name_lands_deduplicated_after_resuming_the_workspace() {
         .contains(&format!("resume {}", f.workspace())));
     let branch = f.store.get_branch(&f.branches[0].id).unwrap().unwrap();
     assert_eq!(branch.branch_name, "feature-2");
+    // The new name is the branch's alone. Its repo row is not written.
     let repo = f.store.list_project_repos(&f.project.id).unwrap().remove(0);
-    assert_eq!(repo.branch_name, "feature-2");
+    assert_eq!(
+        f.store.project_repo_first_branch_name(&repo.id).as_deref(),
+        Some("feature")
+    );
     let worktree = f.worktree(0);
     assert!(worktree.ends_with("widgets/feature-2"));
     assert_eq!(rev(&worktree, "HEAD"), head);

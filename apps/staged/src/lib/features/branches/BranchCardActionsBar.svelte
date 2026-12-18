@@ -11,6 +11,8 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import GitBranch from '@lucide/svelte/icons/git-branch';
+  import GitBranchPlus from '@lucide/svelte/icons/git-branch-plus';
+  import Layers from '@lucide/svelte/icons/layers';
   import Copy from '@lucide/svelte/icons/copy';
   import FolderInput from '@lucide/svelte/icons/folder-input';
   import ExternalLink from '@lucide/svelte/icons/external-link';
@@ -22,6 +24,7 @@
   import RunningActionPills from '../actions/RunningActionPills.svelte';
   import { ActionRunner } from '../actions/actionRunner.svelte';
   import type { MenuItem } from '../actions/actionMenu';
+  import { MERGES_LINEARISED, type RestackAction } from './stackFlags';
   import type { UnlistenFn } from '../../transport';
   import type { Branch, ProjectRepo } from '../../types';
   import * as commands from '../../api/commands';
@@ -48,6 +51,18 @@
      *  rename dialog's hint; `null` when a rename simply moves the target. */
     renameRemoteRef?: string | null;
     onMove?: (targetProjectId: string) => void | Promise<void>;
+    /** Open "Change Base…" for this branch. The menu item is left out when
+     *  this is. */
+    onChangeBase?: () => void;
+    /** Add another branch of this branch's repository to the project. The
+     *  menu item is left out when this is. */
+    onAddBranch?: () => void;
+    /** Add a new branch stacked on this one. The menu item is left out when
+     *  this is. */
+    onNewBranchOnTop?: () => void;
+    /** Why this branch can take no branch on top (see
+     *  `newBranchOnTopBlocker`). The menu item is disabled with it. */
+    newBranchOnTopBlocker?: string | null;
     onNoteCreated?: () => void;
     onRebaseBranch?: () => void;
     onSquashCommits?: () => void;
@@ -58,6 +73,16 @@
      *  second request wouldn't dedupe against a *running* rebase, it would land
      *  a redundant one behind it. Squash still queues normally. */
     rebaseAlreadyInFlight?: boolean;
+    /** Set while the branch carries commits of its parent: its rebase is a
+     *  restack, and it cannot be squashed until then (see `restackAction`). */
+    restack?: RestackAction | null;
+    /** Why the branch cannot be squashed yet although its rebase is a plain
+     *  one (see `unshownSquashBlock`). Squash is disabled with it. */
+    squashBlockedReason?: string | null;
+    /** Open "Restack Children…": restack and force-push the branches
+     *  stacked on this one. The menu item is left out when this is, which
+     *  is when nothing is stacked on the branch. */
+    onRestackChildren?: () => void;
     commitCount?: number;
   }
 
@@ -72,11 +97,18 @@
     onRename,
     renameRemoteRef = null,
     onMove,
+    onChangeBase,
+    onAddBranch,
+    onNewBranchOnTop,
+    newBranchOnTopBlocker = null,
     onNoteCreated,
     onRebaseBranch,
     onSquashCommits,
     rebaseSquashDisabled = false,
     rebaseAlreadyInFlight = false,
+    restack = null,
+    squashBlockedReason = null,
+    onRestackChildren,
     commitCount = 0,
   }: Props = $props();
 
@@ -312,22 +344,61 @@
           <FolderInput size={14} /> Move to Project…
         </DropdownMenu.Item>
       {/if}
+      {#if onChangeBase}
+        <DropdownMenu.Item
+          title="Base this branch on another branch. Its open pull request is retargeted on GitHub first."
+          onSelect={() => onChangeBase()}
+        >
+          <GitBranch size={14} /> Change Base…
+        </DropdownMenu.Item>
+      {/if}
+      {#if onAddBranch}
+        <DropdownMenu.Item
+          title="Add another branch of this repository to the project, in its own worktree."
+          onSelect={() => onAddBranch()}
+        >
+          <GitBranchPlus size={14} /> Add Branch…
+        </DropdownMenu.Item>
+      {/if}
+      {#if onNewBranchOnTop}
+        <DropdownMenu.Item
+          disabled={newBranchOnTopBlocker !== null}
+          title={newBranchOnTopBlocker ??
+            'Add a branch stacked on this one: it starts from this branch on origin, in its own worktree.'}
+          onSelect={() => onNewBranchOnTop()}
+        >
+          <Layers size={14} /> New Branch on Top…
+        </DropdownMenu.Item>
+      {/if}
       <DropdownMenu.Item
         disabled={rebaseSquashDisabled || rebaseAlreadyInFlight}
-        title="Rebase onto the base branch. Merge commits are linearised: pure automatic merges are dropped, and hand edits made inside a merge are kept as their own commit."
+        title={restack?.title ?? `Rebase onto the base branch. ${MERGES_LINEARISED}`}
         onSelect={() => onRebaseBranch?.()}
       >
-        <GitBranch size={14} /> Rebase Branch
+        <GitBranch size={14} />
+        {restack ? 'Restack Branch' : 'Rebase Branch'}
       </DropdownMenu.Item>
+      {#if onRestackChildren}
+        <DropdownMenu.Item
+          title="Restack and force-push the branches stacked on this one, each once the branch under it has been pushed. Nothing is queued until you confirm."
+          onSelect={() => onRestackChildren()}
+        >
+          <Layers size={14} /> Restack Children…
+        </DropdownMenu.Item>
+      {/if}
       {#if commitCount >= 2}
-        <DropdownMenu.Item disabled={rebaseSquashDisabled} onSelect={() => onSquashCommits?.()}>
+        <DropdownMenu.Item
+          disabled={rebaseSquashDisabled || !!restack || !!squashBlockedReason}
+          title={restack?.squashBlockedReason ?? squashBlockedReason ?? undefined}
+          onSelect={() => onSquashCommits?.()}
+        >
           <GitBranch size={14} /> Squash Commits
         </DropdownMenu.Item>
       {/if}
       <DropdownMenu.Separator />
     {/if}
     <DropdownMenu.Item variant="destructive" onSelect={handleDeleteFromMenu}>
-      <Trash2 size={14} /> Delete Repo
+      <Trash2 size={14} /> Delete Branch
     </DropdownMenu.Item>
   </DropdownMenu.Content>
 </DropdownMenu.Root>

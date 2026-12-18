@@ -1,6 +1,6 @@
 import type { DiffDetailRoute } from '../layout/navigation.svelte';
 import type { DisplayRootInput } from '../sessions/pathDisplayRoots';
-import type { HashtagItem, ProjectRepo } from '../../types';
+import type { HashtagItem, BranchRepoLabel } from '../../types';
 import { findHashtagItemForReference } from '../sessions/hashtagItems';
 
 export type HashtagClickInfo = {
@@ -43,7 +43,7 @@ export type ReferenceNoteEntry = ReferenceDialogContext & {
   branchId?: string | null;
   projectId?: string | null;
   repoDir?: DisplayRootInput;
-  repoLabel?: Pick<ProjectRepo, 'githubRepo' | 'subpath' | 'headRepo'> | null;
+  repoLabel?: BranchRepoLabel | null;
 };
 
 export type ReferenceChatEntry = ReferenceDialogContext & {
@@ -53,7 +53,7 @@ export type ReferenceChatEntry = ReferenceDialogContext & {
   branchId?: string | null;
   projectId?: string | null;
   repoDir?: DisplayRootInput;
-  repoLabel?: Pick<ProjectRepo, 'githubRepo' | 'subpath' | 'headRepo'> | null;
+  repoLabel?: BranchRepoLabel | null;
 };
 
 export type ReferenceImageEntry = ReferenceDialogContext & {

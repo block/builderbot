@@ -116,7 +116,7 @@ fn the_schema_explains_when_to_use_the_independent_mode() {
         "Omit it for the default",
         "in the order started",
         "private worktree",
-        "does not depend on other unfinished work in that repository",
+        "does not depend on other unfinished work on that branch",
         "unlikely to touch the same files",
         "should wait for that session or stay serial",
         "Only valid with `expected_outcome: \"commit\"`",

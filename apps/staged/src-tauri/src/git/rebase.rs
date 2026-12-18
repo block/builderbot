@@ -59,9 +59,10 @@
 //! The command is a single line. On a remote workspace a pipeline step travels
 //! as one argv element through `sq blox ws exec … -- sh -c "cd '…' && sh -lc
 //! '<command>'"`, and nothing in this repository can verify that an embedded
-//! newline survives that channel. So [`STATEMENTS`] holds complete `sh`
-//! commands that are joined with `; `, and the two helper programs the rebase
-//! needs as files, the sequence editor ([`EDITOR_LINES`]) and its awk splice
+//! newline survives that channel. So [`PREAMBLE`] and [`STATEMENTS`] hold
+//! complete `sh` commands that are joined with `; `, and the two helper
+//! programs the rebase needs as files, the sequence editor
+//! ([`EDITOR_LINES`]) and its awk splice
 //! ([`SPLICE_AWK_LINES`]), are written at run time with `printf '%s\n'` of
 //! single-quoted lines. A newline only ever appears as the two characters `\n`
 //! inside a `printf` format. Each write fails the command if it does not
@@ -78,15 +79,49 @@
 //! the rebase, in the pipeline's login-shell environment, on whichever machine
 //! the branch lives, and it already knows whether the range has merges at all.
 //!
+//! # Restack
+//!
+//! A branch stacked on another can carry commits that are its parent's and
+//! are no longer on the parent: the parent was rewritten, or squash-merged.
+//! A rebase onto the parent replays them. `git::restack_command` builds the
+//! same command with the statements that find the parent's last commit on
+//! the branch put in front of the rebase. When they find one, the commits
+//! after it are the ones replayed (`git rebase --onto`), and the merge
+//! commits looked at in step 1 are the ones after it. When they find none,
+//! every expansion that differs gives what the plain command has. The plain
+//! command's text does not change with any of this.
+//!
 //! `--rebase-merges` is deliberately not used. It recreates merges by
 //! re-running them, so hand edits are lost anyway, and a merge whose second
 //! parent is already an ancestor of the new base degenerates to a no-op.
 
-/// Token in [`STATEMENTS`] that [`rebase_preserving_merge_edits_command`]
+/// Token in [`PREAMBLE`] that [`rebase_preserving_merge_edits_command`]
 /// replaces with the shell-quoted ref to rebase onto.
 const ONTO_PLACEHOLDER: &str = "__STAGED_ONTO__";
 
-/// Token in [`STATEMENTS`] replaced with [`REQUIRED_GIT_VERSION`].
+/// Token in [`STATEMENTS`] replaced with the shell word for the commit the
+/// replayed range starts after: `$onto` for a rebase, and the parent's last
+/// commit on the branch for a restack that found one (see
+/// [`rebase_command`]). The merge commits that are looked at are the ones in
+/// `<that commit>..HEAD`.
+const REPLAY_FROM_PLACEHOLDER: &str = "__STAGED_REPLAY_FROM__";
+
+/// Token in [`STATEMENTS`] replaced with the arguments that tell `git rebase`
+/// what to replay and where: `"$onto"` for a rebase.
+const REBASE_TARGET_PLACEHOLDER: &str = "__STAGED_REBASE_TARGET__";
+
+/// What the two tokens above are for a plain rebase.
+const PLAIN_REPLAY_FROM: &str = "$onto";
+const PLAIN_REBASE_TARGET: &str = "\"$onto\"";
+
+/// What they are for a restack, whose extra statements leave the commit the
+/// replay starts after in `$replay_from`, or leave it empty. With one, the
+/// rebase is `--onto "$onto" "$replay_from"`. With none, both expand to
+/// what a plain rebase has.
+const RESTACK_REPLAY_FROM: &str = "${replay_from:-$onto}";
+const RESTACK_REBASE_TARGET: &str = "${replay_from:+--onto \"$onto\"} \"${replay_from:-$onto}\"";
+
+/// Token in [`PREAMBLE`] replaced with [`REQUIRED_GIT_VERSION`].
 const REQUIRED_GIT_PLACEHOLDER: &str = "__STAGED_REQUIRED_GIT__";
 
 /// Token in [`STATEMENTS`] replaced with the statements that write the sequence
@@ -106,22 +141,28 @@ pub const REQUIRED_GIT_VERSION: &str = "2.38";
 /// prompt in `prs` tells the agent never to drop commits that start with it.
 pub const HAND_EDIT_COMMIT_SUBJECT_PREFIX: &str = "Preserve hand edits from merge ";
 
-/// The safeguard, as complete POSIX `sh` commands that are joined with `; `.
-/// See the module docs for the algorithm. Everything the command prints goes to
-/// stdout (git's own output is redirected there too) so the pipeline step shows
-/// one ordered transcript.
-///
-/// Each element must be a complete command: compound commands (`if`, `for`,
-/// function bodies) are written on one line with their own `;` separators.
-const STATEMENTS: &[&str] = &[
+/// How the command starts: what it rebases onto, and the check that it and
+/// HEAD resolve. [`STATEMENTS`] follows. A restack puts its own statements
+/// between the two (see [`rebase_command`]).
+const PREAMBLE: &[&str] = &[
     "onto=__STAGED_ONTO__",
     "required_git=__STAGED_REQUIRED_GIT__",
     "fail() { printf 'staged-rebase: %s\\n' \"$*\" >&2; exit 1; }",
     "git rev-parse --verify --quiet \"$onto^{commit}\" >/dev/null || fail \"cannot resolve $onto\"",
     "git rev-parse --verify --quiet 'HEAD^{commit}' >/dev/null || fail \"cannot resolve HEAD\"",
-    "merges=$(git rev-list --reverse --topo-order --merges \"$onto..HEAD\") || fail \"cannot list the merge commits in $onto..HEAD\"",
+];
+
+/// The safeguard, as complete POSIX `sh` commands that are joined with `; `
+/// after [`PREAMBLE`]. See the module docs for the algorithm. Everything the
+/// command prints goes to stdout (git's own output is redirected there too) so
+/// the pipeline step shows one ordered transcript.
+///
+/// Each element must be a complete command: compound commands (`if`, `for`,
+/// function bodies) are written on one line with their own `;` separators.
+const STATEMENTS: &[&str] = &[
+    "merges=$(git rev-list --reverse --topo-order --merges \"__STAGED_REPLAY_FROM__..HEAD\") || fail \"cannot list the merge commits in __STAGED_REPLAY_FROM__..HEAD\"",
     // No merges: the plain rebase, on any git version.
-    "if [ -z \"$merges\" ]; then printf 'Merge commits in %s..HEAD: none\\n\\n' \"$onto\"; exec git rebase --signoff \"$onto\"; fi",
+    "if [ -z \"$merges\" ]; then printf 'Merge commits in %s..HEAD: none\\n\\n' \"__STAGED_REPLAY_FROM__\"; exec git rebase --signoff __STAGED_REBASE_TARGET__; fi",
     "set -- $merges",
     "merge_count=$#",
     // Version pre-flight: refuse, before touching anything, when this git has no
@@ -138,7 +179,7 @@ const STATEMENTS: &[&str] = &[
         "printf 'note: cannot parse the git version from \"%s\"; assuming git %s or newer\\n' \"$git_version\" \"$required_git\"; ",
         "elif [ \"$1\" -lt \"${required_git%.*}\" ] || { [ \"$1\" -eq \"${required_git%.*}\" ] && [ \"$2\" -lt \"${required_git#*.}\" ]; }; then ",
         "fail \"refusing to rebase with $git_version: git $required_git or newer is required to rebase a branch that has merge commits. ",
-        "$onto..HEAD has $merge_count merge commit(s), and this git cannot tell which of them carry hand edits (it lacks git merge-tree --write-tree), ",
+        "__STAGED_REPLAY_FROM__..HEAD has $merge_count merge commit(s), and this git cannot tell which of them carry hand edits (it lacks git merge-tree --write-tree), ",
         "so a rebase could drop content that exists only inside those merge commits. The branch was left untouched; upgrade git and retry.\"; ",
         "fi"
     ),
@@ -156,7 +197,7 @@ const STATEMENTS: &[&str] = &[
     ": > \"$tmp/synthetic\"",
     "linearised=0",
     "dropped=0",
-    "printf 'Merge commits in %s..HEAD:\\n' \"$onto\"",
+    "printf 'Merge commits in %s..HEAD:\\n' \"__STAGED_REPLAY_FROM__\"",
     concat!(
         "for merge in $merges; do ",
         "set -- $(git rev-list --parents -n 1 \"$merge\"); shift; ",
@@ -193,7 +234,7 @@ const STATEMENTS: &[&str] = &[
         "git commit-tree \"$tree\" -p \"$scaffold\" -m \"$message\") ",
         "|| fail \"cannot record the hand edits of merge $short\"; ",
         "printf '%s %s %s\\n' \"$synthetic\" \"$merge\" \"$short\" >> \"$tmp/synthetic\"; ",
-        "git rev-list \"$merge\" --not \"$onto\" > \"$tmp/ancestors.$merge\" || fail \"cannot list the ancestors of merge $short\"; ",
+        "git rev-list \"$merge\" --not \"__STAGED_REPLAY_FROM__\" > \"$tmp/ancestors.$merge\" || fail \"cannot list the ancestors of merge $short\"; ",
         "note=\"\"; ",
         "if [ $merge_tree_status -eq 1 ]; then note=\" (the automatic merge had conflicts; their resolution is part of the preserved edits)\"; fi; ",
         "printf '  %s %s\\n    hand edits kept as a separate commit by %s%s; files:\\n' \"$short\" \"$subject\" \"$author_name\" \"$note\"; ",
@@ -203,7 +244,7 @@ const STATEMENTS: &[&str] = &[
     "printf '\\n'",
     concat!(
         "GIT_SEQUENCE_EDITOR=\"sh '$tmp/edit-todo'\" ",
-        "git -c rebase.abbreviateCommands=false rebase --interactive --signoff --empty=drop --no-autosquash \"$onto\" 2>&1"
+        "git -c rebase.abbreviateCommands=false rebase --interactive --signoff --empty=drop --no-autosquash __STAGED_REBASE_TARGET__ 2>&1"
     ),
     "status=$?",
     concat!(
@@ -321,13 +362,52 @@ const SPLICE_AWK_LINES: &[&str] = &[
 /// no raw newline, carriage return or tab. See the module docs for the full
 /// behaviour.
 pub fn rebase_preserving_merge_edits_command(onto_ref: &str) -> String {
+    rebase_command(onto_ref, None)
+}
+
+/// [`rebase_preserving_merge_edits_command`] that leaves a parent's commits
+/// behind, for `git::restack_command`.
+///
+/// `find_replay_from` is complete `sh` commands, run after `$onto` and HEAD
+/// are known to resolve and before the branch is touched. They can call
+/// `fail`. They set `$replay_from` to the commit the replay starts after,
+/// or to nothing. With a commit there, the commits after it are replayed
+/// onto `onto_ref` (`git rebase --onto`), and the merge commits looked at
+/// are the ones after it. With nothing there, the command does what the
+/// plain one does.
+pub(super) fn restack_preserving_merge_edits_command(
+    onto_ref: &str,
+    find_replay_from: &[String],
+) -> String {
+    rebase_command(onto_ref, Some(find_replay_from))
+}
+
+/// The command, as a rebase (`find_replay_from` is `None`) or as a restack.
+fn rebase_command(onto_ref: &str, find_replay_from: Option<&[String]>) -> String {
+    let (replay_from, rebase_target) = match find_replay_from {
+        Some(_) => (RESTACK_REPLAY_FROM, RESTACK_REBASE_TARGET),
+        None => (PLAIN_REPLAY_FROM, PLAIN_REBASE_TARGET),
+    };
+    let statements: Vec<&str> = PREAMBLE
+        .iter()
+        .copied()
+        .chain(
+            find_replay_from
+                .unwrap_or_default()
+                .iter()
+                .map(String::as_str),
+        )
+        .chain(STATEMENTS.iter().copied())
+        .collect();
     let write_helpers = format!(
         "{} || fail \"cannot write the todo editor to $tmp\"; {} || fail \"cannot write the todo splice to $tmp\"",
         write_file_statement("$tmp/edit-todo", EDITOR_LINES),
         write_file_statement("$tmp/splice.awk", SPLICE_AWK_LINES)
     );
-    STATEMENTS
+    statements
         .join("; ")
+        .replace(REPLAY_FROM_PLACEHOLDER, replay_from)
+        .replace(REBASE_TARGET_PLACEHOLDER, rebase_target)
         .replace(WRITE_HELPERS_PLACEHOLDER, &write_helpers)
         .replace(
             EDITOR_LINE_COUNT_PLACEHOLDER,
@@ -346,7 +426,7 @@ fn write_file_statement(path: &str, lines: &[&str]) -> String {
 }
 
 /// Quote `value` as a single POSIX shell word.
-fn shell_single_quote(value: &str) -> String {
+pub(super) fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 

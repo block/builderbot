@@ -265,9 +265,39 @@ pub fn detect_default_branch_from_remote(repo: &Path) -> Result<String, GitError
     Ok("main".to_string())
 }
 
+/// The branch `origin/HEAD` points at in this checkout: the default branch
+/// origin reported when the clone was made, or at the last `git remote
+/// set-head`. `None` when the checkout has no `origin/HEAD`, or one that
+/// names a branch it no longer has.
+///
+/// Unlike [`detect_default_branch_from_remote`] this never guesses and never
+/// asks origin, so it is one local read. It is the same in every worktree of
+/// a clone, which share their refs.
+pub fn origin_head_branch(repo: &Path) -> Option<String> {
+    // `--verify` fails on a dangling symref, which `symbolic-ref` would
+    // print. Only refs are read: the lite env is enough.
+    let full = cli::run_lite(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--symbolic-full-name",
+            "refs/remotes/origin/HEAD",
+        ],
+    )
+    .ok()?;
+    full.trim()
+        .strip_prefix("refs/remotes/origin/")
+        .filter(|name| !name.is_empty() && *name != "HEAD")
+        .map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{branch_name_without_origin, is_ancestor, origin_ref_for_branch};
+    use super::{
+        branch_name_without_origin, is_ancestor, origin_head_branch, origin_ref_for_branch,
+    };
     use crate::git::GitError;
     use crate::test_utils::TempGitRepo;
 
@@ -314,5 +344,49 @@ mod tests {
             origin_ref_for_branch("origin/release/2026-05"),
             "origin/release/2026-05"
         );
+    }
+
+    /// `origin/HEAD` is the default branch origin reported to the clone, and
+    /// the one answer about a default branch that is not a guess: it is read
+    /// as it is, in the clone and in a worktree of it, and a checkout that
+    /// has none, or a dangling one, has no answer.
+    #[test]
+    fn origin_head_branch_reads_the_checkouts_origin_head_and_never_guesses() {
+        let repo = TempGitRepo::new();
+        repo.write_file("a.txt", "one\n");
+        repo.commit("first");
+        // `origin/main` exists, which the guessing detection would settle on.
+        repo.run_git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        repo.run_git(&["update-ref", "refs/remotes/origin/release/2026", "HEAD"]);
+        assert_eq!(origin_head_branch(repo.path()), None);
+
+        repo.run_git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/release/2026",
+        ]);
+        assert_eq!(
+            origin_head_branch(repo.path()).as_deref(),
+            Some("release/2026")
+        );
+
+        let worktree = tempfile::tempdir().unwrap();
+        let worktree_path = worktree.path().join("wt");
+        repo.run_git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature",
+            worktree_path.to_str().unwrap(),
+        ]);
+        assert_eq!(
+            origin_head_branch(&worktree_path).as_deref(),
+            Some("release/2026")
+        );
+
+        // The branch it names is gone from origin: no answer, not a stale one.
+        repo.run_git(&["update-ref", "-d", "refs/remotes/origin/release/2026"]);
+        assert_eq!(origin_head_branch(repo.path()), None);
     }
 }

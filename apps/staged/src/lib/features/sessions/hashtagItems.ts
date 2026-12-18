@@ -1,6 +1,7 @@
 import type { BranchTimeline, HashtagItem, ProjectNote, Branch, ProjectRepo } from '../../types';
 import { getBranchTimeline, listProjectNotes } from '../../commands';
 import { branchTimelineReadyKey } from '../branches/branchTimelineReady';
+import { reposWithSeveralBranches } from '../projects/repoBranches';
 
 /**
  * Regex matching `#type:id` hashtag tokens in plain text. Use with
@@ -81,6 +82,7 @@ type BranchHashtagContext = {
   branchName?: string;
   repoSlug?: string;
   repoSubpath?: string | null;
+  sectionBranch?: string;
 };
 
 const hashtagTypeOrder: Record<HashtagItem['type'], number> = {
@@ -128,6 +130,7 @@ function stripSortMetadata(item: SortableHashtagItem): HashtagItem {
   if (item.branchName !== undefined) stripped.branchName = item.branchName;
   if (item.repoSlug !== undefined) stripped.repoSlug = item.repoSlug;
   if (item.repoSubpath !== undefined) stripped.repoSubpath = item.repoSubpath;
+  if (item.sectionBranch !== undefined) stripped.sectionBranch = item.sectionBranch;
   if (item.branchId !== undefined) stripped.branchId = item.branchId;
   if (item.projectId !== undefined) stripped.projectId = item.projectId;
   if (item.noteContent !== undefined) stripped.noteContent = item.noteContent;
@@ -162,6 +165,11 @@ export async function buildBranchHashtagItems(
 
 /**
  * Build hashtag items for a project scope (all branches + project notes).
+ *
+ * The items of a repo that has several of `branches` carry `sectionBranch`,
+ * so the dropdown lists each branch's references under that branch. Judged
+ * over every branch given, not only the ones whose timeline is read: a repo
+ * has several branches while a sibling's worktree is still being made.
  */
 export async function buildProjectHashtagItems(
   projectId: string,
@@ -185,11 +193,14 @@ export async function buildProjectHashtagItems(
     )
     .map((r) => r.value);
 
+  const severalBranchRepos = reposWithSeveralBranches(branches);
   const items: SortableHashtagItem[] = [];
   for (const { branch, timeline } of timelines) {
     const repo = branch.projectRepoId && reposById ? reposById.get(branch.projectRepoId) : null;
     const repoSlug = repo?.githubRepo;
     const repoSubpath = repo?.subpath;
+    const hasSiblings =
+      branch.projectRepoId !== null && severalBranchRepos.has(branch.projectRepoId);
     items.push(
       ...timelineToSortableHashtagItems(timeline, {
         branchId: branch.id,
@@ -197,6 +208,7 @@ export async function buildProjectHashtagItems(
         branchName: branch.branchName,
         repoSlug,
         repoSubpath,
+        sectionBranch: hasSiblings ? branch.branchName : undefined,
       })
     );
   }
@@ -223,7 +235,7 @@ function timelineToSortableHashtagItems(
   context: BranchHashtagContext = {}
 ): SortableHashtagItem[] {
   const items: SortableHashtagItem[] = [];
-  const { branchId, projectId, branchName, repoSlug, repoSubpath } = context;
+  const { branchId, projectId, branchName, repoSlug, repoSubpath, sectionBranch } = context;
 
   for (const note of timeline.notes) {
     if (!note.title.trim()) continue;
@@ -240,6 +252,7 @@ function timelineToSortableHashtagItems(
       branchName,
       repoSlug,
       repoSubpath,
+      sectionBranch,
       branchId,
       projectId,
       noteContent: note.content,
@@ -261,6 +274,7 @@ function timelineToSortableHashtagItems(
       branchName,
       repoSlug,
       repoSubpath,
+      sectionBranch,
       branchId,
       projectId,
       sortTimestamp: commit.sortTimestamp,
@@ -280,6 +294,7 @@ function timelineToSortableHashtagItems(
       branchName,
       repoSlug,
       repoSubpath,
+      sectionBranch,
       branchId,
       projectId,
       reviewCommitSha: review.commitSha,
@@ -300,6 +315,7 @@ function timelineToSortableHashtagItems(
       branchName,
       repoSlug,
       repoSubpath,
+      sectionBranch,
       branchId,
       projectId,
       imageFilename: image.filename,
@@ -331,6 +347,62 @@ function projectNotesToSortableHashtagItems(notes: ProjectNote[]): SortableHasht
       sortTimestamp: n.completedAt ?? n.createdAt,
       sortOrder: 0,
     }));
+}
+
+// ── Dropdown sections ────────────────────────────────────────────────
+
+/** What heads one section of the `#` dropdown. */
+export type HashtagSectionHeading = {
+  key: string;
+  /** A heading in words, for a section that is not a repo's. */
+  label?: string;
+  repoSlug?: string;
+  repoSubpath?: string | null;
+  /** The branch the section is for, when its repo has several in the project. */
+  branch?: string;
+};
+
+export type HashtagSection = HashtagSectionHeading & {
+  items: HashtagItem[];
+  /** The index of the section's first item, counted across all sections. */
+  startIndex: number;
+};
+
+/**
+ * The dropdown section `item` is listed under: project notes, the item's
+ * repo, or its branch of the repo when the item carries `sectionBranch`.
+ * Items with no repo share "Branch references".
+ */
+export function hashtagSectionHeading(item: HashtagItem): HashtagSectionHeading {
+  if (item.type === 'project-note') return { key: 'project-notes', label: 'Project notes' };
+  if (!item.repoSlug) return { key: 'branch-references', label: 'Branch references' };
+  const repo = { repoSlug: item.repoSlug, repoSubpath: item.repoSubpath };
+  const repoKey = `repo:${item.repoSlug}\u0000${item.repoSubpath ?? ''}`;
+  if (!item.sectionBranch) return { key: repoKey, ...repo };
+  return { key: `${repoKey}\u0000${item.sectionBranch}`, ...repo, branch: item.sectionBranch };
+}
+
+/**
+ * `items` split into dropdown sections. A section stands where its first
+ * item is, and its items keep their order, so a list sorted newest first
+ * gives sections ordered by their newest item.
+ */
+export function groupHashtagSections(items: readonly HashtagItem[]): HashtagSection[] {
+  const sectionsByKey = new Map<string, HashtagSection>();
+  for (const item of items) {
+    const heading = hashtagSectionHeading(item);
+    const section = sectionsByKey.get(heading.key);
+    if (section) section.items.push(item);
+    else sectionsByKey.set(heading.key, { ...heading, items: [item], startIndex: 0 });
+  }
+
+  const sections = [...sectionsByKey.values()];
+  let startIndex = 0;
+  for (const section of sections) {
+    section.startIndex = startIndex;
+    startIndex += section.items.length;
+  }
+  return sections;
 }
 
 // ── Shared rendering ─────────────────────────────────────────────────

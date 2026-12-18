@@ -1456,6 +1456,38 @@ pub fn has_unpushed_commits(worktree: &Path, remote_branch: &str) -> Result<bool
     Ok(!output.trim().is_empty())
 }
 
+/// Whether the clone has `origin/<remote_branch>`, by its remote-tracking
+/// ref. Nothing is fetched. Without it [`has_unpushed_commits`] answers
+/// "yes" whatever the checkout has, so this is what tells "not on origin"
+/// from "has commits origin lacks".
+///
+/// `Ok(false)` is git's answer that the ref is not there. A read that
+/// failed, or that was cut short under load, is an `Err`: it says nothing
+/// of the ref. The ref is listed and not verified for that reason: `git
+/// rev-parse --verify` exits non-zero for a missing ref as for a failure.
+pub fn has_origin_branch(worktree: &Path, remote_branch: &str) -> Result<bool, GitError> {
+    let remote_ref = format!("refs/remotes/origin/{remote_branch}");
+    // The pattern also lists the refs under it (`origin/a/b` for `a`).
+    let listed = cli::run_bounded(
+        worktree,
+        &["for-each-ref", "--format=%(refname)", &remote_ref],
+    )?;
+    Ok(listed.lines().any(|name| name.trim() == remote_ref))
+}
+
+/// Whether `origin/<remote_branch>` has commits the checkout's HEAD lacks,
+/// by the clone's remote-tracking ref. Nothing is fetched. With
+/// [`has_unpushed_commits`] also true the two have diverged: a push would
+/// need force and would replace what origin has.
+pub fn origin_has_commits_head_lacks(
+    worktree: &Path,
+    remote_branch: &str,
+) -> Result<bool, GitError> {
+    let range = format!("HEAD..origin/{remote_branch}");
+    let output = cli::run_bounded(worktree, &["rev-list", "-n", "1", &range])?;
+    Ok(!output.trim().is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

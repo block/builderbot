@@ -17,7 +17,10 @@
 //!   stale after a stack restructure), so candidates rejected on that alone
 //!   are flagged `linkable` and `link_branch_pr` adopts one on request. It
 //!   re-runs the same checks so a closed PR or a fork's PR can't be linked by
-//!   hand.
+//!   hand. Linking such a PR also moves the branch's base to the PR's
+//!   (`link_pr_and_follow_its_base`): an open PR's base is the branch's base,
+//!   and the next status poll would write it anyway. Until then the diff, a
+//!   rebase and a review would use a base the PR does not have.
 //! - Mount-time recovery (`recover_branch_pr`) runs unprompted for pushed
 //!   remote branches. It applies the same checks but adopts only a full
 //!   match and never overrides, since nobody is there to decide.
@@ -258,18 +261,11 @@ fn branch_pr_expectations(
     // Staged clones and pushes to `repo_slug` even for a fork setup, so a PR
     // the user opened from a branch created here has its head there. The
     // branch imported from the fork PR is the exception: its head lives in
-    // the fork's `head_repo`, so accept that as well when configured.
-    let fork_head_repo = match &branch.project_repo_id {
-        Some(repo_id) => store
-            .get_project_repo(repo_id)
-            .map_err(|e| e.to_string())?
-            .and_then(|repo| repo.head_repo),
-        None => None,
-    };
+    // the fork its own `head_repo` names, so accept that as well when set.
     let mut head_repos = vec![repo_slug.clone()];
-    if let Some(fork) = fork_head_repo {
+    if let Some(fork) = &branch.head_repo {
         if !fork.eq_ignore_ascii_case(&repo_slug) {
-            head_repos.push(fork);
+            head_repos.push(fork.clone());
         }
     }
 
@@ -335,6 +331,49 @@ async fn write_branch_pr(
     })
     .await
     .map_err(|e| format!("linking the pull request did not finish: {e}"))?
+}
+
+/// Link `pr` to the branch and give the branch the base the PR targets.
+///
+/// For "Link anyway", where the two differ: the user was told the PR targets
+/// another base and linked it regardless, so the PR's base is the one the
+/// branch has from here on, as for any open PR (see
+/// `prs::pr_status::base_to_follow`, which the status poll applies).
+/// `seen_base` is the branch's stored base as the PR was checked against it.
+/// The base is written only if it is still that
+/// ([`Store::update_branch_base_for_pr`]); otherwise the link stands and the
+/// next poll compares the PR's base with the base the branch has by then.
+/// Bases are compared by name, so a stored `main` is not rewritten as
+/// `origin/main`.
+///
+/// An upstream on the base the branch leaves is dropped first, as by the
+/// other two writers of a base (`prs::drop_upstream_on_followed_base`). A
+/// branch made by hand from `origin/<base>` tracks that base, which is read
+/// as no upstream only while it is the branch's base. Left in place under
+/// the pull request's base, it would be read as the branch's name on
+/// origin: a push would go to the old base, and the stack would know the
+/// branch by that name.
+fn link_pr_and_follow_its_base(
+    store: &Store,
+    branch_id: &str,
+    seen_base: &str,
+    pr: &git::HeadBranchPr,
+) -> Result<bool, String> {
+    store
+        .update_branch_pr_number(branch_id, Some(pr.number), Some(&pr.title))
+        .map_err(|e| e.to_string())?;
+    if pr.base_ref.is_empty() || git::branch_name_without_origin(seen_base) == pr.base_ref {
+        return Ok(false);
+    }
+    crate::prs::drop_upstream_on_followed_base(store, branch_id, seen_base);
+    store
+        .update_branch_base_for_pr(
+            branch_id,
+            pr.number,
+            seen_base,
+            &format!("origin/{}", pr.base_ref),
+        )
+        .map_err(|e| e.to_string())
 }
 
 async fn list_head_branch_prs(
@@ -499,14 +538,27 @@ pub(crate) async fn link_branch_pr_impl(
 
     let pr = pick_candidate_to_link(&candidates, pr_number, &expected, &remote_branch)?;
 
-    write_branch_pr(&store, &branch_id, pr.number, Some(&pr.title)).await?;
+    // The link and the base it brings: one trip to the blocking pool.
+    let base_changed = {
+        let store = Arc::clone(&store);
+        let branch_id = branch_id.clone();
+        let seen_base = branch.base_branch.clone();
+        let pr = pr.clone();
+        crate::store::store_blocking(move || {
+            link_pr_and_follow_its_base(&store, &branch_id, &seen_base, &pr)
+        })
+        .await
+        .map_err(|e| format!("linking the pull request did not finish: {e}"))??
+    };
     log::info!(
-        "link_branch_pr: linked PR #{} in {} to branch_id={} (PR base {}, branch base {})",
+        "link_branch_pr: linked PR #{} in {} to branch_id={} \
+         (PR base {}, branch base was {}, base written: {})",
         pr.number,
         repo_slug,
         branch_id,
         pr.base_ref,
-        expected.base_ref
+        expected.base_ref,
+        base_changed
     );
 
     Ok(LinkedBranchPr {
@@ -647,9 +699,8 @@ mod tests {
         let store = Arc::new(Store::in_memory().unwrap());
         let project = store::Project::new("acme/widgets");
         store.create_project(&project).unwrap();
-        let repo =
-            store::ProjectRepo::new(&project.id, "acme/widgets", "fix-login", None).primary();
-        store.create_project_repo(&repo).unwrap();
+        let repo = store::ProjectRepo::new(&project.id, "acme/widgets", None).primary();
+        store.create_project_repo(&repo, "fix-login").unwrap();
         let branch =
             store::Branch::new(&project.id, "fix-login", "main").with_project_repo(&repo.id);
         store.create_branch(&branch).unwrap();
@@ -686,6 +737,141 @@ mod tests {
         .await
         .unwrap_err();
         assert!(refused.contains("already linked to PR #7"), "{refused}");
+    }
+
+    /// A project with one unlinked branch, `fix-login`, on `base`.
+    fn store_with_branch_on(base: &str) -> (Arc<Store>, crate::store::Branch) {
+        use crate::store;
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let project = store::Project::new("acme/widgets");
+        store.create_project(&project).unwrap();
+        let repo = store::ProjectRepo::new(&project.id, "acme/widgets", None).primary();
+        store.create_project_repo(&repo, "fix-login").unwrap();
+        let branch = store::Branch::new(&project.id, "fix-login", base).with_project_repo(&repo.id);
+        store.create_branch(&branch).unwrap();
+        (store, branch)
+    }
+
+    /// "Link anyway" is offered for a PR that targets another base than the
+    /// branch has. Linking it used to write the PR number alone, so Staged
+    /// and GitHub disagreed about the base for as long as the link lasted.
+    /// The link now brings the PR's base with it.
+    #[test]
+    fn linking_a_pr_that_targets_another_base_writes_that_base() {
+        let (store, branch) = store_with_branch_on("origin/main");
+        let candidates = [pr(7, "OPEN", "feature/parent", Some("acme/widgets"))];
+        let (_, expected) = branch_pr_expectations(&store, &branch).unwrap();
+        // Refused by detection on its base alone, so it may be linked by hand.
+        assert_eq!(
+            rejection_reasons(&candidates[0], &expected),
+            vec![PrRejectionReason::WrongBase {
+                expected: "main".to_string(),
+                actual: "feature/parent".to_string(),
+            }]
+        );
+        let picked = pick_candidate_to_link(&candidates, 7, &expected, "fix-login").unwrap();
+
+        let base_written =
+            link_pr_and_follow_its_base(&store, &branch.id, &branch.base_branch, picked).unwrap();
+
+        assert!(base_written);
+        let linked = store.get_branch(&branch.id).unwrap().unwrap();
+        assert_eq!(linked.pr_number, Some(7));
+        assert_eq!(linked.pr_title.as_deref(), Some("PR 7"));
+        assert_eq!(linked.base_branch, "origin/feature/parent");
+        // Linked on that base, the PR is now what detection expects.
+        let (_, expected) = branch_pr_expectations(&store, &linked).unwrap();
+        assert_eq!(expected.base_ref, "feature/parent");
+    }
+
+    /// A base is compared by name: a branch stored on a bare `main` already
+    /// has the base of a PR that targets `main`, and is not rewritten.
+    #[test]
+    fn linking_a_pr_on_the_branchs_own_base_leaves_the_base_as_stored() {
+        for stored in ["main", "origin/main"] {
+            let (store, branch) = store_with_branch_on(stored);
+
+            let base_written = link_pr_and_follow_its_base(
+                &store,
+                &branch.id,
+                &branch.base_branch,
+                &pr(7, "OPEN", "main", Some("acme/widgets")),
+            )
+            .unwrap();
+
+            assert!(!base_written, "{stored}");
+            let linked = store.get_branch(&branch.id).unwrap().unwrap();
+            assert_eq!(linked.pr_number, Some(7));
+            assert_eq!(linked.base_branch, stored);
+        }
+    }
+
+    /// A scratch checkout on `fix-login` whose upstream is `merge` on
+    /// origin, registered as the worktree of `branch`.
+    fn worktree_tracking(
+        store: &Store,
+        branch: &crate::store::Branch,
+        merge: &str,
+    ) -> crate::test_utils::TempGitRepo {
+        let scratch = crate::test_utils::TempGitRepo::new();
+        scratch.write_file("a.txt", "one\n");
+        scratch.commit("first");
+        scratch.run_git(&["checkout", "-b", "fix-login"]);
+        scratch.run_git(&["config", "branch.fix-login.remote", "origin"]);
+        scratch.run_git(&[
+            "config",
+            "branch.fix-login.merge",
+            &format!("refs/heads/{merge}"),
+        ]);
+        store
+            .create_workdir(
+                &crate::store::Workdir::new(&branch.project_id, scratch.path().to_str().unwrap())
+                    .with_branch(&branch.id),
+            )
+            .unwrap();
+        scratch
+    }
+
+    fn merge_ref(scratch: &crate::test_utils::TempGitRepo) -> Option<String> {
+        scratch
+            .try_run_git(&["config", "--get", "branch.fix-login.merge"])
+            .ok()
+            .map(|value| value.trim().to_string())
+    }
+
+    /// A branch made by hand with `git checkout -b fix-login origin/main`
+    /// tracks `main`. While `main` is its base that entry is read as no
+    /// upstream. "Link anyway" then moves the base to the PR's and used to
+    /// leave the entry, which from then on named the branch on origin: a
+    /// push went to `main`, and the stack knew the branch as `main`. The
+    /// other two writers of a base drop it; so does this one.
+    #[test]
+    fn linking_a_pr_on_another_base_drops_the_upstream_on_the_old_base() {
+        let (store, branch) = store_with_branch_on("origin/main");
+        let scratch = worktree_tracking(&store, &branch, "main");
+        assert_eq!(
+            crate::branches::resolve_remote_branch_sync(&store, &branch),
+            "fix-login"
+        );
+
+        let base_written = link_pr_and_follow_its_base(
+            &store,
+            &branch.id,
+            &branch.base_branch,
+            &pr(7, "OPEN", "feature/parent", Some("acme/widgets")),
+        )
+        .unwrap();
+
+        assert!(base_written);
+        let linked = store.get_branch(&branch.id).unwrap().unwrap();
+        assert_eq!(linked.base_branch, "origin/feature/parent");
+        assert_eq!(merge_ref(&scratch), None);
+        // Where a push goes, and the name the stack resolver reads.
+        assert_eq!(
+            crate::branches::resolve_remote_branch_sync(&store, &linked),
+            "fix-login"
+        );
     }
 
     fn pr(number: u64, state: &str, base_ref: &str, head_repo: Option<&str>) -> git::HeadBranchPr {

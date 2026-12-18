@@ -497,3 +497,81 @@ fn the_note_guidance_is_the_note_follow_up_s_own() {
         }
     }
 }
+
+// =============================================================================
+// The repo label
+// =============================================================================
+
+/// A session's line names its repo alone while the project has one branch
+/// of it. Once it has several, the repo does not say which branch a
+/// session is on, so the line names the branch too, for the sessions on
+/// either branch.
+#[test]
+fn the_repo_label_names_the_branch_when_the_repo_has_several() {
+    let f = fixture();
+    let (first_session, first_target) = f.note_child();
+    let label = |session: &store::Session, target: &WakeupTarget| {
+        let row = f.store.get_session(&session.id).unwrap();
+        summarize_target(&f.store, target, row.as_ref(), &answered()).repo
+    };
+    assert_eq!(
+        label(&first_session, &first_target).as_deref(),
+        Some("owner/widgets")
+    );
+
+    let repo_id = f
+        .branch
+        .project_repo_id
+        .clone()
+        .expect("the fixture's repo");
+    let sibling =
+        store::Branch::new(&f.branch.project_id, "follow-up", "main").with_project_repo(&repo_id);
+    f.store.create_branch(&sibling).unwrap();
+    let second_session = store::Session::new_running("Do the work", std::path::Path::new("/tmp"))
+        .with_branch(&sibling.id)
+        .with_parent_session(&f.parent.id);
+    f.store.create_session(&second_session).unwrap();
+    let second_target = WakeupTarget {
+        session_id: second_session.id.clone(),
+        artifact_kind: WakeupArtifactKind::Commit,
+        artifact_id: "no-such-commit".to_string(),
+    };
+
+    assert_eq!(
+        label(&first_session, &first_target).as_deref(),
+        Some("owner/widgets, branch `fix-login`")
+    );
+    assert_eq!(
+        label(&second_session, &second_target).as_deref(),
+        Some("owner/widgets, branch `follow-up`")
+    );
+    // As the line reads in the wake-up message and the arming reply.
+    let row = f.store.get_session(&second_session.id).unwrap();
+    let line = summarize_target(&f.store, &second_target, row.as_ref(), &answered()).describe(0);
+    assert!(
+        line.contains("(commit in owner/widgets, branch `follow-up`): running"),
+        "{line}"
+    );
+}
+
+/// The same repository under another subpath is another repo row: a
+/// branch there does not make this one's label name its branch.
+#[test]
+fn a_branch_under_another_subpath_leaves_the_repo_label_alone() {
+    let f = fixture();
+    let (session, target) = f.note_child();
+    let api = store::ProjectRepo::new(
+        &f.branch.project_id,
+        "owner/widgets",
+        Some("packages/api".to_string()),
+    );
+    f.store.create_project_repo(&api, "api-work").unwrap();
+    let api_branch =
+        store::Branch::new(&f.branch.project_id, "api-work", "main").with_project_repo(&api.id);
+    f.store.create_branch(&api_branch).unwrap();
+
+    let row = f.store.get_session(&session.id).unwrap();
+    let summary = summarize_target(&f.store, &target, row.as_ref(), &answered());
+
+    assert_eq!(summary.repo.as_deref(), Some("owner/widgets"));
+}

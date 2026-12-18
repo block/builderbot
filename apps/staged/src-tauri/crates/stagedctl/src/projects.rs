@@ -1,5 +1,7 @@
 //! The `project create` and `project add-repo` writes: flag pairing, the
 //! request each sends, the re-read after it, and the rendering.
+//! `project add-branch`, the write for a repo the project already has, is
+//! in [`add_branch`].
 //!
 //! Like [`crate::commands`], this is a flag→JSON mapper. The app checks the
 //! repository and the project name (`project_commands::control` in the
@@ -15,11 +17,15 @@
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+mod add_branch;
+
+pub use add_branch::{project_add_branch, BranchRequest, ADD_BRANCH_COMMAND};
+
 use crate::cli::ProjectLocation;
 use crate::client::{Client, CtlError};
 use crate::commands::{
-    branch_summary, find_project, parse, raw_branches_of_repo, repo_address, BranchRow, CmdOutput,
-    Project, RepoAddress, RepoRow,
+    branch_summary, find_project, find_repo_row, normalize_subpath, parse, raw_branches_of_repo,
+    repo_address, BranchRow, CmdOutput, Project, RepoAddress, RepoRow,
 };
 
 /// The dispatch commands behind the two verbs. A Staged from before they
@@ -178,49 +184,94 @@ pub(crate) fn add_repo_args(project_id: &str, repo: &RepoRequest, reason: Option
 // The already-attached check
 // =============================================================================
 
-/// A subpath as the app stores it: without surrounding whitespace or
-/// slashes, and `None` when nothing is left.
-fn normalize_subpath(subpath: Option<&str>) -> Option<&str> {
-    let normalized = subpath?.trim().trim_matches('/').trim();
-    (!normalized.is_empty()).then_some(normalized)
-}
-
-/// Refuse a repo and subpath the project already has, naming the branch it
-/// has there. Repo names compare without case, as GitHub's do. Subpaths
-/// compare exactly, once normalised.
+/// Refuse a repo and subpath the project already has, naming the branches
+/// it has there. Repo names compare without case, as GitHub's do. Subpaths
+/// compare exactly, once normalised. The branches are read only for a
+/// refusal, so a repo that is free costs no extra call.
 ///
 /// The app refuses the same thing when the row is written. This answers
 /// first, before the app asks GitHub about the repo, and says more. It
 /// cannot see a fork that a pull request swaps for its parent. The app's
 /// own refusal covers that.
 pub(crate) fn ensure_not_attached(
+    mut invoke: impl FnMut(&str, Value) -> Result<Value, CtlError>,
     project: &Project,
     attached: &[RepoRow],
     address: &RepoAddress,
 ) -> Result<(), CtlError> {
-    let wanted_repo = address.github_repo.trim();
-    let wanted_subpath = normalize_subpath(address.subpath.as_deref());
-    let Some(existing) = attached.iter().find(|row| {
-        row.github_repo.eq_ignore_ascii_case(wanted_repo)
-            && normalize_subpath(row.subpath.as_deref()) == wanted_subpath
-    }) else {
+    let Some(existing) = find_attached(attached, address) else {
         return Ok(());
     };
+    // The refusal stands whether or not the branches can be read; they
+    // only say more about it.
+    let branches = invoke(
+        "list_branches_for_project",
+        json!({ "projectId": project.id }),
+    )
+    .and_then(|raw| parse::<Vec<BranchRow>>(&raw, "branch list"))
+    .unwrap_or_default();
+    Err(already_attached(project, existing, &branches))
+}
+
+/// The repo row a project already has for `address`, if any: the row
+/// every verb that takes `--repo` finds for it.
+fn find_attached<'a>(attached: &'a [RepoRow], address: &RepoAddress) -> Option<&'a RepoRow> {
+    find_repo_row(attached, address)
+}
+
+/// The `already_attached` refusal for `existing`, naming the branches the
+/// project has on it, oldest first. `project_branches` is every branch of
+/// the project. A repo row carries no branch name of its own: its branches
+/// are the ones that point at it.
+///
+/// It ends with what to do instead. In a local project that starts with
+/// `project add-branch`, spelt out with the project's id and the repo's
+/// address. A remote project cannot take another branch of the repo, so
+/// the verb is not named there: it would only be refused in turn.
+fn already_attached(
+    project: &Project,
+    existing: &RepoRow,
+    project_branches: &[BranchRow],
+) -> CtlError {
     let shown = repo_address(&existing.github_repo, existing.subpath.as_deref());
-    let branch = if existing.branch_name.is_empty() {
-        String::new()
-    } else {
-        format!(", on branch {}", existing.branch_name)
+    let mut on_repo: Vec<&BranchRow> = project_branches
+        .iter()
+        .filter(|b| b.project_repo_id.as_deref() == Some(existing.id.as_str()))
+        .collect();
+    on_repo.sort_by_key(|b| b.created_at);
+    let names: Vec<&str> = on_repo.iter().map(|b| b.branch_name.as_str()).collect();
+    let branches = match names.as_slice() {
+        [] => String::new(),
+        [name] => format!(", on branch {name}"),
+        names => format!(", on branches {}", names.join(", ")),
     };
-    Err(CtlError::command(
+    // With several branches, --repo alone names none of them.
+    let address = if names.len() > 1 {
+        format!("address one of them with --repo {shown} --branch <name>")
+    } else {
+        format!("address the existing one with --repo {shown}")
+    };
+    let instead = if project.location.as_deref() == Some("remote") {
+        format!(
+            "A project holds a repo once per subpath, and a remote project holds one branch \
+             of it, since a workspace has one checkout per repository: {address}, or give a \
+             different subpath"
+        )
+    } else {
+        format!(
+            "A project holds a repo once per subpath: add another branch of it with \
+             `stagedctl project add-branch {} --repo {shown} --branch <name>`, {address}, or \
+             give a different subpath",
+            project.id
+        )
+    };
+    CtlError::command(
         "already_attached",
         format!(
-            "{shown} is already attached to project {:?}{branch}. A project holds a repo \
-             once per subpath: address the existing one with --repo {shown}, or give a \
-             different subpath",
+            "{shown} is already attached to project {:?}{branches}. {instead}",
             project.name
         ),
-    ))
+    )
 }
 
 // =============================================================================
@@ -292,8 +343,10 @@ impl Setup {
     }
 }
 
-/// One repo of a project as it stands after a write: its row, its branches,
-/// the pull request note if one was saved, and what setup was started.
+/// One repo of a project as it stands after a write that attached it: its
+/// row, its branches, and for the branch the write made with it (see
+/// [`created_with_repo`]) the pull request note if one was saved and what
+/// setup was started.
 #[derive(Debug, Clone)]
 pub(crate) struct RepoState {
     repo: RepoRow,
@@ -320,9 +373,18 @@ fn find_pr_note(
         .max_by_key(|note| note.created_at))
 }
 
+/// The branch the app wrote together with a repo's row: the oldest branch on
+/// it. A repo can hold several branches, and the app chooses the order it
+/// lists them in, so this is not the first one listed. Branches created at
+/// the same instant keep the listed order.
+fn created_with_repo(branches: &[BranchRow]) -> Option<&BranchRow> {
+    branches.iter().min_by_key(|branch| branch.created_at)
+}
+
 /// Read a project's repos and branches, and for each repo `wanted` accepts,
-/// its state. The note is looked up only for a branch that carries a pull
-/// request.
+/// its state. Every caller reads repos its own write just attached, so the
+/// note and the setup are those of the branch that write made with the repo.
+/// The note is looked up only when that branch carries a pull request.
 fn read_repo_states(
     invoke: &mut impl FnMut(&str, Value) -> Result<Value, CtlError>,
     project_id: &str,
@@ -346,11 +408,12 @@ fn read_repo_states(
             .filter(|b| b.project_repo_id.as_deref() == Some(repo.id.as_str()))
             .cloned()
             .collect();
-        let note = match branches.iter().find_map(|b| b.pr_number) {
+        let created = created_with_repo(&branches);
+        let note = match created.and_then(|b| b.pr_number) {
             Some(number) => find_pr_note(invoke, project_id, number)?,
             None => None,
         };
-        let setup = branches.first().map(|b| Setup::of(b, &all_branches));
+        let setup = created.map(|b| Setup::of(b, &all_branches));
         states.push(RepoState {
             repo: repo.clone(),
             repo_raw: repos_raw.get(i).cloned().unwrap_or(Value::Null),
@@ -584,7 +647,7 @@ pub(crate) fn add_repo_with(
 
     let attached_raw = invoke("list_project_repos", json!({ "projectId": project.id }))?;
     let attached: Vec<RepoRow> = parse(&attached_raw, "project repo list")?;
-    ensure_not_attached(&project, &attached, &repo.address)?;
+    ensure_not_attached(&mut invoke, &project, &attached, &repo.address)?;
 
     let args = add_repo_args(&project.id, repo, reason);
     let added = invoke("add_project_repo", args.clone())?;

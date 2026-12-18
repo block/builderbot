@@ -525,6 +525,86 @@ describe('cached mutation command wrappers', () => {
     await expect(result).resolves.toBe(repo);
   });
 
+  it('sends addProjectBranch the arguments the app reads, and drops the branch list', async () => {
+    const branch = { id: 'branch-2' };
+    const invalidated = deferred();
+    invokeCommand.mockResolvedValue(branch);
+    invalidateCache.mockReturnValue(invalidated.promise);
+
+    const { addProjectBranch } = await import('./commands');
+
+    let settled = false;
+    const result = addProjectBranch('project-1', 'repo-1', 'feature-b', 12, 'main').then(
+      (value) => {
+        settled = true;
+        return value;
+      }
+    );
+
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(invokeCommand).toHaveBeenCalledWith('add_project_branch', {
+      projectId: 'project-1',
+      projectRepoId: 'repo-1',
+      branchName: 'feature-b',
+      prNumber: 12,
+      defaultBranch: 'main',
+      headRepo: null,
+    });
+    expect(invalidateCache).toHaveBeenCalledWith('list_branches_for_project', {
+      projectId: 'project-1',
+    });
+    // The repo row is not written, so its list stays cached.
+    expect(invalidateCache).not.toHaveBeenCalledWith('list_project_repos', expect.anything());
+    expect(settled).toBe(false);
+
+    invalidated.resolve();
+
+    await expect(result).resolves.toBe(branch);
+  });
+
+  it('sends changeBranchBase the arguments the app reads and resolves to the stored base', async () => {
+    invokeCommand.mockResolvedValue('origin/main');
+
+    const { changeBranchBase } = await import('./commands');
+
+    await expect(changeBranchBase('branch-1', 'main')).resolves.toBe('origin/main');
+    expect(invokeCommand).toHaveBeenCalledWith('change_branch_base', {
+      branchId: 'branch-1',
+      baseBranch: 'main',
+    });
+    // The app's branch change refetches what the base decides.
+    expect(invalidateCache).not.toHaveBeenCalled();
+  });
+
+  it('reads the restack-children plan and queues it with the arguments the app reads', async () => {
+    const plan = { branchId: 'branch-1', branchName: 'feat-a', waitsForPush: false, steps: [] };
+    const response = { queued: [], leftOut: [] };
+    invokeCommand.mockResolvedValueOnce(plan).mockResolvedValueOnce(response);
+
+    const { planRestackChildren, restackChildren } = await import('./commands');
+
+    await expect(planRestackChildren('branch-1')).resolves.toBe(plan);
+    expect(invokeCommand).toHaveBeenLastCalledWith('plan_restack_children', {
+      branchId: 'branch-1',
+    });
+    await expect(restackChildren('branch-1', 'claude')).resolves.toBe(response);
+    expect(invokeCommand).toHaveBeenLastCalledWith('restack_children', {
+      branchId: 'branch-1',
+      provider: 'claude',
+    });
+    // The rows are queued on other branches; the caller refreshes those.
+    expect(invalidateCache).not.toHaveBeenCalled();
+
+    invokeCommand.mockResolvedValueOnce(response);
+    await restackChildren('branch-1');
+    expect(invokeCommand).toHaveBeenLastCalledWith('restack_children', {
+      branchId: 'branch-1',
+      provider: null,
+    });
+  });
+
   it('waits for all project cache invalidations before resolving deleteProject', async () => {
     const projectsInvalidated = deferred();
     const branchesInvalidated = deferred();

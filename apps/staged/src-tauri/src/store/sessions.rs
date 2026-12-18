@@ -1186,6 +1186,64 @@ impl Store {
         Ok(branch_ids)
     }
 
+    /// The queued sessions that wait on `dependency_id`
+    /// (`PipelineExecution::depends_on_session_id`), on any branch, oldest
+    /// first.
+    ///
+    /// The force push behind a rebase is on the rebase's branch. The rows a
+    /// "Restack children" queues wait on a session of another branch: a
+    /// branch's restack waits for the push of the branch it is stacked on.
+    pub fn get_queued_sessions_depending_on(
+        &self,
+        dependency_id: &str,
+    ) -> Result<Vec<Session>, StoreError> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SESSION_COLUMNS}
+             FROM sessions
+             WHERE status = 'queued' AND json_valid(pipeline)
+               AND json_extract(pipeline, '$.dependsOnSessionId') = ?1
+             ORDER BY created_at ASC",
+        ))?;
+        let sessions = stmt
+            .query_map(params![dependency_id], Self::row_to_session)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(sessions)
+    }
+
+    /// The queued sessions whose dependency is over and is not of their own
+    /// branch, as `(session id, branch id)`, oldest first: the dependency is
+    /// a session of another branch that has ended (`completed`, `error` or
+    /// `cancelled`), or a session that no longer exists.
+    ///
+    /// Such a row can be started or skipped now, and nothing that happens on
+    /// its own branch says so: the event that ended the dependency kicked
+    /// the dependency's branch. A row that waits on a session of its own
+    /// branch is left out, since that session's end drains the branch they
+    /// share.
+    pub fn queued_sessions_with_ended_dependency_elsewhere(
+        &self,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT q.id, q.branch_id
+             FROM sessions q
+             LEFT JOIN sessions d
+               ON d.id = json_extract(q.pipeline, '$.dependsOnSessionId')
+             WHERE q.status = 'queued' AND q.branch_id IS NOT NULL
+               AND json_valid(q.pipeline)
+               AND json_extract(q.pipeline, '$.dependsOnSessionId') IS NOT NULL
+               AND (d.id IS NULL
+                    OR (d.branch_id IS NOT NULL AND d.branch_id != q.branch_id
+                        AND d.status IN ('completed', 'error', 'cancelled')))
+             ORDER BY q.created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Check whether a branch already has a running session.
     ///
     /// Any branch-scoped session counts, so a push in flight blocks new

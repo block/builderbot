@@ -32,6 +32,7 @@ const sources = import.meta.glob('/src/**/*.svelte', {
 const CALL_SITES: Record<string, number> = {
   '/src/lib/features/actions/ActionEditDialog.svelte': 1,
   '/src/lib/features/board/BoardColumn.svelte': 1,
+  '/src/lib/features/branches/ChangeBaseDialog.svelte': 1,
   '/src/lib/features/branches/RenameBranchDialog.svelte': 1,
   '/src/lib/features/doctor/AgentLoginPrompt.svelte': 1,
   '/src/lib/features/projects/NewProjectForm.svelte': 1,

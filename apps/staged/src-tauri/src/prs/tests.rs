@@ -10,7 +10,7 @@ use super::commit::{
     with_follow_up_force_push_locked, with_follow_up_force_push_or_fail_rebase_locked,
 };
 use super::context::BranchPipelineContext;
-use super::create_pr::build_create_pr_pipeline_steps;
+use super::create_pr::{build_create_pr_pipeline_steps, PrStack};
 use super::deferred::{
     cancel_deferred_push_for_branch, defer_branch_push_with, fire_deferred_push_with,
     DeferredPushResponse,
@@ -38,12 +38,16 @@ use crate::store::{
 
 mod commit;
 mod create_pr;
+mod create_pr_stack;
 mod deferred;
 mod git_pipeline;
 mod pr_status;
 mod pull;
 mod push;
 mod push_fallback;
+mod restack;
+mod restack_children;
+mod retarget;
 
 fn command_at(steps: &[PipelineStep], index: usize) -> (&str, &str, &FailureStrategy) {
     match &steps[index] {
@@ -95,6 +99,14 @@ fn assert_title_check_recognises_instructions(template: &str) {
 
 fn test_registry() -> Arc<session_runner::SessionRegistry> {
     Arc::new(session_runner::SessionRegistry::new())
+}
+
+/// An app with no windows, for what a test has to hand an `AppHandle`: its
+/// events are heard with `listen_any`.
+fn mock_app() -> tauri::App<tauri::test::MockRuntime> {
+    tauri::test::mock_builder()
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .expect("failed to build mock app")
 }
 
 fn setup_branch_store() -> (Arc<Store>, store::Branch) {

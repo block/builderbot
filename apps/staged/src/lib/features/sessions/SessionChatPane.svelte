@@ -68,7 +68,7 @@
     SessionStatus,
     QueuedSessionMessage,
     HashtagItem,
-    ProjectRepo,
+    BranchRepoLabel,
     SessionStatusPayload,
   } from '../../types';
   import {
@@ -332,7 +332,7 @@
     /** Project ID — when provided, enables image attachment on replies. */
     projectId?: string | null;
     /** Repo label for grouping branch-scoped hashtag suggestions. */
-    repoLabel?: Pick<ProjectRepo, 'githubRepo' | 'subpath' | 'headRepo'> | null;
+    repoLabel?: BranchRepoLabel | null;
     /** Precomputed hashtag reference items for the session context. */
     hashtagItems?: HashtagItem[];
     /** Linked note context for note-related chat actions. */

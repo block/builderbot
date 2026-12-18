@@ -198,3 +198,182 @@ fn more_parents_than_one_statement_takes_are_still_one_reader() {
         vec![last_child.id.as_str()]
     );
 }
+
+// ---------------------------------------------------------------------------
+// The children a Stop of their parent cancels
+// ---------------------------------------------------------------------------
+
+/// A repo session as `start_repo_session` writes it: queued on its branch,
+/// with its parent, and with no artifact made for it here.
+fn repo_child(store: &Store, parent_id: &str, branch_id: &str, prompt: &str) -> Session {
+    let session = Session::new_queued(prompt)
+        .with_branch(branch_id)
+        .with_parent_session(parent_id);
+    store.create_session(&session).unwrap();
+    session
+}
+
+fn status_of(store: &Store, session_id: &str) -> SessionStatus {
+    store.get_session(session_id).unwrap().unwrap().status
+}
+
+/// Every status a session has not ended in is one a Stop of the parent has
+/// to reach: queued, running, disconnected and paused, and with them the
+/// two an independent commit session waits or lands in. The ones that have
+/// ended are left out, whichever way they ended.
+#[test]
+fn the_children_that_have_not_ended_are_listed_and_the_ended_ones_are_not() {
+    let store = Store::in_memory().unwrap();
+    let (_project, branch, _repo, parent) = child_session_fixture(&store);
+
+    let running = repo_child(&store, &parent.id, &branch.id, "running");
+    store.transition_queued_to_running(&running.id).unwrap();
+
+    let disconnected = repo_child(&store, &parent.id, &branch.id, "disconnected");
+    store
+        .update_session_status(&disconnected.id, SessionStatus::Disconnected, None, None)
+        .unwrap();
+
+    let paused = repo_child(&store, &parent.id, &branch.id, "paused");
+    store.transition_queued_to_running(&paused.id).unwrap();
+    assert!(store
+        .transition_running_to_rate_limited(&paused.id, Some("rate limit"), None, None)
+        .unwrap());
+
+    // An independent commit session: implementing, then back on the queue
+    // to land what it committed, then landing it.
+    let independent = |prompt: &str| {
+        let session = Session::new_queued(prompt)
+            .with_branch(&branch.id)
+            .with_parent_session(&parent.id)
+            .as_independent();
+        store.create_session(&session).unwrap();
+        store.transition_queued_to_running(&session.id).unwrap();
+        session
+    };
+    let implementing = independent("implementing");
+    let awaiting = independent("awaiting integration");
+    assert!(store
+        .park_independent_session_for_integration(&awaiting.id)
+        .unwrap());
+    let integrating = independent("integrating");
+    assert!(store
+        .park_independent_session_for_integration(&integrating.id)
+        .unwrap());
+    assert!(store
+        .claim_independent_session_for_integration(&integrating.id)
+        .unwrap());
+
+    let queued = repo_child(&store, &parent.id, &branch.id, "queued");
+
+    for (prompt, status, reason) in [
+        (
+            "completed",
+            SessionStatus::Completed,
+            CompletionReason::TurnComplete,
+        ),
+        ("failed", SessionStatus::Error, CompletionReason::Unknown),
+        (
+            "cancelled",
+            SessionStatus::Cancelled,
+            CompletionReason::Interrupted,
+        ),
+    ] {
+        let ended = repo_child(&store, &parent.id, &branch.id, prompt);
+        store.transition_queued_to_running(&ended.id).unwrap();
+        assert!(store
+            .transition_from_running(&ended.id, status, None, Some(&reason))
+            .unwrap());
+    }
+
+    assert_eq!(status_of(&store, &awaiting.id), SessionStatus::Queued);
+    assert_eq!(status_of(&store, &integrating.id), SessionStatus::Running);
+    assert_eq!(
+        store
+            .list_unended_repo_child_session_ids(&parent.id)
+            .unwrap(),
+        // The queued ones first, then in the order they were started.
+        vec![
+            awaiting.id,
+            queued.id,
+            running.id,
+            disconnected.id,
+            paused.id,
+            implementing.id,
+            integrating.id,
+        ]
+    );
+}
+
+/// The list is one parent's repo sessions. A session someone else started
+/// on the same branch is not on it, and neither is a Pikchr diagram
+/// sub-session, which has the same parent link and belongs to the tool call
+/// drawing it. A repo session is on it with or without its artifact, and so
+/// is one from before a queued row carried its branch.
+#[test]
+fn only_the_parents_own_repo_sessions_are_listed() {
+    let store = Store::in_memory().unwrap();
+    let (_project, branch, _repo, parent) = child_session_fixture(&store);
+    let other = another_parent(&store, "another project session");
+
+    // No artifact: its pending commit was deleted without it, say.
+    let without_artifact = repo_child(&store, &parent.id, &branch.id, "no artifact");
+    // No branch on the row: found through its artifact.
+    let before_the_stamp = child_session(&store, &parent.id, &branch.id, "note");
+    assert_eq!(
+        store
+            .get_session(&before_the_stamp.id)
+            .unwrap()
+            .unwrap()
+            .branch_id,
+        None
+    );
+
+    // Someone else's, on the same branch: another project session's, and
+    // the user's own.
+    repo_child(&store, &other.id, &branch.id, "another parent's");
+    child_session(&store, &other.id, &branch.id, "commit");
+    store
+        .create_session(&Session::new_queued("the user's").with_branch(&branch.id))
+        .unwrap();
+    // A diagram sub-session of the same parent.
+    store
+        .create_session(
+            &Session::new_running("diagram", Path::new("/tmp")).with_parent_session(&parent.id),
+        )
+        .unwrap();
+
+    let mut listed = store
+        .list_unended_repo_child_session_ids(&parent.id)
+        .unwrap();
+    listed.sort();
+    let mut expected = vec![without_artifact.id, before_the_stamp.id];
+    expected.sort();
+    assert_eq!(listed, expected);
+    assert!(store
+        .list_unended_repo_child_session_ids("no-such-session")
+        .unwrap()
+        .is_empty());
+}
+
+/// A Stop asks this once, off the main thread, and the answer is a handful
+/// of rows out of thousands: neither `sessions` nor an artifact table is
+/// read from end to end to find them.
+#[test]
+fn the_children_a_stop_cancels_are_found_without_reading_a_whole_table() {
+    use super::child_sessions::unended_repo_children_sql;
+    use super::note_session_index_tests::scans;
+    use super::session_status_sql_tests::query_plan;
+
+    let store = Store::in_memory().unwrap();
+    let conn = store.conn.lock().unwrap();
+    let plan = query_plan(
+        &conn,
+        unended_repo_children_sql(),
+        rusqlite::params!["parent"],
+    );
+    for table in ["s", "c", "n", "r"] {
+        assert!(!scans(&plan, table), "{table} is read whole: {plan}");
+    }
+    assert!(!plan.contains("AUTOMATIC"), "{plan}");
+}

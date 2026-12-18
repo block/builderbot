@@ -58,6 +58,8 @@ import type {
   PullRequest,
   QueuedSessionMessage,
   RecentRepo,
+  RestackChildrenPlan,
+  RestackChildrenResponse,
   Review,
   Session,
   SessionBackgroundHoldSnapshot,
@@ -407,12 +409,38 @@ export async function addProjectRepo(
   return repo;
 }
 
-export function updateProjectRepoBranchName(
+/**
+ * Add another branch to a repository the project already has. The app writes
+ * the branch on the repo row and starts its setup (the worktree, then the
+ * repo's prerun actions) in the background, so the branch comes back with no
+ * worktree path yet.
+ *
+ * `defaultBranch` is the branch the new one starts from, named as
+ * `addProjectRepo` names it: a branch on origin or a pull request's base.
+ * Left out, the app uses the repository's default branch.
+ *
+ * Refused for a remote project, whose workspace has one checkout per
+ * repository, and for a branch or pull request the repository already has in
+ * the project.
+ */
+export async function addProjectBranch(
   projectId: string,
   projectRepoId: string,
-  branchName: string
-): Promise<void> {
-  return invokeCommand('update_project_repo_branch_name', { projectId, projectRepoId, branchName });
+  branchName: string,
+  prNumber?: number,
+  defaultBranch?: string,
+  headRepo?: string
+): Promise<Branch> {
+  const branch = await invokeCommand<Branch>('add_project_branch', {
+    projectId,
+    projectRepoId,
+    branchName,
+    prNumber: prNumber ?? null,
+    defaultBranch: defaultBranch ?? null,
+    headRepo: headRepo ?? null,
+  });
+  await invalidateCache('list_branches_for_project', { projectId });
+  return branch;
 }
 
 export async function removeProjectRepo(projectId: string, projectRepoId: string): Promise<void> {
@@ -566,11 +594,11 @@ export function getProjectSearchIndex(): Promise<import('./types').ProjectSearch
 }
 
 /**
- * When each project last saw activity, for sorting by "Last updated". One row
- * per project that has a note, project note, review or commit, not counting
- * those a session has started and not finished; a project without any is
- * absent, and the caller falls back to its creation time. Like
- * the search index, it is read uncached and refetched on the change feed.
+ * When each project last saw activity, for sorting by "Last updated": the
+ * time its most recent top-level session finished. One row per project that
+ * has a finished top-level session; a project without one is absent, and the
+ * caller falls back to its creation time. Like the search index, it is read
+ * uncached and refetched as sessions finish and on the change feed.
  */
 export function getProjectActivity(): Promise<import('./types').ProjectActivity[]> {
   return invokeCommand('get_project_activity');
@@ -823,10 +851,16 @@ export function resumeWorkspace(workspaceName: string): Promise<string[]> {
   return invokeCommand('resume_workspace', { workspaceName });
 }
 
+/**
+ * Delete one branch. Its siblings on the same project repo stay. The last
+ * branch on a repo takes the repo out of the project with it, so the repo
+ * lists are dropped as well as the branch lists.
+ */
 export async function deleteBranch(branchId: string): Promise<void> {
   await invokeCommand('delete_branch', { branchId });
   await Promise.all([
     invalidateCacheByCommand('list_branches_for_project'),
+    invalidateCacheByCommand('list_project_repos'),
     invalidateCache('get_branch_timeline', { branchId }),
   ]);
 }
@@ -2082,9 +2116,10 @@ export function getNoteRepo(noteId: string): Promise<ProjectRepo | null> {
 
 /**
  * Move a branch note into another project. The note lands on that project's
- * branch for the same repo + subpath; when the project doesn't track the repo
- * yet it is added first, through the regular add-repo path. Rejects a move
- * into the note's current project.
+ * branch for the same repo + subpath: the one named like the note's branch
+ * when the project has several, else the oldest. When the project doesn't
+ * track the repo yet it is added first, through the regular add-repo path.
+ * Rejects a move into the note's current project.
  *
  * The backend publishes `notes-changed` for both branches (and a project
  * change when a repo was added), so timelines and the sidebar refresh on
@@ -2401,6 +2436,49 @@ export function detectBranchPr(branchId: string): Promise<PrDetectionResult> {
  *  closed, merged or whose head lives in another repository. */
 export function linkBranchPr(branchId: string, prNumber: number): Promise<LinkedBranchPr> {
   return invokeCommand('link_branch_pr', { branchId, prNumber });
+}
+
+/**
+ * "Change base": give a branch another base. An open pull request is
+ * retargeted on GitHub first, and the base is written only once GitHub has
+ * accepted, so a refusal leaves the branch as it was. Resolves to the base
+ * as stored (`origin/<name>`); `baseBranch` is taken with or without
+ * `origin/`.
+ *
+ * Nothing is dropped from the cache here: the app publishes the branch
+ * change, which refetches the branch list, the timeline and the diff like
+ * any other branch write.
+ */
+export function changeBranchBase(branchId: string, baseBranch: string): Promise<string> {
+  return invokeCommand('change_branch_base', { branchId, baseBranch });
+}
+
+/**
+ * What "Restack children" would queue for `branchId`: the branches stacked
+ * on it in the order their restacks run, and the ones left out with the
+ * reason. Queues nothing. Rejects, in words for the user, when nothing is
+ * stacked on the branch, when it is merged, and when it has commits origin
+ * lacks and no push on the way.
+ */
+export function planRestackChildren(branchId: string): Promise<RestackChildrenPlan> {
+  return invokeCommand('plan_restack_children', { branchId });
+}
+
+/**
+ * Queue a restack and a force push for every branch stacked on `branchId`.
+ * Each restack waits for the push of the branch under it, and `branchId`
+ * itself is neither rebased nor pushed.
+ *
+ * Every row is queued, never started here, so the answer is the rows and
+ * not a status. The rows are session-family writes, which publish nothing:
+ * the caller refreshes the timelines of the branches in `queued`
+ * ({@link invalidateBranchTimeline}).
+ */
+export function restackChildren(
+  branchId: string,
+  provider?: string
+): Promise<RestackChildrenResponse> {
+  return invokeCommand('restack_children', { branchId, provider: provider ?? null });
 }
 
 /** Check whether a branch has local commits not yet pushed to the remote. */

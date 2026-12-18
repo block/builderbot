@@ -376,7 +376,7 @@ async fn cancelling_an_unregistered_running_row_kicks_its_branch() {
 
     let kicker = claiming_kicker(&store);
     let app = app_with_kicker(&kicker);
-    let registry = SessionRegistry::new();
+    let registry = Arc::new(SessionRegistry::new());
     let slot = Mutex::new(Some(Arc::clone(&store)));
     crate::session_commands::cancel_session_impl(&registry, &slot, app.handle(), &commit.id)
         .unwrap();
@@ -434,7 +434,7 @@ async fn stopping_an_implementation_starts_the_one_queued_for_its_slot() {
     kicker.wait_until_idle().await;
     assert_eq!(status_of(&store, &waiting.id), Some(SessionStatus::Queued));
 
-    let registry = SessionRegistry::new();
+    let registry = Arc::new(SessionRegistry::new());
     let slot = Mutex::new(Some(Arc::clone(&store)));
     crate::session_commands::cancel_session_impl(&registry, &slot, app.handle(), &running[0].id)
         .unwrap();
@@ -1144,7 +1144,7 @@ async fn a_disconnected_session_keeps_its_branch_busy_until_stopped() {
 
     // No runner owns the row, so Stop takes the store-write fallback, which
     // ends it and moves the branch on.
-    let registry = SessionRegistry::new();
+    let registry = Arc::new(SessionRegistry::new());
     let slot = Mutex::new(Some(Arc::clone(&store)));
     crate::session_commands::cancel_session_impl(&registry, &slot, app.handle(), &commit.id)
         .unwrap();
@@ -1437,3 +1437,5 @@ fn flushing_held_follow_ups_goes_through_the_managed_kicker() {
     );
     assert!(kicker.kicked().is_empty(), "a flush is not a kick");
 }
+
+mod cross_branch;

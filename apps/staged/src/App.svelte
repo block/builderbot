@@ -75,6 +75,7 @@
   import { listenForCacheInvalidation } from './lib/listeners/cacheInvalidationListener';
   import { listenForPageLifecycle } from './lib/listeners/pageLifecycleListener';
   import { listenForAcpToolsReconciled } from './lib/listeners/acpToolsListener';
+  import { listenForBranchBaseChanges } from './lib/listeners/branchBaseListener';
   import { listenForControlAuthorizations } from './lib/listeners/controlAuthorizationListener';
   import { listenForMenuEvents } from './lib/listeners/menuListener';
   import { listenForProjectOpens } from './lib/listeners/projectOpenListener';
@@ -101,6 +102,7 @@
   let unlistenCacheInvalidation: UnlistenFn | undefined;
   let unlistenPageLifecycle: (() => void) | undefined;
   let unlistenAcpToolsReconciled: UnlistenFn | undefined;
+  let unlistenBranchBaseChanges: UnlistenFn | undefined;
   let unlistenControlAuthorizations: UnlistenFn | undefined;
   let unlistenProjectOpens: UnlistenFn | undefined;
   let unlistenStoreReset: UnlistenFn | undefined;
@@ -397,6 +399,9 @@
     // Refresh provider discovery (and any loaded doctor report) once the
     // backend finishes installing/upgrading the managed ACP bridges.
     unlistenAcpToolsReconciled = listenForAcpToolsReconciled();
+    // A branch's base that followed its pull request on GitHub is applied
+    // without asking, so say so on whichever view the user is on.
+    unlistenBranchBaseChanges = listenForBranchBaseChanges();
     // `stagedctl connect` consent prompts: desktop main window only, like the
     // launch-resume offer; the dialog answers them one at a time.
     if (isTauri && getWindowLabel() === 'main') {
@@ -690,6 +695,7 @@
     unlistenCacheInvalidation?.();
     unlistenPageLifecycle?.();
     unlistenAcpToolsReconciled?.();
+    unlistenBranchBaseChanges?.();
     unlistenControlAuthorizations?.();
     unlistenProjectOpens?.();
     unlistenStoreReset?.();

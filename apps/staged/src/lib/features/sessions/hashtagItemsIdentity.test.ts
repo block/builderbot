@@ -29,6 +29,9 @@ describe('reuseHashtagItems', () => {
     ['a different type', item({ type: 'review', id: 'n1' })],
     ['a changed title', item({ type: 'note', id: 'n1', title: 'renamed' })],
     ['a changed subtitle', item({ type: 'note', id: 'n1', subtitle: 'edited' })],
+    // A sibling branch was added (or renamed): the item moves to a section
+    // headed by its branch.
+    ['a changed section branch', item({ type: 'note', id: 'n1', sectionBranch: 'feature-a' })],
     ['a newer note revision', item({ type: 'note', id: 'n1', noteUpdatedAt: 2 })],
   ])('returns the next array for %s', (_label, changed) => {
     const previous = [item({ type: 'note', id: 'n1', noteUpdatedAt: 1 })];

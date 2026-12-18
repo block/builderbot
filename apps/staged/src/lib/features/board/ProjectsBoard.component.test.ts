@@ -11,6 +11,8 @@
 // (layOutBoard), with every column as tall as the board. A column's goes
 // through the real pointerDrag action, at points taken from the columns'
 // stubbed rects (layOutColumns), with the real chip following the pointer.
+// The card window block gives one column sixty cards and says where they
+// sit in the window (placeCards), to see which of them the board mounts.
 // The last two blocks put the real projectFiltersStore in front of it, as
 // ProjectsList does, so the tag chips decide which cards it shows and the
 // window's sort decides their order inside each column.
@@ -117,11 +119,12 @@ import { setProjectSort } from '../projects/projectSortPrefs.svelte';
 import FilteredBoardHarness from './testStubs/FilteredBoardHarness.svelte';
 import { NO_TAG_COLUMN_KEY } from './boardPrefs';
 import { boardViewPrefs } from './boardViewPrefs.svelte';
+import { resetBoardCardSizes } from './boardWindow.svelte';
 import ProjectsBoard from './ProjectsBoard.svelte';
 
 let component: ReturnType<typeof mount> | null = null;
 /** The mounted board's props, to change after the mount. */
-let boardProps: { projects: Project[] };
+let boardProps: { projects: Project[]; searchRank: Set<string> | null };
 
 async function settle() {
   for (let i = 0; i < 3; i++) {
@@ -133,7 +136,8 @@ async function settle() {
 
 /**
  * Mount a group's board, by default the Status board (idea, doing, done)
- * over p1 (Done), p2 (no status) and p3 (Idea).
+ * over p1 (Done), p2 (no status) and p3 (Idea); `cards` are the projects
+ * to show in their place.
  */
 async function mountBoard(
   state: TagState = tagState([
@@ -143,17 +147,18 @@ async function mountBoard(
   {
     searchRank = null,
     groupId = 'status',
-  }: { searchRank?: Set<string> | null; groupId?: string } = {}
+    cards = [project('p1'), project('p2'), project('p3')],
+  }: { searchRank?: Set<string> | null; groupId?: string; cards?: Project[] } = {}
 ) {
   backend.state = state;
   await tagsStore.load({ force: true });
-  projects.splice(0, projects.length, project('p1'), project('p2'), project('p3'));
+  projects.splice(0, projects.length, ...cards);
   const target = document.createElement('div');
   document.body.appendChild(target);
   const props = reactiveProps({
     group: tagsStore.catalog.groupsById.get(groupId) ?? null,
     projects: [...projects],
-    searchRank,
+    searchRank: searchRank as Set<string> | null,
     onOpen: openProject,
   });
   boardProps = props;
@@ -177,11 +182,11 @@ function columnKeys(root: ParentNode): string[] {
   );
 }
 
-/** The cards a column shows (search misses excluded). */
+/** The cards a column has mounted, top to bottom. */
 function cardsIn(root: ParentNode, key: string): string[] {
-  return [...column(root, key).querySelectorAll<HTMLElement>('[data-board-card]')]
-    .filter((el) => !el.closest('[hidden]'))
-    .map((el) => el.dataset.boardCard!);
+  return [...column(root, key).querySelectorAll<HTMLElement>('[data-board-card]')].map(
+    (el) => el.dataset.boardCard!
+  );
 }
 
 function card(root: ParentNode, projectId: string): HTMLElement {
@@ -525,10 +530,20 @@ async function moveWithMenu(root: ParentNode, projectId: string, tagName: string
   await settle();
 }
 
-/** Pick `tagName` from another group's submenu in a card's menu, opened from the keyboard. */
-async function pickGroupTag(root: ParentNode, projectId: string, groupId: string, tagName: string) {
+/**
+ * Pick `tagName` from another group's submenu in a card's menu, opened from
+ * the keyboard: with focus on the card, unless `focused` is false, when the
+ * menu is asked for with neither focus nor a press on the card.
+ */
+async function pickGroupTag(
+  root: ParentNode,
+  projectId: string,
+  groupId: string,
+  tagName: string,
+  { focused = true } = {}
+) {
   const el = card(root, projectId);
-  el.focus();
+  if (focused) el.focus();
   el.dispatchEvent(
     new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })
   );
@@ -646,6 +661,7 @@ beforeEach(() => {
   deleting.clear();
   boardViewPrefs.columns = {};
   boardViewPrefs.groupId = null;
+  resetBoardCardSizes();
   // The write changes what the next get_tag_state returns, as the backend's would.
   commandsMock.setProjectGroupTag.mockImplementation(async (projectId, groupId, tagId) => {
     backend.state = withGroupTag(backend.state, projectId, groupId, tagId);
@@ -680,14 +696,20 @@ describe('ProjectsBoard', () => {
     expect(column(root, 'doing').textContent).toContain('No projects');
   });
 
-  it('hides the cards a search rules out, and counts only the rest', async () => {
+  it('leaves out the cards a search rules out, and counts only the rest', async () => {
     const root = await mountBoard(undefined, { searchRank: new Set(['p1']) });
 
     expect(cardsIn(root, NO_TAG_COLUMN_KEY)).toEqual([]);
     expect(cardsIn(root, 'done')).toEqual(['p1']);
-    // Still mounted, just hidden.
-    expect(card(root, 'p2').closest('[hidden]')).not.toBeNull();
+    // Not mounted at all, rather than mounted and hidden.
+    expect(root.querySelector('[data-board-card="p2"]')).toBeNull();
     expect(column(root, 'idea').querySelector('.column-count')?.textContent).toBe('0');
+
+    // Back when the search is cleared.
+    boardProps.searchRank = null;
+    await settle();
+    expect(cardsIn(root, NO_TAG_COLUMN_KEY)).toEqual(['p2']);
+    expect(column(root, 'idea').querySelector('.column-count')?.textContent).toBe('1');
   });
 
   it('leaves the tag a card’s column stands for off the card, and keeps its other tags', async () => {
@@ -1292,6 +1314,39 @@ describe('ProjectsBoard', () => {
     expect(commandsMock.setProjectGroupTag).not.toHaveBeenCalled();
   });
 
+  it('mounts a card’s menu when it is first opened, not with the card', async () => {
+    const root = await mountBoard();
+    // What bits-ui's portal parks for a mounted menu, open or closed: anchor
+    // nodes in the portal target (`body` here). One set per card is what
+    // made a long board slow to build and to tear down. The columns' own
+    // menus park theirs with the board, so count from there.
+    const parked = () =>
+      [...document.body.childNodes].filter((node) => node.nodeType !== Node.ELEMENT_NODE).length;
+    const menus = () =>
+      document.querySelectorAll<HTMLElement>('[data-slot="context-menu-content"]');
+    const withBoard = parked();
+
+    card(root, 'p3').dispatchEvent(
+      new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })
+    );
+    await settle();
+
+    // Up from the right-click that mounted it, and only that card's.
+    expect(menus()).toHaveLength(1);
+    expect(menus()[0].getAttribute('data-state')).toBe('open');
+    expect(menuItem(menus()[0], 'Move to')).toBeTruthy();
+
+    menus()[0].dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    );
+    await vi.waitFor(() => expect(menus()).toHaveLength(0));
+    await settle();
+
+    // Closed again, the menu is parked where it was not before: it had not
+    // been mounted with the card.
+    expect(parked()).toBeGreaterThan(withBoard);
+  });
+
   it('moves a card with "Move to" in its context menu', async () => {
     const root = await mountBoard();
 
@@ -1448,6 +1503,352 @@ describe('ProjectsBoard', () => {
       expect.arrayContaining([expect.objectContaining({ name: 'Idea' })])
     );
     expect(setStoreValue).toHaveBeenCalledWith('projects-board-group', 'new-group');
+  });
+});
+
+describe('ProjectsBoard card window', () => {
+  // The Status board with sixty projects under Idea (q000 to q059, in that
+  // order) and `mover` under Done, between q029 and q030 in the projects'
+  // order. jsdom's window is 1024 by 768 and lays nothing out, so every card
+  // counts as the estimate, 66px with 6px to the next: card n starts 72n px
+  // down its column. With the column's cards at the top of the window the
+  // board mounts down to 1248px (the window, the overscan, rounded out),
+  // which is q000 to q017.
+  const LONG = 60;
+  const longId = (index: number) => `q${String(index).padStart(3, '0')}`;
+  /** q‹from› to q‹to›, both included. */
+  const run = (from: number, to: number) =>
+    Array.from({ length: to - from + 1 }, (_, i) => longId(from + i));
+
+  async function mountLongBoard(searchRank: Set<string> | null = null) {
+    const ids = [...run(0, 29), 'mover', ...run(30, LONG - 1)];
+    return mountBoard(
+      tagState(
+        ids.map((projectId) => ({ projectId, tagId: projectId === 'mover' ? 'done' : 'idea' }))
+      ),
+      { cards: ids.map(project), searchRank }
+    );
+  }
+
+  /** Where a column's cards sit in the window: `top` px down it, `left` px across. */
+  function placeCards(root: ParentNode, key: string, { top = 0, left = 0 } = {}) {
+    const cards = root.querySelector<HTMLElement>(`[data-board-column-cards="${key}"]`)!;
+    cards.getBoundingClientRect = () =>
+      ({ left, right: left + 272, top, bottom: top + 4314, width: 272, height: 4314 }) as DOMRect;
+  }
+
+  /** The page scrolled the board so that Idea's cards start `top` px down the window. */
+  async function scrollPageTo(root: ParentNode, top: number) {
+    placeCards(root, 'idea', { top });
+    document.dispatchEvent(new Event('scroll'));
+    await settle();
+  }
+
+  /** The row scrolled so that Idea's cards start `left` px across the window. */
+  async function scrollRowTo(root: ParentNode, left: number) {
+    placeCards(root, 'idea', { left });
+    scrollerOf(root).dispatchEvent(new Event('scroll'));
+    await settle();
+  }
+
+  /** Each gap in a column, top to bottom: the cards it stands for and its height. */
+  function gapsIn(root: ParentNode, key: string): { count: number; height: string }[] {
+    return [...column(root, key).querySelectorAll<HTMLElement>('[data-board-card-gap]')].map(
+      (el) => ({ count: Number(el.dataset.boardCardGap), height: el.style.height })
+    );
+  }
+
+  const countOf = (root: ParentNode, key: string) =>
+    column(root, key).querySelector('.column-count')?.textContent;
+
+  it('mounts the cards near the window and the column’s ends, with the rest as a gap', async () => {
+    const root = await mountLongBoard();
+
+    expect(cardsIn(root, 'idea')).toEqual([...run(0, 17), longId(59)]);
+    // q018 to q058: 41 cards of 66px and the 40 spaces between them.
+    expect(gapsIn(root, 'idea')).toEqual([{ count: 41, height: '2946px' }]);
+    // The header counts the column, not what is mounted.
+    expect(countOf(root, 'idea')).toBe('60');
+    expect(cardsIn(root, 'done')).toEqual(['mover']);
+    expect(gapsIn(root, 'done')).toEqual([]);
+  });
+
+  it('follows the page as it scrolls, down and back', async () => {
+    const root = await mountLongBoard();
+    const first = card(root, longId(0));
+
+    // 2000px down: the window and its overscan cover 1488 to 3264px of the column.
+    await scrollPageTo(root, -2000);
+    expect(cardsIn(root, 'idea')).toEqual([longId(0), ...run(20, 45), longId(59)]);
+    expect(gapsIn(root, 'idea')).toEqual([
+      { count: 19, height: `${19 * 66 + 18 * 6}px` },
+      { count: 13, height: `${13 * 66 + 12 * 6}px` },
+    ]);
+    // A card that stays is the same node: nothing is rebuilt around it.
+    expect(card(root, longId(0))).toBe(first);
+
+    // A scroll within the step the window is rounded to changes nothing.
+    const mounted = [...root.querySelectorAll('[data-board-card]')];
+    await scrollPageTo(root, -2010);
+    expect([...root.querySelectorAll('[data-board-card]')]).toEqual(mounted);
+
+    await scrollPageTo(root, 0);
+    expect(cardsIn(root, 'idea')).toEqual([...run(0, 17), longId(59)]);
+  });
+
+  it('ignores a scroll that does not move the board', async () => {
+    const root = await mountLongBoard();
+    const elsewhere = document.createElement('div');
+    document.body.appendChild(elsewhere);
+
+    placeCards(root, 'idea', { top: -2000 });
+    elsewhere.dispatchEvent(new Event('scroll'));
+    await settle();
+
+    expect(cardsIn(root, 'idea')).toEqual([...run(0, 17), longId(59)]);
+  });
+
+  it('mounts only the ends of a column out of sight sideways, until the row brings it in', async () => {
+    const root = await mountLongBoard();
+
+    // The row is in view to 1024px across; a column and its gap past that still counts.
+    await scrollRowTo(root, 2000);
+    expect(cardsIn(root, 'idea')).toEqual([longId(0), longId(59)]);
+    expect(gapsIn(root, 'idea')).toEqual([{ count: 58, height: `${58 * 66 + 57 * 6}px` }]);
+    expect(countOf(root, 'idea')).toBe('60');
+
+    await scrollRowTo(root, 1300);
+    expect(cardsIn(root, 'idea')).toEqual([...run(0, 17), longId(59)]);
+  });
+
+  it('keeps the focused card and the card either side when the window leaves them', async () => {
+    const root = await mountLongBoard();
+    const focused = card(root, longId(5));
+    focused.focus();
+    await settle();
+
+    await scrollPageTo(root, -2000);
+
+    expect(cardsIn(root, 'idea')).toEqual([longId(0), ...run(4, 6), ...run(20, 45), longId(59)]);
+    expect(card(root, longId(5))).toBe(focused);
+    expect(document.activeElement).toBe(focused);
+
+    // Focus moves on, and the cards it left go with the next scroll.
+    card(root, longId(30)).focus();
+    await scrollPageTo(root, -2100);
+    expect(cardsIn(root, 'idea')).not.toContain(longId(5));
+  });
+
+  it('keeps a card in hand mounted while the board scrolls under it', async () => {
+    const root = await mountLongBoard();
+
+    await carry(root, longId(5), over(column(root, 'done')));
+    await scrollPageTo(root, -2000);
+    expect(cardsIn(root, 'idea')).toContain(longId(5));
+    expect(card(root, longId(5)).classList.contains('dragging')).toBe(true);
+
+    await release();
+    expect(commandsMock.setProjectGroupTag).toHaveBeenCalledWith(longId(5), 'status', 'done');
+    expect(cardsIn(root, 'done')).toEqual([longId(5), 'mover']);
+    expect(document.activeElement).toBe(card(root, longId(5)));
+  });
+
+  it('keeps a card whose menu is open, and the menu, when the window leaves it', async () => {
+    const root = await mountLongBoard();
+    const pressed = card(root, longId(5));
+    const menus = () =>
+      document.querySelectorAll<HTMLElement>('[data-slot="context-menu-content"]');
+
+    // A right-click: the secondary button goes down, which starts no drag,
+    // and the menu opens. Focus goes to the menu, not to the card, so the
+    // press is all the board has to keep the card by.
+    pressed.dispatchEvent(pointer('pointerdown', 10, { button: 2, buttons: 2 }));
+    pressed.dispatchEvent(
+      new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })
+    );
+    await settle();
+    expect(menus()).toHaveLength(1);
+    expect(ghost()).toBeNull();
+    expect(pressed.classList.contains('dragging')).toBe(false);
+    expect(document.activeElement).not.toBe(pressed);
+
+    await scrollPageTo(root, -2000);
+
+    // Still the node the menu was opened on, with the card either side, and
+    // its menu still up: the card's menu is mounted inside the card, so a
+    // card that went would take the open menu with it.
+    expect(cardsIn(root, 'idea')).toEqual([longId(0), ...run(4, 6), ...run(20, 45), longId(59)]);
+    expect(card(root, longId(5))).toBe(pressed);
+    expect(menus()).toHaveLength(1);
+    expect(menus()[0].getAttribute('data-state')).toBe('open');
+    expect(menuItem(menus()[0], 'Move to')).toBeTruthy();
+
+    // Closed, the card is still the one that was pressed, there for whatever
+    // the menu hands focus back to.
+    menus()[0].dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    );
+    await vi.waitFor(() => expect(menus()).toHaveLength(0));
+    await settle();
+    expect(card(root, longId(5))).toBe(pressed);
+  });
+
+  it('mounts a card that "Move to" lands outside the window, and puts focus on it', async () => {
+    const root = await mountLongBoard();
+
+    // `mover` lands between q029 and q030, which the window does not reach.
+    await moveWithMenu(root, 'mover', 'Idea');
+
+    expect(commandsMock.setProjectGroupTag).toHaveBeenCalledWith('mover', 'status', 'idea');
+    expect(cardsIn(root, 'idea')).toEqual([
+      ...run(0, 17),
+      longId(29),
+      'mover',
+      longId(30),
+      longId(59),
+    ]);
+    expect(document.activeElement).toBe(card(root, 'mover'));
+    expect(countOf(root, 'idea')).toBe('61');
+    expect(countOf(root, 'done')).toBe('0');
+  });
+
+  it('shows a tag change made elsewhere to a card that is not mounted', async () => {
+    const root = await mountLongBoard();
+    expect(root.querySelector(`[data-board-card="${longId(40)}"]`)).toBeNull();
+
+    backend.state = withGroupTag(backend.state, longId(40), 'status', 'done');
+    await tagsStore.load({ force: true });
+    await settle();
+
+    // Counted at once, and on the board where it now belongs.
+    expect(countOf(root, 'idea')).toBe('59');
+    expect(countOf(root, 'done')).toBe('2');
+    expect(cardsIn(root, 'done')).toEqual(['mover', longId(40)]);
+    expect(gapsIn(root, 'idea')).toEqual([{ count: 40, height: `${40 * 66 + 39 * 6}px` }]);
+  });
+
+  it('hands the home page a card outside the window, mounting it first', async () => {
+    const root = await mountLongBoard();
+    const cardFor = (projectId: string) =>
+      (component as unknown as { cardFor(id: string): Promise<HTMLElement | null> }).cardFor(
+        projectId
+      );
+    expect(root.querySelector(`[data-board-card="${longId(40)}"]`)).toBeNull();
+
+    const found = await cardFor(longId(40));
+
+    expect(found).toBe(card(root, longId(40)));
+    expect(cardsIn(root, 'idea')).toEqual([...run(0, 17), ...run(39, 41), longId(59)]);
+    // One already mounted is handed over as it is, and a project the board
+    // isn't showing has no card.
+    expect(await cardFor(longId(3))).toBe(card(root, longId(3)));
+    expect(await cardFor('nowhere')).toBeNull();
+  });
+
+  it('windows what a search leaves, and closes up over what it rules out', async () => {
+    // Every fourth card: fifteen of them, which all fit in the window.
+    const matches = new Set(run(0, 59).filter((_, index) => index % 4 === 0));
+    const root = await mountLongBoard(matches);
+
+    expect(cardsIn(root, 'idea')).toEqual([...matches]);
+    expect(gapsIn(root, 'idea')).toEqual([]);
+    expect(countOf(root, 'idea')).toBe('15');
+    expect(countOf(root, 'done')).toBe('0');
+
+    // Cleared, the column is windowed over all sixty again.
+    boardProps.searchRank = null;
+    await settle();
+    expect(cardsIn(root, 'idea')).toEqual([...run(0, 17), longId(59)]);
+    expect(gapsIn(root, 'idea')).toEqual([{ count: 41, height: '2946px' }]);
+    expect(countOf(root, 'idea')).toBe('60');
+  });
+
+  describe('with cards laid out', () => {
+    // A ResizeObserver the test drives: `layOut` reports a card's height to
+    // whatever is observing it, as the engine does once the card is laid out.
+    const observers = new Set<{ callback: ResizeObserverCallback; targets: Set<Element> }>();
+    let inert: typeof ResizeObserver;
+
+    function layOut(el: Element, height: number) {
+      for (const observer of observers) {
+        if (!observer.targets.has(el)) continue;
+        observer.callback(
+          [
+            {
+              target: el,
+              borderBoxSize: [{ blockSize: height, inlineSize: 272 }],
+            } as unknown as ResizeObserverEntry,
+          ],
+          {} as ResizeObserver
+        );
+      }
+    }
+
+    beforeEach(() => {
+      inert = globalThis.ResizeObserver;
+      globalThis.ResizeObserver = class {
+        private entry = {
+          callback: (() => {}) as ResizeObserverCallback,
+          targets: new Set<Element>(),
+        };
+        constructor(callback: ResizeObserverCallback) {
+          this.entry.callback = callback;
+          observers.add(this.entry);
+        }
+        observe(el: Element) {
+          this.entry.targets.add(el);
+        }
+        unobserve(el: Element) {
+          this.entry.targets.delete(el);
+        }
+        disconnect() {
+          observers.delete(this.entry);
+        }
+      } as unknown as typeof ResizeObserver;
+    });
+
+    afterEach(() => {
+      globalThis.ResizeObserver = inert;
+      observers.clear();
+    });
+
+    it('gives a gap the height its cards were', async () => {
+      const root = await mountLongBoard();
+      // A card with a second line of labels: 100px.
+      layOut(card(root, longId(3)), 100);
+
+      // Every card under it is 34px further down than the estimate says,
+      // which puts q045 past what the window reaches.
+      await scrollPageTo(root, -2000);
+      expect(cardsIn(root, 'idea')).toEqual([longId(0), ...run(20, 44), longId(59)]);
+      expect(gapsIn(root, 'idea')[0]).toEqual({
+        count: 19,
+        height: `${18 * 66 + 100 + 18 * 6}px`,
+      });
+      // The boxes it paints for them are spaced as the cards are on average:
+      // nineteen of them, the last ending where the gap does.
+      const gap = column(root, 'idea').querySelector<HTMLElement>('[data-board-card-gap]')!;
+      expect(parseFloat(gap.style.getPropertyValue('--board-card-pitch'))).toBeCloseTo(
+        (18 * 66 + 100 + 18 * 6 + 6) / 19,
+        5
+      );
+    });
+
+    it('remembers a board’s heights after it is closed', async () => {
+      const root = await mountLongBoard();
+      layOut(card(root, longId(3)), 100);
+      unmount(component!);
+      component = null;
+      document.body.innerHTML = '';
+
+      // Opened again, as a pinned board is each time: the page is as long as it was.
+      const again = await mountLongBoard();
+      await scrollPageTo(again, -2000);
+      expect(gapsIn(again, 'idea')[0]).toEqual({
+        count: 19,
+        height: `${18 * 66 + 100 + 18 * 6}px`,
+      });
+    });
   });
 });
 
@@ -2944,10 +3345,13 @@ describe('ProjectsBoard under the window sort', () => {
   const BY_PRIORITY = [{ kind: 'group' as const, groupId: 'priority', direction: 'asc' as const }];
 
   /** The Status board over the window's sorted, filtered list, as ProjectsList wires it. */
-  async function mountSorted(state: TagState) {
+  async function mountSorted(
+    state: TagState,
+    cards: Project[] = [project('p1'), project('p2'), project('p3')]
+  ) {
     backend.state = state;
     await tagsStore.load({ force: true });
-    projects.splice(0, projects.length, project('p1'), project('p2'), project('p3'));
+    projects.splice(0, projects.length, ...cards);
     const target = document.createElement('div');
     document.body.appendChild(target);
     component = mount(FilteredBoardHarness, {
@@ -3063,6 +3467,46 @@ describe('ProjectsBoard under the window sort', () => {
     expect(cardsIn(root, 'doing')).toEqual(['p1', 'p3', 'p2']);
     expect(card(root, 'p1')).toBe(moved);
     expect(document.activeElement).toBe(moved);
+  });
+
+  it('mounts a card where a tag picked from its menu sorts it, outside the card window', async () => {
+    // Sixty cards under Doing, the first thirty P0 and the rest P1. jsdom
+    // lays nothing out, so the board mounts the first eighteen of the column
+    // and its last (see the card window block).
+    const ids = Array.from({ length: 60 }, (_, index) => `q${String(index).padStart(3, '0')}`);
+    const root = await mountSorted(
+      tagState(
+        ids.flatMap((projectId, index) => [
+          { projectId, tagId: 'doing' },
+          { projectId, tagId: index < 30 ? 'p0' : 'p1' },
+        ])
+      ),
+      ids.map(project)
+    );
+    setProjectSort(BY_PRIORITY);
+    await settle();
+    expect(cardsIn(root, 'doing')).toEqual([...ids.slice(0, 18), ids[59]]);
+    const picked = card(root, 'q005');
+
+    // The menu is asked for by a `contextmenu` event alone: no press came
+    // first and the card does not hold focus, so the pick is all the board
+    // has to keep the card by. Made P1, q005 sorts to the head of the P1s,
+    // thirty cards down and past the window.
+    await pickGroupTag(root, 'q005', 'priority', 'P1', { focused: false });
+    await nextFrame();
+
+    expect(commandsMock.setProjectGroupTag).toHaveBeenCalledWith('q005', 'priority', 'p1');
+    // There, the same node, with the card either side; the window has
+    // closed up by one behind it.
+    expect(cardsIn(root, 'doing')).toEqual([
+      ...ids.slice(0, 5),
+      ...ids.slice(6, 19),
+      'q029',
+      'q005',
+      'q030',
+      ids[59],
+    ]);
+    expect(card(root, 'q005')).toBe(picked);
   });
 
   it('keeps focus on a card that a re-sort nobody picked moves', async () => {

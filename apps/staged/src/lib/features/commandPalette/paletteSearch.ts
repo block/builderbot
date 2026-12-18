@@ -23,6 +23,7 @@
  */
 
 import type { Branch, Project, ProjectRepo } from '../../types';
+import { repoHeadRepo } from '../../shared/headRepo';
 import { highlightSegments, queryTerms, type HighlightSegment } from '../../shared/textSearch';
 import { projectDisplayName } from '../../shared/utils';
 import {
@@ -210,20 +211,25 @@ export interface PaletteRepo {
 }
 
 /** The project's repos, primary first. Before its repos hydrate, the
- *  project's own repo stands in, as on the grid card. */
+ *  project's own repo stands in, as on the grid card. A repo's head repo is
+ *  the fork its `branches` are headed in (repoHeadRepo). */
 export function projectRepos(
   project: Project,
   repos: readonly ProjectRepo[] | undefined,
-  repoShortName?: RepoShortName
+  repoShortName?: RepoShortName,
+  branches?: readonly Branch[]
 ): PaletteRepo[] {
   if (repos && repos.length > 0) {
     return [...repos]
       .sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary))
-      .map((repo) => ({
-        path: repoPath(repo.headRepo ?? repo.githubRepo, repo.subpath),
-        basePath: repo.headRepo ? repoPath(repo.githubRepo, repo.subpath) : null,
-        shortName: repoShortName?.(repo.githubRepo, repo.subpath) ?? null,
-      }));
+      .map((repo) => {
+        const headRepo = repoHeadRepo(repo, branches);
+        return {
+          path: repoPath(headRepo ?? repo.githubRepo, repo.subpath),
+          basePath: headRepo ? repoPath(repo.githubRepo, repo.subpath) : null,
+          shortName: repoShortName?.(repo.githubRepo, repo.subpath) ?? null,
+        };
+      });
   }
   if (!project.githubRepo) return [];
   return [
@@ -238,9 +244,10 @@ export function projectRepos(
 /** The paths the row shows for the project's repos, primary first. */
 export function projectRepoPaths(
   project: Project,
-  repos: readonly ProjectRepo[] | undefined
+  repos: readonly ProjectRepo[] | undefined,
+  branches?: readonly Branch[]
 ): string[] {
-  return projectRepos(project, repos).map((repo) => repo.path);
+  return projectRepos(project, repos, undefined, branches).map((repo) => repo.path);
 }
 
 /**
@@ -404,7 +411,12 @@ export function paletteResults({
   const terms = queryTerms(query);
   const recent = byRecentActivity(projects, branchesByProject);
   const reposOf = (project: Project) =>
-    projectRepos(project, reposByProject?.get(project.id), repoShortName);
+    projectRepos(
+      project,
+      reposByProject?.get(project.id),
+      repoShortName,
+      branchesByProject?.get(project.id)
+    );
 
   if (terms.length === 0) {
     const current = recent.find((p) => p.id === currentProjectId);

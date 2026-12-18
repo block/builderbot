@@ -36,13 +36,13 @@
   import { viewport, watchViewport } from '../../shared/viewport.svelte';
   import { LatestWins } from '../../shared/latestWins';
   import { RepoActionList } from './repoActionList.svelte';
-
-  type RepoAttachment = {
-    projectId: string;
-    projectName: string;
-    projectRepoId: string;
-    branchName: string;
-  };
+  import {
+    attachmentLabel,
+    repoAttachmentsByContext as attachmentsByContext,
+    repoKey,
+    reposWithContext,
+    type RepoAttachment,
+  } from './repoAttachments';
 
   /** A repo entry from either an action context, a badge, or both. */
   type RepoEntry = {
@@ -150,10 +150,6 @@
     }
   }
 
-  function repoKey(githubRepo: string, subpath: string | null | undefined): string {
-    return `${githubRepo}::${subpath ?? ''}`;
-  }
-
   function repoDisplay(githubRepo: string, subpath: string | null | undefined): string {
     return subpath ? `${githubRepo}/${subpath}` : githubRepo;
   }
@@ -202,50 +198,33 @@
     const generation = ++repoAttachmentLoadGeneration;
     loadingRepoAttachments = true;
 
-    const byContext: Record<string, RepoAttachment[]> = Object.fromEntries(
-      actionContexts.map((context) => [context.id, [] as RepoAttachment[]])
-    );
-
     try {
       if (actionContexts.length === 0) {
         repoAttachmentsByContext = {};
         return;
       }
 
-      const contextIdByRepo = new Map(
-        actionContexts.map((context) => [repoKey(context.githubRepo, context.subpath), context.id])
-      );
       const { data: projects } = await commands.listProjects();
-      const reposByProject = await Promise.all(
+      const attachmentsByProject = await Promise.all(
         projects.map(async (project) => {
-          const { data: repos } = await commands.listProjectRepos(project.id);
-          return { project, repos };
+          const { data: attached } = await commands.listProjectRepos(project.id);
+          const repos = reposWithContext(actionContexts, attached);
+          // A repo's branches are the project's branches that point at it,
+          // read only for a project that has one of these repos.
+          const branches =
+            repos.length > 0 ? (await commands.listBranchesForProject(project.id)).data : [];
+          return { project, repos, branches };
         })
       );
 
-      for (const { project, repos } of reposByProject) {
-        for (const repo of repos) {
-          const contextId = contextIdByRepo.get(repoKey(repo.githubRepo, repo.subpath));
-          if (!contextId) continue;
-          byContext[contextId] = [
-            ...byContext[contextId],
-            {
-              projectId: project.id,
-              projectName: project.name,
-              projectRepoId: repo.id,
-              branchName: repo.branchName,
-            },
-          ];
-        }
-      }
-
       if (generation === repoAttachmentLoadGeneration) {
-        repoAttachmentsByContext = byContext;
+        repoAttachmentsByContext = attachmentsByContext(actionContexts, attachmentsByProject);
       }
     } catch (e) {
       console.error('Failed to load repo attachments for action contexts:', e);
       if (generation === repoAttachmentLoadGeneration) {
-        repoAttachmentsByContext = byContext;
+        // Every context, attached to nothing.
+        repoAttachmentsByContext = attachmentsByContext(actionContexts, []);
       }
     } finally {
       if (generation === repoAttachmentLoadGeneration) {
@@ -688,9 +667,7 @@
               {#if selectedContextAttachments.length > 0}
                 <div class="repo-attachments">
                   {#each selectedContextAttachments as attachment (attachment.projectRepoId)}
-                    <span class="attachment-chip"
-                      >{attachment.projectName} ({attachment.branchName})</span
-                    >
+                    <span class="attachment-chip">{attachmentLabel(attachment)}</span>
                   {/each}
                 </div>
               {:else}

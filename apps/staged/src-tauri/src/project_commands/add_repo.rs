@@ -14,6 +14,10 @@ use crate::{blox, branches, git};
 /// A repo just added to a project.
 pub(crate) struct AddedProjectRepo {
     pub repo: store::ProjectRepo,
+    /// The branch written with the repo. What follows the add (the setup,
+    /// the MCP tool's reply) acts on this row, and never looks a branch up
+    /// by the repo, which can hold several.
+    pub branch: store::Branch,
     /// Whether the repo's branch provisions the project's Blox workspace: the
     /// first repo of a remote project created without one.
     pub provisions_workspace: bool,
@@ -103,7 +107,7 @@ pub(crate) async fn add_project_repo_and_setup(
         app_handle,
         store,
         project_id,
-        added.repo.id.clone(),
+        added.branch.id.clone(),
         added.provisions_workspace,
         "add_project_repo",
     );
@@ -189,17 +193,11 @@ pub(crate) async fn add_project_repo_impl(
     } else {
         subpath.clone()
     };
-    let mut repo = store::ProjectRepo::new(
-        &project_id,
-        &github_repo,
-        &resolved_branch_name,
-        repo_subpath,
-    );
+    let mut repo = store::ProjectRepo::new(&project_id, &github_repo, repo_subpath);
     if set_as_primary.unwrap_or(false) {
         repo = repo.primary();
     }
     repo.reason = reason;
-    repo.head_repo = head_repo;
     // A remote project's repos share one Blox workspace, and a repo joining
     // it is cloned into it, so it must be running. A project created without
     // a repo has no workspace yet: this repo's branch provisions it, created
@@ -213,7 +211,7 @@ pub(crate) async fn add_project_repo_impl(
                 RemoteWorkspace::Provision(claim) => (
                     Some(branches::infer_workspace_name(
                         &project_id,
-                        &repo.branch_name,
+                        &resolved_branch_name,
                     )),
                     Some(claim),
                 ),
@@ -260,7 +258,7 @@ pub(crate) async fn add_project_repo_impl(
         (false, _) => None,
     };
     store
-        .create_project_repo(&repo)
+        .create_project_repo(&repo, &resolved_branch_name)
         .map_err(|e| e.to_string())?;
 
     store
@@ -298,12 +296,13 @@ pub(crate) async fn add_project_repo_impl(
     }
 
     let mut branch = match &remote_workspace {
-        None => store::Branch::new(&project_id, &repo.branch_name, &effective_base),
+        None => store::Branch::new(&project_id, &resolved_branch_name, &effective_base),
         Some(ws_name) => {
-            store::Branch::new_remote(&project_id, &repo.branch_name, &effective_base, ws_name)
+            store::Branch::new_remote(&project_id, &resolved_branch_name, &effective_base, ws_name)
         }
     }
-    .with_project_repo(&repo.id);
+    .with_project_repo(&repo.id)
+    .with_head_repo(head_repo);
     if let Some(pr) = pr_number {
         branch = branch.with_pr(pr);
     }
@@ -312,6 +311,7 @@ pub(crate) async fn add_project_repo_impl(
     drop(provisioning_claim);
     Ok(AddedProjectRepo {
         repo,
+        branch,
         provisions_workspace,
     })
 }
@@ -411,6 +411,81 @@ mod tests {
         project
     }
 
+    /// A pull request headed in a fork: the fork is recorded on the branch
+    /// the add creates, which is the one branch whose head lives there.
+    #[test]
+    fn a_fork_pull_requests_head_repo_is_recorded_on_the_added_branch() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let project = store::Project::named("Fork fix");
+        store.create_project(&project).unwrap();
+
+        let added = tauri::async_runtime::block_on(add_project_repo_impl(
+            Arc::clone(&store),
+            project.id.clone(),
+            "acme/widgets".to_string(),
+            Some("fix-login".to_string()),
+            None,
+            None,
+            None,
+            Some(12),
+            Some("main".to_string()),
+            Some("forker/widgets".to_string()),
+            false,
+        ))
+        .unwrap();
+
+        let branches = store.list_branches_for_project(&project.id).unwrap();
+        assert_eq!(branches.len(), 1);
+        let branch = &branches[0];
+        assert_eq!(
+            branch.project_repo_id.as_deref(),
+            Some(added.repo.id.as_str())
+        );
+        assert_eq!(branch.pr_number, Some(12));
+        assert_eq!(branch.head_repo.as_deref(), Some("forker/widgets"));
+    }
+
+    /// The add hands back the branch row it wrote, so the setup and the MCP
+    /// tool act on that branch by id. A second attachment of the repository
+    /// in the project gets its own.
+    #[test]
+    fn an_add_reports_the_branch_it_wrote() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let project = store::Project::named("Two attachments");
+        store.create_project(&project).unwrap();
+        let add = |branch: &str, subpath: Option<&str>| {
+            tauri::async_runtime::block_on(add_project_repo_impl(
+                Arc::clone(&store),
+                project.id.clone(),
+                "acme/widgets".to_string(),
+                Some(branch.to_string()),
+                subpath.map(str::to_string),
+                None,
+                None,
+                None,
+                Some("main".to_string()),
+                None,
+                false,
+            ))
+            .unwrap()
+        };
+
+        let first = add("fix-login", None);
+        let second = add("fix-docs", Some("docs"));
+
+        for (added, name) in [(&first, "fix-login"), (&second, "fix-docs")] {
+            assert_eq!(added.branch.branch_name, name);
+            assert_eq!(
+                added.branch.project_repo_id.as_deref(),
+                Some(added.repo.id.as_str())
+            );
+            let stored = store.get_branch(&added.branch.id).unwrap().unwrap();
+            assert_eq!(stored.branch_name, name);
+            assert_eq!(stored.base_branch, "origin/main");
+        }
+        assert_ne!(first.branch.id, second.branch.id);
+    }
+
     /// A remote project created without a repo has no workspace, so its first
     /// repo isn't held to a running one: it gets the branch that provisions
     /// the workspace, `Starting` like `create_project`'s initial branch and
@@ -485,8 +560,8 @@ mod tests {
         assert!(err.contains("being provisioned"), "unexpected error: {err}");
 
         // The first add's branch lands, then its claim is released.
-        let repo = store::ProjectRepo::new(&project.id, "acme/widgets", "racing", None);
-        store.create_project_repo(&repo).unwrap();
+        let repo = store::ProjectRepo::new(&project.id, "acme/widgets", None);
+        store.create_project_repo(&repo, "racing").unwrap();
         let branch = store::Branch::new_remote(&project.id, "racing", "origin/main", "stg-racing")
             .with_project_repo(&repo.id);
         store.create_branch(&branch).unwrap();

@@ -312,8 +312,8 @@ fn a_secondary_clone_is_still_held_at_starting() {
     let (store, project) = store_with_project();
     let peer = starting_branch(&store, &project, "feature-one");
     set_status(&store, &peer, WorkspaceStatus::Running);
-    let repo = store::ProjectRepo::new(&project.id, "acme/gadgets", "feature-two", None);
-    store.create_project_repo(&repo).unwrap();
+    let repo = store::ProjectRepo::new(&project.id, "acme/gadgets", None);
+    store.create_project_repo(&repo, "feature-two").unwrap();
     let secondary = store::Branch::new_remote(&project.id, "feature-two", "main", WORKSPACE)
         .with_project_repo(&repo.id);
     store.create_branch(&secondary).unwrap();

@@ -59,6 +59,8 @@ const OFFLOADED: &[&str] = &[
     "run_blox_blocking(",
     "store_blocking(",
     "store_blocking_background(",
+    // `StoreLane::run`, which is one of the two above, by lane.
+    "lane.run(",
 ];
 
 /// The calls that take an [`OFFLOADED_COMMANDS`] body off the runtime:
@@ -208,6 +210,9 @@ fn async_commands_and_arms_keep_blocking_calls_off_the_runtime() {
 const OFFLOADED_COMMANDS: &[(&str, &str)] = &[
     ("util_commands.rs", "is_sq_available"),
     ("lib.rs", "create_project"),
+    // Never synchronous: written with its body on the blocking pool, like
+    // `create_project`, and listed so that it stays there.
+    ("lib.rs", "add_project_branch"),
     ("lib.rs", "pin_repo"),
     // Arrived from main as a plain `fn` after the conversions: one store
     // write and one read.
@@ -263,7 +268,6 @@ const OFFLOADED_COMMANDS: &[(&str, &str)] = &[
     ("lib.rs", "get_suggested_repos"),
     ("lib.rs", "clear_project_repo_reason"),
     ("lib.rs", "set_primary_project_repo"),
-    ("lib.rs", "update_project_repo_branch_name"),
     ("lib.rs", "delete_repo_badge"),
     ("lib.rs", "update_repo_badge"),
     ("lib.rs", "unpin_repo"),
@@ -358,6 +362,13 @@ const OFFLOADED_COMMANDS: &[(&str, &str)] = &[
     ("branches.rs", "get_workspace_info"),
     ("github_commands.rs", "check_existing_local_branch"),
     ("prs/commands.rs", "get_pr_url"),
+    // Never inline: store reads, `git config` and the retarget's `gh` call
+    // in one handoff, listed so that it stays one.
+    ("prs/commands.rs", "change_branch_base"),
+    // As that: the stack's `git config` reads, the pushed check's git reads
+    // and the queued rows in one handoff each.
+    ("prs/commands.rs", "plan_restack_children"),
+    ("prs/commands.rs", "restack_children"),
     // As those: `async`, with the store called inline on a runtime worker.
     // Asking for a workspace's setup reads and writes the branch row; the
     // detection mode is a read and a write of the action.
@@ -402,6 +413,8 @@ const ARMS_NOT_OFFLOADED: &[&str] = &[
     // `control_create_project_request`, which offloads its own store reads
     // and `gh` calls and is not a handoff this check knows.
     "create_project",
+    // The same shape: `control_add_branch_request` is awaited first.
+    "add_project_branch",
 ];
 
 /// [`OFFLOADED_COMMANDS`] entries `dispatch` refuses in web mode (or leaves

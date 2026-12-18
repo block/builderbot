@@ -76,17 +76,19 @@ fn created_by(store: &Store, project_id: &str) -> Option<String> {
     store.get_project(project_id).unwrap().unwrap().created_by
 }
 
-/// A local project the user made, holding `acme/widgets` on `branch`.
+/// A local project the user made, holding `acme/widgets` on `branch`: the
+/// repo row and its branch row, as an add writes them. The branch row is
+/// what says a branch is in the project.
 fn project_with_widgets(store: &Store, branch: &str, subpath: Option<&str>) -> String {
     let project = store::Project::named("alpha");
     store.create_project(&project).unwrap();
-    let repo = store::ProjectRepo::new(
-        &project.id,
-        "acme/widgets",
-        branch,
-        subpath.map(str::to_string),
-    );
-    store.create_project_repo(&repo).unwrap();
+    let repo = store::ProjectRepo::new(&project.id, "acme/widgets", subpath.map(str::to_string));
+    store.create_project_repo(&repo, branch).unwrap();
+    store
+        .create_branch(
+            &store::Branch::new(&project.id, branch, "origin/main").with_project_repo(&repo.id),
+        )
+        .unwrap();
     project.id
 }
 
@@ -471,8 +473,8 @@ fn a_pull_request_brings_its_branch_base_number_and_note() {
     .unwrap();
 
     let initial = created.initial_repo.expect("created with the repo");
-    assert_eq!(initial.repo.branch_name, "fix-login");
-    assert_eq!(initial.repo.head_repo.as_deref(), Some("fork/widgets"));
+    assert_eq!(initial.branch.branch_name, "fix-login");
+    assert_eq!(initial.branch.head_repo.as_deref(), Some("fork/widgets"));
     assert_eq!(initial.branch.pr_number, Some(42));
     assert_eq!(initial.branch.base_branch, "origin/develop");
     // The forms write this note with a second command. A control caller
@@ -776,10 +778,16 @@ fn two_adds_of_one_branch_that_both_passed_the_early_check_cannot_both_be_writte
     );
     let repos = store.list_project_repos(&project_id).unwrap();
     assert_eq!(repos.len(), 2, "the project's own repo and the first add");
+    let branches: Vec<String> = store
+        .list_branches_for_project(&project_id)
+        .unwrap()
+        .into_iter()
+        .map(|branch| branch.branch_name)
+        .collect();
     assert_eq!(
-        store.list_branches_for_project(&project_id).unwrap().len(),
-        1,
-        "only the first add wrote a branch"
+        branches,
+        ["main-work", "fix-login"],
+        "the project's own branch, and only the first add wrote one"
     );
 }
 
@@ -821,12 +829,15 @@ fn racing_adds_of_one_branch_write_exactly_one() {
 
     assert_eq!(written, 1);
     let attached = store
-        .list_project_repos(&project_id)
+        .list_branches_for_project(&project_id)
         .unwrap()
         .iter()
-        .filter(|repo| repo.branch_name == "fix-login")
+        .filter(|branch| branch.branch_name == "fix-login")
         .count();
     assert_eq!(attached, 1);
+    // The six adds were of six subpaths: only the winner's repo row is there,
+    // beside the one the project began with.
+    assert_eq!(store.list_project_repos(&project_id).unwrap().len(), 2);
 }
 
 /// A request from a form is not held to the check, as before: the body
@@ -849,7 +860,14 @@ fn an_add_from_a_form_is_not_refused_at_the_write() {
     )
     .unwrap();
 
-    assert_eq!(repo.branch_name, "fix-login");
+    let on_repo: Vec<String> = store
+        .list_branches_for_project(&project_id)
+        .unwrap()
+        .into_iter()
+        .filter(|branch| branch.project_repo_id.as_deref() == Some(repo.id.as_str()))
+        .map(|branch| branch.branch_name)
+        .collect();
+    assert_eq!(on_repo, ["fix-login"]);
 }
 
 /// A pull request already attached is refused by its number, whatever the
@@ -861,8 +879,8 @@ fn a_pull_request_whose_branch_was_renamed_is_refused_by_its_number() {
     store.create_project(&project).unwrap();
     // As the worktree code leaves it when another project's worktree holds
     // `fix-login`: both rows renamed, the pull request number kept.
-    let attached = store::ProjectRepo::new(&project.id, "acme/widgets", "fix-login-2", None);
-    store.create_project_repo(&attached).unwrap();
+    let attached = store::ProjectRepo::new(&project.id, "acme/widgets", None);
+    store.create_project_repo(&attached, "fix-login-2").unwrap();
     let branch = store::Branch::new(&project.id, "fix-login-2", "origin/main")
         .with_project_repo(&attached.id)
         .with_pr(42);
@@ -931,5 +949,205 @@ fn an_added_pull_request_carries_its_branch_base_and_note() {
             title: "PR #9: Change 9".to_string(),
             content: "Why change 9 is needed.".to_string(),
         })
+    );
+}
+
+// --- Adding a branch to an attached repo --------------------------
+
+/// The project's one repo row.
+fn widgets_row(store: &Store, project_id: &str) -> String {
+    let mut repos = store.list_project_repos(project_id).unwrap();
+    assert_eq!(repos.len(), 1);
+    repos.remove(0).id
+}
+
+fn branch_on(project_repo_id: &str, branch: &str) -> ControlAddBranch {
+    ControlAddBranch {
+        project_repo_id: project_repo_id.to_string(),
+        branch_name: Some(branch.to_string()),
+        ..Default::default()
+    }
+}
+
+fn pull_request_on(project_repo_id: &str, number: u64) -> ControlAddBranch {
+    ControlAddBranch {
+        project_repo_id: project_repo_id.to_string(),
+        pr_number: Some(number),
+        ..Default::default()
+    }
+}
+
+/// The repo row names the repository. Its subpath and a monorepo's root
+/// were settled when it was attached, so neither is asked about again.
+#[test]
+fn a_branch_for_an_attached_repo_is_resolved_against_that_repo() {
+    let store = store();
+    let project_id = project_with_widgets(&store, "fix-login", Some("services/auth"));
+    let row = widgets_row(&store, &project_id);
+    // A monorepo, and a GitHub that was never told of the subpath.
+    let mut host = FakeHost::with_widgets();
+    host.module_counts.insert("acme/widgets".to_string(), 500);
+
+    let request =
+        add_branch_request(&host, &store, &project_id, branch_on(&row, " fix-docs ")).unwrap();
+
+    assert_eq!(request.project_repo_id, row);
+    assert_eq!(request.branch_name, "fix-docs");
+    assert_eq!(request.default_branch.as_deref(), Some("main"));
+    assert_eq!(request.pr_number, None);
+    assert_eq!(request.head_repo, None);
+    assert_eq!(request.pr_note, None);
+    assert_eq!(
+        host.calls(),
+        [
+            "branch-pr acme/widgets@fix-docs",
+            "default-branch acme/widgets",
+            "repo acme/widgets",
+        ]
+    );
+}
+
+/// A later branch cannot take the name inferred from the project's, which
+/// the first branch has.
+#[test]
+fn an_added_branch_needs_a_name_or_a_pull_request() {
+    let store = store();
+    let project_id = project_with_widgets(&store, "fix-login", None);
+    let row = widgets_row(&store, &project_id);
+    let host = FakeHost::with_widgets();
+
+    for blank in [None, Some("  ".to_string())] {
+        let err = add_branch_request(
+            &host,
+            &store,
+            &project_id,
+            ControlAddBranch {
+                project_repo_id: row.clone(),
+                branch_name: blank,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "Give a branch name or a pull request: 'acme/widgets' already has a branch in \
+             this project, so a new one cannot take the project's name."
+        );
+    }
+    assert!(host.calls().is_empty(), "{:?}", host.calls());
+}
+
+/// The shared refusal of a name in use reaches a control caller, and is
+/// made before GitHub is asked. The shared refusals are each tested on the
+/// body, in `project_commands/add_branch/tests.rs`.
+#[test]
+fn an_added_branch_the_repo_already_has_is_refused_before_github_is_asked() {
+    let store = store();
+    let project_id = project_with_widgets(&store, "fix-login", None);
+    let row = widgets_row(&store, &project_id);
+    let host = FakeHost::with_widgets();
+
+    let err =
+        add_branch_request(&host, &store, &project_id, branch_on(&row, "fix-login")).unwrap_err();
+
+    assert!(
+        err.contains("Branch 'fix-login' of 'acme/widgets' is already attached"),
+        "{err}"
+    );
+    assert!(host.calls().is_empty(), "{:?}", host.calls());
+}
+
+#[test]
+fn an_added_branchs_pull_request_brings_its_branch_base_fork_and_note() {
+    let store = store();
+    let project_id = project_with_widgets(&store, "fix-login", None);
+    let row = widgets_row(&store, &project_id);
+    let mut host = FakeHost::with_widgets();
+    host.add_pull_request(
+        "acme/widgets",
+        pull_request(9, "new-button", Some("fork/widgets")),
+    );
+
+    let request = add_branch_request(&host, &store, &project_id, pull_request_on(&row, 9)).unwrap();
+
+    assert_eq!(request.project_repo_id, row);
+    assert_eq!(request.branch_name, "new-button");
+    assert_eq!(request.default_branch.as_deref(), Some("develop"));
+    assert_eq!(request.pr_number, Some(9));
+    assert_eq!(request.head_repo.as_deref(), Some("fork/widgets"));
+    assert_eq!(
+        request.pr_note,
+        Some(PrNote {
+            title: "PR #9: Change 9".to_string(),
+            content: "Why change 9 is needed.".to_string(),
+        })
+    );
+
+    // A name given with the pull request must be its head branch.
+    let err = add_branch_request(
+        &host,
+        &store,
+        &project_id,
+        ControlAddBranch {
+            branch_name: Some("other".to_string()),
+            ..pull_request_on(&row, 9)
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("Pull request #9's branch is 'new-button', not 'other'"),
+        "{err}"
+    );
+}
+
+/// The base a caller chooses is where the branch starts, so it must be a
+/// branch of the repo row's repository.
+#[test]
+fn an_added_branchs_chosen_base_must_exist_in_the_repository() {
+    let store = store();
+    let project_id = project_with_widgets(&store, "fix-login", None);
+    let row = widgets_row(&store, &project_id);
+    let mut host = FakeHost::with_widgets();
+    host.add_branch("acme/widgets", "release/2.x");
+    let based_on = |base: &str| ControlAddBranch {
+        base: Some(base.to_string()),
+        ..branch_on(&row, "backport")
+    };
+
+    let err = add_branch_request(&host, &store, &project_id, based_on("nope")).unwrap_err();
+    assert_eq!(err, "Base branch 'nope' was not found in 'acme/widgets'.");
+
+    let request = add_branch_request(&host, &store, &project_id, based_on("release/2.x")).unwrap();
+    assert_eq!(request.default_branch.as_deref(), Some("release/2.x"));
+    assert!(!host.asked("default-branch acme/widgets"));
+}
+
+/// The resolver follows a pull request to the repository a fork was forked
+/// from. For a new attachment that repository is the one attached. Here
+/// the repo row is the fork, where that pull request's branch cannot be
+/// fetched.
+#[test]
+fn a_pull_request_found_only_in_the_forks_parent_is_refused() {
+    let store = store();
+    let project = store::Project::named("alpha");
+    store.create_project(&project).unwrap();
+    let fork = store::ProjectRepo::new(&project.id, "forker/widgets", None);
+    store.create_project_repo(&fork, "fix-login").unwrap();
+    let mut host = FakeHost::with_widgets();
+    host.add_repo("forker/widgets", "main");
+    host.parents
+        .insert("forker/widgets".to_string(), "acme/widgets".to_string());
+    host.add_pull_request(
+        "acme/widgets",
+        pull_request(9, "new-button", Some("forker/widgets")),
+    );
+
+    let err =
+        add_branch_request(&host, &store, &project.id, pull_request_on(&fork.id, 9)).unwrap_err();
+
+    assert_eq!(
+        err,
+        "Pull request #9 is in 'acme/widgets', not in 'forker/widgets', the repository the \
+         branch would be added to. Add 'acme/widgets' to the project to check it out."
     );
 }

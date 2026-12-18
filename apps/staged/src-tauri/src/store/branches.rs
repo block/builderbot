@@ -3,6 +3,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::models::{Branch, BranchType, DeferredPush, WorkspaceStatus};
+use super::project_repos::remove_unused_repo_row;
 use super::{now_timestamp, Store, StoreChange, StoreError};
 
 /// The PR fields that carry domain state — everything
@@ -26,7 +27,7 @@ const BRANCH_COLUMNS: &str = "id, project_id, project_repo_id, branch_name, base
     branch_type, workspace_name, workspace_status,
     pr_state, pr_checks_status, pr_review_decision, pr_mergeable, pr_draft,
     pr_url, pr_updated_at, pr_fetched_at, pr_head_sha, setup_complete,
-    created_at, updated_at, pr_title, deferred_push, deferred_push_requested_at";
+    created_at, updated_at, pr_title, deferred_push, deferred_push_requested_at, head_repo";
 
 impl Store {
     pub fn create_branch(&self, branch: &Branch) -> Result<(), StoreError> {
@@ -36,8 +37,8 @@ impl Store {
                 branch_type, workspace_name, workspace_status,
                 pr_state, pr_checks_status, pr_review_decision, pr_mergeable, pr_draft,
                 pr_url, pr_updated_at, pr_fetched_at, pr_head_sha, setup_complete, created_at, updated_at,
-                pr_title, deferred_push, deferred_push_requested_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                pr_title, deferred_push, deferred_push_requested_at, head_repo)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
             params![
                 branch.id,
                 branch.project_id,
@@ -63,6 +64,7 @@ impl Store {
                 branch.pr_title,
                 branch.deferred_push.map(|d| d.as_column_name()),
                 branch.deferred_push.map(|d| d.requested_at),
+                branch.head_repo,
             ],
         ) {
             if is_duplicate_branch_error(&e) {
@@ -121,6 +123,45 @@ impl Store {
             project_id: Self::branch_project_id(&conn, id),
         });
         Ok(())
+    }
+
+    /// Move a branch's base to the one its pull request has on GitHub, if
+    /// the branch is still as the caller read it: it links `pr_number` and
+    /// its base is `seen_base`, the stored value the caller compared against.
+    /// Returns whether the base was written.
+    ///
+    /// The caller read the branch, then asked GitHub, and writes here. In
+    /// between, the branch can have been linked to another pull request,
+    /// whose base this is not, or had its base changed in Staged, which is
+    /// newer than what GitHub answered. Either leaves the row alone: nothing
+    /// is written and nothing is published, and the next poll reads the
+    /// branch as it is now.
+    pub fn update_branch_base_for_pr(
+        &self,
+        id: &str,
+        pr_number: u64,
+        seen_base: &str,
+        base_branch: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE branches SET base_branch = ?1, updated_at = ?2
+             WHERE id = ?3 AND pr_number = ?4 AND base_branch = ?5 AND base_branch <> ?1",
+            params![
+                base_branch,
+                now_timestamp(),
+                id,
+                pr_number as i64,
+                seen_base
+            ],
+        )?;
+        if rows > 0 {
+            self.publish_with(|| StoreChange::Branch {
+                branch_id: id.to_string(),
+                project_id: Self::branch_project_id(&conn, id),
+            });
+        }
+        Ok(rows > 0)
     }
 
     /// Arm (`Some`) or clear (`None`) the branch's deferred push.
@@ -433,18 +474,53 @@ impl Store {
     }
 
     pub fn delete_branch(&self, id: &str) -> Result<(), StoreError> {
-        let conn = self.conn.lock().unwrap();
+        self.delete_branch_row(id, false).map(|_| ())
+    }
+
+    /// Delete a branch, and the repo row it was on when no other branch is
+    /// left on that row. Returns whether the repo row went.
+    ///
+    /// A repo row with no branch would still count as attached, and refuse
+    /// the repository being added again. The branch and the row go in one
+    /// transaction, and the row goes only if no branch points at it then, so
+    /// a branch added to the row meanwhile keeps it. See
+    /// [`Store::remove_unused_project_repo`] for what removing the row does
+    /// to the project's primary repo.
+    pub fn delete_branch_and_unused_repo(&self, id: &str) -> Result<bool, StoreError> {
+        self.delete_branch_row(id, true)
+    }
+
+    fn delete_branch_row(&self, id: &str, drop_unused_repo: bool) -> Result<bool, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tool_images = Self::tool_image_rows(&conn);
+        let tx = conn.transaction()?;
         // Resolved before the row disappears, published only if the delete lands.
         // A no-op delete (two windows racing to remove the same branch) would
         // otherwise publish `project_id: None`, which the frontend reads as its
         // widest tier: drop every cached branch list and refetch in every window.
-        let project_id = Self::branch_project_id(&conn, id);
-        let tool_images = Self::tool_image_rows(&conn);
-        let rows = conn.execute("DELETE FROM branches WHERE id = ?1", params![id])?;
-        if rows > 0 {
-            self.publish(StoreChange::Branch {
-                branch_id: id.to_string(),
-                project_id,
+        let found: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT project_id, project_repo_id FROM branches WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((project_id, repo_id)) = found else {
+            return Ok(false);
+        };
+        tx.execute("DELETE FROM branches WHERE id = ?1", params![id])?;
+        let repo_removed = match repo_id.filter(|_| drop_unused_repo) {
+            Some(repo_id) => remove_unused_repo_row(&tx, &repo_id, now_timestamp())?.is_some(),
+            None => false,
+        };
+        tx.commit()?;
+        self.publish(StoreChange::Branch {
+            branch_id: id.to_string(),
+            project_id: Some(project_id.clone()),
+        });
+        if repo_removed {
+            self.publish(StoreChange::Project {
+                project_id: Some(project_id),
             });
         }
         // Whatever messages the cascade took, the image files only their
@@ -454,7 +530,7 @@ impl Store {
         if dropped_tool_images {
             self.remove_tool_images_after_delete();
         }
-        Ok(())
+        Ok(repo_removed)
     }
 
     fn row_to_branch(row: &rusqlite::Row) -> rusqlite::Result<Branch> {
@@ -473,6 +549,7 @@ impl Store {
             branch_name: row.get(3)?,
             base_branch: row.get(4)?,
             pr_number: pr_number.map(|n| n as u64),
+            head_repo: row.get(24)?,
             branch_type: branch_type_str.parse().unwrap_or(BranchType::Local),
             workspace_name: row.get(7)?,
             workspace_status: workspace_status_str.and_then(|s| s.parse().ok()),

@@ -160,4 +160,27 @@ describe('buildPrButtonTitle', () => {
       ].join('\n')
     );
   });
+
+  // "Blocked by #N": a stacked pull request cannot land before its
+  // parent's. The line follows whatever the button says a click does, ahead
+  // of the SHA, before the push and cleared-status forms part ways.
+  describe('a stacked pull request whose parent is open', () => {
+    const blockedBy = 'Blocked by #101: the line prBlockedBy words.';
+
+    it('says what blocks it, under the status', () => {
+      expect(title({ actionTitle: 'View PR #123', blockedBy })).toBe(
+        [
+          'View PR #123',
+          blockedBy,
+          'Latest PR SHA: abcdef1',
+          'Last checked: 4m ago',
+          'Checks: succeeded',
+        ].join('\n')
+      );
+    });
+
+    it('says nothing on a branch with no pull request', () => {
+      expect(title({ actionTitle: 'Create PR', prNumber: null, blockedBy })).toBe('Create PR');
+    });
+  });
 });

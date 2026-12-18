@@ -54,6 +54,10 @@ import { toast } from 'svelte-sonner';
 import { isTauri, listenToEvent, type UnlistenFn } from '../transport';
 import { invalidateBranchTimeline } from '../commands';
 import * as commands from '../api/commands';
+import {
+  endPendingSession,
+  pendingSessionStarted,
+} from '../features/branches/branchSessionLaunch.svelte';
 import { navigation } from '../features/layout/navigation.svelte';
 import { projectStateStore } from '../stores/projectState.svelte';
 import { prStateStore } from '../stores/prState.svelte';
@@ -101,6 +105,9 @@ const statusWhileFetching = new Map<string, number>();
 // fetch.
 let reconcileFetchesInFlight = 0;
 const reconcileWhileFetching = new Set<string>();
+
+/** How long a "Force push skipped" toast is up: see `handleSkippedPush`. */
+const SKIPPED_PUSH_TOAST_MS = 8_000;
 
 export function listenForSessionStatus(): UnlistenFn {
   const unlistenEvents = listenToEvent<SessionStatusPayload>(
@@ -261,6 +268,8 @@ async function handleSessionStatusChanged(payload: SessionStatusPayload): Promis
     disconnectedSessionsStore.clear(sessionId);
   }
 
+  if (status === 'running') pendingSessionStarted(sessionId);
+
   if (status === 'running' && eventProjectId) {
     sessionRegistry.register(
       sessionId,
@@ -316,6 +325,10 @@ async function handleSessionStatusChanged(payload: SessionStatusPayload): Promis
     }
     const adoption = pushAdoptions.get(sessionId);
     if (adoption) adoption.ended = true;
+    // The session's placeholder ends with it, on whichever card has one. Its
+    // row, if it left one, is in the timeline the invalidation below has the
+    // card load.
+    endPendingSession(sessionId);
     // Invalidate cached timeline for the branch affected by this session
     if (eventBranchId) {
       invalidateBranchTimeline(eventBranchId);
@@ -732,7 +745,17 @@ function handleSkippedPush(sessionId: string, branchId: string, reason: string) 
   if (pushStateStore.getSessionId(branchId) === sessionId) {
     pushStateStore.clearPushState(branchId);
   }
-  toast.error('Force push skipped', { description: reason });
+  const toastId = toast.error('Force push skipped', {
+    description: reason,
+    duration: SKIPPED_PUSH_TOAST_MS,
+  });
+  // The toaster stops a toast's clock for as long as the pointer is over the
+  // toast list. These land bottom right, one per skipped push, over the row
+  // buttons of the card whose rebase just failed, which is where the pointer
+  // goes next: to that row's Resume. There they never expired, and took the
+  // click. Nothing on the toast needs acting on, so it goes when its time is
+  // up wherever the pointer is.
+  setTimeout(() => toast.dismiss(toastId), SKIPPED_PUSH_TOAST_MS);
 }
 
 /**

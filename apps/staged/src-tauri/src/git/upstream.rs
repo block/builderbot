@@ -83,6 +83,51 @@ pub(crate) fn upstream_branch_name_from_config(
     remote_branch.to_string()
 }
 
+/// Whether the tracking entry `remote` / `merge` names `base_branch` on
+/// origin: the entry [`upstream_branch_name_from_config`] reads as "nothing
+/// to say" while `base_branch` is the branch's base.
+pub(crate) fn upstream_is_base(
+    remote: Option<&str>,
+    merge: Option<&str>,
+    base_branch: &str,
+) -> bool {
+    let base = branch_name_without_origin(base_branch.trim());
+    remote.map(str::trim) == Some("origin")
+        && !base.is_empty()
+        && merge
+            .map(str::trim)
+            .and_then(|full| full.strip_prefix(HEADS_PREFIX))
+            == Some(base)
+}
+
+/// Drop `local`'s upstream if it is `base_branch` on origin. Returns whether
+/// there was one to drop. Any other upstream, and none, is left as it is.
+///
+/// For a branch whose base is about to change. A branch that git made track
+/// its base (`git worktree add -b child origin/parent`, for a branch Staged
+/// adopted and did not create) has an entry [`upstream_branch_name`] ignores
+/// only while that base is the branch's base. Under another base the same
+/// entry reads as the branch's push target, and a push would go to the old
+/// base. So the entry goes before the base does. It said nothing Staged
+/// used: a branch never pushes onto its base.
+pub fn unset_upstream_on_base(
+    worktree: &Path,
+    local: &str,
+    base_branch: &str,
+) -> Result<bool, cli::GitError> {
+    let read = |key: String| cli::run_lite(worktree, &["config", "--get", &key]).ok();
+    let remote = read(format!("branch.{local}.remote"));
+    if remote.as_deref().map(str::trim) != Some("origin") {
+        return Ok(false);
+    }
+    let merge = read(format!("branch.{local}.merge"));
+    if !upstream_is_base(remote.as_deref(), merge.as_deref(), base_branch) {
+        return Ok(false);
+    }
+    cli::run_lite(worktree, &["branch", "--unset-upstream", local])?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,5 +450,82 @@ mod tests {
             upstream_branch_name(repo, "feature-x-2", "main"),
             "feature-x"
         );
+    }
+
+    #[test]
+    fn only_an_origin_entry_for_the_base_is_the_base() {
+        let main = Some("refs/heads/main");
+        assert!(upstream_is_base(Some("origin"), main, "main"));
+        assert!(upstream_is_base(
+            Some("origin\n"),
+            Some("refs/heads/main\n"),
+            "origin/main"
+        ));
+        assert!(upstream_is_base(
+            Some("origin"),
+            Some("refs/heads/team/base"),
+            "origin/team/base"
+        ));
+        // Another branch, another remote, a local branch, half an entry.
+        assert!(!upstream_is_base(
+            Some("origin"),
+            Some("refs/heads/feature-x"),
+            "main"
+        ));
+        assert!(!upstream_is_base(Some("fork"), main, "main"));
+        assert!(!upstream_is_base(Some("."), main, "main"));
+        assert!(!upstream_is_base(Some("origin"), None, "main"));
+        assert!(!upstream_is_base(None, main, "main"));
+        assert!(!upstream_is_base(
+            Some("origin"),
+            Some("refs/pull/7/head"),
+            "main"
+        ));
+        assert!(!upstream_is_base(Some("origin"), Some("refs/heads/"), ""));
+    }
+
+    /// The entry git writes for a branch started from `origin/<base>` goes;
+    /// the push target a de-duplicated import tracks, an upstream on
+    /// another remote and no upstream at all are left alone.
+    #[test]
+    fn unsets_an_upstream_on_the_base_and_keeps_any_other() {
+        let (origin, clone) = clone_with_detached_feature_x_2();
+        let repo = clone.path();
+        let merge_of = |branch: &str| {
+            run_git_in(
+                repo,
+                &["config", "--default", "", &format!("branch.{branch}.merge")],
+            )
+        };
+
+        // Tracks its base, as `git worktree add -b child origin/main` leaves it.
+        run_git_in(repo, &["branch", "--track", "child", "origin/main"]);
+        assert_eq!(merge_of("child"), "refs/heads/main");
+        assert!(unset_upstream_on_base(repo, "child", "origin/main").unwrap());
+        assert_eq!(merge_of("child"), "");
+        assert!(run_git_in(repo, &["config", "--default", "", "branch.child.remote"]).is_empty());
+        // Nothing left to drop.
+        assert!(!unset_upstream_on_base(repo, "child", "origin/main").unwrap());
+
+        // Tracks its own branch on origin, which is not the base.
+        assert!(set_upstream_to_origin(repo, "feature-x-2", "feature-x").unwrap());
+        assert!(!unset_upstream_on_base(repo, "feature-x-2", "main").unwrap());
+        assert_eq!(merge_of("feature-x-2"), "refs/heads/feature-x");
+        // Asked about the branch it does track: that one goes.
+        assert!(unset_upstream_on_base(repo, "feature-x-2", "feature-x").unwrap());
+        assert_eq!(merge_of("feature-x-2"), "");
+
+        // The base's name on another remote is not the base on origin.
+        run_git_in(
+            repo,
+            &["remote", "add", "fork", origin.path().to_str().unwrap()],
+        );
+        run_git_in(repo, &["fetch", "fork"]);
+        run_git_in(repo, &["branch", "--track", "forked", "fork/main"]);
+        assert!(!unset_upstream_on_base(repo, "forked", "main").unwrap());
+        assert_eq!(merge_of("forked"), "refs/heads/main");
+
+        // A branch that does not exist has no entry.
+        assert!(!unset_upstream_on_base(repo, "no-such-branch", "main").unwrap());
     }
 }

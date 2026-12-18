@@ -2,13 +2,18 @@
 //! say about the mode a session runs in.
 //!
 //! A commit session can be asked to run *independent*: implemented in a
-//! worktree of its own, in parallel with the repository's other sessions,
+//! worktree of its own, in parallel with the branch's other sessions,
 //! and landed on the branch in the order the sessions were started (see
 //! `store::IndependentPhase`). The project session cannot see whether a
-//! repository can take that. It names a repository, not a branch, and has
-//! no say over the agent. So where the mode is unavailable the session
-//! runs serially and the tool's result says so, instead of the call
-//! failing (`session_commands::resolve_commit_mode_or_serial`).
+//! branch can take that. It names a repository and a branch of it, not
+//! where the branch lives, and has no say over the agent. So where the
+//! mode is unavailable the session runs serially and the tool's result
+//! says so, instead of the call failing
+//! (`session_commands::resolve_commit_mode_or_serial`).
+//!
+//! The mode is about one branch. A repository with several branches in
+//! the project has a worktree and a queue for each, so sessions on
+//! different branches run side by side in either mode.
 
 use std::sync::Arc;
 
@@ -21,14 +26,14 @@ use crate::session_commands::{
 };
 use crate::store::{Session, Store};
 
-/// How a commit session runs beside the repository's other sessions.
+/// How a commit session runs beside the branch's other sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum RepoSessionCommitMode {
-    /// In the repository's own worktree, one session at a time, in the order
+    /// In the branch's own worktree, one session at a time, in the order
     /// started. The default.
     Serial,
-    /// Implemented in a private worktree, in parallel with the repository's
+    /// Implemented in a private worktree, in parallel with the branch's
     /// other sessions, then landed on the branch in the order started.
     Independent,
 }
@@ -102,8 +107,8 @@ pub(super) fn describe_in_start_result(
     let about_mode = match resolved.serial_fallback_reason.as_deref() {
         Some(reason) => {
             let note = format!(
-                "{reason}, so this session runs serially: in the repository's own worktree, \
-                 after the sessions started before it."
+                "{reason}, so this session runs serially: in the branch's own worktree, \
+                 after the sessions started before it on that branch."
             );
             result["commit_mode_note"] = Value::String(note.clone());
             note

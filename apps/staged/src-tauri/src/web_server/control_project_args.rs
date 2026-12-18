@@ -1,7 +1,7 @@
-//! The `create_project` and `add_project_repo` arguments the control surface
-//! accepts.
+//! The `create_project`, `add_project_repo` and `add_project_branch`
+//! arguments the control surface accepts.
 //!
-//! Both commands take the argument names the desktop forms send, so one
+//! The commands take the argument names the desktop forms send, so one
 //! command has one wire shape. What differs is who filled them in. A form
 //! sends values it already checked. A control caller sends what was typed,
 //! and `project_commands::control` checks it. So a control caller may not
@@ -21,11 +21,17 @@
 //!
 //! A repo argument given to `create_project` without `githubRepo` is
 //! refused too, where the forms' body would drop it unread.
+//!
+//! `add_project_branch` names its repository by `projectRepoId`, a repo row
+//! the project already has. So it takes no `githubRepo`, `subpath` or
+//! `allowMonorepoRoot`: the row decided those when it was attached.
 
 use serde_json::Value;
 
 use super::{arg, opt_arg};
-use crate::project_commands::{ControlAddRepo, ControlCreateProject, RepoSpecRequest};
+use crate::project_commands::{
+    ControlAddBranch, ControlAddRepo, ControlCreateProject, RepoSpecRequest,
+};
 
 /// The arguments that describe a repository, besides `githubRepo` itself.
 const REPO_ARGS: &[&str] = &[
@@ -80,6 +86,20 @@ pub(super) fn add_project_repo(args: &Value) -> Result<(String, ControlAddRepo),
     let repo = repo_spec(arg(args, "githubRepo")?, args)?;
     let reason: Option<String> = opt_arg(args, "reason")?;
     Ok((project_id, ControlAddRepo { repo, reason }))
+}
+
+/// A control caller's `add_project_branch` arguments: the project id, and
+/// the branch to add to one of its repos.
+pub(super) fn add_project_branch(args: &Value) -> Result<(String, ControlAddBranch), String> {
+    refuse_head_repo("add_project_branch", args)?;
+    let project_id: String = arg(args, "projectId")?;
+    let ask = ControlAddBranch {
+        project_repo_id: arg(args, "projectRepoId")?,
+        branch_name: opt_arg(args, "branchName")?,
+        pr_number: opt_arg(args, "prNumber")?,
+        base: opt_arg(args, "defaultBranch")?,
+    };
+    Ok((project_id, ask))
 }
 
 fn repo_spec(github_repo: String, args: &Value) -> Result<RepoSpecRequest, String> {
@@ -286,6 +306,57 @@ mod tests {
         .unwrap_err();
         assert!(
             err.contains("invalid argument 'allowMonorepoRoot'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn add_branch_maps_its_arguments_onto_the_request() {
+        let (project_id, ask) = add_project_branch(&json!({
+            "projectId": "p",
+            "projectRepoId": "r",
+            "branchName": "fix-docs",
+            "prNumber": 7,
+            "defaultBranch": "develop",
+        }))
+        .unwrap();
+        assert_eq!(project_id, "p");
+        assert_eq!(ask.project_repo_id, "r");
+        // Passed on as typed: the resolver trims and checks.
+        assert_eq!(ask.branch_name.as_deref(), Some("fix-docs"));
+        assert_eq!(ask.pr_number, Some(7));
+        assert_eq!(ask.base.as_deref(), Some("develop"));
+
+        // A branch or a pull request alone, with nulls for the rest.
+        let (_, ask) = add_project_branch(&json!({
+            "projectId": "p", "projectRepoId": "r", "branchName": null, "prNumber": 7,
+            "defaultBranch": null, "headRepo": null,
+        }))
+        .unwrap();
+        assert_eq!(ask.branch_name, None);
+        assert_eq!(ask.pr_number, Some(7));
+        assert_eq!(ask.base, None);
+    }
+
+    #[test]
+    fn add_branch_requires_the_project_and_the_repo_row() {
+        let err =
+            add_project_branch(&json!({ "projectRepoId": "r", "branchName": "b" })).unwrap_err();
+        assert!(err.contains("missing argument: projectId"), "{err}");
+        let err = add_project_branch(&json!({ "projectId": "p", "branchName": "b" })).unwrap_err();
+        assert!(err.contains("missing argument: projectRepoId"), "{err}");
+    }
+
+    /// As for the other two commands: the pull request decides where its
+    /// head lives.
+    #[test]
+    fn add_branch_refuses_a_head_repo() {
+        let err = add_project_branch(&json!({
+            "projectId": "p", "projectRepoId": "r", "prNumber": 7, "headRepo": "fork/widgets",
+        }))
+        .unwrap_err();
+        assert!(
+            err.contains("add_project_branch") && err.contains("headRepo"),
             "{err}"
         );
     }

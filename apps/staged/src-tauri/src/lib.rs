@@ -64,6 +64,7 @@ pub mod session_runner;
 pub mod session_stream;
 pub mod session_wakeups;
 pub mod shell_env;
+pub mod stack;
 pub mod stagedctl_link;
 pub mod store;
 pub mod store_events;
@@ -135,6 +136,9 @@ pub struct BranchWithWorkdir {
     pub branch_name: String,
     pub base_branch: String,
     pub pr_number: Option<u64>,
+    /// The fork the branch's pull request is headed in; `None` when the head
+    /// is in the branch's own repository. See `store::Branch::head_repo`.
+    pub head_repo: Option<String>,
     pub branch_type: store::BranchType,
     pub workspace_name: Option<String>,
     pub workstation_id: Option<u64>,
@@ -163,6 +167,12 @@ pub struct BranchWithWorkdir {
     /// Only populated by `list_branches_for_project`; `None` elsewhere.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit_count: Option<u64>,
+    /// What the branch is stacked on and where it comes in the project's
+    /// branch list. Derived on each read, never stored: see [`stack`].
+    /// Only populated by the project branch lists, which read every branch
+    /// of the project; `None` elsewhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stack: Option<stack::StackLink>,
 }
 
 /// Result of polling a remote workspace's status.
@@ -229,6 +239,13 @@ pub struct CommitTimelineItem {
     /// of its own. Left off the wire when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub resumes_conversation: bool,
+    /// Set on a queued row that waits on a session of another branch that
+    /// has not ended: the name of that branch. It is the restack that
+    /// "Restack children" queued, which starts once the branch it is
+    /// stacked on has been pushed (see `pipeline_dependency`). Derived on
+    /// each read and left off the wire for every other row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waits_on_branch: Option<String>,
     pub rate_limit_resets_at: Option<String>,
     pub rate_limit_kind: Option<String>,
     /// The session's `Session::will_auto_resume`: the row's Resume button
@@ -779,6 +796,40 @@ async fn add_project_repo(
     .await
 }
 
+/// Add a branch to a repository the project already has: the branch row,
+/// then its worktree and the repo's setup actions in the background. See
+/// [`project_commands::add_project_branch_and_setup`]. It reads and writes
+/// the store and may ask `gh` for the default branch, so it runs on the
+/// blocking pool.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(rename_all = "camelCase")]
+async fn add_project_branch(
+    store: tauri::State<'_, Mutex<Option<Arc<Store>>>>,
+    app_handle: tauri::AppHandle,
+    project_id: String,
+    project_repo_id: String,
+    branch_name: String,
+    pr_number: Option<u64>,
+    default_branch: Option<String>,
+    head_repo: Option<String>,
+) -> Result<BranchWithWorkdir, String> {
+    let store = get_store(&store)?;
+    let request = project_commands::AddProjectBranchRequest {
+        project_repo_id,
+        branch_name,
+        pr_number,
+        default_branch,
+        head_repo,
+        // The form writes the pull request note itself.
+        pr_note: None,
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        project_commands::add_project_branch_and_setup(app_handle, store, project_id, request)
+    })
+    .await
+    .map_err(|e| format!("add_project_branch task failed: {e}"))?
+}
+
 #[tauri::command(rename_all = "camelCase")]
 async fn clear_project_repo_reason(
     store: tauri::State<'_, Mutex<Option<Arc<Store>>>>,
@@ -845,27 +896,6 @@ async fn set_primary_project_repo(
     })
     .await
     .map_err(|e| format!("set_primary_project_repo task failed: {e}"))?
-}
-
-#[tauri::command(rename_all = "camelCase")]
-async fn update_project_repo_branch_name(
-    store: tauri::State<'_, Mutex<Option<Arc<Store>>>>,
-    project_id: String,
-    project_repo_id: String,
-    branch_name: String,
-) -> Result<(), String> {
-    let store = get_store(&store)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let trimmed = branch_name.trim();
-        if trimmed.is_empty() {
-            return Err("Branch name is required".to_string());
-        }
-        store
-            .update_project_repo_branch_name(&project_id, &project_repo_id, trimmed)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| format!("update_project_repo_branch_name task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1211,6 +1241,7 @@ async fn get_repo_default_branch_timeline(
                     independent_phase: None,
                     session_provider: None,
                     resumes_conversation: false,
+                    waits_on_branch: None,
                     rate_limit_resets_at: None,
                     rate_limit_kind: None,
                     will_auto_resume: false,
@@ -2613,7 +2644,7 @@ pub fn run() {
             list_recent_repos,
             get_suggested_repos,
             add_project_repo,
-            update_project_repo_branch_name,
+            add_project_branch,
             clear_project_repo_reason,
             remove_project_repo,
             set_primary_project_repo,
@@ -2760,6 +2791,9 @@ pub fn run() {
             prs::commands::pull_or_queue_branch,
             prs::commands::rebase_branch,
             prs::commands::squash_commits,
+            prs::commands::change_branch_base,
+            prs::commands::plan_restack_children,
+            prs::commands::restack_children,
             prs::commands::clear_branch_pr_status,
             pr_detection::recover_branch_pr,
             pr_detection::detect_branch_pr,

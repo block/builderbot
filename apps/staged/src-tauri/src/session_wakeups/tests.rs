@@ -1,8 +1,9 @@
 //! Tests for the wake-up service: the rules ([`evaluate`]), the message
 //! ([`message`]), a pass with its deliveries ([`pass`]), the arming API
 //! ([`arm`]), a launch after a quit ([`launch`]), and what clients are told
-//! with what a run's ending does ([`changed`]), and which thread and read lane a
-//! pass's store calls are made on ([`threads`]).
+//! with what a run's ending does ([`changed`]), which thread and read lane a
+//! pass's store calls are made on ([`threads`]), and what becomes of a
+//! delivered wake-up's row and of the turn it started ([`spent`]).
 //!
 //! No agent runs here. A delivery is everything up to the resume being
 //! claimed, with the resume itself a recorder: the claim is the real one
@@ -16,6 +17,7 @@ mod launch;
 mod left_armed;
 mod message;
 mod pass;
+mod spent;
 mod threads;
 
 use std::path::Path;
@@ -50,8 +52,8 @@ fn fixture() -> Fixture {
     let mut project = store::Project::new("owner/widgets");
     project.name = "Widgets".to_string();
     store.create_project(&project).unwrap();
-    let repo = store::ProjectRepo::new(&project.id, "owner/widgets", "fix-login", None).primary();
-    store.create_project_repo(&repo).unwrap();
+    let repo = store::ProjectRepo::new(&project.id, "owner/widgets", None).primary();
+    store.create_project_repo(&repo, "fix-login").unwrap();
     let branch = store::Branch::new(&project.id, "fix-login", "main").with_project_repo(&repo.id);
     store.create_branch(&branch).unwrap();
     let workdir = store::Workdir::new(&project.id, "/tmp").with_branch(&branch.id);
@@ -163,6 +165,27 @@ impl Fixture {
 
     fn status(&self, session_id: &str) -> SessionStatus {
         self.store.get_session(session_id).unwrap().unwrap().status
+    }
+
+    /// When the session last finished (`sessions.finished_at`), if it has.
+    fn finished_at(&self, session_id: &str) -> Option<i64> {
+        self.store.session_finished_at(session_id)
+    }
+
+    /// Put the session's last finish at `at`. The fixture's parent finished
+    /// a turn before it armed anything, so it has one; `None` makes it a
+    /// session that has only ever ended a turn to wait, and a fixed time far
+    /// below the clock shows a later finish as a changed value.
+    fn set_finished_at(&self, session_id: &str, at: Option<i64>) {
+        let rows = self
+            .store
+            .hold_connection()
+            .execute(
+                "UPDATE sessions SET finished_at = ?1 WHERE id = ?2",
+                rusqlite::params![at, session_id],
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
     }
 
     /// A pass now, with every launch offer answered and the app not

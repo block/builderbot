@@ -138,36 +138,23 @@ pub struct ProjectRepo {
     pub id: String,
     pub project_id: String,
     pub github_repo: String,
-    /// Preferred branch name for this repository inside the project.
-    pub branch_name: String,
     pub subpath: Option<String>,
     pub is_primary: bool,
     pub reason: Option<String>,
-    /// For fork PRs, the head (fork) repo that differs from `github_repo` (the
-    /// base repo used for cloning and API calls).  `None` when the PR is not
-    /// from a fork.
-    pub head_repo: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
 impl ProjectRepo {
-    pub fn new(
-        project_id: &str,
-        github_repo: &str,
-        branch_name: &str,
-        subpath: Option<String>,
-    ) -> Self {
+    pub fn new(project_id: &str, github_repo: &str, subpath: Option<String>) -> Self {
         let now = now_timestamp();
         Self {
             id: Uuid::new_v4().to_string(),
             project_id: project_id.to_string(),
             github_repo: github_repo.to_string(),
-            branch_name: branch_name.to_string(),
             subpath,
             is_primary: false,
             reason: None,
-            head_repo: None,
             created_at: now,
             updated_at: now,
         }
@@ -273,6 +260,12 @@ pub struct Branch {
     pub branch_name: String,
     pub base_branch: String,
     pub pr_number: Option<u64>,
+    /// For a branch imported from a fork's pull request, the fork
+    /// (`owner/name`) its head lives in. `None` when the head is in the
+    /// repository the branch's project repo names (`github_repo`, the one
+    /// cloned and used for API calls), which is where a branch created here
+    /// is pushed. Per branch, because siblings on one project repo can differ.
+    pub head_repo: Option<String>,
     /// Whether this branch is local or remote. Defaults to `Local`.
     pub branch_type: BranchType,
     /// The Blox workspace name (remote branches only).
@@ -368,6 +361,7 @@ impl Branch {
             branch_name: branch_name.to_string(),
             base_branch: base_branch.to_string(),
             pr_number: None,
+            head_repo: None,
             branch_type: BranchType::Local,
             workspace_name: None,
             workspace_status: None,
@@ -403,6 +397,7 @@ impl Branch {
             branch_name: branch_name.to_string(),
             base_branch: base_branch.to_string(),
             pr_number: None,
+            head_repo: None,
             branch_type: BranchType::Remote,
             workspace_name: Some(workspace_name.to_string()),
             workspace_status: Some(WorkspaceStatus::Starting),
@@ -425,6 +420,13 @@ impl Branch {
 
     pub fn with_pr(mut self, pr_number: u64) -> Self {
         self.pr_number = Some(pr_number);
+        self
+    }
+
+    /// Record the fork the branch's pull request is headed in; see
+    /// [`Branch::head_repo`].
+    pub fn with_head_repo(mut self, head_repo: Option<String>) -> Self {
+        self.head_repo = head_repo;
         self
     }
 
@@ -1978,25 +1980,37 @@ pub struct PipelineExecution {
     /// Session this queued pipeline may only run after, and only if it
     /// succeeded.
     ///
-    /// What it means today, exactly: it is set on one kind of row only — the
-    /// force push that `rebase_branch(thenForcePush)` queues behind its
-    /// rebase — and it always names that rebase, a pipeline session on the
-    /// same branch. `None` for every other row, including plain queued pushes.
+    /// What it means today, exactly. It is set on two kinds of row:
+    ///
+    /// - the force push that `rebase_branch(thenForcePush)` queues behind its
+    ///   rebase, where it names that rebase, a pipeline session on the same
+    ///   branch;
+    /// - the rebase that `restack_children` queues on a branch stacked on
+    ///   another, where it names the push of that other branch: a session
+    ///   of another branch. The force push behind that rebase is a row of
+    ///   the first kind.
+    ///
+    /// `None` for every other row, including plain queued pushes and
+    /// rebases.
     ///
     /// The branch drain and "Start now" consult the gate before starting a
     /// row that carries it (see `pipeline_dependency`): the row waits while
     /// the dependency is queued or running, and is cancelled with the reason
     /// recorded in `error_message` if the dependency failed, was cancelled, or
-    /// no longer exists. When the dependency is a rebase, a `completed` status
-    /// is not enough on its own: the branch's worktree must have HEAD back on
-    /// the branch and contain the rebase target, since a conflict handoff or
-    /// an aborted rebase ends `completed` too. A completed dependency of any
-    /// other kind releases the row on status alone (nothing creates one yet).
+    /// no longer exists. A `completed` status is not enough on its own. When
+    /// the dependency is a rebase, the branch's worktree must have HEAD back
+    /// on the branch and contain the rebase target, since a conflict handoff
+    /// or an aborted rebase ends `completed` too. When it is a push, the
+    /// pushed branch must have no commits origin lacks, since a push handed
+    /// to the agent ends `completed` whatever the agent did. A completed
+    /// dependency of any other kind releases the row on status alone
+    /// (nothing creates one yet).
     ///
-    /// The field is a generic "depends on session X" edge, while its only use
-    /// is rebase→push and the gate's meaning turns on the dependency's kind;
-    /// whether a narrower shape would be easier to reason about is an open
-    /// data-model question for human review.
+    /// The field is a generic "depends on session X" edge, while its uses
+    /// are rebase→push on one branch and push→rebase across two, and the
+    /// gate's meaning turns on the dependency's kind; whether a narrower
+    /// shape would be easier to reason about is an open data-model question
+    /// for human review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depends_on_session_id: Option<String>,
     pub steps: Vec<PipelineStepStatus>,

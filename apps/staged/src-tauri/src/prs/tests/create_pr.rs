@@ -12,6 +12,7 @@ fn create_pr_pipeline_fetches_base_and_uses_origin_merge_base_for_context() {
         "",
         "feature-branch-2",
         "feature-branch",
+        None,
     );
 
     assert_eq!(steps.len(), 6);
@@ -162,7 +163,7 @@ fn the_pull_request_describes_its_branch_from_a_clone_on_a_sibling_branch() {
     run_git_in(clone.path(), &["commit", "-m", "feature-a's work"]);
 
     let steps =
-        build_create_pr_pipeline_steps("pull request", "main", "", "feature-b", "feature-b");
+        build_create_pr_pipeline_steps("pull request", "main", "", "feature-b", "feature-b", None);
     for text in commands_and_prompts(&steps) {
         assert!(
             !text.contains("HEAD)") && !text.contains("..HEAD"),
@@ -214,8 +215,14 @@ fn a_clone_without_the_local_branch_stops_the_pull_request_before_any_agent() {
         &["for-each-ref", "--format=%(refname) %(objectname)"],
     );
 
-    let steps =
-        build_create_pr_pipeline_steps("pull request", "main", "", "feature-new", "feature-new");
+    let steps = build_create_pr_pipeline_steps(
+        "pull request",
+        "main",
+        "",
+        "feature-new",
+        "feature-new",
+        None,
+    );
     let hands_off = |step: &PipelineStep| match step {
         PipelineStep::Command { on_failure, .. } => {
             matches!(on_failure, FailureStrategy::HandoffToAi { .. })
@@ -273,6 +280,7 @@ fn create_pr_handoff_prompts_open_with_instructions_the_title_check_recognises()
             draft_flag,
             "feature-branch-2",
             "feature-branch",
+            None,
         );
         let templates: Vec<&str> = steps
             .iter()
@@ -293,4 +301,25 @@ fn create_pr_handoff_prompts_open_with_instructions_the_title_check_recognises()
             assert_title_check_recognises_instructions(template);
         }
     }
+}
+
+/// A branch that is stacked on nothing gets the steps, and with them every
+/// prompt an agent could be handed, that it had before stacks, byte for
+/// byte. The fixture was written from the tree before stacks reached this
+/// pipeline. A draft pull request differs only in the words and flag it is
+/// given, which no stack changes.
+#[test]
+fn a_root_branchs_steps_and_prompts_are_byte_identical_to_the_ones_before_stacks() {
+    let steps = build_create_pr_pipeline_steps(
+        "pull request",
+        "main",
+        "",
+        "feature-branch-2",
+        "feature-branch",
+        None,
+    );
+    assert_eq!(
+        format!("{}\n", serde_json::to_string_pretty(&steps).unwrap()),
+        include_str!("fixtures/root_create_pr_steps.json")
+    );
 }

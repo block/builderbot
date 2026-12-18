@@ -22,7 +22,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::branches::project_branches_with_workdirs;
+use crate::branches::project_branches_with_workdirs_given;
+use crate::stack::inputs::stored_default_branches;
 use crate::store::{ProjectRepo, Store};
 use crate::BranchWithWorkdir;
 
@@ -34,10 +35,13 @@ pub(crate) fn list_branches_by_project_impl(
     store: &Store,
 ) -> Result<BTreeMap<String, Vec<BranchWithWorkdir>>, String> {
     let projects = store.list_projects().map_err(|e| e.to_string())?;
+    // The stack links read each repository's default branch. One read
+    // serves every project.
+    let default_branches = stored_default_branches(store);
     Ok(lists_by_project(
         projects.into_iter().map(|project| project.id),
         "branches",
-        |project_id| project_branches_with_workdirs(store, project_id),
+        |project_id| project_branches_with_workdirs_given(store, project_id, &default_branches),
     ))
 }
 
@@ -164,13 +168,12 @@ mod tests {
         let beta = project(&store, "beta");
         let empty = project(&store, "empty");
 
-        let secondary =
-            ProjectRepo::new(&alpha.id, "acme/tools", "feature", Some("cli".to_string()));
-        store.create_project_repo(&secondary).unwrap();
-        let primary = ProjectRepo::new(&alpha.id, "acme/storefront", "feature", None).primary();
-        store.create_project_repo(&primary).unwrap();
-        let other = ProjectRepo::new(&beta.id, "acme/ledger", "other", None).primary();
-        store.create_project_repo(&other).unwrap();
+        let secondary = ProjectRepo::new(&alpha.id, "acme/tools", Some("cli".to_string()));
+        store.create_project_repo(&secondary, "feature").unwrap();
+        let primary = ProjectRepo::new(&alpha.id, "acme/storefront", None).primary();
+        store.create_project_repo(&primary, "feature").unwrap();
+        let other = ProjectRepo::new(&beta.id, "acme/ledger", None).primary();
+        store.create_project_repo(&other, "other").unwrap();
 
         let listed = list_project_repos_by_project_impl(&store).unwrap();
 

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   parallelSlotFree,
   shouldQueueBranchSession,
+  waitingOnBranchMeta,
   type BranchSessionQueueTimeline,
 } from './branchSessionQueue';
 import type { BranchSessionType } from '../../types';
@@ -258,5 +259,30 @@ describe('independent commit sessions', () => {
     expect(shouldQueueBranchSession({ mode: 'commit', commitMode: 'serial', timeline: busy })).toBe(
       true
     );
+  });
+});
+
+// "Restack children" queues a restack on every branch stacked on a branch.
+// Each waits for the push of the branch under it, which is another branch's
+// session, so nothing on the child's own card would say why it is queued.
+// That row holds the child's queue as any queued row does (see "queues new
+// work behind any queued user session").
+describe('waitingOnBranchMeta', () => {
+  it('shows a queued restack with the branch it waits for', () => {
+    expect(waitingOnBranchMeta({ sessionStatus: 'queued', waitsOnBranch: 'feat-a' })).toBe(
+      "Queued until 'feat-a' is pushed"
+    );
+  });
+
+  it('says nothing of another branch for a row that waits on none', () => {
+    // A queued rebase the user asked for, and the queued push behind a
+    // restack, which waits on a row of its own branch.
+    expect(waitingOnBranchMeta({ sessionStatus: 'queued', waitsOnBranch: null })).toBeNull();
+  });
+
+  it('says nothing once the row has started or ended', () => {
+    for (const sessionStatus of ['running', 'completed']) {
+      expect(waitingOnBranchMeta({ sessionStatus, waitsOnBranch: 'feat-a' })).toBeNull();
+    }
   });
 });

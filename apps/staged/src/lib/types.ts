@@ -82,18 +82,32 @@ export interface NewTag {
 /** What `deleteTagGroup` does with the group's tags. */
 export type DeleteTagGroupMode = 'ungroup' | 'deleteTags';
 
+/**
+ * A repository and subpath attached to a project. It carries no branch
+ * name: a project can have several branches on one repo, and they are the
+ * `Branch` rows whose `projectRepoId` is this row's id.
+ */
 export interface ProjectRepo {
   id: string;
   projectId: string;
   githubRepo: string;
-  branchName: string;
   subpath: string | null;
   isPrimary: boolean;
   reason: string | null;
-  /** For fork PRs, the head (fork) repo slug. Null for non-fork PRs. */
-  headRepo: string | null;
   createdAt: number;
   updatedAt: number;
+}
+
+/**
+ * A repository as one branch's surfaces label it: the project repo's slug and
+ * subpath, with the fork that branch's pull request is headed in
+ * (`Branch.headRepo`). The fork belongs to the branch, so two branches of one
+ * project repo can carry different labels.
+ */
+export interface BranchRepoLabel {
+  githubRepo: string;
+  subpath: string | null;
+  headRepo: string | null;
 }
 
 export interface RecentRepo {
@@ -127,6 +141,11 @@ export interface Branch {
   branchName: string;
   baseBranch: string;
   prNumber: number | null;
+  /**
+   * The fork (`owner/name`) the branch's pull request is headed in. Null when
+   * the head is in the branch's own repository, as for a branch created here.
+   */
+  headRepo: string | null;
   branchType: BranchType;
   workspaceName: string | null;
   workstationId: number | null;
@@ -156,6 +175,41 @@ export interface Branch {
   deferredPushRequestedAt: number | null;
   /** Number of finalized commits on this branch (populated by list_branches_for_project). */
   commitCount?: number;
+  /**
+   * What the branch is stacked on and where it comes in the project's branch
+   * list. Set by the project branch lists only: a branch read on its own, or
+   * inserted before the list is read again, has none.
+   */
+  stack?: BranchStack;
+}
+
+/**
+ * A branch's place in its project's stacks (`stack::StackLink` in the
+ * backend). Derived from the branches' bases on every read of the branch
+ * list; nothing stores it.
+ */
+export interface BranchStack {
+  /** The project branch this one is stacked on, or null when there is none. */
+  parentBranchId: string | null;
+  /**
+   * The branch's base, without `origin/`, when it is neither a branch of the
+   * project nor the repository's default branch. Null while the default
+   * branch is not known.
+   */
+  externalBase: string | null;
+  /** How many project branches are under this one in its stack; 0 for a root. */
+  depth: number;
+  /**
+   * The branch's index in the order the project's branches are shown in: a
+   * stack is one block with a parent before its children, and blocks run
+   * newest first.
+   */
+  position: number;
+  /**
+   * The branch's base led back to the branch itself. One edge of the loop was
+   * dropped so the order stays total.
+   */
+  cycle: boolean;
 }
 
 /** The four deferred pushes, as the backend names them (`store::DeferredPush`). */
@@ -176,6 +230,12 @@ export interface PrStatus {
   };
   headSha: string | null;
   failedChecks: PrFailedCheck[];
+  /**
+   * The branch the PR targets on GitHub, as a bare name. While the PR is
+   * open the backend writes it over the branch's stored base when the two
+   * differ, and says so with `branch-base-changed`.
+   */
+  baseRef: string | null;
 }
 
 export interface PrFailedCheck {
@@ -194,6 +254,29 @@ export interface PrStatusChangedEvent {
   prHeadSha: string | null;
   prFetchedAt: number | null;
   failedChecks: PrFailedCheck[];
+}
+
+/**
+ * A branch's base was changed for it, not by the user
+ * (`prs::pr_status::BranchBaseChangedEvent`). The branch list is refetched
+ * on `branch-changed` as for any write; this event is what lets the app say
+ * that the base moved, since the diff, the commit list and the review scope
+ * move with it.
+ */
+export interface BranchBaseChangedEvent {
+  branchId: string;
+  /** The pull request whose base the branch now has. */
+  prNumber: number;
+  /** The base before the change, without `origin/`. */
+  from: string;
+  /** The base after it, without `origin/`. */
+  to: string;
+  /**
+   * What changed it. `github`: the PR status poll found the open pull
+   * request targeting another branch, because GitHub retargeted it when the
+   * branch under it was merged and deleted, or somebody retargeted it.
+   */
+  source: string;
 }
 
 // Store change feed events (src-tauri/src/store_events.rs). Every mutating
@@ -281,6 +364,13 @@ export interface CommitTimelineItem {
    * worktree of its own. Absent otherwise.
    */
   resumesConversation?: boolean;
+  /**
+   * Set on a queued row that waits for a session of another branch: the
+   * restack "Restack children" queues, which starts once the branch this
+   * one is stacked on has been pushed. It is that branch's name. Absent
+   * otherwise, and once that session has ended.
+   */
+  waitsOnBranch?: string | null;
   rateLimitResetsAt?: string | null;
   rateLimitKind?: string | null;
   /**
@@ -459,6 +549,50 @@ export interface BranchGitState {
     fetchedAt: number | null;
     error: string | null;
   };
+  /**
+   * The branch's stack flags, from git (`git::StackGitState` in the
+   * backend). All clear for a branch that is stacked on nothing. Absent on a
+   * state from a build that was not told the branch's place in its project.
+   */
+  stack?: BranchStackGitState;
+}
+
+/**
+ * What git says about a stacked branch. Which branch is stacked on which is
+ * `Branch.stack`, from the branches' bases; these only flag a branch.
+ */
+export interface BranchStackGitState {
+  /** The parent's tip on origin is not in the branch's history. */
+  needsRestack: boolean;
+  /** The branch forked from a tip of its parent that the parent no longer has. */
+  parentRewritten: boolean;
+  /**
+   * The branch carries the head of a merged pull request of another project
+   * branch, which its base does not have.
+   */
+  containsMergedParent: boolean;
+  /** Set when `parentRewritten` or `containsMergedParent` is. */
+  parentCommits: StackParentCommits | null;
+  /**
+   * The head of a merged pull request that is on the branch with commits its
+   * base lacks, where git could not show whether the base already has their
+   * changes: merging the head into the base does not come out clean. Those
+   * commits may be the merged parent's or the branch's own, so no flag above
+   * is set for them. A rebase keeps and replays them, and a squash is refused
+   * until then. Set only while `parentCommits` is null, and absent otherwise.
+   */
+  unshownMergedParent?: StackParentCommits | null;
+}
+
+/** A parent's commits in a branch's diff and commit list. */
+export interface StackParentCommits {
+  /** The parent's last commit on the branch; everything above it is the branch's own. */
+  tipSha: string;
+  count: number;
+  /** The pull request the commits were merged as; null for a rewritten parent's old commits. */
+  mergedPrNumber: number | null;
+  /** That pull request's branch in the project. */
+  mergedBranchName: string | null;
 }
 
 /** Reply of `get_attachment_thumbnail`; see `attachmentPreview.ts`. */
@@ -786,9 +920,12 @@ export interface ProjectSearchItem {
 // =============================================================================
 
 /**
- * When a project last saw activity: its latest note, project-note, review or
- * commit timestamp. A session starting is not activity: the row it writes
- * counts once the session has finished it. Derived on read, never stored.
+ * When a project last saw activity: the time its most recent top-level
+ * session finished. Top-level is a session no other session spawned, and
+ * finished is a real end, success or failure: not a turn that ends waiting on
+ * child sessions, a pause that will resume, or a session the user stopped.
+ * A project with no such session has no row. Derived on read from each
+ * session's own finish time.
  */
 export interface ProjectActivity {
   projectId: string;
@@ -985,6 +1122,56 @@ export interface QueuedSessionMessage {
 // =============================================================================
 // Pipelines
 // =============================================================================
+
+/**
+ * What "Restack children" would queue for a branch (`plan_restack_children`):
+ * the branches stacked on it, at any depth, in the order their restacks run.
+ * Nothing is queued by reading it.
+ */
+export interface RestackChildrenPlan {
+  branchId: string;
+  branchName: string;
+  /**
+   * The branch has a push queued or running, which the branches directly on
+   * it wait for. Otherwise it is on origin as it is and they wait on nothing.
+   */
+  waitsForPush: boolean;
+  /** A branch after the one it is stacked on. */
+  steps: RestackStep[];
+  /** Branches stacked on the branch that cannot be restacked and pushed. */
+  leftOut: RestackLeftOut[];
+}
+
+export interface RestackStep {
+  branchId: string;
+  branchName: string;
+  /** The branch it is stacked on: the one asked about, or an earlier step. */
+  parentBranchId: string;
+  /** That branch's name on origin, which is what it is rebased onto. */
+  onto: string;
+  /** 1 for a branch directly on the one asked about. */
+  depth: number;
+}
+
+export interface RestackLeftOut {
+  branchId: string;
+  branchName: string;
+  /** A sentence for the user. */
+  reason: string;
+}
+
+/** A branch "Restack children" queued a rebase and a force push for. */
+export interface QueuedRestackStep {
+  branchId: string;
+  branchName: string;
+  rebaseSessionId: string;
+  pushSessionId: string;
+}
+
+export interface RestackChildrenResponse {
+  queued: QueuedRestackStep[];
+  leftOut: RestackLeftOut[];
+}
 
 export type StepStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'skipped';
 export type StepType = 'command' | 'ai_handoff';
@@ -1812,6 +1999,12 @@ export interface HashtagItem {
   branchName?: string;
   repoSlug?: string;
   repoSubpath?: string | null;
+  /**
+   * The branch's name, set only when the project has several branches of the
+   * item's repo. The `#` dropdown then gives the branch a section of its own,
+   * headed by the repo and this name; without it the section is the repo's.
+   */
+  sectionBranch?: string;
   /** Optional context used when resolving a rendered hashtag badge click. */
   branchId?: string;
   projectId?: string | null;

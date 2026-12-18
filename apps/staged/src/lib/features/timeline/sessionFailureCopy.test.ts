@@ -4,6 +4,7 @@ import {
   formatPauseTime,
   formatRateLimitResetTime,
   rateLimitPausedSubtitle,
+  stoppedPipelineReason,
 } from './sessionFailureCopy';
 import {
   RECONCILE_MAY_STILL_RUN,
@@ -203,6 +204,25 @@ describe('failedArtifactSubtitle', () => {
   });
 });
 
+// A queued restack that "Restack children" put behind another branch's push
+// is skipped when that push does not happen. It never started, and the
+// reason the backend wrote on it is the whole story.
+describe('failedArtifactSubtitle for a session that was skipped', () => {
+  it('says what the session was waiting on', () => {
+    const reason = "Skipped because the push of 'feat-a' failed.";
+    expect(failedArtifactSubtitle(null, 'commit', { errorMessage: reason })).toBe(reason);
+  });
+
+  it('leaves every other error message to the completion reason', () => {
+    expect(failedArtifactSubtitle(null, 'commit', { errorMessage: 'exit status 1' })).toBe(
+      'Session finished — no commit created'
+    );
+    expect(
+      failedArtifactSubtitle('interrupted', 'commit', { errorMessage: 'It was skipped because' })
+    ).toBe('Session stopped — no commit created');
+  });
+});
+
 // An independent commit session keeps its phase when it stops or fails, so
 // the row can say which part did not finish.
 describe('failedArtifactSubtitle for an independent commit session', () => {
@@ -290,5 +310,75 @@ describe('failedArtifactSubtitle for an independent commit session', () => {
         'Paused by API limit — no commit yet'
       );
     }
+  });
+});
+
+// A squash its guard refused ends in `error` with its turn complete, and
+// its row stays on the timeline. The error is the backend's
+// `aborted_pipeline_error`: the step's label, then what the step printed.
+describe('failedArtifactSubtitle for a pipeline that stopped itself', () => {
+  const refusal =
+    "Check for a parent's commits failed:\n\nRestack first: 1 commit(s) up to abc1234 on this branch belong to its parent, and a squash would fold them into the one commit it makes. Rebase this branch, which leaves them behind, then squash.";
+  const refused = {
+    sessionStatus: 'error',
+    pipelineKind: 'squash' as const,
+    errorMessage: refusal,
+  };
+
+  it("says why in the step's own words, not that the session finished", () => {
+    const subtitle = failedArtifactSubtitle('turn_complete', 'commit', refused);
+    expect(subtitle).toBe(
+      'Restack first: 1 commit(s) up to abc1234 on this branch belong to its parent, and a squash would fold them into the one commit it makes. Rebase this branch, which leaves them behind, then squash.'
+    );
+    expect(subtitle).not.toContain('Session finished');
+  });
+
+  it('puts output of several lines on one', () => {
+    expect(
+      stoppedPipelineReason('turn_complete', {
+        ...refused,
+        errorMessage: 'Fast-forward failed:\n\nfatal: Not possible to fast-forward,\n  aborting.\n',
+      })
+    ).toBe('fatal: Not possible to fast-forward, aborting.');
+  });
+
+  it('shows the whole error when a step failed without output', () => {
+    expect(
+      stoppedPipelineReason('turn_complete', {
+        ...refused,
+        errorMessage: 'Fetch latest base failed',
+      })
+    ).toBe('Fetch latest base failed');
+  });
+
+  it('is only for a pipeline session that ended in error with its turn complete', () => {
+    // An agent that failed the session it was handed.
+    expect(failedArtifactSubtitle('crashed', 'commit', refused)).toBe(
+      'Session crashed — no commit created'
+    );
+    // A session that is no pipeline, which a landing's refusal ends this way.
+    expect(
+      failedArtifactSubtitle('turn_complete', 'commit', { ...refused, pipelineKind: null })
+    ).toBe('Session finished — no commit created');
+    // A pipeline whose agent finished without committing.
+    expect(
+      failedArtifactSubtitle('turn_complete', 'commit', { ...refused, sessionStatus: 'completed' })
+    ).toBe('Session finished — no commit created');
+    // Nothing to show.
+    expect(
+      failedArtifactSubtitle('turn_complete', 'commit', { ...refused, errorMessage: '  ' })
+    ).toBe('Session finished — no commit created');
+    expect(
+      failedArtifactSubtitle('turn_complete', 'commit', { ...refused, errorMessage: null })
+    ).toBe('Session finished — no commit created');
+  });
+
+  it('leaves a skipped row to say what it waited on', () => {
+    expect(
+      failedArtifactSubtitle('turn_complete', 'commit', {
+        ...refused,
+        errorMessage: 'Skipped because the rebase failed.',
+      })
+    ).toBe('Skipped because the rebase failed.');
   });
 });

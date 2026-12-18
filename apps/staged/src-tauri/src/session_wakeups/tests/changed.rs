@@ -255,6 +255,7 @@ fn a_stopped_or_failed_run_takes_the_wake_up_with_it_at_once() {
         let f = fixture();
         let (_child, target) = f.note_child();
         f.arm(WakeupMode::All, &[&target]);
+        f.set_finished_at(&f.parent.id, Some(100));
         let app = mock_app();
         let events = wakeup_events(&app);
 
@@ -267,6 +268,12 @@ fn a_stopped_or_failed_run_takes_the_wake_up_with_it_at_once() {
         assert_eq!(heard.len(), 1, "{status:?}: {heard:?}");
         assert_eq!(heard[0]["sessionId"], json!(f.parent.id));
         assert_eq!(heard[0]["armed"], json!(false));
+
+        // Taking the wake-up away for a stop is not a finish, whatever the
+        // stopped turn was recorded as. The failure is one, and was
+        // recorded when the run failed.
+        let finished_again = f.finished_at(&f.parent.id) != Some(100);
+        assert_eq!(finished_again, status == SessionStatus::Error, "{status:?}");
     }
 }
 

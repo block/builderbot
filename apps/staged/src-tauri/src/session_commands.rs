@@ -51,6 +51,7 @@ use crate::blox;
 use crate::git;
 use crate::pipeline_dependency::DependencyGate;
 use crate::session_runner::{self, SessionConfig};
+use crate::stack::describe::ProjectStacks;
 use crate::store::{self, Store};
 
 pub(crate) mod child_sessions;
@@ -60,7 +61,13 @@ mod independent;
 mod integration;
 pub(crate) mod project_stagedctl;
 mod restart;
+mod review_stack_note;
 mod schedule;
+mod stack_context;
+pub(crate) mod stop_children;
+
+#[cfg(test)]
+mod branch_addressing_tests;
 
 pub use convert::start_queued_session_in_parallel_for_branch;
 #[cfg(test)]
@@ -3943,7 +3950,7 @@ pub(crate) fn build_note_followup_message_impl(
 ///
 /// The registry is the fast path: a session whose cancellation token is
 /// registered gets it fired, and the session runner records the terminal state
-/// itself. The `!was_running` fallback covers the rest — a session that is
+/// itself. The fallback covers the rest — a session that is
 /// `running`, `queued`, or `paused` in the store but has no live token to
 /// fire, either because it never started one or because it was deregistered
 /// before its terminal write. Without it the row would sit at `running`
@@ -3962,54 +3969,113 @@ pub(crate) fn build_note_followup_message_impl(
 /// hooks (see the comment on that gate). A transport that cancelled through the
 /// registry alone would flip no token and write no status, so that Stop would
 /// be silently dropped and the follow-up would start anyway.
+///
+/// A Stop of a project session is a Stop of the repo sessions it started as
+/// well (`start_repo_session`): once the session itself is stopped, the ones
+/// that have not ended are cancelled off this thread, each as the project
+/// session's own `cancel_repo_session` tool would cancel it (see
+/// [`stop_children`]). That belongs to a Stop and to nothing else that ends
+/// a session, so it is here and not in the runner or in
+/// [`cancel_session_without_runner`], which other endings share. A delete
+/// of a session the user stopped runs the same cascade itself, because it
+/// can take the session's row before the task started here has read what
+/// the session started (see [`delete_session_impl`]).
 pub(crate) fn cancel_session_impl<R: tauri::Runtime>(
-    registry: &session_runner::SessionRegistry,
+    registry: &Arc<session_runner::SessionRegistry>,
     store: &Mutex<Option<Arc<Store>>>,
     app_handle: &tauri::AppHandle<R>,
     session_id: &str,
 ) -> Result<(), String> {
-    let was_running = registry.cancel(session_id);
-    if !was_running {
-        let store = get_store(store)?;
-        if let Ok(Some(session)) = store.get_session(session_id) {
-            // A `disconnected` row has no runner anywhere. The reconcile
-            // service cancels its remote turn over a fresh connection and
-            // then ends the row (reporting a Stop it couldn't confirm), or
-            // hands the Stop to its attempt in flight.
-            if session.status == store::SessionStatus::Disconnected {
-                if let Some(reconciler) = session_runner::reconcile::active() {
-                    reconciler.request_stop(session_id, store::CompletionReason::Interrupted);
-                    return Ok(());
-                }
-            }
-            // The row turned `running` since the registry was asked — a
-            // reconcile attempt claimed it, say. Its owner registered before
-            // writing it, so ask again.
-            if session.status == store::SessionStatus::Running && registry.cancel(session_id) {
-                return Ok(());
-            }
-            // Without one (tests, or before the store's services start) this
-            // write is the only way the row ends. It only ends the row: the
-            // remote turn, if still going, is left running on its
-            // workstation.
-            if matches!(
-                session.status,
-                store::SessionStatus::Running
-                    | store::SessionStatus::Queued
-                    | store::SessionStatus::Disconnected
-                    | store::SessionStatus::Paused
-            ) {
-                cancel_session_without_runner(
-                    &store,
-                    app_handle,
-                    session_id,
-                    store::CompletionReason::Interrupted,
-                    crate::session_queue::KickSource::CancelFallback,
-                );
-            }
+    stop_session_and_children(registry, store, app_handle, session_id).map(|_| ())
+}
+
+/// [`cancel_session_impl`], handing back the task that cancels the stopped
+/// session's repo sessions so a test can wait for it. `None` when the Stop
+/// found no live session to stop, which starts no such task: a session
+/// that had already ended keeps the repo sessions it left running.
+fn stop_session_and_children<R: tauri::Runtime>(
+    registry: &Arc<session_runner::SessionRegistry>,
+    store: &Mutex<Option<Arc<Store>>>,
+    app_handle: &tauri::AppHandle<R>,
+    session_id: &str,
+) -> Result<Option<tauri::async_runtime::JoinHandle<()>>, String> {
+    if !stop_live_session(registry, store, app_handle, session_id)? {
+        return Ok(None);
+    }
+    // The session's own Stop is done and stands whatever happens from here.
+    // The store was not needed to stop a registered turn, and is to find
+    // what that turn started.
+    match get_store(store) {
+        Ok(store) => Ok(Some(stop_children::spawn(
+            store,
+            Arc::clone(registry),
+            app_handle.clone(),
+            session_id.to_string(),
+        ))),
+        Err(e) => {
+            log::warn!(
+                "Session {session_id} was stopped, but the repo sessions it started could \
+                 not be looked up and are left running: {e}"
+            );
+            Ok(None)
         }
     }
-    Ok(())
+}
+
+/// Stop `session_id` itself: the whole of [`cancel_session_impl`] but for
+/// the repo sessions the session started. Returns whether there was a live
+/// session to stop — one with a registered turn, or a row that had not
+/// ended.
+fn stop_live_session<R: tauri::Runtime>(
+    registry: &session_runner::SessionRegistry,
+    store: &Mutex<Option<Arc<Store>>>,
+    app_handle: &tauri::AppHandle<R>,
+    session_id: &str,
+) -> Result<bool, String> {
+    if registry.cancel(session_id) {
+        return Ok(true);
+    }
+    let store = get_store(store)?;
+    let Ok(Some(session)) = store.get_session(session_id) else {
+        return Ok(false);
+    };
+    // A `disconnected` row has no runner anywhere. The reconcile
+    // service cancels its remote turn over a fresh connection and
+    // then ends the row (reporting a Stop it couldn't confirm), or
+    // hands the Stop to its attempt in flight.
+    if session.status == store::SessionStatus::Disconnected {
+        if let Some(reconciler) = session_runner::reconcile::active() {
+            reconciler.request_stop(session_id, store::CompletionReason::Interrupted);
+            return Ok(true);
+        }
+    }
+    // The row turned `running` since the registry was asked — a
+    // reconcile attempt claimed it, say. Its owner registered before
+    // writing it, so ask again.
+    if session.status == store::SessionStatus::Running && registry.cancel(session_id) {
+        return Ok(true);
+    }
+    // Without one (tests, or before the store's services start) this
+    // write is the only way the row ends. It only ends the row: the
+    // remote turn, if still going, is left running on its
+    // workstation.
+    if matches!(
+        session.status,
+        store::SessionStatus::Running
+            | store::SessionStatus::Queued
+            | store::SessionStatus::Disconnected
+            | store::SessionStatus::Paused
+    ) {
+        cancel_session_without_runner(
+            &store,
+            app_handle,
+            session_id,
+            store::CompletionReason::Interrupted,
+            crate::session_queue::KickSource::CancelFallback,
+        );
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// End a session row no runner owns as `cancelled`, and do what that
@@ -4206,6 +4272,11 @@ pub async fn delete_session(
 /// link — and kicked after it. The row of a live integration is kept until
 /// its run has settled, and the delete fails, with the row in place, if
 /// that takes too long.
+///
+/// A delete of a project session the user stopped, or one that is itself
+/// stopping it, cancels the repo sessions it started first, as a Stop does
+/// ([`stop_children::cancel_children_of_deleted_session`]). One that ended
+/// by itself keeps them.
 pub(crate) fn delete_session_impl<R: tauri::Runtime>(
     registry: &session_runner::SessionRegistry,
     store: &Arc<Store>,
@@ -4213,7 +4284,8 @@ pub(crate) fn delete_session_impl<R: tauri::Runtime>(
     session_id: &str,
 ) -> Result<(), String> {
     let session = store.get_session(session_id).ok().flatten();
-    if !registry.cancel(session_id) {
+    let stopped_live_turn = registry.cancel(session_id);
+    if !stopped_live_turn {
         // A `disconnected` row's turn may still be running on its
         // workstation, which the delete leaves standing; with the row gone
         // nothing could stop it. A reconcile attempt following it holds an
@@ -4222,6 +4294,18 @@ pub(crate) fn delete_session_impl<R: tauri::Runtime>(
             session_runner::reconcile::cancel_abandoned_turn(store, session);
         }
     }
+    // The repo sessions a stopped project session started are found
+    // through this row, so they are cancelled before it goes. The Stop the
+    // window sends ahead of a delete cancels them from a task of its own,
+    // which this delete can outrun.
+    stop_children::cancel_children_of_deleted_session(
+        store,
+        registry,
+        app_handle,
+        session_id,
+        session.as_ref(),
+        stopped_live_turn,
+    );
     let branch_id = store.get_branch_id_for_session(session_id).ok().flatten();
 
     // A session that is landing its commits holds the branch's worktree
@@ -5170,19 +5254,33 @@ one outcome. Do not use one repo session as an ongoing worker that you keep feed
 may steer a repo session or restart it with a message, but only toward that session's own goal. \
 Every new piece of work gets a new `start_repo_session`, even in the same repo and even when it \
 follows directly from an earlier session: a next step, a follow-up note, another commit, a review \
-of a commit, or applying review feedback as a new commit. Notes and other earlier artifacts are \
-already in the branch history of new repo sessions in the same repo; point to them with hashtag \
-references, so reusing a session is not needed for its context.";
+of a commit, or applying review feedback as a new commit. Notes and other earlier artifacts of a \
+branch are already in the branch history of new repo sessions on the same branch; point to them \
+with hashtag references, so reusing a session is not needed for its context. A session on \
+another branch does not have that history, also when the two are branches of one repository: \
+only project notes reach every branch, so say in its instructions what else it needs to know.";
 
-/// When a commit session may run beside the repository's other sessions.
+/// How a project session names a branch, for a project that holds several
+/// branches of one repository. Local prompt only: a remote project's
+/// repositories have one branch each, since a workspace has one checkout
+/// per repository.
+const PROJECT_SESSION_BRANCH_ADDRESSING_GUIDANCE: &str = "A repository in this project has one \
+or more branches, listed in the project information below. A repo session runs on one branch, \
+named by `repo`, `subpath` and `branch`. While a repository has one branch here, `branch` can be \
+left out. Once it has several, `start_repo_session` needs `branch` and fails with the list of \
+names without it. Each branch has its own worktree, its own history of notes, commits and \
+reviews, and its own session queue.";
+
+/// When a commit session may run beside the branch's other sessions.
 /// Local prompt only: a remote workspace has one checkout and no worktrees,
 /// so every session there is serial whatever the call asks for.
-const PROJECT_SESSION_INDEPENDENT_COMMIT_GUIDANCE: &str = "Commit sessions in one repository run \
+const PROJECT_SESSION_INDEPENDENT_COMMIT_GUIDANCE: &str = "Commit sessions on one branch run \
 one at a time, in the order they were started, each seeing the work of the ones before it. \
+Sessions on different branches run side by side, also when they are branches of one repository. \
 Passing `commit_mode: \"independent\"` to `start_repo_session` with \
 `expected_outcome=\"commit\"` lets a change be implemented in parallel, in a private worktree, \
 and then landed on the branch in start order. It suits a change that does not depend on other \
-unfinished work in that repository and is unlikely to touch the same files. A session that \
+unfinished work on that branch and is unlikely to touch the same files. A session that \
 builds on another session's output should wait for that session to finish, or stay serial. An \
 independent session is `queued` again after it has been `running`, while it waits its turn to \
 land; `wait_for_repo_session` reports its `phase`, and it is finished only when it is \
@@ -5243,7 +5341,8 @@ items in notes or repo-session instructions, use hashtag references in the form 
 for example #note:123, #commit:<sha>, and #review:456. When you start a repo-level session from a \
 note, reference the note (and the relevant section) and state the session's goal in your own short \
 and concise words — but do NOT repeat or paraphrase the note itself. The repo session will \
-automatically be told where to read all notes, so a reference is enough. For example: \
+automatically be told where to read the project notes and the notes of its own branch, so a \
+reference to one of those is enough. For example: \
 `Implement \"Step 5: unit tests\" from #note:123`. This restriction applies only when a note is \
 being referenced.";
 
@@ -5276,23 +5375,43 @@ This is a remote-workspace project. Use the project MCP tools to orchestrate wor
         "- start_repo_session: Use this to make changes or run tasks in one of the project's \
 repositories. It enqueues work and returns a `repo_session_id` immediately. For notes, prefer \
 `expected_outcome=\"child_note\"` so the note attaches to this project note and stays out of the \
-repo's visible timeline; use `expected_outcome=\"note_in_repo\"` (a detached note) only when the \
-note should stand alone in the repo. Use `expected_outcome=\"commit\"` for code changes/commits and \
-`expected_outcome=\"code_review\"` for an AI code review of the changes on a repo's branch; commit \
+branch's visible timeline; use `expected_outcome=\"note_in_repo\"` (a detached note) only when the \
+note should stand alone on the branch. Use `expected_outcome=\"commit\"` for code changes/commits and \
+`expected_outcome=\"code_review\"` for an AI code review of the changes on a branch; commit \
 sessions create signed-off conventional commits. For remote branches this subagent runs on the \
 remote workspace, where file access, notes, commits, and reviews must happen."
     } else {
         "- start_repo_session: Use this to make changes or run tasks in one of the project's \
 repositories. It enqueues work and returns a `repo_session_id` immediately. For notes, prefer \
 `expected_outcome=\"child_note\"` so the note attaches to this project note and stays out of the \
-repo's visible timeline; use `expected_outcome=\"note_in_repo\"` (a detached note) only when the \
-note should stand alone in the repo. Use `expected_outcome=\"commit\"` for code changes/commits and \
-`expected_outcome=\"code_review\"` for an AI code review of the changes on a repo's branch; commit \
+branch's visible timeline; use `expected_outcome=\"note_in_repo\"` (a detached note) only when the \
+note should stand alone on the branch. Use `expected_outcome=\"commit\"` for code changes/commits and \
+`expected_outcome=\"code_review\"` for an AI code review of the changes on a branch; commit \
 sessions create signed-off conventional commits. Do not ask for multiple outcomes (e.g. a note and \
 a commit) in a single start_repo_session request — choose one outcome per call. All reasoning \
 specific to a repo must be done within a repo session rather than in this project-wide context. \
 You MUST NOT write files directly — all file writes MUST go through start_repo_session with \
 expected_outcome=\"commit\"."
+    };
+
+    // A workspace has one checkout per repository, so a remote project is
+    // told the tool is not for it instead of being left to find out.
+    let add_repo_branch_desc = if is_remote {
+        "- add_repo_branch: Not available in this project. A remote workspace has one checkout \
+per repository, so a repository here keeps the one branch it was added with.\n"
+    } else {
+        "- add_repo_branch: Use this when work in a repository that is already in the project \
+belongs on another branch of it, for example a change that should be a separate pull request. \
+Pass the repo slug, its subpath if it has one, and the new branch's name. `add_project_repo` \
+refuses a repository the project already has. To stack the new branch on another branch of the \
+project, pass that branch as `base_branch`: it has to be pushed first, and the new branch's \
+diff and pull request are then read against it.\n"
+    };
+
+    let branch_addressing_guidance = if is_remote {
+        String::new()
+    } else {
+        format!("{PROJECT_SESSION_BRANCH_ADDRESSING_GUIDANCE}\n\n")
     };
 
     let independent_commit_guidance = if is_remote {
@@ -5323,12 +5442,15 @@ actions taken.\n\n\
 {start_repo_session_desc}\n\
 {PROJECT_SESSION_REPO_SESSION_FOLLOW_UP_TOOLS}\n\n\
 {PROJECT_SESSION_REPO_SESSION_SCOPE_GUIDANCE}\n\n\
+{branch_addressing_guidance}\
 {independent_commit_guidance}\
 {PROJECT_SESSION_TIMELINE_REFERENCE_GUIDANCE}\n\n\
 {pikchr_guidance}\n\n{media_guidance}\n\n\
 - add_project_repo: Use this when the task requires a repository that isn't yet in the \
-project. Pass the GitHub repo slug to add it.\n\n\
-IMPORTANT: `add_project_repo` and `start_repo_session` are MCP tools, not shell commands. \
+project. Pass the GitHub repo slug to add it.\n\
+{add_repo_branch_desc}\n\
+IMPORTANT: `add_project_repo`, `add_repo_branch` and `start_repo_session` are MCP tools, not \
+shell commands. \
 Do not run `which`/`type` for these names and do not ask the user to add repos manually \
 unless the MCP tool call itself returns an error. If the tool call fails, report the exact \
 error and the next action needed.\
@@ -5871,8 +5993,11 @@ async fn prepare_branch_session_start(
         None
     };
 
+    let review_stack_note =
+        review_stack_note::at_session_start(store, branch, &working_dir, &session_type).await;
+
     // Build the full prompt with action instructions + project information + branch context.
-    let project_information = build_project_context(store, project, branch);
+    let project_information = project_context_at_session_start(store, project, branch).await?;
     let full_prompt = build_full_prompt_with_pikchr_reference(
         prompt,
         &project_information,
@@ -5888,6 +6013,7 @@ async fn prepare_branch_session_start(
         stagedctl_session_guidance(app_handle, branch.workspace_name.as_deref()).as_deref(),
         &note_draft_path,
         target.independent_base_sha.as_deref(),
+        review_stack_note.as_deref(),
     );
 
     // Resolve the actual workspace path for remote branches so the remote agent
@@ -6316,7 +6442,7 @@ enum SecondPhaseOutcome {
     ///
     /// The terminal state is someone else's, but the drain is not. A Stop in
     /// the gap found no registered token and took `cancel_session_impl`'s
-    /// `!was_running` fallback, which writes `cancelled` and emits but never
+    /// store-write fallback, which writes `cancelled` and emits but never
     /// drains — with no runner there was nothing whose drain it could be
     /// pre-empting — and a delete drains nothing at all. Every start on the
     /// branch that arrived in the meantime queued behind this row
@@ -7676,8 +7802,11 @@ async fn start_queued_session_for_branch(
         )
     };
 
+    let review_stack_note =
+        review_stack_note::at_session_start(&store, &branch, &working_dir, &session_type).await;
+
     // Build the full prompt with context.
-    let project_information = build_project_context(&store, &project, &branch);
+    let project_information = project_context_at_session_start(&store, &project, &branch).await?;
     let full_prompt = build_full_prompt_with_pikchr_reference(
         &prompt,
         &project_information,
@@ -7693,6 +7822,7 @@ async fn start_queued_session_for_branch(
         stagedctl_session_guidance(&app_handle, branch.workspace_name.as_deref()).as_deref(),
         &note_draft_path,
         None,
+        review_stack_note.as_deref(),
     );
 
     // The SHAs the artifact anchors to and the remote working directory are
@@ -8348,6 +8478,28 @@ fn format_repo_label(repo_slug: &str, subpath: Option<&str>) -> String {
     }
 }
 
+/// [`build_project_context`] for a session that is about to start, on the
+/// blocking pool: reading the project's stacks can spawn git.
+async fn project_context_at_session_start(
+    store: &Arc<Store>,
+    project: &store::Project,
+    branch: &store::Branch,
+) -> Result<String, String> {
+    let store = Arc::clone(store);
+    let project = project.clone();
+    let branch = branch.clone();
+    tauri::async_runtime::spawn_blocking(move || build_project_context(&store, &project, &branch))
+        .await
+        .map_err(|e| format!("Failed to build project information: {e}"))
+}
+
+/// Build the project information block for a session on `branch`: the
+/// project, the branch's repository and its other branches there, the
+/// branch's place in a stack, and the project's other repositories.
+///
+/// Blocking: the stacks are read with the branch list's resolver, which
+/// asks git for a branch's name on origin in a project that has several
+/// branches of one repository with different bases.
 pub(crate) fn build_project_context(
     store: &Arc<Store>,
     project: &store::Project,
@@ -8413,18 +8565,49 @@ pub(crate) fn build_project_context(
         project_name
     };
 
+    // The project's other branches of this branch's repository. Each is a
+    // separate line of work with a worktree and a history of its own, which
+    // a session on this branch does not see unless it is told.
+    let sibling_branch_names = sibling_branch_names(store, branch);
+
     let mut lines = vec![format!("You are working in project \"{project_name}\".")];
 
     if let Some(current_repo_label) = current_repo_label {
-        lines.push(format!(
-            "This branch is attached to repository `{current_repo_label}`."
-        ));
+        if sibling_branch_names.is_empty() {
+            lines.push(format!(
+                "This branch is attached to repository `{current_repo_label}`."
+            ));
+        } else {
+            lines.push(format!(
+                "This branch, `{}`, is attached to repository `{current_repo_label}`.",
+                branch.branch_name
+            ));
+            lines.push(
+                "The project has other branches of this repository, each with its own worktree \
+                 and its own history of notes, commits and reviews, which is not part of this \
+                 branch's history:"
+                    .to_string(),
+            );
+            for name in &sibling_branch_names {
+                lines.push(format!("- `{name}`"));
+            }
+            lines.push(
+                "Work on this branch only. Leave the other branches and their worktrees as \
+                 they are unless the user explicitly asks otherwise."
+                    .to_string(),
+            );
+        }
     } else {
         lines.push(
             "This branch is attached to a repository in this project (repo metadata unavailable)."
                 .to_string(),
         );
     }
+
+    // What the branch is stacked on and what is stacked on it. Nothing for
+    // a branch that is in no stack.
+    let stacks = ProjectStacks::read_or_unstacked(store, &project.id);
+    lines.extend(stack_context::repo_session_lines(&stacks, branch));
 
     if related_repo_labels.is_empty() {
         lines
@@ -8442,10 +8625,40 @@ pub(crate) fn build_project_context(
     lines.join("\n")
 }
 
+/// The names of the project's other branches on `branch`'s repo row, oldest
+/// first. Empty for a branch with no repo row, and for the only branch on
+/// one, which is every branch of a project that holds one branch per
+/// repository.
+fn sibling_branch_names(store: &Store, branch: &store::Branch) -> Vec<String> {
+    let Some(repo_id) = branch.project_repo_id.as_deref() else {
+        return Vec::new();
+    };
+    // Listed oldest first.
+    match store.list_branches_for_project(&branch.project_id) {
+        Ok(branches) => branches
+            .into_iter()
+            .filter(|other| {
+                other.id != branch.id && other.project_repo_id.as_deref() == Some(repo_id)
+            })
+            .map(|other| other.branch_name)
+            .collect(),
+        Err(e) => {
+            log::warn!("Failed to list sibling branches for prompt context: {e}");
+            Vec::new()
+        }
+    }
+}
+
 /// Build the context block for a project-level session.
 ///
-/// Includes: project name, all attached repos (with reasons and per-repo
-/// branch timelines), and existing project notes.
+/// Includes: project name, all attached repos (with reasons, the names of
+/// the branches of a repo that has several, and per-repo branch timelines),
+/// and existing project notes.
+///
+/// Branches are in the order the project view shows them, which puts a
+/// stacked branch after the one it is stacked on, and each branch in a
+/// stack says what it is stacked on (see [`stack_context`]). Reading the
+/// stacks can spawn git, like the branch timelines below.
 ///
 /// A project session runs on this machine even when its branches live on Blox
 /// workspaces, so every note, review and image it points at is written to a
@@ -8463,6 +8676,11 @@ pub(crate) fn build_project_session_context(
 
     let mut lines = vec![format!("You are working in project \"{project_name}\".")];
 
+    // In stack order, which is the order a repo's branches are named and
+    // described in below.
+    let stacks = ProjectStacks::read_or_unstacked(store, &project.id);
+    let all_branches = stacks.branches();
+
     // List all repos
     let repos = store.list_project_repos(&project.id).unwrap_or_default();
     if repos.is_empty() {
@@ -8474,8 +8692,10 @@ pub(crate) fn build_project_session_context(
     } else {
         lines.push("Repositories in this project:".to_string());
         for repo in &repos {
-            let display_repo = repo.head_repo.as_deref().unwrap_or(&repo.github_repo);
-            let label = format_repo_label(display_repo, repo.subpath.as_deref());
+            // The slug `start_repo_session` and the other repo tools match:
+            // the repository itself, also when a branch's pull request is
+            // headed in a fork. The fork is named on that branch below.
+            let label = format_repo_label(&repo.github_repo, repo.subpath.as_deref());
             let primary_tag = if repo.is_primary { " (primary)" } else { "" };
             let reason_tag = repo
                 .reason
@@ -8483,15 +8703,30 @@ pub(crate) fn build_project_session_context(
                 .map(|r| format!(" — {r}"))
                 .unwrap_or_default();
             lines.push(format!("- `{label}`{primary_tag}{reason_tag}"));
+            // A repo with one branch is named by `repo` + `subpath` alone,
+            // so its line stays as it was. With several, the names are what
+            // `start_repo_session` takes as `branch`.
+            let branch_names: Vec<_> = all_branches
+                .iter()
+                .filter(|b| b.project_repo_id.as_deref() == Some(&repo.id))
+                .map(|b| format!("`{}`", b.branch_name))
+                .collect();
+            if branch_names.len() > 1 {
+                lines.push(format!(
+                    "  - Branches (name one as `branch` in `start_repo_session`): {}",
+                    branch_names.join(", ")
+                ));
+            }
         }
+    }
+
+    if stacks.any() {
+        lines.push(String::new());
+        lines.push(stack_context::PROJECT_SESSION_NOTICE.to_string());
     }
 
     // Per-repo branch timelines — gives the project-level agent the same
     // awareness of branch activity that branch-level agents receive.
-    let all_branches = store
-        .list_branches_for_project(&project.id)
-        .unwrap_or_default();
-
     for repo in &repos {
         let repo_branches: Vec<_> = all_branches
             .iter()
@@ -8509,6 +8744,20 @@ pub(crate) fn build_project_session_context(
         for branch in &repo_branches {
             lines.push(String::new());
             lines.push(format!("### Branch: {}", branch.branch_name));
+            let fork = branch
+                .head_repo
+                .as_deref()
+                .filter(|fork| !fork.eq_ignore_ascii_case(&repo.github_repo));
+            if let Some(fork) = fork {
+                lines.push(String::new());
+                lines.push(format!(
+                    "This branch's pull request comes from the fork `{fork}`."
+                ));
+            }
+            if let Some(stack_line) = stack_context::project_session_branch_line(&stacks, branch) {
+                lines.push(String::new());
+                lines.push(stack_line);
+            }
             lines.push(String::new());
 
             let timeline = build_branch_timeline_summary(store, branch);
@@ -8531,6 +8780,10 @@ pub(crate) fn build_project_session_context(
         for branch in &unlinked_branches {
             lines.push(String::new());
             lines.push(format!("### Branch: {}", branch.branch_name));
+            if let Some(stack_line) = stack_context::project_session_branch_line(&stacks, branch) {
+                lines.push(String::new());
+                lines.push(stack_line);
+            }
             lines.push(String::new());
 
             let timeline = build_branch_timeline_summary(store, branch);
@@ -9390,6 +9643,9 @@ pub(crate) fn build_full_prompt_with_pikchr_reference(
     // The commit an independent commit session's side worktree is at; only
     // such a session's prompt says where it is working.
     independent_base_sha: Option<&str>,
+    // The parent's commits a stacked branch's diff carries (see
+    // `review_stack_note`); only a review's prompt names them.
+    review_stack_note: Option<&str>,
 ) -> String {
     let mut action_instructions = match session_type {
         BranchSessionType::Note => [
@@ -9416,6 +9672,9 @@ matching `Signed-off-by` trailer.".to_string()
         BranchSessionType::Review => {
             let base_ref = git::origin_ref_for_branch(base_branch.unwrap_or("main"));
             let quoted_base_ref = shell_quote_arg(&base_ref);
+            let stack_note = review_stack_note
+                .map(|note| format!("{note}\n\n"))
+                .unwrap_or_default();
             format!(
                 "The user is requesting an AI code review of the current branch.\n\
 \n\
@@ -9423,7 +9682,7 @@ Review the code changes on this branch by running a diff from the remote-trackin
 `git diff $(git merge-base {quoted_base_ref} HEAD)..HEAD`. Do not compare against the \
 local base branch, which may be stale.\n\
 \n\
-Do NOT create any commits or modify any files.\n\
+{stack_note}Do NOT create any commits or modify any files.\n\
 \n\
 ## Review philosophy\n\
 \n\
@@ -9646,6 +9905,7 @@ mod tests {
             false,
             None,
             TEST_NOTE_DRAFT_PATH,
+            None,
             None,
         )
     }
@@ -10618,7 +10878,7 @@ mod tests {
     }
 
     fn cancel_through_shared_body(
-        registry: &session_runner::SessionRegistry,
+        registry: &Arc<session_runner::SessionRegistry>,
         store: &Arc<Store>,
         session_id: &str,
     ) {
@@ -10642,7 +10902,7 @@ mod tests {
     fn cancelling_an_unregistered_session_records_the_stop_in_the_store() {
         let store = Arc::new(Store::in_memory().unwrap());
         let session = create_session_with_status(&store, "prompt", store::SessionStatus::Running);
-        let registry = session_runner::SessionRegistry::new();
+        let registry = test_registry();
         assert!(!registry.is_running(&session.id));
 
         cancel_through_shared_body(&registry, &store, &session.id);
@@ -10662,7 +10922,7 @@ mod tests {
         let store = Arc::new(Store::in_memory().unwrap());
         let session = create_session_with_status(&store, "prompt", store::SessionStatus::Queued);
 
-        cancel_through_shared_body(&session_runner::SessionRegistry::new(), &store, &session.id);
+        cancel_through_shared_body(&test_registry(), &store, &session.id);
 
         assert_eq!(
             store.get_session(&session.id).unwrap().unwrap().status,
@@ -10698,7 +10958,7 @@ mod tests {
         );
         store.create_session(&push).unwrap();
 
-        cancel_through_shared_body(&session_runner::SessionRegistry::new(), &store, &paused.id);
+        cancel_through_shared_body(&test_registry(), &store, &paused.id);
 
         let row = store.get_session(&paused.id).unwrap().unwrap();
         assert_eq!(row.status, store::SessionStatus::Cancelled);
@@ -10913,7 +11173,7 @@ mod tests {
             )
             .unwrap();
 
-        cancel_through_shared_body(&session_runner::SessionRegistry::new(), &store, &session.id);
+        cancel_through_shared_body(&test_registry(), &store, &session.id);
 
         let row = store.get_session(&session.id).unwrap().unwrap();
         assert_eq!(row.status, store::SessionStatus::Completed);
@@ -15251,9 +15511,13 @@ mod tests {
         assert!(prompt.contains("#commit:<sha>"));
         assert!(prompt.contains("#review:456"));
         assert!(prompt.contains("do NOT repeat or paraphrase the note itself"));
-        assert!(
-            prompt.contains("The repo session will automatically be told where to read all notes")
-        );
+        // A session is told about project notes and its own branch's notes,
+        // not about a note on another branch, which a repo can now have.
+        assert!(prompt.contains(
+            "The repo session will automatically be told where to read the project notes and \
+             the notes of its own branch, so a reference to one of those is enough"
+        ));
+        assert!(!prompt.contains("told where to read all notes"));
         assert!(prompt.contains("state the session's goal in your own short and concise words"));
         assert!(prompt.contains("reference the note (and the relevant section)"));
         assert!(prompt.contains("This restriction applies only when a note is being referenced"));
@@ -15308,7 +15572,7 @@ mod tests {
         assert!(scope.contains("Every new piece of work gets a new `start_repo_session`"));
         assert!(scope.contains("applying review feedback as a new commit"));
         assert!(scope.contains(
-            "already in the branch history of new repo sessions in the same repo; point to them with hashtag references"
+            "already in the branch history of new repo sessions on the same branch; point to them with hashtag references"
         ));
 
         let tools = PROJECT_SESSION_REPO_SESSION_FOLLOW_UP_TOOLS;
@@ -15637,7 +15901,7 @@ mod tests {
             "`expected_outcome=\"commit\"`",
             "in parallel, in a private worktree",
             "landed on the branch in start order",
-            "does not depend on other unfinished work in that repository",
+            "does not depend on other unfinished work on that branch",
             "unlikely to touch the same files",
             "should wait for that session to finish, or stay serial",
             "`queued` again after it has been `running`",
@@ -15655,9 +15919,12 @@ mod tests {
             TEST_NOTE_DRAFT_PATH,
         );
         assert!(local.contains(guidance));
-        // Its own paragraph, between the scope and the reference guidance.
+        // Its own paragraph, between the scope and the reference guidance,
+        // after the one that says how a branch is named: the mode is about
+        // the sessions of one branch.
         assert!(local.contains(&format!(
-            "{PROJECT_SESSION_REPO_SESSION_SCOPE_GUIDANCE}\n\n{guidance}\n\n\
+            "{PROJECT_SESSION_REPO_SESSION_SCOPE_GUIDANCE}\n\n\
+             {PROJECT_SESSION_BRANCH_ADDRESSING_GUIDANCE}\n\n{guidance}\n\n\
              {PROJECT_SESSION_TIMELINE_REFERENCE_GUIDANCE}"
         )));
 
@@ -15698,6 +15965,7 @@ mod tests {
             None,
             TEST_NOTE_DRAFT_PATH,
             None,
+            None,
         );
 
         assert_pikchr_note_guidance(&prompt, "/tmp/staged/pikchr/grammar.md");
@@ -15724,6 +15992,7 @@ mod tests {
                 false,
                 Some(&guidance),
                 TEST_NOTE_DRAFT_PATH,
+                None,
                 None,
             );
 
@@ -16517,6 +16786,47 @@ draft file holds."
             "{}",
             entries[0].content
         );
+    }
+
+    /// A project session names a repository to `start_repo_session` by the
+    /// slug the tool matches, `github_repo`, so the repo list shows that slug
+    /// for a fork pull request too. The fork is a fact about the one branch
+    /// headed there, and is named under it; its sibling says nothing.
+    #[test]
+    fn a_fork_pull_request_is_listed_by_its_repo_and_named_on_its_branch() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let project = store::Project::new("acme/widgets");
+        store.create_project(&project).unwrap();
+        let repo = store::ProjectRepo::new(&project.id, "acme/widgets", None).primary();
+        store.create_project_repo(&repo, "fix-login").unwrap();
+        let from_fork = store::Branch::new(&project.id, "fix-login", "origin/main")
+            .with_pr(12)
+            .with_project_repo(&repo.id)
+            .with_head_repo(Some("forker/widgets".to_string()));
+        let created_here =
+            store::Branch::new(&project.id, "follow-up", "origin/main").with_project_repo(&repo.id);
+        for branch in [&from_fork, &created_here] {
+            store.create_branch(branch).unwrap();
+        }
+
+        let context = build_project_session_context(&store, &project);
+
+        assert!(
+            context.contains("Repositories in this project:\n- `acme/widgets` (primary)\n"),
+            "{context}"
+        );
+        let fork_line = "This branch's pull request comes from the fork `forker/widgets`.";
+        assert!(
+            context.contains(&format!(
+                "### Branch: fix-login\n\n{fork_line}\n\nNo activity on this branch yet."
+            )),
+            "{context}"
+        );
+        assert!(
+            context.contains("### Branch: follow-up\n\nNo activity on this branch yet."),
+            "{context}"
+        );
+        assert_eq!(context.matches("forker/widgets").count(), 1, "{context}");
     }
 
     #[test]

@@ -122,7 +122,7 @@
     HashtagItem,
     ImageDimensions,
     NotesChangedEvent,
-    ProjectRepo,
+    BranchRepoLabel,
     Session,
   } from '../../types';
   import { findHashtagItemForReference, renderHashtagTokens } from '../sessions/hashtagItems';
@@ -170,7 +170,7 @@
     branchId?: string | null;
     projectId?: string | null;
     repoDir?: DisplayRootInput;
-    repoLabel?: Pick<ProjectRepo, 'githubRepo' | 'subpath' | 'headRepo'> | null;
+    repoLabel?: BranchRepoLabel | null;
     chatOpen?: boolean;
     onChatOpenChange?: (open: boolean) => void;
     /** Suggested next steps to show as action buttons at the bottom. */

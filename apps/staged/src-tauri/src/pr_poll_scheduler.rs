@@ -420,6 +420,12 @@ impl PrPollScheduler {
         self.notify.notify_one();
     }
 
+    /// Whether a `refresh_now` nudge for the project is waiting for a tick.
+    #[cfg(test)]
+    pub(crate) fn is_forced(&self, project_id: &str) -> bool {
+        self.state.lock().unwrap().forced.contains(project_id)
+    }
+
     /// Heartbeat for a client (WS connect / ping). Keeps it alive past the TTL.
     pub fn touch(&self, client_id: String) {
         let now = crate::store::now_timestamp();

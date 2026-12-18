@@ -11,8 +11,10 @@ use crate::git;
 use crate::store::{self, Store};
 use crate::{BranchWithWorkdir, PollWorkspaceResult};
 
+pub(crate) mod create_row;
 pub(crate) mod independent_cleanup;
 mod independent_worktree;
+mod missing_base;
 
 pub(crate) use independent_worktree::{
     create_independent_worktree, remove_independent_worktree, IndependentWorktree,
@@ -168,6 +170,7 @@ pub(crate) fn to_branch_with_workdir(
         branch_name: branch.branch_name,
         base_branch: branch.base_branch,
         pr_number: branch.pr_number,
+        head_repo: branch.head_repo,
         branch_type: branch.branch_type,
         workspace_name: branch.workspace_name,
         workstation_id,
@@ -189,6 +192,7 @@ pub(crate) fn to_branch_with_workdir(
         created_at: branch.created_at,
         updated_at: branch.updated_at,
         commit_count: None,
+        stack: None,
     }
 }
 
@@ -432,12 +436,7 @@ pub(crate) fn resolve_remote_branch_sync(store: &Arc<Store>, branch: &store::Bra
         return branch.branch_name.clone();
     }
     match store.get_workdir_for_branch(&branch.id) {
-        Ok(Some(wd)) if Path::new(&wd.path).exists() => git::upstream_branch_name(
-            Path::new(&wd.path),
-            &branch.branch_name,
-            &branch.base_branch,
-        ),
-        Ok(_) => branch.branch_name.clone(),
+        Ok(workdir) => origin_name_in_worktree(branch, workdir.as_ref().map(|wd| wd.path.as_str())),
         Err(e) => {
             log::warn!(
                 "Could not look up the worktree of '{}' to resolve its remote branch: {e}",
@@ -445,6 +444,22 @@ pub(crate) fn resolve_remote_branch_sync(store: &Arc<Store>, branch: &store::Bra
             );
             branch.branch_name.clone()
         }
+    }
+}
+
+/// [`resolve_remote_branch_sync`] for a caller that already has the path of
+/// the branch's worktree, `None` when it has none: the branch list, which
+/// reads every branch's worktree anyway. Up to two `git config` reads for a
+/// local branch whose worktree exists, and none otherwise.
+pub(crate) fn origin_name_in_worktree(branch: &store::Branch, worktree: Option<&str>) -> String {
+    if branch.branch_type == store::BranchType::Remote {
+        return branch.branch_name.clone();
+    }
+    match worktree.map(Path::new) {
+        Some(worktree) if worktree.exists() => {
+            git::upstream_branch_name(worktree, &branch.branch_name, &branch.base_branch)
+        }
+        _ => branch.branch_name.clone(),
     }
 }
 
@@ -990,22 +1005,23 @@ fn fallback_worktree_path_for(desired_path: &Path) -> Option<PathBuf> {
 
 /// Generate a unique local branch name by appending `-2`, `-3`, etc.
 /// Whether a PR branch's head lives in a fork rather than on origin: the
-/// `head_repo` the create-project flow records on the project repo when the
-/// PR's head repository is not the one being cloned.
+/// `head_repo` the create-project and add-repo flows record on the branch
+/// when the PR's head repository is not the one being cloned. It is the
+/// branch's own, so a sibling on the same project repo answers for itself.
 pub(crate) fn pr_head_is_in_fork(
     store: &Arc<Store>,
     branch: &store::Branch,
 ) -> Result<bool, String> {
+    let Some(head) = branch.head_repo.as_deref() else {
+        return Ok(false);
+    };
     let Some(repo_id) = &branch.project_repo_id else {
         return Ok(false);
     };
     let Some(repo) = store.get_project_repo(repo_id).map_err(|e| e.to_string())? else {
         return Ok(false);
     };
-    Ok(repo
-        .head_repo
-        .as_deref()
-        .is_some_and(|head| !head.eq_ignore_ascii_case(&repo.github_repo)))
+    Ok(!head.eq_ignore_ascii_case(&repo.github_repo))
 }
 
 /// Undo a worktree whose setup could not be completed, so the next attempt
@@ -1840,8 +1856,9 @@ pub async fn list_branches_by_project(
     .map_err(|e| format!("list_branches_by_project task failed: {e}"))?
 }
 
-/// The body of [`list_branches_for_project`]: store reads only, each taking
-/// and releasing the store lock on its own.
+/// The body of [`list_branches_for_project`]: store reads, each taking and
+/// releasing the store lock on its own, and the `git config` reads the stack
+/// links can need (see [`project_branches_with_workdirs`]).
 pub(crate) fn list_branches_for_project_impl(
     store: &Store,
     project_id: &str,
@@ -1855,35 +1872,52 @@ pub(crate) fn list_branches_for_project_impl(
 }
 
 /// A project's branches as the frontend lists them: each with its worktree
-/// path and its count of finalized commits. An unknown project has none.
-/// Shared by the one-project and all-projects lists, on both transports, so
-/// a branch reads the same whichever of them returned it.
+/// path, its count of finalized commits and its place in the project's
+/// stacks. An unknown project has none. Shared by the one-project and
+/// all-projects lists, on both transports, so a branch reads the same
+/// whichever of them returned it.
+///
+/// The list keeps the store's order, oldest first. The order branches are
+/// shown in is each branch's `stack.position`.
+///
+/// Store reads, plus `git config` reads in a project that has several
+/// branches of one repository with different bases (see
+/// [`crate::stack::inputs`]). Every caller is on the blocking pool.
 pub(crate) fn project_branches_with_workdirs(
     store: &Store,
     project_id: &str,
 ) -> Result<Vec<BranchWithWorkdir>, String> {
-    let branches = store
-        .list_branches_for_project(project_id)
-        .map_err(|e| e.to_string())?;
+    let default_branches = crate::stack::inputs::stored_default_branches(store);
+    project_branches_with_workdirs_given(store, project_id, &default_branches)
+}
 
+/// [`project_branches_with_workdirs`] with the repositories' default
+/// branches already read, so the all-projects list reads them once.
+pub(crate) fn project_branches_with_workdirs_given(
+    store: &Store,
+    project_id: &str,
+    default_branches: &crate::stack::DefaultBranches,
+) -> Result<Vec<BranchWithWorkdir>, String> {
     // NOTE: workstation IDs for remote branches are populated lazily by
     // poll_all_workspace_statuses (a single batched `ws_list` call) rather
     // than eagerly here. Eager per-workspace `ws_info` calls were serial and
     // each took ~1s, causing multi-second UI freezes on project load.
+    let listed = crate::stack::inputs::listed_project_branches(store, project_id)?;
 
     let commit_counts = store
         .count_finalized_commits_by_branch_for_project(project_id)
         .map_err(|e| e.to_string())?;
 
-    let mut result = Vec::with_capacity(branches.len());
-    for branch in branches {
-        let workdir = store
-            .get_workdir_for_branch(&branch.id)
-            .map_err(|e| e.to_string())?;
+    let mut stack_links =
+        crate::stack::inputs::project_stack_links(store, project_id, &listed, default_branches)?;
 
+    let mut result = Vec::with_capacity(listed.len());
+    for (branch, worktree_path) in listed {
         let count = commit_counts.get(&branch.id).copied().unwrap_or(0);
-        let mut bw = to_branch_with_workdir(branch, workdir.map(|w| w.path));
+        let stack = stack_links.remove(&branch.id);
+        let mut bw = to_branch_with_workdir(branch, worktree_path);
         bw.commit_count = Some(count);
+        bw.stack = stack;
         result.push(bw);
     }
     Ok(result)
@@ -1922,18 +1956,19 @@ pub async fn create_branch(
                 .map_err(|e| e.to_string())?,
         };
 
-        // Normalise to "origin/<branch>" so diffs and worktree creation always
+        // Create branch record only — no git worktree yet. The base is
+        // stored as "origin/<branch>" so diffs and worktree creation always
         // use the remote-tracking ref rather than a stale local branch.
-        let effective_base = if effective_base.starts_with("origin/") {
-            effective_base
-        } else {
-            format!("origin/{effective_base}")
-        };
-
-        // Create branch record only — no git worktree yet
-        let branch = store::Branch::new(&project_id, &branch_name, &effective_base)
-            .with_project_repo(&target_repo.id);
-        store.create_branch(&branch).map_err(|e| e.to_string())?;
+        let branch = create_row::create_branch_row(
+            &store,
+            create_row::NewBranchRow {
+                project_id: &project_id,
+                branch_name: &branch_name,
+                base_branch: &effective_base,
+                pr_number: None,
+                project_repo_id: Some(&target_repo.id),
+            },
+        )?;
 
         Ok(to_branch_with_workdir(branch, None))
     })
@@ -1952,12 +1987,76 @@ pub async fn create_branch(
 /// Kicks the branch's session queue once the worktree is linked: a session
 /// queued on an unprovisioned branch waits for exactly this, and every setup
 /// entry point (both transports, the project-setup pass, MCP) funnels here.
+///
+/// A worktree the setup did not adopt has its index refreshed and written
+/// back before it is linked ([`refresh_new_worktree_index`]).
 pub(crate) fn create_and_link_worktree<R: tauri::Runtime>(
     store: &Arc<Store>,
     app_handle: &tauri::AppHandle<R>,
     branch: &store::Branch,
     repo_path: &std::path::Path,
     desired_worktree_path: &std::path::Path,
+) -> Result<String, String> {
+    create_and_link_worktree_with(
+        store,
+        app_handle,
+        branch,
+        repo_path,
+        desired_worktree_path,
+        &refresh_new_worktree_index,
+    )
+}
+
+/// Write the refreshed index of a worktree that was just made, so the
+/// card's reads, which write nothing back (`git::state::NO_OPTIONAL_LOCKS`),
+/// start from an index that agrees with the files.
+///
+/// The refresh holds `.git/index.lock` while it runs, and a pipeline's
+/// rebase that starts meanwhile fails on that lock. Where
+/// [`create_and_link_worktree_with`] calls this, none can start:
+///
+/// - No branch has it yet. A local session, a pipeline's included, runs in
+///   the path of its branch's workdir row. That row is written after the
+///   refresh. Until then a start is refused with "No worktree for branch"
+///   (`resolve_branch_session_target`) and a queued row is held
+///   (`branch_waits_for_provisioning`). The kick that releases the queue is
+///   sent after the row is written.
+/// - The branch's prerun actions are started by the callers, after the
+///   setup has returned.
+///
+/// A worktree the setup adopted (`CheckedOutWorktree::adopted_existing`),
+/// which was there before the call, is not refreshed: the checks above say
+/// nothing of what its owner runs in it. Any other is. That is a worktree
+/// this call's `git worktree add` made, under the clone's worktree lock.
+/// It is also one a fallback took after that add failed
+/// (`create_worktree_with_fallback` and its sibling for an existing
+/// branch): the worktree then found for the branch in the project's
+/// directory, which the failed add left or another process made meanwhile.
+///
+/// The refresh waits for the next second to start, at most about 1 s, so
+/// the index it writes is newer than the checkout's files
+/// ([`git::refresh_worktree_index`]). It does not wait for a shell env.
+///
+/// A failure is logged and the setup goes on. The index is then as the
+/// checkout left it.
+fn refresh_new_worktree_index(worktree: &Path) {
+    if let Err(e) = git::refresh_worktree_index(worktree) {
+        log::warn!(
+            "Could not refresh the index of the new worktree '{}': {e}",
+            worktree.display()
+        );
+    }
+}
+
+/// [`create_and_link_worktree`] with the index refresh passed in, so a test
+/// can see when it runs and what the store holds while it does.
+fn create_and_link_worktree_with<R: tauri::Runtime>(
+    store: &Arc<Store>,
+    app_handle: &tauri::AppHandle<R>,
+    branch: &store::Branch,
+    repo_path: &std::path::Path,
+    desired_worktree_path: &std::path::Path,
+    refresh_new_index: &dyn Fn(&Path),
 ) -> Result<String, String> {
     // Serialize worktree creation per branch so that concurrent
     // `setup_worktree_sync` callers do not race.
@@ -2087,17 +2186,12 @@ pub(crate) fn create_and_link_worktree<R: tauri::Runtime>(
         }
     }
 
-    // If we picked a different local branch name, persist it. The branch on
-    // origin is not stored; the upstream set above carries it.
+    // If we picked a different local branch name, persist it on the branch.
+    // The branch on origin is not stored; the upstream set above carries it.
     if local_branch_name != branch.branch_name {
         store
             .update_branch_name(&branch.id, &local_branch_name)
             .map_err(|e| e.to_string())?;
-        if let Some(repo_id) = &branch.project_repo_id {
-            store
-                .update_project_repo_branch_name(&branch.project_id, repo_id, &local_branch_name)
-                .map_err(|e| e.to_string())?;
-        }
     }
 
     let worktree_str = worktree_path
@@ -2111,6 +2205,16 @@ pub(crate) fn create_and_link_worktree<R: tauri::Runtime>(
         .map_err(|e| e.to_string())?
         .into_iter()
         .find(|wd| wd.path == worktree_str);
+
+    // Before the worktree is linked, and only when the setup did not adopt
+    // it and no branch has its path: see `refresh_new_worktree_index` for
+    // which worktrees those are and why nothing can start in one now.
+    let linked_to_no_branch = !tracked_workdir
+        .as_ref()
+        .is_some_and(|wd| wd.branch_id.is_some());
+    if !adopted_existing && linked_to_no_branch {
+        refresh_new_index(&worktree_path);
+    }
 
     match tracked_workdir {
         Some(wd) => match wd.branch_id.as_deref() {
@@ -2803,25 +2907,23 @@ fn plan_branch_move(
     }
 
     // A `project_repos` row can be shared by several branches, so it only
-    // travels when this branch is the last one on it.
+    // travels when this branch is the last one on it. "On it" is counted by
+    // the row, as the store's guard counts when the move is written, and
+    // not among the source project's branches: a branch of another project
+    // that points at the row shares it too. Counted by project, such a row
+    // was planned as carried and refused by the guard on every attempt.
     let placement = match &source_repo {
         Some(repo) => {
             let shared = store
-                .list_branches_for_project(&source_project.id)
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .any(|b| {
-                    b.id != branch.id && b.project_repo_id.as_deref() == Some(repo.id.as_str())
-                });
+                .repo_row_has_another_branch(&repo.id, &branch.id)
+                .map_err(|e| e.to_string())?;
             if shared {
                 let mut clone = store::ProjectRepo::new(
                     target_project_id,
                     &repo.github_repo,
-                    &repo.branch_name,
                     repo.subpath.clone(),
                 );
                 clone.reason = repo.reason.clone();
-                clone.head_repo = repo.head_repo.clone();
                 store::RepoPlacement::Clone(clone)
             } else {
                 store::RepoPlacement::Reparent {
@@ -2835,7 +2937,6 @@ fn plan_branch_move(
         None => store::RepoPlacement::Clone(store::ProjectRepo::new(
             target_project_id,
             &github_repo,
-            &branch.branch_name,
             subpath.clone(),
         )),
     };
@@ -2947,6 +3048,26 @@ fn apply_branch_move(
     branch_id: &str,
     target_project_id: &str,
 ) -> Result<store::Project, String> {
+    apply_branch_move_with(store, branch_id, target_project_id, &|repo, from, to| {
+        git::move_worktree(repo, from, to).map_err(|e| e.to_string())
+    })
+}
+
+/// [`apply_branch_move`], with the relocation of the worktree passed in as
+/// `move_worktree(clone, from, to)`.
+///
+/// The launch lock keeps sessions off the branch. It does not keep a branch
+/// from being added to the repo row, or a sibling from being deleted from
+/// it, while the worktree is relocated: neither holds that lock. The plan's
+/// choice of repo row is therefore checked again by the transaction (see
+/// [`store::RepoPlacement`]), and a move it refuses puts the worktree back,
+/// like any other failed transaction.
+fn apply_branch_move_with(
+    store: &Arc<Store>,
+    branch_id: &str,
+    target_project_id: &str,
+    move_worktree: &dyn Fn(&Path, &Path, &Path) -> Result<(), String>,
+) -> Result<store::Project, String> {
     let launch_lock = crate::session_commands::branch_session_launch_lock_for(branch_id);
     let _guard = launch_lock.lock().unwrap();
 
@@ -2969,7 +3090,7 @@ fn apply_branch_move(
     if let Some(wd) = &mv.workdir {
         let old_path = Path::new(&wd.old_path);
         if old_path.exists() {
-            git::move_worktree(&repo_path, old_path, Path::new(&wd.new_path))
+            move_worktree(&repo_path, old_path, Path::new(&wd.new_path))
                 .map_err(|e| format!("Failed to move worktree: {e}"))?;
             moved_on_disk = true;
         }
@@ -2979,7 +3100,7 @@ fn apply_branch_move(
         // Disk and database have to agree, so undo the half that landed.
         if let (true, Some(wd)) = (moved_on_disk, &mv.workdir) {
             if let Err(revert) =
-                git::move_worktree(&repo_path, Path::new(&wd.new_path), Path::new(&wd.old_path))
+                move_worktree(&repo_path, Path::new(&wd.new_path), Path::new(&wd.old_path))
             {
                 log::warn!(
                     "Failed to move worktree for branch {branch_id} back to {}: {revert}",
@@ -3150,7 +3271,8 @@ pub(crate) fn rename_local_branch(
     record_branch_rename(store, branch, new_name)
 }
 
-/// Store the new local name for `branch` (and its project-repo row, if any).
+/// Store the new local name for `branch`. Its project-repo row is not
+/// written: the row can hold other branches, and it carries no branch name.
 pub(crate) fn record_branch_rename(
     store: &Arc<Store>,
     branch: &store::Branch,
@@ -3159,13 +3281,7 @@ pub(crate) fn record_branch_rename(
     crate::project_transfer::ensure_branch_not_transferring(&branch.id)?;
     store
         .update_branch_name(&branch.id, new_name)
-        .map_err(|e| e.to_string())?;
-    if let Some(repo_id) = &branch.project_repo_id {
-        store
-            .update_project_repo_branch_name(&branch.project_id, repo_id, new_name)
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+        .map_err(|e| e.to_string())
 }
 
 /// Parse a git/gh progress line into a phase name and percentage.
@@ -3268,7 +3384,20 @@ pub(crate) fn setup_worktree_sync<R: tauri::Runtime>(
         &repo_slug,
         &branch.branch_name,
         &branch.base_branch,
-    )?;
+    )
+    .map_err(|fetch_err| {
+        // The fetch of the branch itself is best-effort, so a ref origin
+        // does not have is the base.
+        if is_missing_remote_ref_fetch_error(&fetch_err) {
+            log::warn!(
+                "The base of '{}' is not on origin of '{repo_slug}': {fetch_err}",
+                branch.branch_name
+            );
+            missing_base::base_not_on_origin(store, &branch, &repo_slug)
+        } else {
+            fetch_err
+        }
+    })?;
     let desired_worktree_path =
         crate::git::project_worktree_path_for(&branch.project_id, &repo_slug, &branch.branch_name)
             .map_err(|e| e.to_string())?;
@@ -3752,10 +3881,9 @@ mod tests {
         let repo = store::ProjectRepo::new(
             &project.id,
             "block/builderbot",
-            "feature",
             Some("apps/staged".to_string()),
         );
-        store.create_project_repo(&repo).unwrap();
+        store.create_project_repo(&repo, "feature").unwrap();
         let branch = store::Branch::new_remote(&project.id, "feature", "main", "ws-1")
             .with_project_repo(&repo.id);
 
@@ -3829,10 +3957,9 @@ mod tests {
         let repo = store::ProjectRepo::new(
             &project.id,
             "block/builderbot",
-            "feature",
             Some("apps/staged".to_string()),
         );
-        store.create_project_repo(&repo).unwrap();
+        store.create_project_repo(&repo, "feature").unwrap();
 
         let branch = store::Branch::new(&project.id, "feature", "main").with_project_repo(&repo.id);
         let working_dir = local_branch_session_working_dir(
@@ -3896,10 +4023,9 @@ mod tests {
         let repo = store::ProjectRepo::new(
             &project.id,
             "block/builderbot",
-            "feature",
             Some("apps/staged".to_string()),
         );
-        store.create_project_repo(&repo).unwrap();
+        store.create_project_repo(&repo, "feature").unwrap();
         let branch = store::Branch::new_remote(&project.id, "feature", "main", "ws-1")
             .with_project_repo(&repo.id);
 
@@ -3923,8 +4049,8 @@ mod tests {
         let store = Store::in_memory().unwrap();
         let project = store::Project::new("squareup/g2");
         store.create_project(&project).unwrap();
-        let repo = store::ProjectRepo::new(&project.id, "squareup/g2", "feature", None);
-        store.create_project_repo(&repo).unwrap();
+        let repo = store::ProjectRepo::new(&project.id, "squareup/g2", None);
+        store.create_project_repo(&repo, "feature").unwrap();
         let branch = store::Branch::new_remote(&project.id, "feature", "main", "ws-1")
             .with_project_repo(&repo.id);
 
@@ -4356,8 +4482,8 @@ mod tests {
         store.create_project(&source).unwrap();
         store.create_project(&target).unwrap();
 
-        let repo = store::ProjectRepo::new(&source.id, "acme/widgets", "feature", None).primary();
-        store.create_project_repo(&repo).unwrap();
+        let repo = store::ProjectRepo::new(&source.id, "acme/widgets", None).primary();
+        store.create_project_repo(&repo, "feature").unwrap();
         let branch =
             store::Branch::new(&source.id, "feature", "origin/main").with_project_repo(&repo.id);
         store.create_branch(&branch).unwrap();
@@ -4405,6 +4531,52 @@ mod tests {
         }
     }
 
+    /// A branch can be left pointing at another project's repo row: by the
+    /// window between an add's read of the row and its write, or by a build
+    /// from before the move guarded its placement. The store's guard counts
+    /// every branch on the row. The plan counted the source project's
+    /// branches only, so for either branch on such a row it chose to carry
+    /// the row, and the guard refused the move every time it was made. The
+    /// plan counts as the guard does, and each branch moves with a clone.
+    #[test]
+    fn plan_move_clones_a_repo_row_a_branch_of_another_project_points_at() {
+        // Each branch in turn: the row's own project's, and the stray one.
+        for move_the_stray in [false, true] {
+            let f = move_fixture();
+            let elsewhere = store::Project::named("elsewhere");
+            f.store.create_project(&elsewhere).unwrap();
+            let stray = store::Branch::new(&elsewhere.id, "stray", "origin/main")
+                .with_project_repo(&f.repo.id);
+            f.store.create_branch(&stray).unwrap();
+            let (moved, stays) = if move_the_stray {
+                (&stray, &f.branch)
+            } else {
+                (&f.branch, &stray)
+            };
+
+            let plan = plan_branch_move(&f.store, &moved.id, &f.target.id).unwrap();
+
+            let clone = match &plan.mv.repo {
+                store::RepoPlacement::Clone(repo) => repo.clone(),
+                other => panic!("expected a cloned repo row, got {other:?}"),
+            };
+            assert_eq!(clone.github_repo, "acme/widgets");
+            assert_eq!(clone.project_id, f.target.id);
+
+            // The move the plan describes is one the store takes.
+            f.store.move_branch_to_project(&plan.mv).unwrap();
+            let landed = f.store.get_branch(&moved.id).unwrap().unwrap();
+            assert_eq!(landed.project_id, f.target.id);
+            assert_eq!(landed.project_repo_id.as_deref(), Some(clone.id.as_str()));
+            // The row stays where it was, with the other branch on it.
+            let row = f.store.get_project_repo(&f.repo.id).unwrap().unwrap();
+            assert_eq!(row.project_id, f.source.id);
+            let other = f.store.get_branch(&stays.id).unwrap().unwrap();
+            assert_eq!(other.project_id, stays.project_id);
+            assert_eq!(other.project_repo_id.as_deref(), Some(f.repo.id.as_str()));
+        }
+    }
+
     /// A NULL `project_repo_id` would resolve to the *destination's* primary
     /// repo after the move, so the plan materializes a row instead.
     #[test]
@@ -4418,7 +4590,7 @@ mod tests {
         match plan.mv.repo {
             store::RepoPlacement::Clone(repo) => {
                 assert_eq!(repo.github_repo, "acme/widgets");
-                assert_eq!(repo.branch_name, "legacy");
+                assert_eq!(repo.project_id, f.target.id);
             }
             other => panic!("expected a materialized repo row, got {other:?}"),
         }
@@ -4455,9 +4627,10 @@ mod tests {
         assert!(err.contains("remote workspace"), "unexpected error: {err}");
 
         // …and the same when the branch is leaving a remote project.
-        let remote_repo =
-            store::ProjectRepo::new(&remote.id, "acme/other", "feature", None).primary();
-        f.store.create_project_repo(&remote_repo).unwrap();
+        let remote_repo = store::ProjectRepo::new(&remote.id, "acme/other", None).primary();
+        f.store
+            .create_project_repo(&remote_repo, "feature")
+            .unwrap();
         let remote_branch = store::Branch::new(&remote.id, "feature", "origin/main")
             .with_project_repo(&remote_repo.id);
         f.store.create_branch(&remote_branch).unwrap();
@@ -4551,16 +4724,116 @@ mod tests {
         plan_branch_move(&f.store, &f.branch.id, &f.target.id).unwrap();
     }
 
+    // ── apply_branch_move: the plan against a row that changed since ────────
+
+    /// A worktree for the fixture's branch in a temp dir, and the moves
+    /// `apply_branch_move_with` asked for, as `(from, to)`.
+    struct MovedWorktree {
+        _dir: tempfile::TempDir,
+        path: String,
+        moves: std::cell::RefCell<Vec<(String, String)>>,
+    }
+
+    impl MovedWorktree {
+        fn for_branch(f: &MoveFixture) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("feature").to_string_lossy().to_string();
+            std::fs::create_dir_all(&path).unwrap();
+            f.store
+                .create_workdir(&store::Workdir::new(&f.source.id, &path).with_branch(&f.branch.id))
+                .unwrap();
+            Self {
+                _dir: dir,
+                path,
+                moves: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+
+        fn record(&self, from: &Path, to: &Path) {
+            self.moves.borrow_mut().push((
+                from.to_string_lossy().to_string(),
+                to.to_string_lossy().to_string(),
+            ));
+        }
+
+        /// Whether the worktree was moved out and then back to where it was.
+        fn was_put_back(&self) -> bool {
+            let moves = self.moves.borrow();
+            moves.len() == 2
+                && moves[0].0 == self.path
+                && moves[1] == (moves[0].1.clone(), self.path.clone())
+        }
+    }
+
+    /// The review's first order: the branch is alone on its repo row when
+    /// the move is planned, and a branch is added to the row while the
+    /// worktree is being relocated. Carrying the row across would leave the
+    /// added branch in the source project on the target's repo row. The move
+    /// is refused, nothing is re-parented and the worktree is put back.
+    #[test]
+    fn a_branch_added_while_the_worktree_moves_refuses_the_move() {
+        let f = move_fixture();
+        let worktree = MovedWorktree::for_branch(&f);
+        let added = store::Branch::new(&f.source.id, "added-meanwhile", "origin/main")
+            .with_project_repo(&f.repo.id);
+
+        let err = apply_branch_move_with(&f.store, &f.branch.id, &f.target.id, &|_, from, to| {
+            worktree.record(from, to);
+            if f.store.get_branch(&added.id).unwrap().is_none() {
+                // What `add_project_branch` writes, on no lock the move holds.
+                f.store.create_branch(&added).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap_err();
+
+        assert_eq!(err, store::STALE_PLACEMENT);
+        assert!(worktree.was_put_back(), "{:?}", worktree.moves.borrow());
+        // The repo row is still the source's, and both branches are on it
+        // there. Neither is left on another project's row.
+        let repo = f.store.get_project_repo(&f.repo.id).unwrap().unwrap();
+        assert_eq!(repo.project_id, f.source.id);
+        for id in [&f.branch.id, &added.id] {
+            let branch = f.store.get_branch(id).unwrap().unwrap();
+            assert_eq!(branch.project_id, f.source.id);
+            assert_eq!(branch.project_repo_id.as_deref(), Some(f.repo.id.as_str()));
+        }
+        assert!(f.store.list_project_repos(&f.target.id).unwrap().is_empty());
+        assert_eq!(
+            f.store
+                .get_workdir_for_branch(&f.branch.id)
+                .unwrap()
+                .unwrap()
+                .path,
+            worktree.path
+        );
+
+        // Made again, the move sees the sibling and clones the row for the
+        // moved branch, leaving the source's row to the added one.
+        apply_branch_move_with(&f.store, &f.branch.id, &f.target.id, &|_, _, _| Ok(())).unwrap();
+        let moved = f.store.get_branch(&f.branch.id).unwrap().unwrap();
+        assert_eq!(moved.project_id, f.target.id);
+        assert_ne!(moved.project_repo_id.as_deref(), Some(f.repo.id.as_str()));
+        let stayed = f.store.get_branch(&added.id).unwrap().unwrap();
+        assert_eq!(stayed.project_repo_id.as_deref(), Some(f.repo.id.as_str()));
+        assert_eq!(
+            f.store
+                .get_project_repo(&f.repo.id)
+                .unwrap()
+                .unwrap()
+                .project_id,
+            f.source.id
+        );
+    }
+
     #[test]
     fn plan_move_rejects_a_destination_that_already_has_the_repo() {
         let f = move_fixture();
         f.store
-            .create_project_repo(&store::ProjectRepo::new(
-                &f.target.id,
-                "acme/widgets",
+            .create_project_repo(
+                &store::ProjectRepo::new(&f.target.id, "acme/widgets", None),
                 "main",
-                None,
-            ))
+            )
             .unwrap();
 
         let err = plan_branch_move(&f.store, &f.branch.id, &f.target.id).unwrap_err();
@@ -4577,12 +4850,10 @@ mod tests {
     fn plan_move_treats_a_null_and_an_empty_subpath_as_the_same_repo() {
         let f = move_fixture();
         f.store
-            .create_project_repo(&store::ProjectRepo::new(
-                &f.target.id,
-                "acme/widgets",
+            .create_project_repo(
+                &store::ProjectRepo::new(&f.target.id, "acme/widgets", Some(String::new())),
                 "main",
-                Some(String::new()),
-            ))
+            )
             .unwrap();
 
         let err = plan_branch_move(&f.store, &f.branch.id, &f.target.id).unwrap_err();
@@ -5489,6 +5760,106 @@ mod upstream_tracking_tests {
         assert_eq!(kicker.flushed(), vec![branch.id.clone()]);
     }
 
+    /// The index refresh of a new worktree holds `.git/index.lock`, so it
+    /// has to be over before a pipeline can start in the worktree. When it
+    /// runs the worktree is checked out and no branch has it: the branch has
+    /// no workdir row, which is what a session start is refused on and a
+    /// queued row is held on, and the queue has not been kicked. The row and
+    /// the kick come after it.
+    #[test]
+    fn a_new_worktrees_index_is_refreshed_before_anything_can_start_in_it() {
+        let (_origin, clone, _stale) = clone_of_origin(false);
+        let (store, project) = store_with_project();
+        let branch = store::Branch::new(&project.id, "feature-new", "main");
+        store.create_branch(&branch).unwrap();
+        let app = mock_app();
+        let kicker = Arc::new(crate::session_queue::BranchQueueKicker::recording());
+        app.manage(Arc::clone(&kicker));
+        let worktrees = TempDir::new("worktrees");
+        let desired = worktrees.path().join("feature-new");
+
+        let refreshed: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let refresh = |worktree: &Path| {
+            assert_eq!(head_branch(worktree), "feature-new");
+            assert!(store.get_workdir_for_branch(&branch.id).unwrap().is_none());
+            assert!(
+                crate::session_commands::branch_waits_for_provisioning(&store, &branch).unwrap()
+            );
+            assert!(kicker.kicked_branches().is_empty());
+            assert!(kicker.flushed().is_empty());
+            refreshed.lock().unwrap().push(worktree.to_path_buf());
+        };
+
+        let linked = create_and_link_worktree_with(
+            &store,
+            app.handle(),
+            &branch,
+            clone.path(),
+            &desired,
+            &refresh,
+        )
+        .unwrap();
+
+        assert_eq!(*refreshed.lock().unwrap(), vec![PathBuf::from(&linked)]);
+        let workdir = store.get_workdir_for_branch(&branch.id).unwrap().unwrap();
+        assert_eq!(workdir.path, linked);
+        assert!(!crate::session_commands::branch_waits_for_provisioning(&store, &branch).unwrap());
+        assert_eq!(kicker.kicked_branches(), vec![branch.id.clone()]);
+
+        // A worktree that is linked is one a pipeline can be starting in:
+        // the fast path refreshes nothing.
+        create_and_link_worktree_with(
+            &store,
+            app.handle(),
+            &branch,
+            clone.path(),
+            &desired,
+            &refresh,
+        )
+        .unwrap();
+        assert_eq!(refreshed.lock().unwrap().len(), 1);
+    }
+
+    /// A worktree that was there before the setup is linked as it is. What
+    /// its owner runs in it is not known, so its index is not refreshed.
+    #[test]
+    fn a_worktree_that_was_already_there_is_not_refreshed() {
+        let (_origin, clone, _stale) = clone_of_origin(false);
+        let (store, project) = store_with_project();
+        let branch = store::Branch::new(&project.id, "feature-new", "main");
+        store.create_branch(&branch).unwrap();
+        let app = mock_app();
+        let base = TempDir::new("worktree-base");
+        let _elsewhere = git::worktree_seams::worktrees_under(&base.path().canonicalize().unwrap());
+        let desired = git::project_worktree_root_for(&project.id)
+            .unwrap()
+            .join("feature-new");
+        std::fs::create_dir_all(desired.parent().unwrap()).unwrap();
+        git(
+            clone.path(),
+            &[
+                "worktree",
+                "add",
+                desired.to_str().unwrap(),
+                "-b",
+                "feature-new",
+                "origin/main",
+            ],
+        );
+
+        let linked = create_and_link_worktree_with(
+            &store,
+            app.handle(),
+            &branch,
+            clone.path(),
+            &desired,
+            &|worktree: &Path| panic!("refreshed {}", worktree.display()),
+        )
+        .unwrap();
+
+        assert_eq!(PathBuf::from(linked), desired);
+    }
+
     /// A workspace reaching `Running` asks for the replies held while it
     /// was starting, as it kicks; any other write does neither.
     #[test]
@@ -5828,13 +6199,12 @@ mod upstream_tracking_tests {
     fn a_fork_pr_worktree_tracks_nothing_even_when_origin_has_the_same_name() {
         let (origin, clone, _stale) = clone_of_origin(false);
         let (store, project) = store_with_project();
-        let mut repo =
-            store::ProjectRepo::new(&project.id, "acme/widgets", "feature-x", None).primary();
-        repo.head_repo = Some("fork-owner/widgets".to_string());
-        store.create_project_repo(&repo).unwrap();
+        let repo = store::ProjectRepo::new(&project.id, "acme/widgets", None).primary();
+        store.create_project_repo(&repo, "feature-x").unwrap();
         let branch = store::Branch::new(&project.id, "feature-x", "main")
             .with_pr(7)
-            .with_project_repo(&repo.id);
+            .with_project_repo(&repo.id)
+            .with_head_repo(Some("fork-owner/widgets".to_string()));
         store.create_branch(&branch).unwrap();
         assert!(git::remote_branch_exists(clone.path(), "feature-x").unwrap());
 
@@ -5865,22 +6235,24 @@ mod upstream_tracking_tests {
     fn a_head_repo_is_a_fork_only_when_it_differs_from_the_repo() {
         let (store, project) = store_with_project();
         // One repo slug per case: a repo can be attached to a project once.
-        let repo_with = |github_repo: &str, head_repo: Option<&str>| {
-            let mut repo = store::ProjectRepo::new(&project.id, github_repo, "feature-x", None);
-            repo.head_repo = head_repo.map(str::to_string);
-            store.create_project_repo(&repo).unwrap();
+        let branch_with = |github_repo: &str, head_repo: Option<&str>| {
+            let repo = store::ProjectRepo::new(&project.id, github_repo, None);
+            store.create_project_repo(&repo, "feature-x").unwrap();
             store::Branch::new(&project.id, "feature-x", "main")
                 .with_pr(7)
                 .with_project_repo(&repo.id)
+                .with_head_repo(head_repo.map(str::to_string))
         };
 
-        let fork = repo_with("acme/widgets", Some("fork-owner/widgets"));
+        let fork = branch_with("acme/widgets", Some("fork-owner/widgets"));
         assert!(pr_head_is_in_fork(&store, &fork).unwrap());
-        let same_repo = repo_with("acme/gadgets", Some("ACME/Gadgets"));
+        let same_repo = branch_with("acme/gadgets", Some("ACME/Gadgets"));
         assert!(!pr_head_is_in_fork(&store, &same_repo).unwrap());
-        let no_head_repo = repo_with("acme/gizmos", None);
+        let no_head_repo = branch_with("acme/gizmos", None);
         assert!(!pr_head_is_in_fork(&store, &no_head_repo).unwrap());
-        let no_repo = store::Branch::new(&project.id, "feature-x", "main").with_pr(7);
+        let no_repo = store::Branch::new(&project.id, "feature-x", "main")
+            .with_pr(7)
+            .with_head_repo(Some("fork-owner/widgets".to_string()));
         assert!(!pr_head_is_in_fork(&store, &no_repo).unwrap());
     }
 

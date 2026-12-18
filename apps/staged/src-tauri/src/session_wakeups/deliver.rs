@@ -19,10 +19,55 @@
 //! check-in that was moved on. The second decision and the claim are one
 //! store transaction, so nothing lands between them.
 //!
-//! The row is removed after the resume has been launched, not before. If the
-//! process dies in between, the row is still armed and the wake-up is
-//! delivered again after the turn it started; a second, redundant turn is
-//! the price of never losing one.
+//! The row is removed after the resume has been launched, not before, and
+//! not by the claim. If the process dies in between, the row is still armed:
+//! the session is ended as an app quit ends one, which a wake-up waits
+//! through (`evaluate::waiting_session_state`), and the wake-up is delivered
+//! after the session's next turn. If the process dies after the launch and
+//! before the removal, it is delivered again after the turn it started. A
+//! second, redundant turn is the price of never losing one.
+//!
+//! So the woken turn runs with the wake-up that started it still armed,
+//! until the removal has had its turn in the background lane, which is the
+//! lane that backs up under load. A turn that ends `completed` in that time
+//! reads as a turn that ends waiting, and is not recorded as the session's
+//! finish (`sessions.finished_at`, migration 0060). The removal is what
+//! records it (`Store::spend_session_wakeup_armed_at`): in one transaction
+//! it removes this arming and, if the session is `completed`, gives it the
+//! time that turn ended. What it can find:
+//!
+//! 1. The turn is still running. The arming goes and nothing is recorded;
+//!    the turn's end is recorded when it comes, with no wake-up armed.
+//! 2. The turn has ended `completed`. Its end was passed over as a wait, and
+//!    is recorded here.
+//! 3. The turn armed a new wake-up. That is another arming: it is kept, and
+//!    nothing is recorded, because the session is waiting again.
+//! 4. The turn, or the resume, failed. A failure is recorded when it
+//!    happens, wake-up or not, and not again here.
+//! 5. The user stopped the turn. The runner takes the wake-up away when a
+//!    stopped run ends (`super::run_ended`), which records nothing, and it
+//!    may get there before this removal or after it. The order matters only
+//!    for a Stop that landed once the turn's work was done, which leaves the
+//!    row `completed`:
+//!    - `cancelled`, the turn stopped mid-work: nothing is recorded in
+//!      either order. A stop is not a finish.
+//!    - `completed`, and the runner's removal came first: there is nothing
+//!      here to remove, and the turn is not recorded as a finish.
+//!    - `completed`, and this removal comes first: the turn is recorded as
+//!      a finish, here if it has already ended (case 2) and by the trigger
+//!      if it has not (case 1). That is what a late Stop is for a session
+//!      with no wake-up: the row cannot tell it from a turn nobody stopped.
+//! 6. The removal never runs, because the process died first. The row is
+//!    still armed and the wake-up is delivered again, as above.
+//!
+//! Every claim a delivery makes ends in that removal, the one that starts a
+//! landed independent commit session's implementation over included
+//! (`Store::claim_independent_session_restart`).
+//!
+//! A wake-up that is given up on, because its session cannot be resumed at
+//! all, is removed with no turn to follow. The turn that armed it was the
+//! session's last, so that removal records the session as finished at the
+//! time it is made (`Store::give_up_session_wakeup_armed_at`).
 
 use std::future::Future;
 use std::sync::Arc;
@@ -43,7 +88,8 @@ pub(crate) enum Delivery {
     Deferred(String),
     /// The session cannot be resumed at all (no agent conversation to load,
     /// or its working directory is gone). The row is removed: no later
-    /// attempt would go differently.
+    /// attempt would go differently. The session's last turn is then its
+    /// finish, and is recorded as one.
     NotResumable(String),
     /// The resume was claimed and then failed to prepare or launch. The
     /// session's row records the error; the wake-up is removed with it, as
@@ -96,7 +142,7 @@ where
     let claim = match claimed {
         Ok(Ok(Ok(claim))) => claim,
         Ok(Ok(Err(ContinueOutcome::NotResumable { reason }))) => {
-            remove(store, wakeup).await;
+            give_up(store, wakeup).await;
             return Delivery::NotResumable(reason);
         }
         Ok(Ok(Err(ContinueOutcome::Blocked { reason }))) => return Delivery::Deferred(reason),
@@ -109,29 +155,61 @@ where
         Err(e) => return Delivery::Errored(format!("the claim did not finish: {e}")),
     };
     let outcome = resume(claim, message).await;
-    remove(store, wakeup).await;
+    // Not before the resume has been launched: until then the row is what
+    // has the wake-up delivered again if this process does not get that far.
+    // The turn may be over by now, and this is what records its end.
+    spend(store, wakeup).await;
     match outcome {
         Ok(()) => Delivery::Delivered,
         Err(e) => Delivery::Failed(e),
     }
 }
 
-/// Remove the arming that was acted on. A wake-up the session has armed
+/// Remove the arming that was acted on, recording the end of the turn it
+/// started if that turn is already over
+/// (`Store::spend_session_wakeup_armed_at`). A wake-up the session has armed
 /// since (the woken turn can do so at once) has a later `created_at` and is
 /// kept.
-async fn remove(store: &Arc<Store>, wakeup: &SessionWakeup) {
+async fn spend(store: &Arc<Store>, wakeup: &SessionWakeup) {
+    let session_id = wakeup.session_id.clone();
+    let armed_at = wakeup.created_at;
+    let spent = {
+        let store = Arc::clone(store);
+        let session_id = session_id.clone();
+        store_blocking_background(move || {
+            store.spend_session_wakeup_armed_at(&session_id, armed_at)
+        })
+        .await
+    };
+    // Left armed, the row is decided again on the next pass: delivered a
+    // second time after the turn, or dropped with a session that failed.
+    match spent {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => log::warn!(
+            "[session_wakeups] could not remove the wake-up for session {session_id}: {e}"
+        ),
+        Err(e) => log::warn!(
+            "[session_wakeups] the wake-up for session {session_id} was not removed: {e}"
+        ),
+    }
+}
+
+/// Remove an arming that is given up on, because its session cannot be
+/// resumed. The turn that armed it was the session's last, and the removal
+/// records it as finished (`Store::give_up_session_wakeup_armed_at`).
+async fn give_up(store: &Arc<Store>, wakeup: &SessionWakeup) {
     let session_id = wakeup.session_id.clone();
     let armed_at = wakeup.created_at;
     let removed = {
         let store = Arc::clone(store);
         let session_id = session_id.clone();
         store_blocking_background(move || {
-            store.delete_session_wakeup_armed_at(&session_id, armed_at)
+            store.give_up_session_wakeup_armed_at(&session_id, armed_at)
         })
         .await
     };
-    // Left armed, the row is decided again on the next pass: delivered a
-    // second time after the turn, or dropped with a session that failed.
+    // Left armed, the row is decided again on the next pass, which gives up
+    // on it again.
     match removed {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => log::warn!(

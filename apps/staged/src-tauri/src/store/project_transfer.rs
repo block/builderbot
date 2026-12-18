@@ -36,8 +36,8 @@ pub enum BranchLanding {
 pub struct BranchTransfer {
     pub branch_id: String,
     /// The branch's name at the destination: its old name, or a de-duplicated
-    /// one when the destination's clone already used it. A new name is also
-    /// written to the branch's `project_repos` row, as a local rename is.
+    /// one when the destination's clone already used it. Only the branch row
+    /// takes a new name; its `project_repos` row is not touched.
     pub branch_name: String,
     pub landing: BranchLanding,
     /// The `working_dir` every session on the branch now records: the
@@ -135,23 +135,17 @@ impl Store {
                 )));
             }
 
-            let project_repo_id: Option<Option<String>> = tx
-                .query_row(
-                    "SELECT project_repo_id FROM branches WHERE id = ?1 AND project_id = ?2",
-                    params![branch.branch_id, transfer.project_id],
-                    |row| row.get(0),
-                )
-                .map(Some)
-                .or_else(|e| match e {
-                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                    e => Err(e),
-                })?;
-            let Some(project_repo_id) = project_repo_id else {
+            let in_project: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM branches WHERE id = ?1 AND project_id = ?2)",
+                params![branch.branch_id, transfer.project_id],
+                |row| row.get(0),
+            )?;
+            if !in_project {
                 return Err(StoreError(format!(
                     "Branch {} is not in project {}.",
                     branch.branch_id, transfer.project_id
                 )));
-            };
+            }
 
             tx.execute(
                 "UPDATE branches
@@ -168,13 +162,6 @@ impl Store {
                 ],
             )
             .map_err(|e| duplicate_branch_error(&e))?;
-            if let Some(repo_id) = &project_repo_id {
-                tx.execute(
-                    "UPDATE project_repos SET branch_name = ?1, updated_at = ?2
-                      WHERE id = ?3 AND project_id = ?4 AND branch_name IS NOT ?1",
-                    params![branch.branch_name, now, repo_id, transfer.project_id],
-                )?;
-            }
 
             // `workdirs` has no delete triggers: the old location's row can go.
             tx.execute(
@@ -266,8 +253,8 @@ mod tests {
     fn local_fixture(store: Store) -> Fixture {
         let project = Project::named("transfer").with_primary_repo("acme/widgets");
         store.create_project(&project).unwrap();
-        let repo = ProjectRepo::new(&project.id, "acme/widgets", "feature", None).primary();
-        store.create_project_repo(&repo).unwrap();
+        let repo = ProjectRepo::new(&project.id, "acme/widgets", None).primary();
+        store.create_project_repo(&repo, "feature").unwrap();
         let branch = Branch::new(&project.id, "feature", "origin/main").with_project_repo(&repo.id);
         store.create_branch(&branch).unwrap();
         store
@@ -380,8 +367,16 @@ mod tests {
             !branch.setup_complete,
             "prerun actions run at the destination"
         );
+        // The new name is the branch's. The repo row can hold other branches,
+        // so the transfer leaves it as it was attached.
+        assert_eq!(
+            f.store
+                .project_repo_first_branch_name(&f.repo.id)
+                .as_deref(),
+            Some("feature")
+        );
         let repo = f.store.get_project_repo(&f.repo.id).unwrap().unwrap();
-        assert_eq!(repo.branch_name, "feature-2");
+        assert_eq!(repo.updated_at, f.repo.updated_at, "the row is not written");
         let workdir = f
             .store
             .get_workdir_for_branch(&f.branch.id)

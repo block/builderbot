@@ -1,5 +1,6 @@
-//! What a control caller (`stagedctl`) asks of project creation and repo
-//! attachment, turned into the requests the shared bodies take.
+//! What a control caller (`stagedctl`) asks of project creation, repo
+//! attachment and adding a branch to an attached repo, turned into the
+//! requests the shared bodies take.
 //!
 //! A desktop form checks its fields as the user fills them in, then submits
 //! arguments the shared bodies trust. A control caller has no form and sends
@@ -17,17 +18,21 @@
 //! - A branch the same repo already has in the project is refused: its
 //!   checkout would fail in the background, where only the log would say so.
 //!   The shared body repeats this beside its write (`branch_in_use`).
+//! - A branch added to an attached repo is resolved against that repo: the
+//!   name, the pull request and the base. The repo row decides the
+//!   repository and the subpath, which were checked when it was attached.
 //!
 //! The pull request's description rides along as a [`PrNote`], which the
 //! shared bodies save once the rows exist. The forms write that note with a
 //! second command.
 //!
-//! Every lookup here blocks on `gh`, so the two entry points run on the
+//! Every lookup here blocks on `gh`, so the entry points run on the
 //! blocking pool. They write nothing: a request dropped while they wait
 //! leaves no trace.
 
 use std::sync::Arc;
 
+use super::add_branch::{repo_of_local_project, AddProjectBranchRequest};
 use super::add_repo::AddProjectRepoRequest;
 use super::branch_in_use::{ensure_branch_is_free, BranchAsk};
 use super::create::{ensure_a_name_is_free, required_name, CreateProjectRequest, ProjectCreator};
@@ -69,6 +74,22 @@ pub(crate) struct ControlAddRepo {
     pub reason: Option<String>,
 }
 
+/// What a control caller asks for when adding a branch to a repository the
+/// project already has.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ControlAddBranch {
+    /// The repo row the branch goes on.
+    pub project_repo_id: String,
+    /// An existing branch of the repository or a new name, as the caller
+    /// typed it. Required unless a pull request brings its own.
+    pub branch_name: Option<String>,
+    /// A pull request to check out. A `branch_name` given with it must be
+    /// its head branch.
+    pub pr_number: Option<u64>,
+    /// The branch a new branch starts from, when the caller chooses one.
+    pub base: Option<String>,
+}
+
 /// Check a control caller's create-project request and fill it in. See
 /// [`create_project_request`] for the rules.
 pub(crate) async fn control_create_project_request(
@@ -95,6 +116,24 @@ pub(crate) async fn control_add_repo_request(
 ) -> Result<AddProjectRepoRequest, String> {
     tauri::async_runtime::spawn_blocking(move || {
         add_repo_request(&GitHubCli, &store, &project_id, ask)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Check a control caller's add-branch request and fill it in. See
+/// [`add_branch_request`] for the rules.
+///
+/// The project session's `add_repo_branch` tool resolves its request here
+/// too: an agent's call is typed like a control caller's, with no form to
+/// have checked it.
+pub(crate) async fn control_add_branch_request(
+    store: Arc<Store>,
+    project_id: String,
+    ask: ControlAddBranch,
+) -> Result<AddProjectBranchRequest, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        add_branch_request(&GitHubCli, &store, &project_id, ask)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -206,6 +245,94 @@ fn add_repo_request(
         head_repo: resolved.head_repo,
         pr_note,
         refuse_branch_in_use: true,
+    })
+}
+
+/// The add-branch request a control caller's ask becomes: the branch
+/// resolved against the repository the repo row names.
+///
+/// What needs no lookup is refused first: a repo row that is not the
+/// project's, a remote project, a request that names neither a branch nor a
+/// pull request, and a branch name the repository plainly has in the
+/// project already. A pull request given by number alone is judged at the
+/// write, once its head branch is known. Every request is: the shared body
+/// refuses a branch in use under the lock it writes under.
+///
+/// The repository is the repo row's and not the caller's to name. A pull
+/// request that GitHub has only in the repository this one was forked from
+/// is refused: its branch can be fetched from that repository alone, which
+/// is another one to attach.
+fn add_branch_request(
+    host: &dyn RepoHost,
+    store: &Store,
+    project_id: &str,
+    ask: ControlAddBranch,
+) -> Result<AddProjectBranchRequest, String> {
+    let ControlAddBranch {
+        project_repo_id,
+        branch_name,
+        pr_number,
+        base,
+    } = ask;
+    let repo = repo_of_local_project(store, project_id, &project_repo_id)?;
+    let branch_name = branch_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(ToOwned::to_owned);
+    match (&branch_name, pr_number) {
+        (None, None) => {
+            return Err(format!(
+                "Give a branch name or a pull request: '{}' already has a branch in this \
+                 project, so a new one cannot take the project's name.",
+                repo.github_repo
+            ));
+        }
+        (Some(branch), _) => ensure_branch_is_free(
+            store,
+            project_id,
+            &BranchAsk {
+                github_repo: &repo.github_repo,
+                branch,
+                pr_number,
+            },
+        )?,
+        (None, Some(_)) => {}
+    }
+
+    let resolved = resolve_repo_spec(
+        host,
+        RepoSpecRequest {
+            github_repo: repo.github_repo.clone(),
+            // The repo row's subpath was checked when it was attached, and
+            // a monorepo's root was accepted then.
+            subpath: None,
+            allow_monorepo_root: true,
+            branch_name,
+            pr_number,
+            base,
+        },
+    )?;
+    if let Some(pr) = &resolved.pull_request {
+        if !resolved.github_repo.eq_ignore_ascii_case(&repo.github_repo) {
+            return Err(format!(
+                "Pull request #{} is in '{}', not in '{}', the repository the branch would \
+                 be added to. Add '{}' to the project to check it out.",
+                pr.number, resolved.github_repo, repo.github_repo, resolved.github_repo
+            ));
+        }
+    }
+    let pr_note = pr_note(&resolved);
+    let branch_name = resolved
+        .branch_name
+        .ok_or_else(|| "The branch to add could not be resolved.".to_string())?;
+    Ok(AddProjectBranchRequest {
+        project_repo_id,
+        branch_name,
+        pr_number: resolved.pull_request.map(|pr| pr.number),
+        default_branch: resolved.base,
+        head_repo: resolved.head_repo,
+        pr_note,
     })
 }
 

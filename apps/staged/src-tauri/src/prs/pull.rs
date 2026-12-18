@@ -72,7 +72,9 @@ pub(super) enum PullDisposition {
 /// git action could start against the same worktree mid-merge. No
 /// `session-status-changed` event is emitted for it: the caller awaits the pull and
 /// reports the outcome itself, so an event would double-report a failure and spin
-/// the project tile for what is usually an instant operation.
+/// the project tile for what is usually an instant operation. Its end is still a
+/// top-level session finishing on the branch, which the "Last updated" project
+/// sort reads, so [`finish_immediate_pull_session`] announces that much.
 ///
 /// No provider is recorded either: every pull step aborts on failure, so the
 /// pipeline never hands off to an agent.
@@ -146,8 +148,20 @@ fn immediate_pull_working_dir(store: &Arc<Store>, branch_id: &str) -> PathBuf {
 /// The marker never went through the session runner, so nothing else will end it.
 /// The completion reason matches the pipeline path: the work ran to its conclusion
 /// either way, only the outcome differs.
+///
+/// Either outcome records a finish (`sessions.finished_at`), and the marker is a
+/// top-level session on the branch, so the project's last activity moves with it
+/// (see `store::project_activity`). With no `session-status-changed` for the
+/// marker, a client sorting by "Last updated" would keep its old order: a failed
+/// checkout check changes nothing else a client hears about, and the client that
+/// asked reloads the timeline only when the pull succeeds. So the write, once it
+/// lands, is followed by `project-activity-changed`, which only the activity
+/// read listens to. A write that finds the row no longer `running` recorded
+/// nothing and announces nothing: the row's end was another writer's, and
+/// theirs to announce.
 pub(super) fn finish_immediate_pull_session(
     store: &Arc<Store>,
+    app_handle: &tauri::AppHandle<impl tauri::Runtime>,
     session_id: &str,
     error: Option<&str>,
 ) {
@@ -157,13 +171,15 @@ pub(super) fn finish_immediate_pull_session(
         store::SessionStatus::Completed
     };
 
-    if let Err(e) = store.transition_from_running(
+    match store.transition_from_running(
         session_id,
         status,
         error,
         Some(&store::CompletionReason::TurnComplete),
     ) {
-        log::warn!("[prs] Failed to finish immediate pull session {session_id}: {e}");
+        Ok(true) => crate::project_activity::announce_project_activity_changed(app_handle),
+        Ok(false) => {}
+        Err(e) => log::warn!("[prs] Failed to finish immediate pull session {session_id}: {e}"),
     }
 }
 
@@ -190,6 +206,7 @@ pub(crate) async fn pull_or_queue_branch_for_branch(
     pull_or_queue_branch_with(
         store,
         registry,
+        app_handle.clone(),
         branch_id,
         // The fast-forward merges into whatever the clone has checked out,
         // so a remote clone is read to be on the branch first, like a
@@ -229,10 +246,12 @@ pub(crate) async fn pull_or_queue_branch_for_branch(
 /// [`pull_or_queue_branch_for_branch`] with the checkout check, the pull
 /// itself and the after-release hook injected, so a test can stand in a pull
 /// that blocks. `verify` is given the marker session's id and runs before
-/// the pull; its error is the pull's.
+/// the pull; its error is the pull's. `app_handle` is where the marker's end
+/// is announced (see [`finish_immediate_pull_session`]).
 pub(super) async fn pull_or_queue_branch_with<V>(
     store: Arc<Store>,
     registry: Arc<session_runner::SessionRegistry>,
+    app_handle: tauri::AppHandle<impl tauri::Runtime>,
     branch_id: String,
     verify: impl FnOnce(String) -> V + Send + 'static,
     pull: impl FnOnce() -> Result<(), String> + Send + 'static,
@@ -270,6 +289,7 @@ where
 
         finish_immediate_pull_session(
             &store,
+            &app_handle,
             &session_id,
             pulled.as_ref().err().map(String::as_str),
         );

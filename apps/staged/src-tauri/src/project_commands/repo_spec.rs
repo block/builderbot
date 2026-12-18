@@ -484,7 +484,7 @@ fn branch_on_origin(base: &str) -> &str {
     base.strip_prefix("origin/").unwrap_or(base)
 }
 
-fn invalid_branch_name(name: &str, rule: &str) -> String {
+pub(super) fn invalid_branch_name(name: &str, rule: &str) -> String {
     format!("'{name}' is not a valid branch name: {rule}.")
 }
 

@@ -900,6 +900,7 @@ fn only_an_independent_sessions_prompt_carries_the_implementation_guidance() {
             None,
             "",
             independent_base_sha,
+            None,
         )
     };
 

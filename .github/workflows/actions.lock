@@ -18,13 +18,13 @@ workflows:
     '.github/workflows/penpal-release.yml':
         - 'actions/checkout@v6.1.0'
         - 'actions/create-github-app-token@v1.12.0'
-        - 'actions/download-artifact@v4.3.0'
-        - 'actions/upload-artifact@v4.6.2'
+        - 'actions/download-artifact@v8.0.2'
+        - 'actions/upload-artifact@v7.0.2'
         - 'cashapp/activate-hermit@v1.1.6'
         - 'swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32'
     '.github/workflows/staged-ci.yml':
         - 'actions/checkout@v6.1.0'
-        - 'awalsh128/cache-apt-pkgs-action@v1.6.3'
+        - 'awalsh128/cache-apt-pkgs-action@v2.0.4'
         - 'cashapp/activate-hermit@v1.1.6'
         - 'dorny/paths-filter@v4.0.3'
         - 'swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32'
@@ -52,29 +52,21 @@ dependencies:
         commit: 'sha1-d72941d797fd3113feb6b93fd0dec494b13a2547'
         owner_id: 44036562
         repo_id: 642580244
-    'actions/download-artifact@v4.3.0':
-        ref: 'v4.3.0'
-        commit: 'sha1-d3f86a106a0bac45b974a628896c90dbdf5c8093'
+    'actions/download-artifact@v8.0.2':
+        ref: 'v8.0.2'
+        commit: 'sha1-9000827ccba6bdab643e8b6fd33ac0654aef8333'
         owner_id: 44036562
         repo_id: 192626254
-    'actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f':
-        ref: 'v7.0.0'
-        commit: 'sha1-bbbca2ddaa5d8feaa63e36b76fdaad77386f024f'
+    'actions/upload-artifact@v7.0.2':
+        ref: 'v7.0.2'
+        commit: 'sha1-cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         owner_id: 44036562
         repo_id: 192625955
-    'actions/upload-artifact@v4.6.2':
-        ref: 'v4.6.2'
-        commit: 'sha1-ea165f8d65b6e75b540449e92b4886f43607fa02'
-        owner_id: 44036562
-        repo_id: 192625955
-    'awalsh128/cache-apt-pkgs-action@v1.6.3':
-        ref: 'v1.6.3'
-        commit: 'sha1-553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9'
+    'awalsh128/cache-apt-pkgs-action@v2.0.4':
+        ref: 'v2.0.4'
+        commit: 'sha1-9b0ebd2696a96af6cadc7d8863f1facc97353a82'
         owner_id: 2087466
         repo_id: 408212054
-        uses:
-            - 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
-            - 'actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f'
     'aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e':
         ref: 'v6.3.2'
         commit: 'sha1-dc15517bef6b1d2dbba9c6871a971c61ecfbc08e'

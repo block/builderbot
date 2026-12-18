@@ -96,7 +96,7 @@ jobs:
 
       - name: Codesign and Notarize
         id: codesign
-        uses: block/apple-codesign-action@b7b5d37c9a7c4b2e47ec8d095002efebd66ab8dd # v1.1.1
+        uses: block/apple-codesign-action@c19251d7436f7bbdea6e55bfc99330b410f0c59f # v1.2.0
         with:
           osx-codesign-role: ${{ secrets.OSX_CODESIGN_ROLE }}
           codesign-s3-bucket: ${{ secrets.CODESIGN_S3_BUCKET }}

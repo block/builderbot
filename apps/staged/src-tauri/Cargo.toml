@@ -23,7 +23,7 @@ log = "0.4"
 libc = "0.2"
 # Network interface addresses, read by the rate-limit scheduler's network
 # gate to notice a network change while sessions are paused on the network.
-if-addrs = "0.15"
+if-addrs = "0.16"
 tauri = { version = "2.12.1", features = [] }
 tauri-plugin-log = "2.10.0"
 
@@ -36,7 +36,7 @@ sha2 = "0.11"
 
 # Review storage
 # `hooks`: the WAL hook, which times each checkpoint (store/diagnostics/checkpoint.rs).
-rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
 rusqlite_migration = { version = "2.7.0", features = ["from-directory"] }
 include_dir = "0.7.4"
 uuid = { version = "1.0", features = ["v4", "serde"] }
@@ -85,8 +85,8 @@ pikchr = "0.1.4"
 
 # Pikchr preview MCP tool: render Pikchr source to SVG (same C engine as the
 # frontend's pikchr-js) and rasterize to PNG for the note-writing agent.
-resvg = "0.49"
-usvg = "0.49"
+resvg = "0.51"
+usvg = "0.51"
 tiny-skia = "0.12"
 
 # Managed Node.js runtime: tarball extraction for runtime installs

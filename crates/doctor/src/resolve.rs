@@ -639,20 +639,8 @@ pub fn format_command_output(cmd_desc: &str, output: &std::process::Output) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::write_executable;
     use std::fs::{self, File};
-
-    fn write_executable(path: &Path, contents: &str) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(path, contents).unwrap();
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
 
     fn quoted(value: &str) -> String {
         format!("'{}'", value.replace('\'', "'\\''"))
@@ -854,12 +842,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         let bin = dir.join("doctor-env-only-tool");
-        fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_executable(&bin, "#!/bin/sh\nexit 0\n");
 
         let env = crate::DoctorEnv::new(vec![
             ("PATH".to_string(), dir.to_string_lossy().to_string()),

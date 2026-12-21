@@ -42,6 +42,6 @@
   },
   "devDependencies": {
     "svelte": "^5.57.1",
-    "typescript": "~6.0.3"
+    "typescript": "~7.1.0"
   }
 }

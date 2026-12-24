@@ -57,7 +57,7 @@ doctor = { path = "../../../crates/doctor" }
 # Actions framework
 builderbot-actions = { path = "../../../crates/builderbot-actions" }
 acp-client = { path = "../../../crates/acp-client" }
-agent-client-protocol = { version = "2.2.0", features = ["unstable"] }
+agent-client-protocol = { version = "5.0.0", features = ["unstable"] }
 blox-cli = { path = "../../../crates/blox-cli" }
 
 regex = "1"

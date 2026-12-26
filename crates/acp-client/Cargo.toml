@@ -20,5 +20,5 @@ doctor = { path = "../doctor" }
 tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", features = ["signal"] }
+nix = { version = "0.32", features = ["signal"] }
 libc = "0.2"

@@ -14,4 +14,4 @@ dirs = "7"
 wait-timeout = "0.2"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", features = ["signal"] }
+nix = { version = "0.32", features = ["signal"] }
